@@ -10,17 +10,17 @@ comb multiplier<H>() -> (factor) {
   factor = root
 }
 
-mod history<C>(advance:Bool, branchIndex:Unsigned(bits=C.bhtIndexBits), clear:Reset, clk:Clock, direction:U1, pc:Unsigned(bits=C.xLen), resolve:U1, restore:Bool, taken:U1) -> (index:Unsigned(bits=C.bhtIndexBits)@[], predict:U1@[]) {
+mod history<C>(advance:Bool, branchIndex:Unsigned(bits=C.bhtIndexBits), clear:Clear, clk:Clock, direction:U1, pc:Unsigned(bits=C.xLen), resolve:U1, restore:Bool, taken:U1) -> (index:Unsigned(bits=C.bhtIndexBits)@[], predict:U1@[]) {
   reg counters:[C.bhtEntries]Unsigned(bits=C.bhtCounterLength):[ordering="old"] = nil
-  reg trained:Unsigned(bits=C.bhtEntries):[reset_pin=clear] = 0
+  reg trained:Unsigned(bits=C.bhtEntries) = 0
   const I = C.bhtIndexBits
   const H = C.bhtHistoryLength
   const B = C.bhtHistoryBits
   const word = pc >> 2
   mut mixed = word ^ ((word >> I) & 3)
   if B > 0 {
-    reg committed:Unsigned(bits=H):[reset_pin=clear] = 0
-    reg speculative:Unsigned(bits=H):[reset_pin=clear] = 0
+    reg committed:Unsigned(bits=H) = 0
+    reg speculative:Unsigned(bits=H) = 0
     const actual = if resolve != 0 { (taken << (H - 1)) | (committed >> 1) } else { committed }
     const next = if restore { actual } elif advance { (direction << (H - 1)) | (speculative >> 1) } else { speculative }
     committed = actual
@@ -54,28 +54,23 @@ comb stackStep<N, W>(action:U2, link:Unsigned(bits=W), stack:Unsigned(bits=N*W))
   }
 }
 
-mod returnStack<C>(clear:U1, clk:Clock, fetch:U2, fetchLink:Unsigned(bits=C.xLen), link:Unsigned(bits=C.xLen), resolved:U2, restore:Bool) -> (address:Unsigned(bits=C.xLen)@[], available:Bool@[]) {
-  reg committed:Unsigned(bits=C.nRAS*C.xLen) = nil
-  reg speculative:Unsigned(bits=C.nRAS*C.xLen) = nil
+mod returnStack<C>(clear:Clear, clk:Clock, fetch:U2, fetchLink:Unsigned(bits=C.xLen), link:Unsigned(bits=C.xLen), resolved:U2, restore:Bool) -> (address:Unsigned(bits=C.xLen)@[], available:Bool@[]) {
+  reg committed:Unsigned(bits=C.nRAS*C.xLen) = 0
+  reg speculative:Unsigned(bits=C.nRAS*C.xLen) = 0
   const actual = stackStep<N=C.nRAS, W=C.xLen>(action=resolved, link, stack=committed)
   const predicted = stackStep<N=C.nRAS, W=C.xLen>(action=fetch, link=fetchLink, stack=speculative)
   const head = if restore { actual } else { predicted }
-  if clear != 0 {
-    committed = 0
-    speculative = 0
-  } else {
-    if resolved != 0 {
-      committed = actual
-    }
-    if restore or fetch != 0 {
-      speculative = head
-    }
+  if resolved != 0 {
+    committed = actual
   }
-  available = clear == 0 and head#[0] != 0
+  if restore or fetch != 0 {
+    speculative = head
+  }
+  available = !clear and head#[0] != 0
   address = head#[1..<C.xLen] << 1
 }
 
-pub mod BranchPredictor<C>(advance:Bool, branchIndex:Unsigned(bits=C.bhtIndexBits), branchPC:Unsigned(bits=C.xLen), clear:U1, clock:Clock, destination:Unsigned(bits=C.xLen), direction:U1, fetchAction:U2=0, fetchLink:Unsigned(bits=C.xLen)=0, forceTaken:Bool=false, install:U1, invalidate:Bool=false, learn:Bool=false, learnedPC:Unsigned(bits=C.xLen)=0, learnedTarget:Unsigned(bits=C.xLen)=0, pc:Unsigned(bits=C.xLen), rasAction:U2=0, replace:U1, resolve:U1, restore:Bool, taken:U1) -> (action:U2@[], branch:Bool@[], index:Unsigned(bits=C.bhtIndexBits)@[], predict:U1@[], slot:U1@[], target:Unsigned(bits=C.xLen)@[]) {
+pub mod BranchPredictor<C>(advance:Bool, branchIndex:Unsigned(bits=C.bhtIndexBits), branchPC:Unsigned(bits=C.xLen), clear:Clear, clock:Clock, destination:Unsigned(bits=C.xLen), direction:U1, fetchAction:U2=0, fetchLink:Unsigned(bits=C.xLen)=0, forceTaken:Bool=false, install:U1, invalidate:Bool=false, learn:Bool=false, learnedPC:Unsigned(bits=C.xLen)=0, learnedTarget:Unsigned(bits=C.xLen)=0, pc:Unsigned(bits=C.xLen), rasAction:U2=0, replace:U1, resolve:U1, restore:Bool, taken:U1) -> (action:U2@[], branch:Bool@[], index:Unsigned(bits=C.bhtIndexBits)@[], predict:U1@[], slot:U1@[], target:Unsigned(bits=C.xLen)@[]) {
   const Entries = C.btbEntries
   const W = C.xLen
   reg tags:[Entries]Unsigned(bits=W - 2):[ordering="old"] = nil
@@ -100,12 +95,12 @@ pub mod BranchPredictor<C>(advance:Bool, branchIndex:Unsigned(bits=C.bhtIndexBit
     if hit {
       action = actions[lookup]
     }
-    const ras = returnStack<C>(clear, fetch=fetchAction, fetchLink, link=(branchPC + 2)#[0..<W], resolved=rasAction, restore)
+    const ras = returnStack<C>(fetch=fetchAction, fetchLink, link=(branchPC + 2)#[0..<W], resolved=rasAction, restore)
     if action#[1] != 0 and ras.available {
       target = ras.address
     }
   }
-  if clear != 0 or (C.branchPredictionModeCSR and invalidate) {
+  if clear or (C.branchPredictionModeCSR and invalidate) {
     valid = 0
   } elif allocation {
     valid#[update] = if late { 1 } else { install }
@@ -121,13 +116,13 @@ pub mod BranchPredictor<C>(advance:Bool, branchIndex:Unsigned(bits=C.bhtIndexBit
       conditional[update] = U1(late or resolve != 0)
     }
     branch = hit and conditional[lookup] != 0
-    const h = history<C>(advance=advance and !staticMode, branchIndex, clear=clear != 0, direction, pc, resolve=resolve & U1(!staticMode), restore=restore and !staticMode, taken)
+    const h = history<C>(advance=advance and !staticMode, branchIndex, direction, pc, resolve=resolve & U1(!staticMode), restore=restore and !staticMode, taken)
     index = h.index
     predict = U1(hit and (staticMode or !branch or h.predict != 0))
   } else {
     reg directions:[Entries]U1:[ordering="old"] = nil
     predict = U1(hit and (staticMode or directions[lookup] != 0))
-    if clear == 0 {
+    if !clear {
       if allocation {
         directions[update] = 1
       } elif !staticMode and resolve != 0 and valid#[update] != 0 and tags[update] == branchPC#[2..<W] and slots[update] == branchPC#[1] {
