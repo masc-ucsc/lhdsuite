@@ -115,8 +115,8 @@ int main(int argc, char **argv) {
     dut->mem_rsp_addr = 0;
     uint64_t dop = 1;
     if (saved_op == 6) { dop = 5; }
-    const uint64_t meta = (saved_id << 30) | (3 << 27) | (dop << 23) | (saved_size << 19) | (saved_src << 13);
-    dut->mem_rsp_meta = (meta & 0xffffffffffULL);
+    const uint64_t meta = (saved_id << 30) | (3 << 27) | (dop << 23) | (saved_size << 19) | ((saved_src & 7) << 13) | ((saved_src >> 3) << 40);
+    dut->mem_rsp_meta = (meta & 0x3ffffffffffULL);
     dut->clock = 0; dut->eval(); dut->clock = 1; dut->eval();
     uint64_t obs = 0;
     if (dut->host_req_fire != 0) { hwaiting = 1; }
@@ -141,7 +141,7 @@ int main(int argc, char **argv) {
     if (dut->mem_req_fire != 0) {
       saved_id = (((dut->seen_mem_meta) >> 35) & 31);
       saved_size = (((dut->seen_mem_meta) >> 19) & 15);
-      saved_src = (((dut->seen_mem_meta) >> 13) & 7);
+      saved_src = (((dut->seen_mem_meta) >> 13) & 7) | ((((dut->seen_mem_meta) >> 40) & 3) << 3);
       saved_op = (((dut->seen_mem_meta) >> 23) & 15);
       saved_addr = dut->seen_mem_addr;
       const uint64_t channel = (((dut->seen_mem_meta) >> 27) & 7);

@@ -37,12 +37,12 @@ def stage(out, cores=True):
     files = [rtl/"packet.sv", out/"layout.sv", rtl/"router.sv", rtl/"mesh.sv"]
     if cores:
         libraries = []
-        for family in ("rocket", "boom", "gemmini/Mesh16"):
-            lib = HERE.parent / family / "verilog"
+        for family, package in (("rocket", "rocket"), ("boom", "boom4"), ("gemmini", "gemmini/Mesh16")):
+            lib = HERE.parent / package / "verilog"
             sources = [lib/f.strip() for f in (lib/"filelist.f").read_text().splitlines() if f.strip() and not f.startswith("#")]
             src = "\n".join(f.read_text() for f in sources)
             names = set(re.findall(r"^\s*module\s+(\w+)", src, re.M))
-            libraries.append((family.split("/")[0], src, names))
+            libraries.append((family, src, names))
         for family, src, names in libraries:
             # Chisel emits unrelated modules with the same names in Rocket and
             # BOOM. Qualify those names throughout each family, without editing the vendor RTL.

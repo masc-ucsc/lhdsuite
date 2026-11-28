@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and time the same concurrent-core test with LiveHD and/or Verilator."""
+"""Benchmark the packet-gateway workload or compare the native Chipyard SoC on every edge."""
 import argparse
 import os
 from pathlib import Path
@@ -77,6 +77,17 @@ def signature(output, cycles):
 
 def simulate(args, work):
     work.mkdir(parents=True, exist_ok=True)
+    if args.mode == 'native':
+        if args.host_perf:
+            raise SystemExit('--host-perf applies to the packet-gateway benchmark')
+        launcher = HERE.parent.parent/'chipyard/sims/mixed-soc/benchmark-native.sh'
+        env = os.environ.copy()
+        env['LHDSUITE'] = str(HERE.parent)
+        if args.lhd:
+            env['LHD'] = str(Path(args.lhd).resolve())
+        subprocess.run([launcher, work, '-j', str(args.jobs), '--cycles', str(args.cycles)],
+                       env=env, check=True)
+        return
     signatures = []
     if args.mode in ('pyrope', 'compare'):
         if not args.lhd:
@@ -124,7 +135,7 @@ def simulate(args, work):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=['pyrope', 'verilator', 'compare'])
+    parser.add_argument('mode', choices=['pyrope', 'verilator', 'compare', 'native'])
     parser.add_argument('--lhd', help='source-built lhd (Bazel supplies its dependency)')
     parser.add_argument('--verilator', default=os.environ.get('VERILATOR', 'verilator'))
     parser.add_argument('--host-perf', action='store_true',

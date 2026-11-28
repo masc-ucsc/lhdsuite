@@ -18,7 +18,7 @@ sh_test(
         args = [mode],
         data = ["scripts/generate_rtl.py", "scripts/simulate.py", "scripts/topology.py", "sim/" + mode + "_tb.sv"] +
                glob(["rtl/*.sv"]) +
-               (["//rocket:verilog", "//boom:verilog", "//gemmini/Mesh16:verilog"] if mode == "system" else []),
+               (["//rocket:verilog", "//boom4:verilog", "//gemmini/Mesh16:verilog"] if mode == "system" else []),
         tags = ["manual", "requires-verilator"],
     )
     for mode in ["mesh", "system"]
@@ -38,7 +38,7 @@ filegroup(
 )
 filegroup(
     name = "verilog",
-    srcs = glob(["rtl/*.sv"]) + ["//rocket:verilog", "//boom:verilog", "//gemmini/Mesh16:verilog"],
+    srcs = glob(["rtl/*.sv"]) + ["//rocket:verilog", "//boom4:verilog", "//gemmini/Mesh16:verilog"],
     visibility = ["//visibility:public"],
 )
 filegroup(

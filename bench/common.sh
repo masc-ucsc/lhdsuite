@@ -914,6 +914,27 @@ copy_core_pyrope() {
   mkdir -p "$1"
   cp -L "$CORE_P_DIR"/*.prp "$1"/
   [ -f "$CORE_P_DIR/manifest.json" ] && cp -L "$CORE_P_DIR/manifest.json" "$1"/
+  # A core whose Pyrope spans several directories (boom4: pyrope/ beside common/,
+  # exe/, ifu/, lsu/, util/ and one chipyard/ file, joined by `import("../..")`)
+  # is flattened: every pyrope/ directory of the package, plus any other package's
+  # pyrope/ directory that an import names, lands in DEST, and the relative import
+  # paths are rewritten to the bare unit names (basenames are unique). lhd resolves
+  # a relative import lexically, so a symlinked layout would not resolve.
+  if grep -qs 'import("\.\./' "$CORE_P_DIR"/*.prp; then
+    local pkg_dir root_dir d
+    pkg_dir=$(dirname "$CORE_P_DIR")
+    root_dir=$(dirname "$pkg_dir")
+    for d in "$pkg_dir"/*/pyrope "$root_dir"/*/pyrope; do
+      [ -d "$d" ] || continue
+      [ "$(cd "$d" && pwd)" = "$CORE_P_DIR" ] && continue
+      if [ "$(dirname "$(dirname "$d")")" = "$root_dir" ] && [ "$(dirname "$d")" != "$pkg_dir" ]; then
+        grep -qs "/$(basename "$(dirname "$d")")/pyrope/" "$pkg_dir"/*/pyrope/*.prp || continue
+      fi
+      cp -nL "$d"/*.prp "$1"/ 2>/dev/null || true
+    done
+    sed -i.bak -E 's#import\("(\.\./)+([A-Za-z0-9_]+/)*pyrope/#import("#g' "$1"/*.prp
+    rm -f "$1"/*.prp.bak
+  fi
   return 0
 }
 

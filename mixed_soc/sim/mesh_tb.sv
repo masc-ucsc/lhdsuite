@@ -13,7 +13,7 @@ module mixed_mesh_tb;
     packet_t p;
     p='0; p.origin=5'(src); p.target=round==N ? 5'(HOST) : 5'((src+round)%N);
     p.ch=channel_t'(round%5); p.opcode=4'(round); p.param=3'(src); p.size=4'(src+round);
-    p.tl_source=3'(src+round); p.sink=3'(round); p.addr=32'hff000000 | (src<<8) | round;
+    p.tl_source=5'(src+round); p.sink=3'(round); p.addr=32'hff000000 | (src<<8) | round;
     p.mask=8'(src ^ round); p.data=64'hdecaf00d12345678 ^ (64'(src)<<32) ^ 64'(round);
     p.corrupt=src[0]; p.denied=round[0];
     return p;

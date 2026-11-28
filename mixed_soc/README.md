@@ -5,9 +5,8 @@ accelerator** on a shared **6×3 mesh**, with one external gateway. The checked-
 [Pyrope glue](pyrope/MixedSocTop.prp) imports the existing
 [Rocket](../rocket/pyrope2/RocketTile.prp), [BOOM](../boom4/pyrope/BoomTile.prp), and
 [Gemmini](../gemmini/Mesh16/pyrope2/GemminiTPU.prp) trees, which supply the source for `lhd sim`, `lhd synth` and the floorplan.
-The cores' original Verilog (`rocket/verilog`, `boom/verilog`, `gemmini/Mesh16/verilog`)
-is only staged for the Verilator comparison. The checksums of the `pyrope/` and
-`pyrope2/` closures are identical (cycle-exact; checked at 12,000 cycles). There are no copied CPU
+The cores' original Verilog (`rocket/verilog`, `boom4/verilog`, `gemmini/Mesh16/verilog`)
+is only staged for the Verilator comparison. The two Pyrope closures produced the same workload checksum at 12,000 cycles. There are no copied CPU
 or accelerator implementations in this package. Custom adapters bridge their
 TileLink ports and Gemmini accumulator interfaces to the shared request/response
 network. The runtime enable mask controls reset on each populated tile.
@@ -16,10 +15,125 @@ The `scripts/` directory holds the simulation runners, source generators,
 shared topology, and floorplan generator/validator. Simulation drivers stay in
 `sim/`, and design glue stays in `pyrope/` and `rtl/`.
 
+### Benchmark the four simulator routes
+
+From the lhdsuite root, choose one command per run. The examples share a work
+directory so the native routes can compare against the same reference trace.
+
+```sh
+mixed_soc/scripts/bench_chisel.sh chisel-verilator     --workdir /tmp/mixed-bench
+mixed_soc/scripts/bench_chisel.sh chisel-livehd        --workdir /tmp/mixed-bench
+mixed_soc/scripts/bench_chisel.sh chisel-pyrope-livehd --workdir /tmp/mixed-bench --verify-rtl
+mixed_soc/scripts/bench_chisel.sh pyrope-livehd        --workdir /tmp/mixed-bench
+```
+
+| Selector | Simulator input and workload |
+| --- | --- |
+| `chisel-verilator` | Original Chipyard RTL and the native 16-hart boot test under Verilator |
+| `chisel-livehd` | Chipyard RTL read by Slang into LiveHD IR, then linked with the native boot testbench |
+| `chisel-pyrope-livehd` | Generated Pyrope for the entire Chipyard design, then the native boot testbench under LiveHD |
+| `pyrope-livehd` | Native `NativeMixedSoc.prp` source tree and the same 16-hart boot test, starting at Pyrope |
+
+Use `--chipyard PATH` to select the generator checkout. The default is the
+`chipyard` sibling of lhdsuite. Chisel runs use that checkout’s
+`sims/mixed-soc/native` configurations if installed, or the suite’s copies in
+`native/chisel`. They require BOOM4, Gemmini, and Constellation and the
+working BOOM4 RoCC connection. Set `LHD` to select a source-built LiveHD
+executable. The defaults are eight Verilator build jobs and 36,000 simulated cycles.
+
+Each selector writes a `<selector>.time` log under the work directory.
+The `*_sim` metric times a separate simulator invocation with per-edge
+printing disabled. It folds the completion mask, valid read address and
+valid write strobes into a rolling checksum. The 36,000-cycle Verilator
+oracle is `8582514245089663771`. A second execution writes the trace for
+field-by-field validation and must reproduce the same checksum.
+The outputs are `reference.trace`, `direct.trace`, `source.trace`, and `translated.trace`.
+The Pyrope-only selector reads `WORK/translated` from a previous translation or
+an existing native source tree passed with `--pyrope-dir DIR`. It runs independently
+of Chipyard. The separate checked-in packet workload remains available through
+`scripts/run_sim.py pyrope`. The two Verilog-importing LiveHD routes
+use the clock and pad spellings staged by `native/prepare.py`. Both compare
+every observed edge with the original RTL if `reference.trace` exists.
+`--reuse-rtl` reuses the emitted Chisel RTL. Omit it to include Scala and firtool
+in a benchmark. For a cold Scala measurement, use a checkout with empty sbt
+project targets as well as a fresh work directory. Reuse both for incremental timing.
+
+`--verify-rtl` adds a check after the translated-Pyrope route. It emits
+`roundtrip.sv`, builds it with Verilator and the same AXI harness and compares
+`roundtrip.trace` against the original. It requires the reference trace in the
+same work directory. For a custom LiveHD install, `LIVEHD_RTL` can point to
+its `ware/rtl` memory simulation includes. On November 27, the original and
+re-emitted Verilog produced byte-identical traces over 36,000 cycles. All
+16 harts completed on edge 3911. This compares 43 valid-qualified interface
+fields per cycle (1,548,000 values) for the shared boot workload.
+
+### Native Chipyard cycle comparison
+
+The native target uses Chipyard's Constellation network, inclusive cache and Gemmini
+RoCC attachment on hart 12. The packet-gateway tests below exercise a different
+interconnect and memory-mapped accelerator interface. Their execution times measure
+that design. The native test uses one synchronous clock source, 32 reset cycles
+and a zero-initialized 4 KiB AXI memory. All harts increment one shared word
+atomically, wait for a count of 16, and read distinct cache lines. Hart 12 issues a
+Gemmini counter read before entering the barrier. The checker compares 43 fields
+after each rising edge, including backpressure and valid payloads, and requires
+all sixteen completion bits. [Workload](native/boot.S) · [AXI harness](native/NativeMixedSoc.sv)
+
+With the checkouts side by side, run from the suite root:
+
+```sh
+python3 mixed_soc/scripts/run_sim.py native --work /tmp/mixed-native -j 8
+```
+
+The launcher assembles the common boot ROM, elaborates Chipyard, runs firtool,
+builds the simulators and compares their traces. Set `LHD` to select a LiveHD
+binary. Put Java 17, sbt, Espresso, dtc, LLVM's RISC-V clang and llvm-objcopy,
+the GNU RISC-V linker, firtool and Verilator on PATH. To reuse emitted native RTL:
+
+```sh
+python3 mixed_soc/native/compare.py /tmp/mixed-native --lhd ../livehd/bazel-bin/lhd/lhd
+```
+
+The reference uses the original native RTL. The hybrid uses the maintained
+Rocket and BOOM Pyrope integer ALUs with the rest of the native RTL.
+The LiveHD leg binds those same maintained units inside the generated Pyrope
+hierarchy. By default the runner builds the Scala and LiveHD simulators and compares their traces.
+Use the optional hybrid leg to isolate the ALU substitution in Verilator.
+For a single stage use `--leg reference`, `hybrid`, `pyrope` or `compare`.
+Each build and traced run reports its elapsed time. Use LLVM clang
+with RISC-V support and firtool 1.164.0 to reproduce the native RTL.
+
+In a fresh output directory on November 27, the native run matched all 43
+observations on each of 36,000 edges (1,548,000 field comparisons). The last
+hart reached its completion line on edge 3,911. The optional Verilator hybrid
+matched the same trace. The LiveHD hierarchy in this run imported the two
+maintained ALUs and used Scala-derived Pyrope for the remaining units.
+
+| Measured stage | Wall time |
+| --- | ---: |
+| Chipyard sbt invocation and elaboration, with existing Scala build caches | 35.86 s |
+| FIRRTL preparation and firtool emission | 34.20 s |
+| Verilator C++ generation and simulator build, eight build jobs | 79.11 s |
+| Verilator execution with trace | 6.54 s |
+| Native RTL to Pyrope, including the generated-tree check | 49.04 s |
+| LiveHD simulator setup for the bound Pyrope design | 109.17 s |
+| LiveHD execution with trace | 140.03 s |
+
+These are single wall-clock samples. Both execution times include writing the
+edge trace. The native regression exercises the Gemmini command interface
+through a counter read. The packet-gateway regression below exercises the
+accelerator datapath.
+
 ### Tile configurations
 
-The default `heterogeneous` preset binds four configurations to the same BOOM4
-tile implementation. Rocket harts 1 and 2 use early-out multiplication.
+The default `chipyard` profile uses twelve identically configured RV32 Rocket tiles
+and four RV64 BOOM4 tiles. Harts 12, 13, 14 and 15 select Small, Medium, Giga
+and Large respectively, with decode widths 1, 2, 5 and 3. TileLink packets carry
+all five source-ID bits through the gateway, including the upper two in host
+metadata bits 41 and 40.
+
+The optional `heterogeneous` profile exercises the following custom configurations.
+Rocket harts 1 and 2 use early-out multiplication in this profile.
 
 | BOOM hart | Configuration changes from Small |
 |---|---|
@@ -32,7 +146,7 @@ Each Rocket and BOOM reads its physical hart ID through `mhartid`. A parent can 
 own 16-tile record to `MixedSocTop<Tiles>` or `CoherentMixedSoc<Tiles=...>`. The `uniform` record uses the default
 BOOM and Rocket at every respective position. The heterogeneous BOOMs use one, two, five and three dispatch lanes respectively. Each has one integer ALU per dispatch lane. Hart 13 uses six branch snapshots and fixed ALU columns. Hart 14 uses rotating ALU columns, three memory issue ports and two FP issue ports. [TileProfiles.prp](pyrope/TileProfiles.prp)
 
-Both Pyrope tops attach a TileLink-C memory manager at the gateway. The 12 RV32 Rocket tiles use two-way, 64-set data caches in both presets. Both Rocket and BOOM cache 64-byte lines. Rocket transfers a line in sixteen 32-bit beats and BOOM transfers it in eight 64-bit beats. The
+Both Pyrope tops attach a TileLink-C memory manager at the gateway. The 12 RV32 Rocket tiles use two-way, 64-set data caches in these profiles. Both Rocket and BOOM cache 64-byte lines. Rocket transfers a line in sixteen 32-bit beats and BOOM transfers it in eight 64-bit beats. The
 default SRAM spans 4 KiB from `0x80000000`. It tracks one holder per line,
 recalls that holder before transferring the line, and reserves sink ID 7 for
 its grants. Boot memory remains external. The four-hart regression runs the same ROM on all four BOOM configurations.
@@ -43,10 +157,10 @@ the reader/writer role from `mhartid`. [Boot program](sim/coherent_harts.S)
 Run `bazel test //mixed_soc:coherent_harts --override_module=livehd=../livehd`.
 [CoherentMixedSoc.prp](pyrope/CoherentMixedSoc.prp)
 
-The four BOOM harts use 8, 6, 20 and 12 branch tags respectively. Their load/store queue depths are 8/8, 16/16, 32/32 and 24/12.
+The custom heterogeneous BOOM harts use 8, 6, 20 and 12 branch tags respectively. Their load/store queue depths are 8/8, 16/16, 32/32 and 24/12.
 The `boomHarts` parameter on `MixedSocTop` and `CoherentMixedSoc` selects zero to four BOOM sockets at elaboration, starting at hart 12. The remaining sockets drive idle mesh ports. Each populated socket binds its own tile configuration to the same TileLink endpoint. The runtime `core_enable` mask releases the populated harts from reset.
 
-The profile checker also runs the coherent program with the CS152 baseline core geometry on writer hart 12. Run both SoC presets, the coherent teaching-core variant, the subsystem tests and the invalid-width check from the suite root.
+The profile checker also runs the coherent program with the CS152 baseline core geometry on writer hart 12. Run all three SoC presets, the coherent teaching-core variant, the subsystem tests and the invalid-width check from the suite root.
 
 ```sh
 python3 mixed_soc/scripts/check_profiles.py --lhd ../livehd/bazel-bin/lhd/lhd

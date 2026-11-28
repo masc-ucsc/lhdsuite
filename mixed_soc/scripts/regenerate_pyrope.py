@@ -61,7 +61,7 @@ def main():
                 or path.stem in ('MixedSocTop', 'GemminiSimTop')):
             continue
         # The maintained CPU sockets bind the shared, parameterized TileLink endpoint.
-        if path.stem == 'mixed_packet' or re.fullmatch(r'mixed_cpu(?:_p\d+)?', path.stem):
+        if path.stem in ('mixed_packet', 'mixed_layout') or re.fullmatch(r'mixed_cpu(?:_p\d+)?', path.stem):
             continue
         source = path.read_text()
         # The imported cores come from their maintained pyrope2/ trees (the same top modules and ports as pyrope/).

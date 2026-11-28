@@ -24,8 +24,8 @@ def check(lhd, work):
     top = work / 'mixed_soc/pyrope/MixedSocTop.prp'
     profiles = top.with_name('TileProfiles.prp')
     base = profiles.read_text()
-    for preset in ['uniform', 'heterogeneous']:
-        profiles.write_text(base.replace('pub const selected = heterogeneous', f'pub const selected = {preset}'))
+    for preset in ['uniform', 'heterogeneous', 'chipyard']:
+        profiles.write_text(base.replace('pub const selected = chipyard', f'pub const selected = {preset}'))
         build = work / preset
         subprocess.run([lhd, 'sim', top, tb, '--setup-only', '--workdir', build, '--result-json', work / (preset + '.json'),
                         '--set', 'compile.unknown_zero=true', '--set', 'sim.init_zero=true'], check=True)
@@ -189,7 +189,7 @@ def check(lhd, work):
                                r'\g<1>3', base)
     if changes != 1:
         raise RuntimeError('expected one two-lane memory queue in the mixed profile')
-    profiles.write_text(invalid)
+    profiles.write_text(invalid.replace('pub const selected = chipyard', 'pub const selected = heterogeneous'))
     result = work / 'invalid.json'
     run = subprocess.run([lhd, 'compile', top, '--top', 'MixedSocTop', '--workdir', work / 'invalid',
                           '--emit-dir', f'lg:{work}/invalid-lg', '--result-json', result, '-q'])

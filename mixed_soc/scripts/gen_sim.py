@@ -66,8 +66,8 @@ BODY = '''    dut.reset = clock < 8
     dut.mem_rsp_addr = 0
     mut dop:U64 = 1
     if saved_op == 6 { dop = 5 }
-    const meta:U64 = (saved_id << 30) | (3 << 27) | (dop << 23) | (saved_size << 19) | (saved_src << 13)
-    dut.mem_rsp_meta = meta#[0..=39]
+    const meta:U64 = (saved_id << 30) | (3 << 27) | (dop << 23) | (saved_size << 19) | ((saved_src & 7) << 13) | ((saved_src >> 3) << 40)
+    dut.mem_rsp_meta = meta#[0..=41]
     step
     mut obs:U64 = 0
     if dut.host_req_fire != 0 { hwaiting = 1 }
@@ -92,7 +92,7 @@ BODY = '''    dut.reset = clock < 8
     if dut.mem_req_fire != 0 {
       saved_id = bits(v=dut.seen_mem_meta, lo=35, n=5)
       saved_size = bits(v=dut.seen_mem_meta, lo=19, n=4)
-      saved_src = bits(v=dut.seen_mem_meta, lo=13, n=3)
+      saved_src = bits(v=dut.seen_mem_meta, lo=13, n=3) | (bits(v=dut.seen_mem_meta, lo=40, n=2) << 3)
       saved_op = bits(v=dut.seen_mem_meta, lo=23, n=4)
       saved_addr = dut.seen_mem_addr
       const channel:U64 = bits(v=dut.seen_mem_meta, lo=27, n=3)
@@ -142,7 +142,7 @@ def cpp(src):
     src = re.sub(r'puts\([^\n]*', 'std::printf("mixed_soc: cycles=%llu active=%llu sum=%llu mesh=%llu acc=%llu\\\\n", (unsigned long long)cycles, (unsigned long long)finished, (unsigned long long)sum, (unsigned long long)mdata, (unsigned long long)adata);', src)
     src = re.sub(r'(mut|const) (\w+):U64', lambda m: ('const ' if m[1]=='const' else '')+'uint64_t '+m[2], src)
     src = re.sub(r'\b(?:id|v|lo|n|addr)=', '', src)  # named call arguments only (assignments use spaces)
-    src = src.replace('v#[0..=63]', 'v').replace('meta#[0..=39]', '(meta & 0xffffffffffULL)')
+    src = src.replace('v#[0..=63]', 'v').replace('meta#[0..=41]', '(meta & 0x3ffffffffffULL)')
     src = src.replace(' and ', ' && ').replace(' or ', ' || ').replace('dut.', 'dut->').replace('clock', 'cycle')
     src = src.replace('wrap ', '')
     src = re.sub(r'if ([^\n{}]+) \{', r'if (\1) {', src)

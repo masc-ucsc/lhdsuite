@@ -860,8 +860,9 @@ CORES = {
     },
     "boom": {
         # chipyard SmallBoomV4Config BoomTile: the BOOM v4 out-of-order core + L1
-        # I/D caches + PTW, the cone of the firtool emit (see boom/BUILD).
-        "pkg": "//boom",
+        # I/D caches + PTW, the cone of the firtool emit. boom4/ replaced the old
+        # boom/ tree (one Pyrope port, no separate pyrope2 directory).
+        "pkg": "//boom4",
         "top": "BoomTile",
         # Timing constraints (clock, IO delays, reset false paths; ps, for the asap7 library in tech/asap7).
         "sdc": "synth/constraint.sdc",
@@ -872,9 +873,7 @@ CORES = {
         "v_flags": "",
         "color_algs": ["synth"],
         "synth_only": True,
-        # boom/pyrope2 is the BoomTile cone with the old cleanups re-applied, each
-        # module PROVEN-full vs its boom/pyrope twin; same sim checksum.
-        "pyrope2": True,
+        "pyrope2": False,
         # Free-running throughput driver + cross-language oracle (like rocket):
         # a TileLink-C responder serves a fixed RV64 loop on the boot line
         # (0x10000) and LFSR data elsewhere; the loop walks memory one cache
@@ -887,9 +886,10 @@ CORES = {
         "sim_tb_unit": "BoomTile",
         "sim_marker": "boom:",
         "sim_sets": "--set compile.unknown_zero=true",
-        # Identical from lhd sim on the raw .prp tree and Verilator at 25k and
-        # 100k cycles. Do NOT re-pin from one side's output.
-        "sim_expect": "sum=5908588184295336531",
+        # Identical from lhd sim on the boom4 .prp tree and Verilator at 100k
+        # cycles (re-pinned 2026-11-28 when boom4/ replaced boom/; both sides
+        # agreed). Do NOT re-pin from one side's output.
+        "sim_expect": "sum=6034797118373429972",
         "verilator_tb": "boom_tb_verilator.cpp",
         "verilator_flags": "",
         "verilator_cycles": 100000,
