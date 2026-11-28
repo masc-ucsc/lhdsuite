@@ -1,5 +1,9 @@
-// Iterative radix-2 divider and digit-serial multiplier. A request owns the
-// unit until its response is consumed or the issuing instruction is killed.
+// Iterative radix-2 divider and digit-serial multiplier, as a fluid block
+// (3f-fluid S2). The unit takes a request only while it is idle and holds the
+// operation in flight in `state`, an empty register: `state.[valid]` is
+// "busy", so a request arriving while busy is not read and stays retried
+// (req.[retry] is the busy bit the core stalls on). The response is presented
+// until it is taken, and a kill is the caller's clear, which empties `state`.
 const defaultConfig = import("RocketConfig.selected")
 comb highestBit<W>(value:Unsigned(bits=W)) -> (bit:Unsigned(bits=std.clog2(W))) {
   bit = 0
@@ -10,9 +14,12 @@ comb highestBit<W>(value:Unsigned(bits=W)) -> (bit:Unsigned(bits=std.clog2(W))) 
   }
 }
 
-enum Phase:U3 = (ready=0, normalize=1, multiply=2, divide=3, negate=5, doneMul=6, doneDiv=7)
+enum Phase:U3 = (normalize=1, multiply=2, divide=3, negate=5, doneMul=6, doneDiv=7)
 
-pub mod MulDiv<C=defaultConfig, DIVIDE_ONLY=false>::[timecheck=false](clock:Clock, io_kill:U1, io_req_bits_dw:U1, io_req_bits_fn:U4, io_req_bits_in1:Unsigned(bits=C.xLen), io_req_bits_in2:Unsigned(bits=C.xLen), io_req_bits_tag:U5, io_req_valid:U1, io_resp_ready:U1, reset:Reset) -> (io_req_ready:U1@[], io_resp_bits_data:Unsigned(bits=C.xLen)@[], io_resp_bits_tag:U5@[], io_resp_valid:U1@[]) {
+pub type Request<C> = (fn:U4, dw:U1, in1:Unsigned(bits=C.xLen), in2:Unsigned(bits=C.xLen), tag:U5)
+pub type Response<C> = (data:Unsigned(bits=C.xLen), tag:U5)
+
+pub fluid MulDiv<C=defaultConfig, DIVIDE_ONLY=false>(req:Request<C>) -> (resp:Response<C>) {
   comptime const w = C.xLen
   comptime const digit = C.mulUnroll
   cassert((w == 32 or w == 64) and digit > 0 and digit <= w)
@@ -23,7 +30,7 @@ pub mod MulDiv<C=defaultConfig, DIVIDE_ONLY=false>::[timecheck=false](clock:Cloc
   cassert(steps >= 1 and steps <= w and C.divEarlyOutGranularity >= 1)
   type Word = Unsigned(bits=w)
   type Wide = Unsigned(bits=(2*w) + 1)
-  reg state:Phase = nil
+  reg state:Phase = nil                 // the operation in flight; empty when idle
   reg count:Unsigned(bits=std.clog2(w + 1)) = nil
   reg high:Bool = nil
   reg negative:Bool = nil
@@ -35,30 +42,20 @@ pub mod MulDiv<C=defaultConfig, DIVIDE_ONLY=false>::[timecheck=false](clock:Cloc
 
   const upper = work#[w..<(2*w + 1)]
   const lower = work#[0..<w]
-  const fn = io_req_bits_fn#[0..<3]
-  const isMul = !DIVIDE_ONLY and fn < 4
-  const upperResult = fn != 0 and fn != 4 and fn != 5
-  const halfReq = w == 64 and io_req_bits_dw == 0
-  const a = io_req_bits_in1
-  const b = io_req_bits_in2
-  const signA = (fn == 1 or fn == 2 or fn == 4 or fn == 6) and (if halfReq { a#[31] } else { a#[w - 1] }) != 0
-  const signB = (fn == 1 or fn == 4 or fn == 6) and (if halfReq { b#[31] } else { b#[w - 1] }) != 0
 
-  io_req_ready = U1(state == Phase.ready)
-  io_resp_valid = U1(state == Phase.doneMul or state == Phase.doneDiv)
-  io_resp_bits_tag = tag
-  if half {
-    wrap io_resp_bits_data = lower#sext[0..<32]
-  } else {
-    io_resp_bits_data = lower
-  }
-
-  if reset {
-    state = Phase.ready
-  } elif io_req_valid != 0 and state == Phase.ready {
+  if !state.[valid] {
+    // Idle: start the request (aborts, so nothing changes, while none is presented).
+    const fn = req.fn#[0..<3]
+    const isMul = !DIVIDE_ONLY and fn < 4
+    const upperResult = fn != 0 and fn != 4 and fn != 5
+    const halfReq = w == 64 and req.dw == 0
+    const a = req.in1
+    const b = req.in2
+    const signA = (fn == 1 or fn == 2 or fn == 4 or fn == 6) and (if halfReq { a#[31] } else { a#[w - 1] }) != 0
+    const signB = (fn == 1 or fn == 4 or fn == 6) and (if halfReq { b#[31] } else { b#[w - 1] }) != 0
     state = if isMul { Phase.multiply } elif signA or signB { Phase.normalize } else { Phase.divide }
     count = 0
-    tag = io_req_bits_tag
+    tag = req.tag
     high = upperResult
     half = halfReq
     negative = if upperResult { signA } else { signA != signB }
@@ -79,8 +76,10 @@ pub mod MulDiv<C=defaultConfig, DIVIDE_ONLY=false>::[timecheck=false](clock:Cloc
     work = lhs
     divisor = (U1(signB) << w) | rhs
     digitSign = U1(digit == w and signA)
-  } elif io_kill != 0 or (io_resp_valid != 0 and io_resp_ready != 0) {
-    state = Phase.ready
+  } elif state == Phase.doneMul or state == Phase.doneDiv {
+    // aborts, so the result stays, while the response is retried
+    resp = (data=if half { lower#sext[0..<32]#[0..<w] } else { lower }, tag=tag)
+    state = nil
   } elif state == Phase.normalize {
     if lower#[w - 1] != 0 {
       work = (0 - lower)#[0..<w]

@@ -43,29 +43,29 @@ pub mod Rocket<C=defaultConfig>::[timecheck=false](clock:Clock, dTLBMiss:U1=0, d
   } else {
     pipeClock = clock
   }
-  reg paused:Bool:[clock_pin=clock] = nil
+  // reset_pin=false marks raw pipeline payloads, never tokens (3f-fluid R5): the
+  // divider's fluid request and its clear read them, and a `= nil` register
+  // read there would become an empty register with a valid flop.
+  reg paused:Bool:[clock_pin=clock, reset_pin=false] = nil
   reg fetchMayRequest:Bool:[clock_pin=clock] = nil
-  reg exALU:(rxs2:Bool, sel_alu2:U2, sel_alu1:U2, sel_imm:U3, alu_dw:U1, alu_fn:U6):[clock_pin=pipeClock] = nil
-  reg exOp:MemoryOp:[clock_pin=pipeClock] = nil
-  reg memOp:MemoryOp:[clock_pin=pipeClock] = nil
-  reg exWB:WritebackControl:[clock_pin=pipeClock] = nil
-  reg memWB:WritebackControl:[clock_pin=pipeClock] = nil
-  reg wbControl:WritebackControl:[clock_pin=pipeClock] = nil
-  reg exStage:types.ExStage<C>:[clock_pin=pipeClock] = nil
-  reg memStage:types.MemStage<C>:[clock_pin=pipeClock] = nil
-  reg memTaken:Bool:[clock_pin=pipeClock] = nil
-  reg wbStage:types.WbStage<C>:[clock_pin=pipeClock] = nil
+  reg exALU:(rxs2:Bool, sel_alu2:U2, sel_alu1:U2, sel_imm:U3, alu_dw:U1, alu_fn:U6):[clock_pin=pipeClock, reset_pin=false] = nil
+  reg exOp:MemoryOp:[clock_pin=pipeClock, reset_pin=false] = nil
+  reg memOp:MemoryOp:[clock_pin=pipeClock, reset_pin=false] = nil
+  reg exWB:WritebackControl:[clock_pin=pipeClock, reset_pin=false] = nil
+  reg memWB:WritebackControl:[clock_pin=pipeClock, reset_pin=false] = nil
+  reg wbControl:WritebackControl:[clock_pin=pipeClock, reset_pin=false] = nil
+  reg exStage:types.ExStage<C>:[clock_pin=pipeClock, reset_pin=false] = nil
+  reg memStage:types.MemStage<C>:[clock_pin=pipeClock, reset_pin=false] = nil
+  reg memTaken:Bool:[clock_pin=pipeClock, reset_pin=false] = nil
+  reg wbStage:types.WbStage<C>:[clock_pin=pipeClock, reset_pin=false] = nil
   reg fencePending:Bool:[clock_pin=pipeClock] = false
   reg ex_bypass:[2]Bool:[clock_pin=pipeClock] = nil
   reg ex_lsb:[2]U2:[clock_pin=pipeClock] = nil
   reg ex_msb:[2]Unsigned(bits=C.xLen - 2):[clock_pin=pipeClock] = nil
-  reg acceptedDiv:Bool:[clock_pin=pipeClock] = nil
+  reg acceptedDiv:Bool:[clock_pin=pipeClock, reset_pin=false] = nil
   reg pendingWrites:U32:[clock_pin=pipeClock] = 0
-  reg cacheBlocked:Bool:[clock_pin=pipeClock] = nil
+  reg cacheBlocked:Bool:[clock_pin=pipeClock, reset_pin=false] = nil
   reg retireProgress:Bool:[clock_pin=pipeClock] = nil
-  wire divRequestReady:Bool = nil
-  wire divResponseValid:Bool = nil
-  wire divResponseRd:U5 = nil
   wire virtualMode:Bool = nil
   wire flushFetch:Bool = nil
   wire decodeReady:Bool = nil
@@ -74,7 +74,6 @@ pub mod Rocket<C=defaultConfig>::[timecheck=false](clock:Clock, dTLBMiss:U1=0, d
   wire redirectWB:Bool = nil
   const id_raddr1 = ibuf.inst#[15..<20]
   const id_raddr2 = ibuf.inst#[20..<25]
-  wire divData:Unsigned(bits=C.xLen) = nil
   const id_waddr = ibuf.inst#[7..<12]
   const exRd = exStage.instruction#[7..<12]
   const memRd = memStage.instruction#[7..<12]
@@ -148,6 +147,28 @@ pub mod Rocket<C=defaultConfig>::[timecheck=false](clock:Clock, dTLBMiss:U1=0, d
   const dataResponse = dmemResponse.respValid and dmemResponse.respHasData
   const replayLoad = dataResponse and dmemResponse.respReplay and responseInt != 0
   const divReady = !replayLoad and !wbWrites
+  const killMemory = replayPort or redirectWB or memStage.exception or !memStage.valid
+  // The divider is a fluid block: it takes a request only while idle and
+  // presents the response until writeback takes it; a kill in MEM of the
+  // request accepted in EX is its clear. The request's retry is the busy bit
+  // (it does not depend on the request's valid).
+  mut divBusy = false
+  mut divResponseValid = false
+  mut divResponseRd:U5 = 0
+  mut divData:Unsigned(bits=C.xLen) = 0
+  if C.useMulDiv {
+    fluid mut divRequest:arithmetic.Request<C> = nil
+    if divideRequest {
+      divRequest = (fn=exALU.alu_fn#[0..<4], dw=exALU.alu_dw, in1=ex_rs[0], in2=ex_rs[1], tag=exRd)
+    }
+    const killDiv = killMemory and acceptedDiv
+    fluid div = arithmetic.MulDiv<C=C, DIVIDE_ONLY=C.pipelinedMul>(divRequest, clock=pipeClock, clear=killDiv)
+    div.[retry] = !divReady
+    divBusy = divRequest.[retry]
+    divResponseValid = div.[valid]
+    divResponseRd = div.resp.tag
+    divData = div.resp.data
+  }
   ext.roccRespReady = C.roccOpcodes != 0 and divReady and !divResponseValid
   const takeRoCC = ext.roccRespReady and roccResp
   ext.vectorRespReady = C.vLen != 0 and divReady and !divResponseValid and !takeRoCC
@@ -226,7 +247,7 @@ pub mod Rocket<C=defaultConfig>::[timecheck=false](clock:Clock, dTLBMiss:U1=0, d
     elif virtualInstruction { 22 }
     else { 2 }
   const rawInstruction:U32 = if ibuf.rvc { ibuf.raw#[0..<16] } else { ibuf.raw }
-  const blockedEX = (exWB.mem and !dmemResponse.reqReady) or (exWB.div and !divRequestReady) or (loadMiss and exStage.load_use)
+  const blockedEX = (exWB.mem and !dmemResponse.reqReady) or (exWB.div and divBusy) or (loadMiss and exStage.load_use)
   const replayEX = exStage.replay or (exStage.valid and blockedEX)
   const killEX = redirectPipe or replayEX or !exStage.valid
   const misalignedPC = (~csr.io_status_isa#[2..<3]) & nextPC#[1..<2] & 1
@@ -247,7 +268,6 @@ pub mod Rocket<C=defaultConfig>::[timecheck=false](clock:Clock, dTLBMiss:U1=0, d
   const earlierTrap = memStage.xcpt_interrupt or memStage.exception
   const memException = earlierTrap or (memStage.valid and (misalignedPC != 0 or memBreak))
   const memCause:U32 = if earlierTrap { memStage.cause } elif memStage.valid and misalignedPC != 0 { 0 } elif debugBreak { 14 } else { 3 }
-  const killMemory = replayPort or redirectWB or memStage.exception or !memStage.valid
   const killMEM = killMemory or memException
   redirectWB = replayWB or wbException or csr.io_eret != 0 or wbStage.flush_pipe
   const lateRd = if replayLoad { responseRd } elif takeRoCC { roccRd } elif takeVector { vectorRd } else { divResponseRd }
@@ -294,7 +314,7 @@ pub mod Rocket<C=defaultConfig>::[timecheck=false](clock:Clock, dTLBMiss:U1=0, d
   const hazardWB = wbStage.valid and wbControl.wxd and dependency.matchWB and lateResult
   const loadUse = memStage.valid and memWB.wxd and dependency.matchMEM and memWB.mem
   const pipelineBusy = exStage.valid or memStage.valid or wbStage.valid
-  const divideBusy = divideRequest or (!divRequestReady and (!divResponseValid or wbWrites))
+  const divideBusy = divideRequest or (divBusy and (!divResponseValid or wbWrites))
   const dataHazard = hazardEX or hazardMEM or hazardWB or dependency.scoreboardHazard
   const dBlocked = cacheBlocked and !dmemResponse.perfGrant
   const stallID = fpWait or dataHazard or (csr.io_singleStep != 0 and pipelineBusy) or (decode.div and divideBusy) or (decode.mem and dBlocked) or waitFence or csr.io_csr_stall != 0 or paused
@@ -474,7 +494,7 @@ pub mod Rocket<C=defaultConfig>::[timecheck=false](clock:Clock, dTLBMiss:U1=0, d
   wbStage.exception = running and memException and !redirectWB
   wbStage.replay = running and replayMEM and !redirectWB
   wbStage.flush_pipe = running and !killMEM and memStage.flush_pipe
-  acceptedDiv = divRequestReady and divideRequest
+  acceptedDiv = divideRequest and !divBusy
   cacheBlocked = !dmemResponse.reqReady and !dmemResponse.perfGrant and (cacheBlocked or dataRequest or dmemResponse.s2Nack)
   retireProgress = wbStage.valid and !replayWB
   fencePending = (!killID and needsFence) or (memoryBusy and fencePending)
@@ -484,30 +504,6 @@ pub mod Rocket<C=defaultConfig>::[timecheck=false](clock:Clock, dTLBMiss:U1=0, d
     const set:U32 = if reserve { (1 << wbRd)#[0..<32] } else { 0 }
     pendingWrites = (busyRegs & ~clear) | set
   }
-  const issueDiv = divideRequest
-  const killDiv = killMemory and acceptedDiv
-  mut runDiv = C.useMulDiv
-  if C.useMulDiv and C.mulDivClockGate {
-    reg inFlight:Bool:[clock_pin=pipeClock] = false
-    if issueDiv and divRequestReady {
-      inFlight = true
-    } elif killDiv or (divResponseValid and divReady) {
-      inFlight = false
-    }
-    runDiv = issueDiv or inFlight or reset
-  }
-  if runDiv {
-    const div = arithmetic.MulDiv<C=C, DIVIDE_ONLY=C.pipelinedMul>(clock=pipeClock, io_req_valid=U1(issueDiv), io_req_bits_fn=exALU.alu_fn#[0..<4], io_req_bits_dw=exALU.alu_dw, io_req_bits_in1=ex_rs[0], io_req_bits_in2=ex_rs[1], io_req_bits_tag=exRd, io_kill=U1(killDiv), io_resp_ready=U1(divReady))
-    divRequestReady = div.io_req_ready != 0
-    divResponseValid = div.io_resp_valid != 0
-    divData = div.io_resp_bits_data
-    divResponseRd = div.io_resp_bits_tag
-  } else {
-    divRequestReady = true
-    divResponseValid = false
-    divData = 0
-    divResponseRd = 0
-  }
   io_imem_might_request = U1(fetchMayRequest)
   imem.valid = redirectPipe
   imem.pc = redirectPC
@@ -516,7 +512,7 @@ pub mod Rocket<C=defaultConfig>::[timecheck=false](clock:Clock, dTLBMiss:U1=0, d
   if C.clockGate {
     reg keepAwake:Bool:[clock_pin=clock] = nil
     const inPipeline = exPCValid or memPCValid or wbStage.valid or wbStage.replay or wbStage.exception
-    const pending = busyRegs != 0 or !divRequestReady
+    const pending = busyRegs != 0 or divBusy
     const canDecode = csr.io_csr_stall == 0 and !paused
     const response = dmemResponse.respValid or dmemResponse.replayNext
     const wake = (canDecode and (imemResponse.respValid or ibuf.valid)) or response or (C.roccOpcodes != 0 and roccResp) or (C.vLen != 0 and vectorResp) or csr.interrupt
