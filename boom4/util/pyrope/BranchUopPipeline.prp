@@ -27,30 +27,30 @@ type Uop<ftqBits, pregBits, robBits, branches, ldBits, stBits, immBits, addrBits
 )
 
 pub mod shift<stages, Payload, branches>(
-  clock:Clock, reset:U1, valid:U1, uop:Payload, flush:U1, resolve:Unsigned(bits=branches), mispredict:Unsigned(bits=branches),
+  clock:Clock, reset:Reset, valid:U1, uop:Payload, flush:Clear, resolve:Unsigned(bits=branches), mispredict:Unsigned(bits=branches),
 ) -> (outValid:U1@[], out:Payload@[]) {
   cassert(stages > 0)
-  reg live:Unsigned(bits=stages)
-  reg rows:[stages]Payload:[ordering="old"]
-  reg masks:[stages]Unsigned(bits=branches):[ordering="old"]
+  type BrMask = Unsigned(bits=branches)
+  reg rows:[stages]Payload:[ordering="old"]  // the micro-ops shift every cycle
+  // The token entering the next stage: its valid rides on the branch mask.
+  mut mask:BrMask = uop.br_mask
+  mask.[valid] = valid == 1
   for i in 0..<stages {
-    if i == 0 {
-      rows[i] = uop
-      masks[i] = uop.br_mask & ~resolve
-      live#[i] = U1(reset == 0 and flush == 0 and valid != 0 and (uop.br_mask & mispredict) == 0)
-    } else {
-      rows[i] = rows[i-1]
-      masks[i] = masks[i-1] & ~resolve
-      live#[i] = U1(reset == 0 and flush == 0 and live#[i-1] != 0 and (masks[i-1] & mispredict) == 0)
-    }
+    reg stage_mask:BrMask = nil  // stage_mask.[valid] is this stage's live bit
+    const held_mask = stage_mask
+    if i == 0 { rows[i] = uop } else { rows[i] = rows[i-1] }
+    stage_mask = mask & ~resolve  // invalid when the token is
+    if (mask & mispredict) != 0 { stage_mask = nil }
+    mask = held_mask
   }
+  const live = mask.[valid]
+  outValid = if live { 1 } else { 0 }
   out = rows[stages-1]
-  out.br_mask = masks[stages-1]
-  outValid = live#[stages-1]
+  out.br_mask = if live { mask } else { 0sb? }
 }
 
 pub mod BranchUopPipeline<stages, ftqBits=4, pregBits=6, robBits=5, branches=8, ldBits=4, stBits=4, immBits=5, addrBits=40>(
-  clock:Clock, reset:U1, valid:U1, uop:Uop<ftqBits, pregBits, robBits, branches, ldBits, stBits, immBits, addrBits>, flush:U1, resolve:Unsigned(bits=branches), mispredict:Unsigned(bits=branches),
+  clock:Clock, reset:Reset, valid:U1, uop:Uop<ftqBits, pregBits, robBits, branches, ldBits, stBits, immBits, addrBits>, flush:Clear, resolve:Unsigned(bits=branches), mispredict:Unsigned(bits=branches),
 ) -> (outValid:U1@[], out:Uop<ftqBits, pregBits, robBits, branches, ldBits, stBits, immBits, addrBits>@[]) {
   type Payload = Uop<ftqBits, pregBits, robBits, branches, ldBits, stBits, immBits, addrBits>
   const result = shift<branches=branches, stages=stages, Payload=Payload>(clock=clock, reset=reset, valid=valid, uop=uop,
