@@ -64,14 +64,16 @@ comptime const ReasonMissAllocBit = 4
 comptime const ReasonAcceptedLsb = 2
 comptime const ReasonAssignedLsb = 0
 
-comptime const AmoCmds = (minion_dcache_pkg.DcCmdXaSwap, minion_dcache_pkg.DcCmdXaAdd, minion_dcache_pkg.DcCmdXaXor, minion_dcache_pkg.DcCmdXaOr, minion_dcache_pkg.DcCmdXaAnd, minion_dcache_pkg.DcCmdXaMin, minion_dcache_pkg.DcCmdXaMax, minion_dcache_pkg.DcCmdXaMinu, minion_dcache_pkg.DcCmdXaMaxu, minion_dcache_pkg.DcCmdXaCmpswp, minion_dcache_pkg.DcCmdXaMinPs, minion_dcache_pkg.DcCmdXaMaxPs)
+comb cmd_is_amo(cmd:U5) -> (r:Bool) {
+  r = cmd in (minion_dcache_pkg.DcCmdXaSwap, minion_dcache_pkg.DcCmdXaAdd, minion_dcache_pkg.DcCmdXaXor, minion_dcache_pkg.DcCmdXaOr, minion_dcache_pkg.DcCmdXaAnd, minion_dcache_pkg.DcCmdXaMin, minion_dcache_pkg.DcCmdXaMax, minion_dcache_pkg.DcCmdXaMinu, minion_dcache_pkg.DcCmdXaMaxu, minion_dcache_pkg.DcCmdXaCmpswp, minion_dcache_pkg.DcCmdXaMinPs, minion_dcache_pkg.DcCmdXaMaxPs)
+}
 
 comb cmd_is_write(cmd:U5) -> (r:Bool) {
-  r = cmd == minion_dcache_pkg.DcCmdXwr or cmd == minion_dcache_pkg.DcCmdXsc or cmd in AmoCmds or cmd == minion_dcache_pkg.DcCmdSc32 or cmd == minion_dcache_pkg.DcCmdXwrb
+  r = cmd == minion_dcache_pkg.DcCmdXwr or cmd == minion_dcache_pkg.DcCmdXsc or cmd_is_amo(cmd) or cmd == minion_dcache_pkg.DcCmdSc32 or cmd == minion_dcache_pkg.DcCmdXwrb
 }
 
 comb cmd_is_read(cmd:U5) -> (r:Bool) {
-  r = cmd == minion_dcache_pkg.DcCmdXrd or cmd == minion_dcache_pkg.DcCmdXlr or cmd == minion_dcache_pkg.DcCmdXsc or cmd in AmoCmds or cmd == minion_dcache_pkg.DcCmdG32 or cmd == minion_dcache_pkg.DcCmdXrdb
+  r = cmd == minion_dcache_pkg.DcCmdXrd or cmd == minion_dcache_pkg.DcCmdXlr or cmd == minion_dcache_pkg.DcCmdXsc or cmd_is_amo(cmd) or cmd == minion_dcache_pkg.DcCmdG32 or cmd == minion_dcache_pkg.DcCmdXrdb
 }
 
 // Ages are an era bit plus a wrapping counter: within one era a smaller counter
@@ -287,7 +289,7 @@ pub mod minion_dcache_replay_queue::[timecheck=false](alloc_gsc_i:U1, alloc_req_
   rq_conflict_to_co_o = U1(rq_conflict_to_co)
 
   // A (re)armed entry gets its own row and column; a granted entry stops blocking the others.
-  mut rq_conflict_matrix_d:[Size]Unsigned(bits=Size) = 0   // every row is written below
+  mut rq_conflict_matrix_d:[Size]Unsigned(bits=Size) = rq_conflict_matrix_q
   for i in 0..<Size {
     mut row = rq_conflict_matrix_q[i]
     if push_req or rearm {
@@ -316,6 +318,7 @@ pub mod minion_dcache_replay_queue::[timecheck=false](alloc_gsc_i:U1, alloc_req_
   // clears vpu_rf_write.
   for j in 0..<Size {
     mut reason = `replayq_ready_info_q.reason`[j]
+    mut miss_fill_ok = `replayq_ready_info_q.miss_fill_ok`[j]
     for i in 0..<MhFiles {
       if miss_available_i#[i] == 1 {
         if reason#[ReasonAssignedLsb + i] == 1 or reason#[ReasonAssignedLsb..<ReasonAcceptedLsb] == 0 {
@@ -324,20 +327,15 @@ pub mod minion_dcache_replay_queue::[timecheck=false](alloc_gsc_i:U1, alloc_req_
         reason#[ReasonAssignedLsb + i] = 0
       }
     }
+    for i in 0..<MhFiles {
+      if miss_fill_error_i#[i] == 1 and reason#[ReasonAcceptedLsb + i] == 1 {
+        miss_fill_ok = false
+      }
+    }
     if vpu_rf_in_use_i == 0 {
       reason#[ReasonVpuRfWriteBit] = 0
     }
     ready_reason_d[j] = reason
-  }
-  // The accepted bits are not changed above, so the fill-error check reads the stored ones.
-  for j in 0..<Size {
-    const accepted = `replayq_ready_info_q.reason`[j]#[ReasonAcceptedLsb..<ReasonMissAllocBit]
-    mut miss_fill_ok = `replayq_ready_info_q.miss_fill_ok`[j]
-    for i in 0..<MhFiles {
-      if miss_fill_error_i#[i] == 1 and accepted#[i] == 1 {
-        miss_fill_ok = false
-      }
-    }
     ready_miss_fill_ok_d[j] = miss_fill_ok
   }
 

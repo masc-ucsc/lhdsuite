@@ -889,9 +889,12 @@ CORES = {
         "sim_marker": "boom:",
         "sim_sets": "--set compile.unknown_zero=true",
         # Identical from lhd sim on the boom4 .prp tree and Verilator at 100k
-        # cycles (re-pinned 2026-11-28 when boom4/ replaced boom/; both sides
+        # cycles (re-pinned 2026-11-29: the TLBuffer channel queues became fluid
+        # stages whose payload is unknown while not valid, so both drivers fold
+        # out_a/out_c bits only while that channel is valid; lhd sim, Verilator
+        # on Verilog emitted from the Pyrope and Verilator on boom4/verilog all
         # agreed). Do NOT re-pin from one side's output.
-        "sim_expect": "sum=6034797118373429972",
+        "sim_expect": "sum=3207369430028467968",
         "verilator_tb": "boom_tb_verilator.cpp",
         "verilator_flags": "",
         "verilator_cycles": 100000,

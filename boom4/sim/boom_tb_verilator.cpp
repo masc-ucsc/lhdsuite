@@ -112,16 +112,21 @@ int main(int argc, char** argv) {
     t->clock = 1;
     t->eval();
 
+    // Payload bits count only while their channel is valid (a fluid queue leaves them unknown otherwise).
     obs = t->auto_buffer_out_a_valid;
-    obs |= (uint64_t)t->auto_buffer_out_a_bits_opcode << 1;
-    obs |= (uint64_t)t->auto_buffer_out_a_bits_size << 4;
+    if (t->auto_buffer_out_a_valid) {
+      obs |= (uint64_t)t->auto_buffer_out_a_bits_opcode << 1;
+      obs |= (uint64_t)t->auto_buffer_out_a_bits_size << 4;
+      obs |= (uint64_t)t->auto_buffer_out_a_bits_address << 16;
+    }
     obs |= (uint64_t)t->auto_buffer_out_d_ready << 8;
     obs |= (uint64_t)t->auto_buffer_out_c_valid << 9;
-    obs |= (uint64_t)t->auto_buffer_out_c_bits_opcode << 10;
+    if (t->auto_buffer_out_c_valid)
+      obs |= (uint64_t)t->auto_buffer_out_c_bits_opcode << 10;
     obs |= (uint64_t)t->auto_buffer_out_e_valid << 13;
-    obs |= (uint64_t)t->auto_buffer_out_a_bits_address << 16;
     sum = ((sum << 1) + obs) & 0x7fffffffffffffffULL;
-    sum = (sum ^ (uint64_t)t->auto_buffer_out_c_bits_address) & 0x7fffffffffffffffULL;
+    if (t->auto_buffer_out_c_valid)
+      sum = (sum ^ (uint64_t)t->auto_buffer_out_c_bits_address) & 0x7fffffffffffffffULL;
 
     lfsr ^= lfsr << 13;
     lfsr ^= lfsr >> 7;
