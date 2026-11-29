@@ -28,7 +28,7 @@ Instantiate it as `RocketTile<profile>(...)`. Consumers that name a profile expl
 | Configuration group | Factory parameters and RV32 defaults |
 | --- | --- |
 | Base ISA | `xLen=32`, `useRVE=false`, `useCompressed=true`, `useAddiForMv=false`, `useAtomics=true`, `useAtomicsOnlyForIO=false` |
-| Multiply and divide | `useMulDiv=true`, `mulUnroll=8`, `mulEarlyOut=false`, `divUnroll=1`, `divEarlyOut=false`, `divEarlyOutGranularity=1`, `mulDivClockGate=false` |
+| Multiply and divide | `useMulDiv=true`, `mulUnroll=8`, `mulEarlyOut=false`, `divUnroll=1`, `divEarlyOut=false`, `divEarlyOutGranularity=1` |
 | Clock gating | `clockGate=false` controls the core pipeline and instruction frontend. `dcacheClockGate=false` controls the D-cache separately. |
 | Nonstandard instructions | `haveCease=true` enables CEASE, which halts retirement until reset. `haveCFlush=false` controls coherent D-cache flush and discard. |
 | Optional integer instructions | `useConditionalZero=false`, `useZba=false`, `useZbb=false`, `useZbs=false` |
@@ -48,7 +48,7 @@ Instantiate it as `RocketTile<profile>(...)`. Consumers that name a profile expl
 | Hardware performance counters | `nPerfCounters=0` (0–29), starting at counter 3 |
 | Machine CSRs | `misaWritable=true`, `mtvecInit=0`, `mtvecWritable=true`, `haveBasicCounters=true`, `mvendorid=0`, `mimpid=0x20181004` |
 
-`mulUnroll` selects 1 through XLEN multiplier bits per iteration. At XLEN the tile uses a separate two-stage multiplier that accepts one multiply per cycle, including while an independent divide is running. Other values share the iterative unit with division. A standalone `MulDiv<C=profile>` includes iterative multiplication at every supported digit width. A short first digit handles widths that do not divide XLEN. RV64 MULW can finish after processing 32 bits when the digit width divides 32 and is less than 32. `divUnroll` can be any integer from 1 through XLEN. With `divEarlyOut`, the divider skips leading zero quotient bits in whole groups of steps. `divEarlyOutGranularity` controls the alignment of the skip. Fast byte-load bypass requires word-load bypass.
+`mulUnroll` selects 1 through XLEN multiplier bits per iteration. At XLEN the tile uses a separate pipelined multiplier (a `pipe[1]`: operands in execute, product in memory) that accepts one multiply per cycle, including while an independent divide is running. Other values share the iterative unit with division. A standalone `MulDiv<C=profile>` includes iterative multiplication at every supported digit width. A short first digit handles widths that do not divide XLEN. RV64 MULW can finish after processing 32 bits when the digit width divides 32 and is less than 32. `divUnroll` can be any integer from 1 through XLEN. With `divEarlyOut`, the divider skips leading zero quotient bits in whole groups of steps. `divEarlyOutGranularity` controls the alignment of the skip. Fast byte-load bypass requires word-load bypass.
 
 The four optional integer instruction groups follow Chipyard's Rocket decode tables. Each defaults off. RV64 also supports the word and unsigned-word variants of the enabled extensions.
 
@@ -82,7 +82,7 @@ Set `enableTraceCoreIngress=true` to expose the single-retire processor trace re
 
 Set `clockGate=true` to gate the pipeline and instruction frontend independently. Bits 1–3 of CSR `0x7c1` reset high with this option. Bit 2 forces the pipeline and FPU clocks on and bit 1 forces the frontend clock on. Clear both overrides with `csrci 0x7c1, 6`. WFI wakeup logic stays on the tile clock, and the core resumes on a locally enabled interrupt.
 
-The iterative multiply/divide unit (`MulDiv`) is a `fluid` block: it takes a request while idle, presents the response until writeback accepts it, and a kill of the instruction clears it. It is always instantiated; its idle clock gate will come from its tokens (3f-fluid H), so `mulDivClockGate=true` now only gates the separate two-stage multiplier of a full-unroll configuration.
+The iterative multiply/divide unit (`MulDiv`) is a `fluid` block: it takes a request while idle, presents the response until writeback accepts it, and a kill of the instruction clears it. It is always instantiated; its idle clock gate will come from its tokens (3f-fluid H). The full-unroll multiplier is a `pipe[1]` called once per multiply, so its product register loads only for a multiply and needs no clock-gate option.
 
 Set `fLen=32` for F or `fLen=64` for F and D. Set `minFLen=16` to add half precision. `divSqrt=false` omits floating-point division and square root. With `fpuClockGate=true`, the FPU clock runs for FP instructions in decode, execute and writeback, and on tagged FP load responses. The FPU reads its register file at writeback and waits for outstanding FP load responses. It supports NaN boxing, rounding modes, accrued flags and the FS privilege state. The FPU timing is specific to this implementation. RVE requires `fLen=0`.
 

@@ -160,19 +160,26 @@ pub fluid MulDiv<C=defaultConfig, DIVIDE_ONLY=false>(req:Request<C>) -> (resp:Re
   }
 }
 
-// EX captures operands, MEM forms the product, and Rocket's WB register holds
-// the result. Consecutive requests occupy independent pipeline slots.
-pub mod pipelined<W>(a:Unsigned(bits=W), b:Unsigned(bits=W), clk:Clock, fn:U2, issue:Bool, word:Bool) -> (result:Unsigned(bits=W)@[]) {
-  reg lhs:Signed(bits=W + 1) = nil
-  reg rhs:Signed(bits=W + 1) = nil
-  reg high:Bool = nil
-  reg half:Bool = nil
-  if issue {
-    lhs = if fn == 1 or fn == 2 { a#sext[0..<W] } else { a }
-    rhs = if fn == 1 { b#sext[0..<W] } else { b }
-    high = fn != 0
-    half = W == 64 and word
-  }
+// The full-unroll multiplier (pipelinedMul): a combinational body whose one
+// pipe stage is Rocket's EX -> MEM boundary. MULH and MULHSU sign-extend the
+// left operand; only MULH the right one.
+pub pipe[1] pipelined<W>(a:Unsigned(bits=W), b:Unsigned(bits=W), fn:U2, word:Bool) -> (result:Unsigned(bits=W)) {
+  const lhs:Signed(bits=W + 1) = if fn == 1 or fn == 2 { a#sext[0..<W] } else { a }
+  const rhs:Signed(bits=W + 1) = if fn == 1 { b#sext[0..<W] } else { b }
   const bits = (lhs*rhs)#[0..<(2*W)]
-  result = if high { bits#[W..<(2*W)] } elif half { bits#sext[0..<32]#[0..<W] } else { bits#[0..<W] }
+  result = if fn != 0 { bits#[W..<(2*W)] } elif W == 64 and word { bits#sext[0..<32]#[0..<W] } else { bits#[0..<W] }
+}
+
+// One token per multiply issued in EX; its product lands in MEM, and the
+// product flop loads only for a token. The result is meaningful only the cycle
+// after an issue: the caller reads it under its own MEM-stage qualification.
+// (A separate mod because Rocket is timecheck=false, where a stage[N] result
+// merged under its call condition is not retimed.)
+pub mod pipelinedUnit<W>(a:Unsigned(bits=W), b:Unsigned(bits=W), fn:U2, issue:Bool, word:Bool) -> (result:Unsigned(bits=W)@[]) {
+  mut product:Unsigned(bits=W) = nil
+  if issue {
+    stage[1] p = pipelined<W>(a=a, b=b, fn=fn, word=word)
+    product = p
+  }
+  result = if product.[valid] { product } else { 0sb? }
 }
