@@ -469,8 +469,10 @@ CORES = {
     },
     "minion": {
         "pkg": "//minion",
-        # The optional filegroups are placeholders; no maintained tree exists.
-        "pyrope2": False,
+        # minion/pyrope2 is the hand-cleaned tree (same top). It retires the same
+        # instruction stream as minion/pyrope (retired=41321 last_pc=1032 at 100k
+        # cycles, 2026-11-28) and its TXFMA lane clock follows the FMA's tokens.
+        "pyrope2": True,
         "top": "minion_top",
         # Timing constraints (clock, IO delays, reset false paths; ps, for the asap7 library in tech/asap7).
         "sdc": "synth/constraint.sdc",
