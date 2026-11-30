@@ -167,7 +167,7 @@ latch `register` and no `rci`/`rco` chain (`rci` is ignored, `rco` is 0).
 | `fpu.prp` | top `mod fpu`, `fluid fpu_core`, the result queue (a fluid priority merge add > mult > sqrt > div), normalize |
 | `fpu_denorm.prp` | predecode, unpack, and a fluid switch to the unit of the op (misc ops are read and dropped, as in the original) |
 | `fpu_add.prp`, `fpu_mul.prp` | the add (4 stages) and mult (5 stages) chains; the mult uses four 32x32 partial products |
-| `fpu_div.prp` | specials (NaN/inf/zero, overflow, x/x, x/1.0) on a short path; a pool of four dividers as `reg dK:DivSt = nil` empty registers in one fluid lambda (first free divider starts, first finished one leaves; each in its own `try`) |
+| `fpu_div.prp` | specials (NaN/inf/zero, overflow, x/x, x/1.0) on a short path; four `fluid divider` instances (one `reg d:DivSt = nil` empty register each, its valid is the busy flag) behind a `fluid arbiter` (try chain: the first free divider takes a new divide) and a priority `fluid merge4` (the finished divider with the lowest index leaves first), like `fp_divider_selector_comb` |
 | `fpu_sqrt.prp` | the bit-serial sqrt as one empty register (its valid is the old busy latch) |
 | `fpu_types.prp` | tokens, constants, NaN propagation, leading-zero count, `FIX_ROUNDING` |
 

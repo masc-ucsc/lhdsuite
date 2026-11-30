@@ -95,46 +95,65 @@ comb div_out(s:DivSt) -> (o:DivOut) {
        man=s.qr#[0..<65])
 }
 
-// Four dividers: a new divide takes the free one with the lowest index, and
-// the finished one with the lowest index leaves first. Each try is atomic on
-// its own, so a retried result does not stop the others from stepping or a
-// new divide from starting.
+// One radix-2 divider (fp_div64_to_64): an empty register holds the divide
+// in flight, so its valid is the busy flag. A new divide is taken only while
+// it is empty; a finished one waits (kept) while its result is retried.
+fluid divider(i:DivIn) -> (o:DivOut) {
+  reg d:DivSt = nil
+  if d.[valid] {
+    if d.ready == 1 {
+      o = div_out(s=d)
+      d = nil
+    } else {
+      d = div_step(s=d)
+    }
+  } else {
+    d = div_init(i=i)
+  }
+}
+
+// fp_divider_selector_comb: a new divide goes to the free divider with the
+// lowest index (a busy divider retries its input).
+fluid arbiter(i:DivIn) -> (d0:DivIn, d1:DivIn, d2:DivIn, d3:DivIn) {
+  try {
+    d0 = i
+  } else {
+    try {
+      d1 = i
+    } else {
+      try {
+        d2 = i
+      } else {
+        d3 = i
+      }
+    }
+  }
+}
+
+// fp_divide_result_selector_comb: the finished divider with the lowest index
+// leaves first.
+fluid merge4(q0:DivOut, q1:DivOut, q2:DivOut, q3:DivOut) -> (o:DivOut) {
+  if q0.[valid] {
+    o = q0
+  } elif q1.[valid] {
+    o = q1
+  } elif q2.[valid] {
+    o = q2
+  } elif q3.[valid] {
+    o = q3
+  }
+}
+
+// Four dividers behind the arbiter and the merge: a retried result does not
+// stop the others from stepping or a new divide from starting.
 fluid pool(i:DivIn) -> (o:DivOut) {
-  reg d0:DivSt = nil
-  reg d1:DivSt = nil
-  reg d2:DivSt = nil
-  reg d3:DivSt = nil
-  const done0 = d0.[valid] and d0.ready == 1
-  const done1 = d1.[valid] and d1.ready == 1
-  const done2 = d2.[valid] and d2.ready == 1
-  const done3 = d3.[valid] and d3.ready == 1
-
-  mut fin:U3 = 4
-  mut res:DivOut = nil
-  if done3 { fin = 3; res = div_out(s=d3) }
-  if done2 { fin = 2; res = div_out(s=d2) }
-  if done1 { fin = 1; res = div_out(s=d1) }
-  if done0 { fin = 0; res = div_out(s=d0) }
-  mut took:U3 = 4
-  try {
-    if fin != 4 { o = res; took = fin }
-  }
-
-  mut free:U3 = 4
-  if !d3.[valid] { free = 3 }
-  if !d2.[valid] { free = 2 }
-  if !d1.[valid] { free = 1 }
-  if !d0.[valid] { free = 0 }
-  mut start:U3 = 4
-  mut ns:DivSt = (predec=0, round=0, state=0, exp=0, rshift=0, sign=0, qr=0, divisor=0, count=0, ready=0)
-  try {
-    if free != 4 { ns = div_init(i=i); start = free }
-  }
-
-  if took == 0 { d0 = nil } elif start == 0 { d0 = ns } elif d0.[valid] and d0.ready == 0 { d0 = div_step(s=d0) }
-  if took == 1 { d1 = nil } elif start == 1 { d1 = ns } elif d1.[valid] and d1.ready == 0 { d1 = div_step(s=d1) }
-  if took == 2 { d2 = nil } elif start == 2 { d2 = ns } elif d2.[valid] and d2.ready == 0 { d2 = div_step(s=d2) }
-  if took == 3 { d3 = nil } elif start == 3 { d3 = ns } elif d3.[valid] and d3.ready == 0 { d3 = div_step(s=d3) }
+  fluid (a0=d0, a1=d1, a2=d2, a3=d3) = arbiter(i=i)
+  fluid (q0=o) = divider(i=a0)
+  fluid (q1=o) = divider(i=a1)
+  fluid (q2=o) = divider(i=a2)
+  fluid (q3=o) = divider(i=a3)
+  fluid (m=o)  = merge4(q0=q0, q1=q1, q2=q2, q3=q3)
+  o = m
 }
 
 // fp_div64_post_comb: a divider result (denormal fixup and sticky bits).
