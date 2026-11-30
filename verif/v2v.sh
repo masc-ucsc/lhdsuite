@@ -227,8 +227,23 @@ while IFS= read -r unused || [ -n "$unused" ]; do
 done <unused_inputs.txt
 
 printf '`define SYNTHESIS\n' >ref_all.sv
+# The generation leg passes CORE_V_FLAGS to slang; carry its -D macros into the
+# reference too (fpu's -DDELTA_ERROR_24 selects the working adder), else the two
+# legs compare different designs.
+for flag in $CORE_V_FLAGS; do
+  case "$flag" in
+  -D*=*)
+    def=${flag#-D}
+    printf '`define %s %s\n' "${def%%=*}" "${def#*=}" >>ref_all.sv
+    ;;
+  -D*) printf '`define %s\n' "${flag#-D}" >>ref_all.sv ;;
+  esac
+done
 while IFS= read -r rel || [ -n "$rel" ]; do
-  [ -z "$rel" ] && continue
+  rel=${rel%$'\r'}
+  case "$rel" in
+  "" | \#* | //* ) continue ;;
+  esac
   src=$(realpath "$V_DIR/$rel")
   # --unused-inputs describes source files that did not contribute module
   # definitions to the selected top. Package declarations are compilation-unit
@@ -243,7 +258,7 @@ while IFS= read -r rel || [ -n "$rel" ]; do
   sed -n '1,$p' "$src" >>ref_all.sv
   printf '\n' >>ref_all.sv
 done <"$V_FILELIST"
-for header in "$V_DIR"/*.svh "$V_DIR"/*.vh; do
+for header in "$V_DIR"/*.svh "$V_DIR"/*.vh "$V_DIR"/*.h; do
   [ -f "$header" ] && cp "$header" .
 done
 
