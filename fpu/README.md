@@ -44,21 +44,33 @@ fpu
 * `rci`/`rco` are the "re-clocking" command chain of the retry library
   (timing-speculation research); tie `rci` to 0.
 
-The stage (`stage.v` -> `stage_flop_retry.v`) is a two-entry elastic buffer:
-`shadowq` captures on the **posedge** while it is free (`dinRetry =
-shadowValid | reset`), `q` moves on the **negedge** under `q_enable`, a
-negedge flop of `!(qValid & qRetry)`. So a stage samples its `qRetry` at the
-negedge and again at the following posedge, and needs it stable across that
-half cycle: a consumer that changes `in_retry` right after a posedge (any
-posedge-clocked neighbour) is fine; a testbench that changes it just before
-the posedge loses and corrupts results. That is why the shared driver below
-keeps `in_retry` at 0.
+The stage (`stage.v`) is the fluid flop `fflop.v` (livehd
+`ware/fluid/fflop.v`, the LGraph `Fflop` cell): a two-entry elastic buffer
+whose `shadowq` captures while it is free (`dinRetry = shadowValid |
+reset`) and whose `q`, `qValid` and `shadowValid` all move on the
+posedge. A consumer may change `in_retry` any time before the posedge.
 
-## What is vendored
+## What is vendored (and fixed)
 
-`verilog/` is a verbatim copy of the files in `fpu`'s cone
-(`verilog/filelist.f`): `code/fpu/rtl` plus `retry_common.v`, `stage.v`,
-`stage_flop_retry.v` and `register.v` from `code/retry/rtl`.
+`verilog/` is a copy of the files in `fpu`'s cone (`verilog/filelist.f`):
+`code/fpu/rtl` plus `retry_common.v`, `stage.v` and `register.v` from
+`code/retry/rtl`, with three fixes (2026-11-30, owner request: every
+pipeline stage a real fluid flop):
+
+* `stage.v` instantiates `fflop` (`verilog/fflop.v` = livehd
+  `ware/fluid/fflop.v`) instead of `stage_flop_retry.v`, and ties `rco` to 0.
+  `stage_flop_retry` moved `q` and `q_enable` on the negedge, so it only
+  behaved as a fluid flop when `qRetry` held from the posedge through the
+  negedge; `fp_div64`'s `retry_div` reads the denorm stage's own payload,
+  so the divide path did not (iverilog: the original lost the X-free state and
+  diverged from a fluid-flop copy at the first divide under back-pressure).
+* `register.v` takes its flop branch (`LATCH_BASED` off): the busy flags of
+  the dividers and of the square root are posedge flops.
+* `stage_flop_retry.v` is no longer in the cone.
+
+An iverilog scoreboard of the fixed tree (20000 cycles per mix, random
+`in_retry`, divides and square roots included, special operands included)
+answers every accepted tag exactly once, with no X on the outputs.
 
 **`-DDELTA_ERROR_24` is required** (`v_flags`, `verilator_flags`). This
 copy of the FPU carries `DELTA_ERROR_<n>` fault-injection hooks (delta-
@@ -75,8 +87,8 @@ lhd compile verilog --top fpu --emit-dir pyrope:fpu/pyrope --workdir w \
     -- -F fpu/verilog/filelist.f -DSYNTHESIS -DDELTA_ERROR_24
 ```
 
-The checked-in `pyrope/` is that command's output on the verbatim
-`verilog/` (regenerated 2026-11-29 with livehd 2ca96bcd3, which reads the
+The checked-in `pyrope/` is that command's output on the fixed
+`verilog/` (regenerated 2026-11-30: `fflop_pN` + `stage_pN` wrappers; earlier the verbatim one, (regenerated 2026-11-29 with livehd 2ca96bcd3, which reads the
 76-bit `casez` in `fp_sqrt64.v`, keeps the initializers of the
 package-scope `const` variables `retry_common::Reclock_*` and
 `scoore_fpu::FP_ROUND_*`, and no longer infers a latch for `fp_lead0`'s
@@ -105,14 +117,14 @@ about the design (not the tools):
 * FADDD and FMULD round wrong by 1 ulp on ~3e-5 of random operands (86 in 3M
   operations at the benchmark length; never in single precision). The oracle
   counts them as `ulp1=` and fails on anything else.
-* Division is left out of the benchmark mix. `fp_div64_to_64`'s busy flag is
-  a latch pair (`register.v`, `LATCH_BASED` is defined in the file) feeding
-  the stage that loops back into the divider; Verilator schedules the latch
-  inside the posedge evaluation and the divider never starts. With the flop
-  branch of `register.v` divides complete serially but still lose/duplicate
-  results under back-pressure.
-* `--high-phase` (twin only) changes the inputs between posedge and negedge,
-  the timing the retry stages expect, and adds consumer stalls (`in_retry`
+* Division is left out of the benchmark mix (kept so the pinned checksum
+  stays comparable). In the mascrtl original `fp_div64_to_64`'s busy flag was
+  a latch pair (`register.v`, `LATCH_BASED`) that Verilator scheduled inside
+  the posedge, and with its flop branch divides still lost/duplicated results
+  under back-pressure (negedge stages); the fixed tree's divides and square
+  roots answer every tag once under random `in_retry` (iverilog scoreboard).
+* `--high-phase` (twin only; written for the negedge stages of the original)
+  changes the inputs between posedge and negedge and adds consumer stalls (`in_retry`
   1/3 of the cycles): 132k operations, every result exact or `ulp1`, no stray
   or lost tag. `lhd sim` cannot drive that schedule (a `step` applies its
   inputs before the posedge), so the shared benchmark keeps `in_retry` at 0;
@@ -126,8 +138,8 @@ about the design (not the tools):
 * `bug1` (generated on `fp_op_predec.prp`): the FP64-destination bit takes the
   FP32 one. `verify_bug` refutes it, and `lec_bug` refutes it under the
   suite's `formal.effort=test` (`REFUTED-cex`, ~100 s).
-* `lec_trust` is empty: the latch def (`register`) and the negedge stages
-  prove without it (`phase_sched: 4-microstep schedule`).
+* `lec_trust` is empty. Since the fix there is no latch and no negedge
+  state: every stage is `fflop`, `register` a posedge flop.
 * `synth_lec_synth`: the pass-2 netlist LEC ends `TIMEOUT-time` at the
   120 s budget, which the bench accepts (neither proved nor refuted).
 * No `//verif:v2v_fpu`: `verif/v2v.sh` now reads this filelist (it skips the
@@ -167,8 +179,8 @@ latch `register` and no `rci`/`rco` chain (`rci` is ignored, `rco` is 0).
 | `fpu.prp` | top `mod fpu`, `fluid fpu_core`, the result queue (a fluid priority merge add > mult > sqrt > div), normalize |
 | `fpu_denorm.prp` | predecode, unpack, and a fluid switch to the unit of the op (misc ops are read and dropped, as in the original) |
 | `fpu_add.prp`, `fpu_mul.prp` | the add (4 stages) and mult (5 stages) chains; the mult uses four 32x32 partial products |
-| `fpu_div.prp` | specials (NaN/inf/zero, overflow, x/x, x/1.0) on a short path; four `fluid divider` instances (one `reg d:DivSt = nil` empty register each, its valid is the busy flag) behind a `fluid arbiter` (try chain: the first free divider takes a new divide) and a priority `fluid merge4` (the finished divider with the lowest index leaves first), like `fp_divider_selector_comb` |
-| `fpu_sqrt.prp` | the bit-serial sqrt as one empty register (its valid is the old busy latch) |
+| `fpu_div.prp` | a raw fluid block (`fluidcheck=false`) with the structure of the fixed `fp_div64`: the denorm stage, specials (NaN/inf/zero, overflow, x/x, x/1.0) through `prop_div_out_s`/`div_out_nan_s`, four `mod divider` instances (a busy register plus one fluid stage the divide loops through, as `fp_div64_to_64`), the free divider with the lowest index starts and the finished one with the lowest index leaves first into `div_out_s` |
+| `fpu_sqrt.prp` | a raw fluid block with the structure of the fixed `fp_sqrt64`: `phase0`, the root loop stage beside a busy register, the special stage (not blocked by a root in flight), `f_phase2` (root first) |
 | `fpu_types.prp` | tokens, constants, NaN propagation, leading-zero count, `FIX_ROUNDING` |
 
 865 lines in 7 files, against 2762 in 52 files for the generated `pyrope/`.
@@ -199,9 +211,20 @@ latch `register` and no `rci`/`rco` chain (`rci` is ignored, `rco` is 0).
 * `fpu_tb_verilator.cpp` sets `rci` through an overload: `verilog/` has a
   packed `rci` port, the emitted Verilog two ports (`rci.clk`, `rci.cmd`).
 
-Not cycle-exact by construction (the original's negedge stages and latches
-are gone), but under the shared driver it returns every result in the same
-order (the checksum is order-sensitive). Measured 2026-11-29 (frozen livehd 5b8422503, Verilator
+Every fluid stage is one fluid flop (livehd default since 2026-11-30: an instance
+of a generated exact-`fflop.v` mod, an `Fflop` cell after `lhd pass fflop`), so
+pyrope2's 24 pipeline registers are the same fluid flop as the Verilog's 24
+`stage` instances. `verif/pyrope2.map` pairs them (and the 5 busy flags) one to one:
+`//bench:fpu_lec_pyrope2` collapses both libraries, requires `lhd pass semdiff`
+to pair 100% of the state under that map (29/29) and runs `lhd lec` with it
+(no refutation; PROVEN-bounded(6) at `formal.effort=proof`, 2026-11-30).
+
+Cycle-exact with the fixed `verilog/` (2026-11-30): an iverilog lockstep of
+`verilog/` against the Verilog emitted from `pyrope2/` (same stimulus, outputs
+compared before every posedge: `out_retry`, `fpu_ready`, result/tag/icc)
+shows 0 differences in 20000-cycle runs of every mix (add/mul, sqrt, div, div
+only), with `in_retry` 0 and random, normal and special operands. (Before the
+fix the divider pool and the square root's special path were not.) Measured 2026-11-29 (frozen livehd 5b8422503, Verilator
 5.054, 4M cycles, best of 5): `lhd_simrt` 530 ms on `pyrope2/` vs 728 ms on
 `pyrope/`; Verilator (driver with the IEEE oracle) 953 ms on the emitted
 pyrope2 Verilog vs 1051 ms on `verilog/`. `lhd synth` (asap7 RVT FF, ABC,

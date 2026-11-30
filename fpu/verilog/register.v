@@ -45,7 +45,9 @@
 
 import retry_common::BoolType;
 
-`define LATCH_BASED 1
+// lhdsuite fpu fix (2026-11-30): the flop branch (a posedge flop with a
+// synchronous reset); the latch pair it replaces is the same master-slave flop.
+//`define LATCH_BASED 1
 
 module register
   #(parameter Size=1

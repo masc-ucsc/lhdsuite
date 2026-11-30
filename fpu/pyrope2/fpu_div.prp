@@ -1,21 +1,23 @@
 // SCOORE fluid FPU, clean Pyrope (pyrope2). Derived from the mascrtl
 // code/fpu RTL (UC Santa Cruz, 2005-2008, BSD-3-Clause; see ../verilog for
-// the license text). Every pipeline register is a `fluid stage`; the
-// valid/retry handshake is inferred (no stage_*/retry flops in the source).
+// the license text). Every pipeline register is a `fluid stage`; this unit is
+// a raw fluid block that drives the handshake as the fixed Verilog does.
 
 // fp_div64 (+ fp_propagate_div, fp_div64_to_64, fp_div64_post_comb):
 // special operands (NaN/zero/inf, overflow, x/x, x/1.0) take a short path;
-// every other divide goes to a pool of four radix-2 dividers (65 steps
-// each). The pool replaces the busy latches, the divider selector and the
-// result selector of the original with empty registers: a divider is busy
-// while its register holds a token.
+// every other divide goes to one of four radix-2 dividers (65 steps each),
+// cycle for cycle the structure of the fixed ../verilog: a divider is a busy
+// register plus one fluid stage its divide loops through, the selector starts
+// the free divider with the lowest index, and the finished divider with the
+// lowest index leaves first (the others are retried).
 const ft = import("fpu_types")
 
 type DivSp  = (sel:U1, predec:U6, round:U2, state:U10, fault:U1, sign:U1, exp:U11, man:U64)
+// The stage payloads, field for field in the Verilog stage din order.
+type PropTok = (fault:U1, sign:U1, exp:U11, man:U64, round:U2, state:U10, predec:U6)
 type DivIn  = (predec:U6, round:U2, state:U10, exp:U11, rshift:U1, sign:U1, man1:U64, man2:U64)
-type DivSt  = (predec:U6, round:U2, state:U10, exp:U11, rshift:U1, sign:U1,
-               qr:U192, divisor:U64, count:U7, ready:U1)
-type DivOut = (predec:U6, round:U2, state:U10, exp:U11, rshift:U1, sign:U1, man:U65)
+type DivSt  = (qr:U192, divisor:U64, ready:U1, predec:U6, state:U10, round:U2, exp:U11, sign:U1, rshift:U1, count:U7)
+type DivOut = (fault:U1, predec:U6, state:U10, round:U2, sign:U1, exp:U11, man:U65, rshift:U1)
 
 // fp_propagate_div: a result known without dividing (sel = 1).
 comb special(t:ft.MulTok) -> (s:DivSp) {
@@ -49,27 +51,9 @@ comb special(t:ft.MulTok) -> (s:DivSp) {
   s = (sel=sel, predec=t.predec, round=t.round, state=t.state, fault=fault, sign=sign, exp=exp, man=man)
 }
 
-// One fluid register (a fluid call result is handed to it whole, so the
-// stage that merges two paths reads each of them only where it picks it).
-fluid fbuf<T>(i:T) -> (o:T) {
-  fluid stage[1] t:T = i
-  o = t
-}
-
-// Special operands leave on sp, every other divide on dv.
-fluid split(t:ft.MulTok) -> (sp:DivSp, dv:DivIn) {
-  const s = special(t=t)
-  if s.sel == 1 {
-    sp = s
-  } else {
-    dv = (predec=t.predec, round=t.round, state=t.state, exp=t.exp, rshift=t.rshift,
-          sign=t.sign1 ^ t.sign2, man1=t.man1, man2=t.man2)
-  }
-}
-
 comb div_init(i:DivIn) -> (s:DivSt) {
-  s = (predec=i.predec, round=i.round, state=i.state, exp=i.exp, rshift=i.rshift, sign=i.sign,
-       qr=i.man1 << 64, divisor=i.man2, count=64, ready=0)
+  s = (qr=i.man1 << 64, divisor=i.man2, ready=0, predec=i.predec, state=i.state, round=i.round,
+       exp=i.exp, sign=i.sign, rshift=i.rshift, count=64)
 }
 
 // One restoring step; the step at count 0 is the last one (ready).
@@ -86,74 +70,47 @@ comb div_step(s:DivSt) -> (n:DivSt) {
   }
   if last and borrow and hi != 0 { qr#[1] = 1 }
   wrap const count:U7 = s.count - 1
-  n = (predec=s.predec, round=s.round, state=s.state, exp=s.exp, rshift=s.rshift, sign=s.sign,
-       qr=qr, divisor=s.divisor, count=count, ready=U1(last))
+  n = (qr=qr, divisor=s.divisor, ready=U1(last), predec=s.predec, state=s.state, round=s.round,
+       exp=s.exp, sign=s.sign, rshift=s.rshift, count=count)
 }
 
 comb div_out(s:DivSt) -> (o:DivOut) {
-  o = (predec=s.predec, round=s.round, state=s.state, exp=s.exp, rshift=s.rshift, sign=s.sign,
-       man=s.qr#[0..<65])
+  o = (fault=0, predec=s.predec, state=s.state, round=s.round, sign=s.sign, exp=s.exp,
+       man=s.qr#[0..<65], rshift=s.rshift)
 }
 
-// One radix-2 divider (fp_div64_to_64): an empty register holds the divide
-// in flight, so its valid is the busy flag. A new divide is taken only while
-// it is empty; a finished one waits (kept) while its result is retried.
-fluid divider(i:DivIn) -> (o:DivOut) {
-  reg d:DivSt = nil
-  if d.[valid] {
-    if d.ready == 1 {
-      o = div_out(s=d)
-      d = nil
-    } else {
-      d = div_step(s=d)
-    }
+
+// fp_div64_to_64: one radix-2 divider. busy (register.v) is set by a start
+// and cleared when the finished divide leaves; the divide in flight loops
+// through one fluid stage (div64_to_64_s), stored again every step until the
+// last one (ready) is taken. start goes to the free divider with the lowest
+// index (fp_divider_selector_comb): lower_busy says every lower divider is
+// busy, all_busy hands that on to the next one.
+mod divider::[timecheck=false, validcheck=false](start_any:Bool, lower_busy:Bool, i:DivIn, in_retry:Bool)
+    -> (busy:Bool@[], all_busy:Bool@[], ready:Bool@[], o:DivOut@[]) {
+  reg busy_r:Bool = false
+  wire nxt:DivSt = nil
+  wire nv:Bool = nil
+  fluid mut d:DivSt = nil
+  if nv { d = nxt }
+  fluid stage[1] st = d
+  const busy_q    = busy_r
+  const op_valid  = st.[valid]
+  const op_ready  = op_valid and st.ready == 1
+  const start     = start_any and lower_busy and !busy_q
+  const busy_next = start or (busy_q and !(op_ready and !d.[retry]))
+  if start {
+    nxt = div_init(i=i)
   } else {
-    d = div_init(i=i)
+    nxt = div_step(s=st)
   }
-}
-
-// fp_divider_selector_comb: a new divide goes to the free divider with the
-// lowest index (a busy divider retries its input).
-fluid arbiter(i:DivIn) -> (d0:DivIn, d1:DivIn, d2:DivIn, d3:DivIn) {
-  try {
-    d0 = i
-  } else {
-    try {
-      d1 = i
-    } else {
-      try {
-        d2 = i
-      } else {
-        d3 = i
-      }
-    }
-  }
-}
-
-// fp_divide_result_selector_comb: the finished divider with the lowest index
-// leaves first.
-fluid merge4(q0:DivOut, q1:DivOut, q2:DivOut, q3:DivOut) -> (o:DivOut) {
-  if q0.[valid] {
-    o = q0
-  } elif q1.[valid] {
-    o = q1
-  } elif q2.[valid] {
-    o = q2
-  } elif q3.[valid] {
-    o = q3
-  }
-}
-
-// Four dividers behind the arbiter and the merge: a retried result does not
-// stop the others from stepping or a new divide from starting.
-fluid pool(i:DivIn) -> (o:DivOut) {
-  fluid (a0=d0, a1=d1, a2=d2, a3=d3) = arbiter(i=i)
-  fluid (q0=o) = divider(i=a0)
-  fluid (q1=o) = divider(i=a1)
-  fluid (q2=o) = divider(i=a2)
-  fluid (q3=o) = divider(i=a3)
-  fluid (m=o)  = merge4(q0=q0, q1=q1, q2=q2, q3=q3)
-  o = m
+  nv         = busy_next and (op_valid or start)
+  st.[retry] = in_retry
+  busy_r     = busy_next
+  busy       = busy_q
+  all_busy   = lower_busy and busy_q
+  ready      = op_ready
+  o          = div_out(s=st)
 }
 
 // fp_div64_post_comb: a divider result (denormal fixup and sticky bits).
@@ -183,20 +140,63 @@ comb post(x:DivOut) -> (e:ft.ExTok) {
   e = (predec=x.predec, round=x.round, state=x.state, sign=x.sign, exp=exp, man=man, man_zero=0, sub_rnd=0)
 }
 
-comb sp_post(s:DivSp) -> (e:ft.ExTok) {
+comb sp_post(s:PropTok) -> (e:ft.ExTok) {
   e = (predec=s.predec, round=s.round, state=s.state, sign=s.sign, exp=s.exp, man=s.man, man_zero=0, sub_rnd=0)
 }
 
-pub fluid div_unit(i:ft.MulTok) -> (o:ft.ExTok) {
+pub fluid div_unit::[fluidcheck=false, validcheck=false](i:ft.MulTok) -> (o:ft.ExTok) {
+  wire div_out_retry:Bool = nil
   fluid stage[1] p0 = i                         // denorm_div_s
-  fluid (sp=sp, dv=dv) = split(t=p0)
-  fluid (s1=o) = fbuf<T=DivSp>(i=sp)            // prop_div_out_s
-  fluid (s2=o) = fbuf<T=DivSp>(i=s1)            // div_out_nan_s
-  fluid (q=o)  = pool(i=dv)                      // divider0..3
-  fluid (q1=o) = fbuf<T=DivOut>(i=q)            // div_out_s
-  if q1.[valid] {                               // a divider result first
+  const s       = special(t=p0)
+  const nan_sel = s.sel == 1                    // fp_propagate_div special_select
+  const en      = p0.[valid]
+
+  fluid mut spi:PropTok = nil                   // prop_div_out_s
+  if en and nan_sel {
+    spi = (fault=s.fault, sign=s.sign, exp=s.exp, man=s.man, round=p0.round, state=p0.state, predec=p0.predec)
+  }
+  fluid stage[1] s1 = spi
+
+  const start = en and !nan_sel
+  const dv:DivIn = (predec=p0.predec, round=p0.round, state=p0.state, exp=p0.exp, rshift=p0.rshift,
+                    sign=p0.sign1 ^ p0.sign2, man1=p0.man1, man2=p0.man2)
+  const r0 = divider(start_any=start, lower_busy=true,        i=dv, in_retry=div_out_retry)
+  const r1 = divider(start_any=start, lower_busy=r0.all_busy, i=dv, in_retry=div_out_retry or r0.ready)
+  const r2 = divider(start_any=start, lower_busy=r1.all_busy, i=dv,
+                     in_retry=div_out_retry or r0.ready or r1.ready)
+  const r3 = divider(start_any=start, lower_busy=r2.all_busy, i=dv,
+                     in_retry=div_out_retry or r0.ready or r1.ready or r2.ready)
+  p0.[retry] = if nan_sel { spi.[retry] } else { r3.all_busy }
+
+  // fp_divide_result_selector_comb -> div_out_s
+  const ready_sel = r0.ready or r1.ready or r2.ready or r3.ready
+  fluid mut qi:DivOut = nil
+  if r0.ready {
+    qi = r0.o
+  } elif r1.ready {
+    qi = r1.o
+  } elif r2.ready {
+    qi = r2.o
+  } elif r3.ready {
+    qi = r3.o
+  }
+  fluid stage[1] q1 = qi
+  div_out_retry = qi.[retry]
+
+  // div_out_nan_s: a special result waits while a divider result goes first
+  fluid mut s2i:PropTok = nil
+  if s1.[valid] and !ready_sel {
+    s2i = (fault=s1.fault, sign=s1.sign, exp=s1.exp, man=s1.man, round=s1.round, state=s1.state, predec=s1.predec)
+  }
+  fluid stage[1] s2 = s2i
+  s1.[retry] = s2i.[retry] or ready_sel
+
+  q1.[retry] = o.[retry]
+  s2.[retry] = o.[retry] or q1.[valid]
+  o.[valid]  = q1.[valid] or s2.[valid]
+  if q1.[valid] {
     o = post(x=q1)
-  } elif s2.[valid] {
+  } else {
     o = sp_post(s=s2)
   }
 }

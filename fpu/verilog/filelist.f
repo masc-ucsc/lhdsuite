@@ -1,12 +1,14 @@
 // mascrtl fluid FPU (SCOORE fpu) + the retry-stage library it instantiates,
-// leaves first. Paths are relative to this file (slang -F). Every file is a
-// verbatim copy (mascrtl code/fpu/rtl and code/retry/rtl, BSD-3-Clause headers
-// kept); dfuncs.h and scoore_fpu.h are `include'd, never compiled directly.
+// leaves first. Paths are relative to this file (slang -F). Copies of
+// mascrtl code/fpu/rtl and code/retry/rtl (BSD-3-Clause headers kept), fixed so
+// every pipeline stage is a real fluid flop: fflop.v is livehd ware/fluid/fflop.v
+// (the LGraph Fflop cell), stage.v instantiates it (no stage_flop_retry.v), and
+// register.v takes its flop branch; dfuncs.h and scoore_fpu.h are `include'd, never compiled directly.
 // Only --top fpu's cone is listed: fp_lead0_p0/p1, fp_shift0/1,
 // fp_normalize_fix and fp_busy_generator_comb are not instantiated.
 retry_common.v
 scoore_fpu.v
-stage_flop_retry.v
+fflop.v
 stage.v
 register.v
 fp_op_predec.v

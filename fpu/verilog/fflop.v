@@ -43,26 +43,124 @@
 
 ****************************************************************************/
 
-import retry_common::*; 
 `define FLOP_RETRY_USE_FLOPS 1
-module stage_flop_retry
+`define USE_SELF_W2R1 1
+
+module fflop
   #(parameter Size=1)
-    (input   BoolType          clk
-     ,input  BoolType          reset
+    (input                     clk
+     ,input                    reset
+     ,input                    clear
 
      ,input  logic [Size-1:0]  din
-     ,input  BoolType          dinValid
-     ,output BoolType          dinRetry
+     ,input  logic             dinValid
+     ,output logic             dinRetry
 
      ,output logic [Size-1:0]  q
-     ,input  BoolType          qRetry
-     ,output BoolType          qValid
-
-     // Re-clocking signals
-     ,input  ReclkIOType  rci  
-     ,output ReclkIOType  rco 
+     ,input  logic             qRetry
+     ,output logic             qValid
      );
 
+`ifdef USE_SELF_W2R1
+  // A Flop based (not latch) variation on W2R1 implementation from
+  // http://citeseerx.ist.psu.edu/viewdoc/download?doi=10.1.1.99.9778&rep=rep1&type=pdf
+
+  // {{{1 SELF IMPLEMENTATION
+
+  logic [Size-1:0] shadowq;
+  logic c1;
+  logic c2;
+  logic shadowValid;
+
+  logic          priv_qValid;
+  always_comb begin
+    qValid = priv_qValid;
+  end
+
+  logic          priv_dinRetry;
+  always_comb begin
+    dinRetry = priv_dinRetry;
+  end
+
+  // Inputs private signals
+  logic          priv_qRetry;
+  always_comb begin
+    priv_qRetry = qRetry;
+  end
+  logic          priv_dinValid;
+  always_comb begin
+    priv_dinValid = dinValid;
+  end
+  // 1}}}
+
+  // {{{1 cond1 and cond2
+  always_comb begin
+    c1 = (priv_qValid & priv_qRetry); // resend (even with failure, we can have a resend)
+    c2 = priv_dinValid | shadowValid; // pending
+  end
+  // 1}}}
+
+  // {{{1 shadowValid
+  always @(posedge clk) begin
+    if (reset || clear) begin
+      shadowValid <= 'b0;
+    end else begin
+      shadowValid <= (c1 & c2);
+    end
+  end
+  // 1}}}
+
+  // {{{1 shadowq
+  logic s_enable;
+  always_comb begin
+    s_enable = !shadowValid;
+  end
+
+  always@ (posedge clk) begin
+    if (s_enable) begin
+      shadowq <= din;
+    end
+  end
+  // 1}}}
+
+   // {{{1 q
+
+  always @(posedge clk) begin
+    if (c1) begin
+      q <= q;
+    end else if (s_enable) begin
+      q <= din;
+    end else begin
+      q <= shadowq;
+    end
+  end
+  // 1}}}
+
+  // {{{1 priv_qValid (qValid internal value)
+  logic priv_qValidla2;
+  always @(posedge clk) begin
+    if (reset || clear) begin
+      priv_qValidla2 <='b0;
+    end else begin
+      priv_qValidla2 <= (c1 | c2);
+    end
+  end
+
+  always_comb begin
+    priv_qValid = priv_qValidla2;
+  end
+  // 1}}}
+
+  // {{{1 priv_dinRetry (dinRetry internal value)
+
+  always_comb begin
+   priv_dinRetry = shadowValid | reset;
+  end
+  // 1}}}
+
+  // 1}}}
+
+`else
   // {{{1 Private variable priv_*i, failure, and shadowq declaration
   // Output private signals
   logic [Size-1:0] shadowq;
@@ -70,21 +168,21 @@ module stage_flop_retry
   logic c2;
   logic shadowValid;
 
-  BoolType          priv_qValid;
+  logic          priv_qValid;
   always @(*) begin
     qValid = priv_qValid;
   end
-  BoolType          priv_dinRetry;
+  logic          priv_dinRetry;
   always @(*) begin
     dinRetry = priv_dinRetry;
   end
 
   // Inputs private signals
-  BoolType          priv_qRetry;
+  logic          priv_qRetry;
   always @(*) begin
     priv_qRetry = qRetry;
   end
-  BoolType          priv_dinValid;
+  logic          priv_dinValid;
   always @(*) begin
     priv_dinValid = dinValid;
   end
@@ -92,38 +190,28 @@ module stage_flop_retry
 
   // {{{1 cond1 and cond2
   always @(*) begin
-    c1 = (priv_qValid & priv_qRetry); // resend (even with failure, we can have a resend) 
-    c2 = priv_dinValid | shadowValid; // pending
+    c1 = ~clear & (priv_qValid & priv_qRetry);   // resend (even with failure, we can have a resend)
+    c2 = ~clear & (priv_dinValid | shadowValid); // pending
   end
-  // 1}}}
-
-  // {{{1 Failure detection logic
-
-  always @(posedge clk) begin
-    if ((rci.cmd == Reclock_Clear) || reset) begin
-      rco.cmd <= 0;
-    end
-  end
-
   // 1}}}
 
   // {{{1 shadowValid
 `ifdef FLOP_RETRY_USE_FLOPS
   always @(posedge clk) begin
-    if (reset) begin
+    if (reset || clear) begin
       shadowValid <= 'b0;
     end else begin
       shadowValid <= (c1 & c2);
-    end 
-  end 
-`else 
+    end
+  end
+`else
   logic shadowValid_nclk;
   always_latch begin
     if (~clk) begin
-      if (reset) begin
+      if (reset || clear) begin
         shadowValid_nclk<= 'b0;
       end else begin
-        shadowValid_nclk<= (c1 & c2); 
+        shadowValid_nclk<= (c1 & c2);
       end
     end
   end
@@ -132,32 +220,32 @@ module stage_flop_retry
       shadowValid <= shadowValid_nclk;
     end
   end
-`endif 
+`endif
   // 1}}}
 
   // {{{1 shadowq
   logic s_enable;
   always @(*) begin
-    s_enable <= !shadowValid;
+    s_enable = !shadowValid;
   end
 
   always@ (posedge clk) begin
     if (s_enable) begin
       shadowq <= din;
     end
-  end 
+  end
   // 1}}}
 
    // {{{1 q
   logic q_enable;
 `ifdef FLOP_RETRY_USE_FLOPS
   always @(negedge clk) begin
-    q_enable <= !c1; 
+    q_enable <= !c1;
   end
 `else
   always @(*) begin
     if (!clk) begin
-       q_enable <= !c1; 
+       q_enable <= !c1;
     end
   end
 `endif
@@ -165,26 +253,26 @@ module stage_flop_retry
   always @ (negedge clk) begin
       if (q_enable) begin
         q <= shadowq;
-      end 
-  end 
+      end
+  end
   // 1}}}
 
   // {{{1 priv_qValid (qValid internal value)
-  BoolType priv_qValidla2;
+  logic priv_qValidla2;
 `ifdef FLOP_RETRY_USE_FLOPS
   always @(posedge clk) begin
-    if (reset) begin
+    if (reset || clear) begin
       priv_qValidla2 <='b0;
     end else begin
       priv_qValidla2 <= (c1 | c2);
-    end 
-  end 
+    end
+  end
 
-`else 
-  BoolType priv_qValidla;
+`else
+  logic priv_qValidla;
   always_latch begin
     if (~clk) begin
-      if (reset) begin
+      if (reset || clear) begin
         priv_qValidla    <= 'b0;
       end else begin
         priv_qValidla    <= (c1 | c2);
@@ -197,18 +285,20 @@ module stage_flop_retry
       priv_qValidla2 <= priv_qValidla;
     end
   end
-`endif 
+`endif
 
   always @(*) begin
-    priv_qValid <= priv_qValidla2;
+    priv_qValid = priv_qValidla2;
   end
   // 1}}}
 
   // {{{1 priv_dinRetry (dinRetry internal value)
 
   always @(*) begin
-   priv_dinRetry <= shadowValid | reset;
+   priv_dinRetry = shadowValid | reset;
   end
   // 1}}}
 
-endmodule 
+`endif
+
+endmodule

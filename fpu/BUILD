@@ -56,6 +56,15 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+# Verilog (ref) = pyrope2 (impl) state correspondence: every fluid flop and
+# busy flag, one `ref=impl` pair per line (formal.lec.match spelling), for
+# //bench:fpu_lec_pyrope2.
+filegroup(
+    name = "pyrope2_lec_map",
+    srcs = ["verif/pyrope2.map"],
+    visibility = ["//visibility:public"],
+)
+
 # Formal assert sidecar for the `fp_op_predec` unit (the opcode predecoder).
 filegroup(
     name = "verif",

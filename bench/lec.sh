@@ -13,6 +13,12 @@
 #   MODE=bug   bug1 variant ($CORE_UNIT's add flipped to subtract) must be
 #              caught: the top REFUTED-cex with exit 10 -- a counterexample,
 #              not a crash and not a REFUTED-<why> (exit 7, no answer).
+#   MODE=pyrope2  the core's pyrope2 tree (CORE_P_TOP points at it): both
+#              libraries' fluid flops become Fflop cells (`lhd pass fflop`),
+#              `lhd pass semdiff --stats` must pair 100% of the state under the
+#              core's correspondence (CORE_LEC_MAP, defs.bzl pyrope2_lec_map),
+#              and lec with the same map must not refute (accepted verdicts
+#              as MODE=pass).
 #   MODE=incr  an uncached baseline, then three runs sharing one --workdir
 #              (formal_cache.json under it): cold, identical warm re-run
 #              (verdict-cache use asserted under a proof effort; sampled
@@ -182,6 +188,37 @@ pass)
     echo "NOTE: $verdict under $nt trusted latch def(s) (fixme issue 1), assumed equal, not checked"
   fi
   echo "PASS: pyrope impl == verilog ref, $verdict (lec ${LAST_MS} ms)"
+  ;;
+pyrope2)
+  [ -n "${CORE_LEC_MAP:-}" ] || { echo "FAIL: MODE=pyrope2 needs CORE_LEC_MAP" >&2; exit 2; }
+  map=$(rloc "$CORE_LEC_MAP")
+  run_timed compile_impl compile_impl impl2
+  run_timed fflop_ref lhd pass fflop --top "$CORE_TOP" lg:ref.lg --emit-dir lg:ref_ff.lg
+  run_timed fflop_impl lhd pass fflop --top "$CORE_TOP" lg:impl2 --emit-dir lg:impl_ff.lg
+  run_timed semdiff_pyrope2 lhd pass semdiff --ref lg:ref_ff.lg --impl lg:impl_ff.lg --top "$CORE_TOP" --stats \
+    --set "pass.semdiff.match=@$map"
+  regs=$(grep -a "semdiff\[stats\]: registers" step_semdiff_pyrope2.log | head -1)
+  echo "$regs"
+  if ! echo "$regs" | grep -q "paired (100.0%)"; then
+    step_failed semdiff_pyrope2 "semdiff does not pair 100% of the state: ${regs:-no registers line}"
+    exit 1
+  fi
+  run_timed_deadline lec_pyrope2 "$LEC_WALL_S" lhd lec --impl lg:impl_ff.lg --ref lg:ref_ff.lg --top "$CORE_TOP" \
+    --workdir LW2 --set "formal.timeout=$LEC_BUDGET_S" --set "formal.lec.match=@$map" \
+    ${LEC_EFFORT_ARGS[@]+"${LEC_EFFORT_ARGS[@]}"}
+  verdict=$(lec_top_verdict step_lec_pyrope2.log)
+  case "$verdict" in
+  REFUTED-*)
+    step_failed lec_pyrope2 "lec $verdict: pyrope2 is not equivalent to the Verilog under the map"
+    exit 1
+    ;;
+  PROVEN-full | PROVEN-bounded* | TESTED-sampled* | TIMEOUT-*) ;;
+  *)
+    step_failed lec_pyrope2 "lec did not report a top-level verdict for '$CORE_TOP' (exit $LAST_RC)"
+    exit 1
+    ;;
+  esac
+  echo "PASS: pyrope2 == verilog: semdiff 100% of the state, lec $verdict"
   ;;
 bug)
   core_variant bug1 src/pyrope

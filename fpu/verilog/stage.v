@@ -42,23 +42,16 @@
     Description:
       This is the top level retry stage.
 
+    lhdsuite fpu fix (2026-11-30): every stage is the fluid flop fflop.v
+    (livehd ware/fluid/fflop.v, USE_SELF_W2R1, flop based, posedge q). The
+    mascrtl original selected stage_flop_retry.v (negedge q and q_enable),
+    which only behaves as a fluid flop when qRetry is stable from the posedge
+    through the negedge; fp_div64's retry_div reads the denorm stage's own
+    payload, so it was not. The re-clocking chain (rci/rco) is unused: rco is 0.
+
 ****************************************************************************/
 
 import retry_common::*;
-
-//`define STAGE_LATCH_RETRY 1  
-//`define STAGE_LATCH_RECLOCK 1  
-`define STAGE_FLOP_RETRY 1  
-//`define STAGE_FLOP_TEST1 1  
-//`define STAGE_FLOP_RECLOCK 1  
-
-//`ifndef ASIC
-`ifdef STAGE_LATCH_RECLOCK
-`define RECLOCK_INPUTS 1
-`elsif STAGE_FLOP_RECLOCK
-`define RECLOCK_INPUTS 1
-`endif
-//`endif
 
 module stage
   #(parameter Size=1)
@@ -73,86 +66,24 @@ module stage
      ,input  BoolType          qRetry
      ,output BoolType          qValid
      //Re-clocking signals
-     ,input  ReclkIOType    rci 
-     ,output ReclkIOType   rco
-     );
-  logic [Size-1:0]  din_fake;
-  logic             dinValid_fake;
-  logic             qRetry_fake;
-
-  logic             dinRetry_int;
-
-`ifdef RECLOCK_INPUTS
-reclock_fake_inputs #(.Size(Size)) rfi
-    (.clk           (clk)
-    ,.reset         (reset)
-
-    ,.rci           (rci)
-    ,.din           (din)
-    ,.dinValid      (dinValid)
-    ,.qRetry        (qRetry)
-  ,.dinRetry_int  (dinRetry_int)
-
-    ,.din_fake      (din_fake)
-    ,.dinValid_fake (dinValid_fake)
-    ,.qRetry_fake   (qRetry_fake)
-  ,.dinRetry      (dinRetry)
-    );
-`else
-  assign din_fake      = din;
-  assign dinValid_fake = dinValid;
-  assign qRetry_fake   = qRetry;
-  assign dinRetry      = dinRetry_int;
-`endif
-
-`ifdef STAGE_LATCH_RETRY
-stage_latch_retry #(.Size(Size)) stg
-`elsif STAGE_FLOP_RETRY
-stage_flop_retry #(.Size(Size)) stg
-`elsif STAGE_FLOP_TEST1
-stage_flop_test1 #(.Size(Size)) stg
-`elsif STAGE_FLOP_RECLOCK
-stage_flop_reclock #(.Size(Size)) stg
-`elsif STAGE_LATCH_RECLOCK
-stage_latch_reclock #(.Size(Size)) stg
-`endif
-    (.clk          (clk)
-    ,.reset        (reset)
-     // Retry pipeline signals
-    ,.din          (din_fake)
-    ,.dinValid     (dinValid_fake)
-    ,.dinRetry     (dinRetry_int)
-
-    ,.q            (q)
-    ,.qRetry       (qRetry_fake)
-    ,.qValid       (qValid)
-
-     // Re-clocking signals
-    ,.rci          (rci) 
-    ,.rco          (rco)
-    );
-
-endmodule 
-
-module stage_wire
-  #(parameter Size=1)
-    (input   BoolType          clk
-     ,input  BoolType          reset
-     // Retry pipeline signals
-     ,input  logic [Size-1:0]  din
-     ,input  BoolType          dinValid
-     ,output BoolType          dinRetry
-
-     ,output logic [Size-1:0]  q
-     ,input  BoolType          qRetry
-     ,output BoolType          qValid
-     //Re-clocking signals
-     ,input  ReclkIOType    rci 
+     ,input  ReclkIOType    rci
      ,output ReclkIOType   rco
      );
 
-     assign q = din;
-     assign dinRetry = qRetry;
-     assign qValid   = dinValid;
+  fflop #(.Size(Size)) stg
+    (.clk      (clk)
+    ,.reset    (reset)
+    ,.clear    (1'b0)
+
+    ,.din      (din)
+    ,.dinValid (dinValid)
+    ,.dinRetry (dinRetry)
+
+    ,.q        (q)
+    ,.qRetry   (qRetry)
+    ,.qValid   (qValid)
+    );
+
+  assign rco = '0;
 
 endmodule

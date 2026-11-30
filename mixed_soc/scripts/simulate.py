@@ -35,7 +35,11 @@ if __name__ == "__main__":
     parser.add_argument("--verilator", default=os.environ.get("VERILATOR", "verilator"))
     parser.add_argument("-j", type=int, default=4)
     args = parser.parse_args()
-    executable = shutil.which(args.verilator)
+    # Verilator is host state (bench/common.sh find_verilator): bazel's test PATH
+    # does not carry /opt/homebrew/bin, so fall back to the usual install prefixes.
+    executable = shutil.which(args.verilator) or next(
+        (c for c in ("/opt/homebrew/bin/verilator", "/usr/local/bin/verilator", "/usr/bin/verilator")
+         if args.verilator == "verilator" and os.access(c, os.X_OK)), None)
     if not executable:
         parser.error("Verilator 5 is required; set VERILATOR or --verilator")
     if args.j < 1:

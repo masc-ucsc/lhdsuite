@@ -28,6 +28,9 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 #             filegroups. Adds `<core>_compile_pyrope2` and (when the core has a
 #             sim_tb) `<core>_sim_pyrope2`: MODE=pyrope2 is MODE=pyrope over
 #             that tree, held to the SAME gates and cycle counts.
+#   pyrope2_lec_map  the core BUILD's filegroup holding a Verilog=pyrope2 state
+#             correspondence (formal.lec.match spelling). Adds
+#             `<core>_lec_pyrope2` (bench/lec.sh MODE=pyrope2).
 #   unit      module carrying the verify sidecar and the bug1/comment1
 #             variants; must be inside the top's cone.
 #   incremental_edit_unit  synth-only override for the semantic incremental
@@ -695,6 +698,9 @@ CORES = {
         # divider pool on empty registers). With its default FIX_ROUNDING =
         # false it gives the same sim_expect as pyrope/ and Verilator.
         "pyrope2": True,
+        # Verilog = pyrope2 state correspondence for //bench:fpu_lec_pyrope2
+        # (verif/pyrope2.map: one pair per fluid flop and busy flag).
+        "pyrope2_lec_map": "pyrope2_lec_map",
         "top": "fpu",
         # Timing constraints (clock, IO delays, reset false paths; ps, for the asap7 library in tech/asap7).
         "sdc": "synth/constraint.sdc",
@@ -1128,6 +1134,11 @@ _SCENARIOS = [
     # --- LEC: proven / injected bug caught / warm re-run ---
     ("lec", "lec.sh", "pass", "eternal", "", ""),
     ("lec_bug", "lec.sh", "bug", "eternal", "", ""),
+    # The clean pyrope2 tree vs the Verilog: both libraries' fluid flops become
+    # Fflop cells (`lhd pass fflop`), semdiff must pair 100% of the state under
+    # the core's explicit correspondence (`pyrope2_lec_map`), and lec (with the
+    # same map) must not refute. Only cores that name a map.
+    ("lec_pyrope2", "lec.sh", "pyrope2", "eternal", "", "pyrope2_lec_map"),
     ("lec_incremental", "lec.sh", "incr", "eternal", "", ""),
     # --- formal assert/assume on one unit; cold vs bug-caught vs warm ---
     ("verify", "verify.sh", "cold", "eternal", "", ""),
@@ -1164,6 +1175,9 @@ def _lhd_bench(name, core, cfg, script, mode, timeout):
     ]
     if cfg.get("pyrope2", False):
         data.extend([pkg + ":pyrope2", pkg + ":pyrope2_top"])
+    lec_map = cfg.get("pyrope2_lec_map", "") if script == "lec.sh" else ""
+    if lec_map:
+        data.append("%s:%s" % (pkg, lec_map))
     # Synthesis maps to and times with asap7 (tech/asap7) under the core's SDC (`sdc`, relative to the package).
     sdc = cfg.get("sdc", "")
     if script == "synth.sh":
@@ -1253,6 +1267,7 @@ def _lhd_bench(name, core, cfg, script, mode, timeout):
             "CORE_HISTORY_TOP": cfg.get("history_top", ""),
             "CORE_HISTORY_SETS": cfg.get("history_sets", ""),
             "CORE_LEC_TRUST": cfg.get("lec_trust", ""),
+            "CORE_LEC_MAP": "$(rlocationpath %s:%s)" % (pkg, lec_map) if lec_map else "",
             "CORE_VERILATOR_TB": cfg.get("verilator_tb", ""),
             "CORE_VERILATOR_FLAGS": cfg.get("verilator_flags", ""),
             "CORE_VERILATOR_CYCLES": str(cfg.get("verilator_cycles", "")),
