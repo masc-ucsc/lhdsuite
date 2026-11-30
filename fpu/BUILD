@@ -1,8 +1,7 @@
 # The mascrtl "SCOORE" FPU: a fluid (valid/retry) pipelined floating-point unit
 # (add/sub, mult, divide, sqrt; 32- and 64-bit IEEE plus some integer ops),
 # built from the retry-stage library. Verilog is the verbatim mascrtl source;
-# pyrope/ is GENERATED from it (see README.md for the recipe and the two
-# reader workarounds it currently needs).
+# pyrope/ is GENERATED from it (see README.md for the recipe).
 
 filegroup(
     name = "verilog",

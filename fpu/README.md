@@ -75,26 +75,18 @@ lhd compile verilog --top fpu --emit-dir pyrope:fpu/pyrope --workdir w \
     -- -F fpu/verilog/filelist.f -DSYNTHESIS -DDELTA_ERROR_24
 ```
 
-As of 2026-11-29 livehd cannot read the verbatim tree, so the checked-in
-`pyrope/` was produced from a copy with two semantics-preserving edits
-(the same emitted Pyrope a fixed reader should produce; regenerate from
-`verilog/` with the recipe above once both are fixed):
+The checked-in `pyrope/` is that command's output on the verbatim
+`verilog/` (regenerated 2026-11-29 with livehd 2ca96bcd3, which reads the
+76-bit `casez` in `fp_sqrt64.v`, keeps the initializers of the
+package-scope `const` variables `retry_common::Reclock_*` and
+`scoore_fpu::FP_ROUND_*`, and no longer infers a latch for `fp_lead0`'s
+complete `casez`). Registers use the explicit raw spelling
+(`reg q:U96:[...] = 0sb?` or `= nil`), since a bare `reg x:T` is an error.
 
-1. `fp_sqrt64.v:339` — a 76-bit `casez` (`{exp, man, sign}` with `1'b?` /
-   `64'b?` items): `lhd` rejects it, "wildcard case items wider than 64
-   bits" (`inou/slang/slang_stmt.cpp`, `wide-wildcard-case`). Rewritten as
-   the equivalent priority `if`/`else if`.
-2. Package-scope `const` variables (`retry_common::Reclock_*`,
-   `scoore_fpu::FP_ROUND_*`): the reader drops the initializer and every read
-   becomes `?` (`mut FP_ROUND_ZERO:U2 = 0` / `FP_ROUND_ZERO = 0sb?` in the
-   emitted Pyrope) — a SILENT miscompile of the rounding-mode decode that LEC
-   cannot see (both sides come through the same reader). Spelled
-   `localparam` in the copy.
-
-With those, the generated Pyrope re-reads and `lhd lec` proves it against
-the Verilog: `PROVEN-full` with `formal.effort=proof` in ~1 s (47/47 defs, 19
-by semdiff, 28 by the solver), `TESTED-sampled(2080)` with the suite's default
-`effort=test` in ~26 s.
+The generated Pyrope re-reads and `lhd lec` checks it against the Verilog:
+`TESTED-sampled(2080)` with the suite's default `formal.effort=test` in
+~45 s (`//bench:fpu_lec`, and the native leg of `//verif:genprp_fpu`; its
+lgyosys leg ends `TIMEOUT-time`).
 
 ## Simulation
 
@@ -132,22 +124,20 @@ about the design (not the tools):
 * `verif/fp_op_predec.verify.prp`: the predecoder's contract (no start, no
   destination; double ops -> FP64, single ops -> FP32; FSTOI/FDTOI -> SINT32).
 * `bug1` (generated on `fp_op_predec.prp`): the FP64-destination bit takes the
-  FP32 one. `verify_bug` refutes it. `lec_bug` is **known-failing** as of
-  2026-11-29: under the suite's `formal.effort=test` the sampler finds no
-  vector in 120 s (`TIMEOUT-time`, "0 input vectors over 0 traces"), while
-  `effort=proof` refutes the same pair (`REFUTED-cex`, block
-  `fp_op_predec`) in ~40 s — a livehd LEC issue, not the suite.
+  FP32 one. `verify_bug` refutes it, and `lec_bug` refutes it under the
+  suite's `formal.effort=test` (`REFUTED-cex`, ~100 s).
 * `lec_trust` is empty: the latch def (`register`) and the negedge stages
   prove without it (`phase_sched: 4-microstep schedule`).
-* `synth_lec_synth` is **known-failing**: the reader infers a latch for
-  `fp_lead0`'s `data2`/`data2b` (an `always @(*)` `casez` that covers every
-  2-state value but has no `default`), synthesis maps real latches, and the
-  netlist LEC stops on a word-level cycle through one (`REFUTED-unsupported`).
-* `compile_pyrope_parallel` is **known-failing**: `ln:ln_stage_p2` carries its
-  imported `stage_flop_retry_p2` too, so `fp_ex`'s compile sees that unit from
-  two `ln:` inputs (`import-ambiguous`).
-* No `//verif:v2v_fpu`: `verif/v2v.sh` reads `filelist.f` line by line and
-  does not skip the `//` comments this filelist starts with.
+* `synth_lec_synth`: the pass-2 netlist LEC ends `TIMEOUT-time` at the
+  120 s budget, which the bench accepts (neither proved nor refuted).
+* No `//verif:v2v_fpu`: `verif/v2v.sh` now reads this filelist (it skips the
+  `//` comments, stages the `.h` headers and carries `-DDELTA_ERROR_24` into
+  the reference), but its independent oracle, the yosys-slang frontend
+  (livehd's `sv_elab`), cannot elaborate the reference: "wire for symbol
+  retry_common::Reclock_Clear is missing" (an internal frontend error at
+  `slang_frontend.cc:3563`) on the package-scope `const` variables. Repro:
+  concatenate `filelist.f` after `` `define SYNTHESIS `` and `` `define DELTA_ERROR_24 ``
+  and run `yosys2 -p 'read_slang ref_all.sv --top fpu'`.
 
 ## Running
 
@@ -159,10 +149,6 @@ bazel test //bench:fpu_sim_verilator --test_output=all
 bazel test //bench:fpu_sim_pyrope2 --test_output=all   # the clean fluid tree
 bazel test //verif:genprp_fpu                           # regenerate + LEC
 ```
-
-Until livehd reads the verbatim tree, every scenario that compiles
-`verilog/` with lhd (`compile_verilog`, `sim_verilog`, `lec*`,
-`genprp`) fails at the reader with `wide-wildcard-case`.
 
 ## pyrope2: the clean fluid tree
 
@@ -185,7 +171,7 @@ latch `register` and no `rci`/`rco` chain (`rci` is ignored, `rco` is 0).
 | `fpu_sqrt.prp` | the bit-serial sqrt as one empty register (its valid is the old busy latch) |
 | `fpu_types.prp` | tokens, constants, NaN propagation, leading-zero count, `FIX_ROUNDING` |
 
-865 lines in 7 files, against 2851 in 52 files for the generated `pyrope/`.
+865 lines in 7 files, against 2762 in 52 files for the generated `pyrope/`.
 
 * **Same results.** With the default `FIX_ROUNDING = false`, `lhd sim` of
   `sim/fpu_tb.prp` on `pyrope2/` prints the pinned `sim_expect` (4M

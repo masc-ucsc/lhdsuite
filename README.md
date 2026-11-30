@@ -184,8 +184,6 @@ selected LiveHD checkout. Re-run the relevant target to establish its status.
 | `//bench:cva6_synth_incremental` | Downstream timing analysis fails with `std::bad_alloc` after ABC maps the large design; the full run reaches roughly 548 GiB peak memory. |
 | `//bench:xs_exu_synth_incremental` | Expensive reuse-ineligible regions prevent the comment-only ABC map from meeting the required 2× speedup. |
 | `//bench:gemmini16_synth`, `gemmini16_synth_incremental` | The bit-blasted 64x512 accumulator memory region (`cgen_memory_65rd_64wr_*`) takes 1,779 s in ABC against the 900 s per-region limit (`color-time-oversize`, TIMEOUT-time at mapping). The 8x8's 64x256 memory fits. |
-| `//bench:fpu_compile_verilog`, `fpu_sim_verilog`, `fpu_lec`, `fpu_lec_bug`, `fpu_lec_incremental`, `//verif:genprp_fpu` | (2026-11-29) The slang reader rejects the verbatim `fp_sqrt64.v` (`wide-wildcard-case`: a 76-bit `casez`), and package-scope `const` variables read as `?`. With both worked around in a copy these pass, except `fpu_lec_bug`: the sampling LEC finds no vector in 120 s (`TIMEOUT-time`, 0 vectors) while `formal.effort=proof` refutes it in ~40 s. See [fpu/README.md](fpu/README.md). |
-| `//bench:fpu_synth_lec_synth`, `fpu_compile_pyrope_parallel` | (2026-11-29) A latch is inferred for `fp_lead0`'s complete `casez` and the netlist LEC reports a word-level cycle through it (`REFUTED-unsupported`); the per-file build fails with an ambiguous import of the shared `stage_pN` / `stage_flop_retry_pN` children. |
 | `//verif:genprp_minion` | Slang driver-order failure during generation. |
 | `//verif:genprp_xs_enqentry_4` | Excessive front-end memory use. |
 | `//verif:genprp_xs_tracebuffer` | Combinational cycle in generated Pyrope. |

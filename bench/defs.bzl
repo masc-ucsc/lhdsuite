@@ -704,7 +704,7 @@ CORES = {
         # bug1: the FP64-destination bit takes the FP32 one, so every double
         # op is routed as single. Refutes fp_op_predec.double_ops_write_fp64.
         "generated_variants": True,
-        "variant_bug_find": "  op_predec.e5 = `op_predec__bpo.e5`",
+        "variant_bug_find": "  op_predec.e5 = t56",
         "variant_bug_replace": "  op_predec.e5 = `op_predec__bpo.e4`",
         # mascrtl's fpu/rtl carries DELTA_ERROR_<n> fault-injection hooks; all
         # but one default to the correct code. fp_add64.v's add_p_s stage is
@@ -718,10 +718,8 @@ CORES = {
         # out_retry; checksum over every (tag, result). 4M cycles (2026-11-29,
         # this box): lhd_simrt ~1.2 s, Verilator ~2 s with its oracle (86
         # FADDD/FMULD 1-ulp misses in 3M ops, README). Pinned from Verilator
-        # and reproduced by lhd sim on the Pyrope tree and on the Verilog lg
-        # (the latter with the README's reader workarounds until livehd
-        # reads the verbatim tree). The twin also checks every result against
-        # host IEEE-754 arithmetic.
+        # and reproduced by lhd sim on the Pyrope tree and on the Verilog lg.
+        # The twin also checks every result against host IEEE-754 arithmetic.
         "sim_tb": "fpu_tb.prp",
         "sim_cycles": 4000000,
         "sim_tb_unit": "fpu",
