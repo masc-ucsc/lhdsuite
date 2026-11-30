@@ -1,0 +1,183 @@
+// SCOORE fluid FPU, clean Pyrope (pyrope2). Derived from the mascrtl
+// code/fpu RTL (UC Santa Cruz, 2005-2008, BSD-3-Clause; see ../verilog for
+// the license text). Every pipeline register is a `fluid stage`; the
+// valid/retry handshake is inferred (no stage_*/retry flops in the source).
+
+// fp_div64 (+ fp_propagate_div, fp_div64_to_64, fp_div64_post_comb):
+// special operands (NaN/zero/inf, overflow, x/x, x/1.0) take a short path;
+// every other divide goes to a pool of four radix-2 dividers (65 steps
+// each). The pool replaces the busy latches, the divider selector and the
+// result selector of the original with empty registers: a divider is busy
+// while its register holds a token.
+const ft = import("fpu_types")
+
+type DivSp  = (sel:U1, predec:U6, round:U2, state:U10, fault:U1, sign:U1, exp:U11, man:U64)
+type DivIn  = (predec:U6, round:U2, state:U10, exp:U11, rshift:U1, sign:U1, man1:U64, man2:U64)
+type DivSt  = (predec:U6, round:U2, state:U10, exp:U11, rshift:U1, sign:U1,
+               qr:U192, divisor:U64, count:U7, ready:U1)
+type DivOut = (predec:U6, round:U2, state:U10, exp:U11, rshift:U1, sign:U1, man:U65)
+
+// fp_propagate_div: a result known without dividing (sel = 1).
+comb special(t:ft.MulTok) -> (s:DivSp) {
+  const n = ft.prop_nan(exp1=t.exp1, sign1=t.sign1, man1=t.man1, exp2=t.exp2, sign2=t.sign2, man2=t.man2)
+  const sx:U1 = t.sign1 ^ t.sign2
+  const fp32 = t.predec#[ft.DST_FP32] == 1
+  const fp64 = t.predec#[ft.DST_FP64] == 1
+  mut sel:U1  = 1
+  mut fault:U1 = 0
+  mut sign:U1 = sx
+  mut exp:U11 = 0
+  mut man:U64 = 0
+  if n.sel == 1 {
+    fault = n.fault
+    sign  = n.sign
+    exp   = n.exp
+    man   = n.man
+  } elif t.overflow == 1 {
+    const to_inf = t.round == ft.RND_NEAREST or (sx == 1 and t.round == ft.RND_MININF)
+                   or (sx == 0 and t.round == ft.RND_PLUSINF)
+    if to_inf { exp = 0x7FF } else { exp = 0x7FE; man = 0xFFFF_FFFF_FFFF_FFFF }
+  } elif t.exp1 == t.exp2 and t.man1 == t.man2 {                    // x/x = 1.0
+    exp = if fp32 { 0x7f } else { 0x3ff }
+    man = 1 << 63
+  } elif ((t.exp2 == 0x3ff and fp64) or (t.exp2 == 0x7f and fp32)) and t.man2 == (1 << 63) {
+    exp = t.exp1                                                    // x/1.0 = x
+    man = t.man1
+  } else {
+    sel = 0
+  }
+  s = (sel=sel, predec=t.predec, round=t.round, state=t.state, fault=fault, sign=sign, exp=exp, man=man)
+}
+
+// One fluid register (a fluid call result is handed to it whole, so the
+// stage that merges two paths reads each of them only where it picks it).
+fluid fbuf<T>(i:T) -> (o:T) {
+  fluid stage[1] t:T = i
+  o = t
+}
+
+// Special operands leave on sp, every other divide on dv.
+fluid split(t:ft.MulTok) -> (sp:DivSp, dv:DivIn) {
+  const s = special(t=t)
+  if s.sel == 1 {
+    sp = s
+  } else {
+    dv = (predec=t.predec, round=t.round, state=t.state, exp=t.exp, rshift=t.rshift,
+          sign=t.sign1 ^ t.sign2, man1=t.man1, man2=t.man2)
+  }
+}
+
+comb div_init(i:DivIn) -> (s:DivSt) {
+  s = (predec=i.predec, round=i.round, state=i.state, exp=i.exp, rshift=i.rshift, sign=i.sign,
+       qr=i.man1 << 64, divisor=i.man2, count=64, ready=0)
+}
+
+// One restoring step; the step at count 0 is the last one (ready).
+comb div_step(s:DivSt) -> (n:DivSt) {
+  const hi:U128 = s.qr#[64..<192]
+  const borrow = hi < s.divisor
+  const last = s.count == 0
+  mut qr:U192 = 0
+  if borrow {
+    qr = (s.qr << 1)#[0..<192]
+  } else {
+    const diff:U128 = (hi - s.divisor)#[0..<128]
+    qr = (diff#[0..<127] << 65) | (s.qr#[0..<64] << 1) | 1
+  }
+  if last and borrow and hi != 0 { qr#[1] = 1 }
+  wrap const count:U7 = s.count - 1
+  n = (predec=s.predec, round=s.round, state=s.state, exp=s.exp, rshift=s.rshift, sign=s.sign,
+       qr=qr, divisor=s.divisor, count=count, ready=U1(last))
+}
+
+comb div_out(s:DivSt) -> (o:DivOut) {
+  o = (predec=s.predec, round=s.round, state=s.state, exp=s.exp, rshift=s.rshift, sign=s.sign,
+       man=s.qr#[0..<65])
+}
+
+// Four dividers: a new divide takes the free one with the lowest index, and
+// the finished one with the lowest index leaves first. Each try is atomic on
+// its own, so a retried result does not stop the others from stepping or a
+// new divide from starting.
+fluid pool(i:DivIn) -> (o:DivOut) {
+  reg d0:DivSt = nil
+  reg d1:DivSt = nil
+  reg d2:DivSt = nil
+  reg d3:DivSt = nil
+  const done0 = d0.[valid] and d0.ready == 1
+  const done1 = d1.[valid] and d1.ready == 1
+  const done2 = d2.[valid] and d2.ready == 1
+  const done3 = d3.[valid] and d3.ready == 1
+
+  mut fin:U3 = 4
+  mut res:DivOut = nil
+  if done3 { fin = 3; res = div_out(s=d3) }
+  if done2 { fin = 2; res = div_out(s=d2) }
+  if done1 { fin = 1; res = div_out(s=d1) }
+  if done0 { fin = 0; res = div_out(s=d0) }
+  mut took:U3 = 4
+  try {
+    if fin != 4 { o = res; took = fin }
+  }
+
+  mut free:U3 = 4
+  if !d3.[valid] { free = 3 }
+  if !d2.[valid] { free = 2 }
+  if !d1.[valid] { free = 1 }
+  if !d0.[valid] { free = 0 }
+  mut start:U3 = 4
+  mut ns:DivSt = (predec=0, round=0, state=0, exp=0, rshift=0, sign=0, qr=0, divisor=0, count=0, ready=0)
+  try {
+    if free != 4 { ns = div_init(i=i); start = free }
+  }
+
+  if took == 0 { d0 = nil } elif start == 0 { d0 = ns } elif d0.[valid] and d0.ready == 0 { d0 = div_step(s=d0) }
+  if took == 1 { d1 = nil } elif start == 1 { d1 = ns } elif d1.[valid] and d1.ready == 0 { d1 = div_step(s=d1) }
+  if took == 2 { d2 = nil } elif start == 2 { d2 = ns } elif d2.[valid] and d2.ready == 0 { d2 = div_step(s=d2) }
+  if took == 3 { d3 = nil } elif start == 3 { d3 = ns } elif d3.[valid] and d3.ready == 0 { d3 = div_step(s=d3) }
+}
+
+// fp_div64_post_comb: a divider result (denormal fixup and sticky bits).
+comb post(x:DivOut) -> (e:ft.ExTok) {
+  const m = x.man
+  mut exp:U11 = 0
+  mut man:U64 = 0
+  if x.rshift == 1 {
+    wrap const amt:U11 = 2 - x.exp
+    const wide:U129 = (m << 64) >> amt
+    man = wide#[64..<128]
+    man#[0] = U1(wide#[0..<64] != 0) | U1(m#[1..<64] != 0) | m#[0]
+  } elif m#[64] == 1 {
+    exp = x.exp
+    man = m#[1..<65]
+    man#[0] = m#[1] | m#[0]
+  } elif x.exp == 0 {
+    man = m#[2..<65]
+    man#[0] = U1(m#[0..<3] != 0)
+  } elif x.exp == 1 {
+    man = m#[1..<65]
+    man#[0] = m#[1] | m#[0]
+  } else {
+    wrap exp = x.exp - 1
+    man = m#[0..<64]
+  }
+  e = (predec=x.predec, round=x.round, state=x.state, sign=x.sign, exp=exp, man=man, man_zero=0, sub_rnd=0)
+}
+
+comb sp_post(s:DivSp) -> (e:ft.ExTok) {
+  e = (predec=s.predec, round=s.round, state=s.state, sign=s.sign, exp=s.exp, man=s.man, man_zero=0, sub_rnd=0)
+}
+
+pub fluid div_unit(i:ft.MulTok) -> (o:ft.ExTok) {
+  fluid stage[1] p0 = i                         // denorm_div_s
+  fluid (sp=sp, dv=dv) = split(t=p0)
+  fluid (s1=o) = fbuf<T=DivSp>(i=sp)            // prop_div_out_s
+  fluid (s2=o) = fbuf<T=DivSp>(i=s1)            // div_out_nan_s
+  fluid (q=o)  = pool(i=dv)                      // divider0..3
+  fluid (q1=o) = fbuf<T=DivOut>(i=q)            // div_out_s
+  if q1.[valid] {                               // a divider result first
+    o = post(x=q1)
+  } elif s2.[valid] {
+    o = sp_post(s=s2)
+  }
+}

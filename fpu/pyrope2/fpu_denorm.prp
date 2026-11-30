@@ -1,0 +1,188 @@
+// SCOORE fluid FPU, clean Pyrope (pyrope2). Derived from the mascrtl
+// code/fpu RTL (UC Santa Cruz, 2005-2008, BSD-3-Clause; see ../verilog for
+// the license text). Every pipeline register is a `fluid stage`; the
+// valid/retry handshake is inferred (no stage_*/retry flops in the source).
+
+// Stage 1 (fp_denorm): predecode the op, unpack the IEEE operands (or the
+// integers) and route the token to its unit. The unit's first fluid stage is
+// the denorm_*_s register of the original; a token for no unit (the misc
+// conversions, which the original FPU never implemented, or an unknown op)
+// is read and dropped.
+const ft = import("fpu_types")
+
+comptime const UNIT_NONE = 0
+comptime const UNIT_ADD  = 1
+comptime const UNIT_MUL  = 2
+comptime const UNIT_DIV  = 3
+comptime const UNIT_SQRT = 4
+
+// fp_op_predec: the destination format, one hot.
+comb predec(op:U6) -> (p:U6) {
+  p = 0
+  match op {
+    in (0x01, 0x11, 0x31, 0x32)        { p = 1 << ft.DST_SINT32 }
+    in (0x21, 0x22, 0x27, 0x28)        { p = 1 << ft.DST_UINT32 }
+    in (0x30, 0x33)                    { p = 1 << ft.DST_SINT64 }
+    in (0x20, 0x23)                    { p = 1 << ft.DST_UINT64 }
+    in (0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0c, 0x0d, 0x12, 0x24) { p = 1 << ft.DST_FP32 }
+    in (0x02, 0x0b, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1c, 0x1d, 0x25) { p = 1 << ft.DST_FP64 }
+    else {}
+  }
+}
+
+comb unit_of(op:U6) -> (u:U3) {
+  u = UNIT_NONE
+  match op {
+    in (0x07, 0x08, 0x17, 0x18)                                     { u = UNIT_ADD }
+    in (0x09, 0x0b, 0x0d, 0x19, 0x1c, 0x1d, 0x20, 0x23, 0x30, 0x33) { u = UNIT_MUL }
+    in (0x0a, 0x1a, 0x21, 0x22, 0x31, 0x32)                         { u = UNIT_DIV }
+    in (0x06, 0x16)                                                 { u = UNIT_SQRT }
+    else {}
+  }
+}
+
+type Ops = (sign1:U1, exp1:U11, man1:U64, sign2:U1, exp2:U11, man2:U64)
+
+// The two operands in the internal format: hidden bit at 63, single
+// mantissas at 62:40, double at 62:11; 32-bit integers in the upper half
+// (two's complement magnitude for the signed ones); a divide's dividend is
+// the full 64-bit src1 with exponent 0x3ff on both sides.
+comb unpack(op:U6, src1:U64, src2:U64) -> (o:Ops) {
+  mut sign1:U1 = 0
+  mut exp1:U11 = 0
+  mut man1:U64 = 0
+  mut sign2:U1 = 0
+  mut exp2:U11 = 0
+  mut man2:U64 = 0
+  const fmt = op#[4..<6]
+  const div = (op#[0] ^ op#[1]) == 1
+  if fmt == 0 {                             // 32-bit FP
+    sign1 = src1#[31]
+    exp1  = src1#[23..<31]
+    const m1 = src1#[0..<23]
+    man1  = (U64(U1(m1 != 0 or exp1 != 0)) << 63) | (m1 << 40)
+    sign2 = src2#[31]
+    exp2  = src2#[23..<31]
+    const m2 = src2#[0..<23]
+    man2  = (U64(U1(m2 != 0 or exp2 != 0)) << 63) | (m2 << 40)
+  } elif fmt == 1 {                         // 64-bit FP
+    sign1 = src1#[63]
+    exp1  = src1#[52..<63]
+    const m1 = src1#[0..<52]
+    man1  = (U64(U1(m1 != 0 or exp1 != 0)) << 63) | (m1 << 11)
+    sign2 = src2#[63]
+    exp2  = src2#[52..<63]
+    const m2 = src2#[0..<52]
+    man2  = (U64(U1(m2 != 0 or exp2 != 0)) << 63) | (m2 << 11)
+  } else {                                  // 32-bit integers (signed when fmt == 3)
+    const signed = fmt == 3
+    if div {
+      exp1  = 0x3ff
+      exp2  = 0x3ff
+      sign1 = src1#[63]
+      if signed and sign1 == 1 { man1 = (~src1 + 1)#[0..<64] } else { man1 = src1 }
+    } else {
+      const v1:U32 = src1#[0..<32]
+      sign1 = v1#[31]
+      if signed and sign1 == 1 { man1 = (~v1 + 1)#[0..<32] << 32 } else { man1 = U64(v1) << 32 }
+    }
+    const v2:U32 = src2#[0..<32]
+    if signed {
+      sign2 = v2#[31]
+      if sign2 == 1 { man2 = (~v2 + 1)#[0..<32] << 32 } else { man2 = U64(v2) << 32 }
+    } else {
+      man2 = U64(v2) << 32
+    }
+  }
+  o = (sign1=sign1, exp1=exp1, man1=man1, sign2=sign2, exp2=exp2, man2=man2)
+}
+
+// mult/div token: biased exponent sum or difference, with the right-shift
+// (negative) and overflow flags the units use
+comb route_mul(req:ft.FpuReq) -> (t:ft.MulTok) {
+  const op = req.op
+  const d  = unpack(op=op, src1=req.src1, src2=req.src2)
+  const u  = unit_of(op=op)
+  mut exp:U11     = 0
+  mut rshift:U1   = 0
+  mut overflow:U1 = 0
+  if op == 0x09 or op == 0x0b or op == 0x0d {          // FMULS, FSMULD, FCMPES
+    const e:U13 = (d.exp1 + d.exp2 - 0x7f)#[0..<13]
+    rshift   = e#[12]
+    exp      = e#[0..<11]
+    overflow = U1((rshift == 0 and e#[8] == 1) or exp == 0xff)
+  } elif op == 0x19 or op == 0x1c or op == 0x1d {      // FMULD, FCMPD, FCMPED
+    exp = (d.exp1 + d.exp2 - 0x3ff)#[0..<11]
+  } elif op == 0x0a {                                  // FDIVS
+    const e:U13 = (d.exp1 - d.exp2 + 0x7f)#[0..<13]
+    rshift   = e#[12]
+    exp      = e#[0..<11]
+    overflow = U1((rshift == 0 and e#[8] == 1) or exp == 0xff)
+  } elif u == UNIT_DIV {                               // FDIVD and the integer divides
+    const e:U13 = (d.exp1 - d.exp2 + 0x3ff)#[0..<13]
+    rshift   = e#[12]
+    exp      = e#[0..<11]
+    overflow = U1(rshift == 0 and e#[11] == 1)
+  }
+  t = (predec=predec(op=op), round=req.round, state=req.state, exp=exp, exp1=d.exp1, exp2=d.exp2,
+       sign1=d.sign1, man1=d.man1, sign2=d.sign2, man2=d.man2, overflow=overflow, rshift=rshift)
+}
+
+// add/sub token: the larger exponent first, the other mantissa shifted (<= 63)
+comb route_add(req:ft.FpuReq) -> (t:ft.AddTok) {
+  const op = req.op
+  const d  = unpack(op=op, src1=req.src1, src2=req.src2)
+  const sub  = op == 0x08 or op == 0x18
+  const swap = d.exp1 < d.exp2
+  mut diff:U11 = 0
+  mut aexp:U11 = d.exp1
+  mut am1:U64  = d.man1
+  mut am2:U64  = d.man2
+  mut as1:U1   = d.sign1
+  mut as2:U1   = d.sign2
+  if swap {
+    wrap diff = d.exp2 - d.exp1
+    aexp = d.exp2
+    am1  = d.man2
+    am2  = d.man1
+    as1  = d.sign2
+    as2  = d.sign1
+    if sub { as1 = ~d.sign2 }
+  } else {
+    wrap diff = d.exp1 - d.exp2
+    if sub { as2 = ~d.sign2 }
+  }
+  const shift:U6 = if diff > 63 { 63 } else { diff#[0..<6] }
+  t = (predec=predec(op=op), round=req.round, state=req.state, exp=aexp, sign1=as1, man1=am1,
+       sign2=as2, man2=am2, shift=shift, sub_rnd=as1 | as2)
+}
+
+// sqrt token: halve the unbiased exponent (zero and inf/NaN pass)
+comb route_sqrt(req:ft.FpuReq) -> (t:ft.SqrtTok) {
+  const op = req.op
+  const d  = unpack(op=op, src1=req.src1, src2=req.src2)
+  mut sexp:U11 = d.exp2
+  if op == 0x06 {
+    if d.exp2 != 0 and d.exp2 != 255 { sexp = ((((d.exp2 - 127)#[0..<12]) >> 1) + 127)#[0..<11] }
+  } elif d.exp2 != 0 and d.exp2 != 0x7FF {
+    sexp = ((((d.exp2 - 1023)#[0..<12]) >> 1) + 1023)#[0..<11]
+  }
+
+  t = (predec=predec(op=op), round=req.round, state=req.state, exp=sexp, sign=d.sign2, man=d.man2,
+       shift=d.exp2#[0])
+}
+
+// A switch: the token leaves on the output of its unit, and only that
+// output's retry holds it (out_retry of the original is this retry).
+pub fluid denorm(req:ft.FpuReq) -> (add:ft.AddTok, mul:ft.MulTok, div:ft.MulTok, sqrt:ft.SqrtTok) {
+  const u = unit_of(op=req.op)
+  if u == UNIT_ADD {
+    add = route_add(req=req)
+  } elif u == UNIT_MUL {
+    mul = route_mul(req=req)
+  } elif u == UNIT_DIV {
+    div = route_mul(req=req)
+  } elif u == UNIT_SQRT {
+    sqrt = route_sqrt(req=req)
+  }
+}

@@ -1,0 +1,126 @@
+// Random valid/retry driver for the mascrtl fluid FPU, shared by the Pyrope
+// tree and the Verilog-built lg: (both as `import("lg:fpu")`). Its Verilator
+// twin (fpu_tb_verilator.cpp) runs the same stimulus and checksum and also
+// checks every result against host IEEE-754 arithmetic.
+//
+// Handshake: an operation (start + op/src/round, tagged by `state`) transfers
+// on a posedge with start and not out_retry; out_retry is combinational in
+// start/op (the selected unit's first stage is full). A read after `step` is
+// the next posedge's value while the inputs stay put, so the driver holds an
+// operation while that read says retry and moves on otherwise (the first edge
+// of a new operation is not predicted: the oracle in the Verilator twin
+// tolerates a dropped or repeated send). A result (fpu_ready + fpu_result,
+// tagged by fpu_state) transfers when fpu_ready and not in_retry; in_retry
+// stays 0 here because the retry stages sample it on the NEGEDGE while a
+// testbench input changes before the posedge (README.md; the twin's
+// --high-phase mode covers consumer stalls).
+//
+// Op mix: FADDD x2, FSUBD, FMULD, FADDS x2, FSUBS, FMULS (no divides, see
+// README.md), all four rounding modes, normal operands only.
+const fpu = import("lg:fpu")
+
+test fpu.random_retry(cycles:U32=1000) {
+  mut acc = fpu
+  mut lfsr:U64 = 0x123456789abcdef
+  mut r:U64 = 0
+  mut sum:U64 = 0
+  mut cur_start:U1 = 0
+  mut cur_idx:U3 = 0
+  mut cur_op:U6 = 0
+  mut cur_round:U2 = 0
+  mut cur_src1:U64 = 0
+  mut cur_src2:U64 = 0
+  mut cur_tag:U10 = 0
+  mut tag:U10 = 0
+  mut in_retry:U1 = 0
+  mut rd_retry:U1 = 0
+  mut rd_ready:U1 = 0
+  mut rd_state:U10 = 0
+  mut rd_result:U64 = 0
+  mut issued:U64 = 0
+  mut done:U64 = 0
+  mut stalls:U64 = 0
+  mut pick:U3 = 0
+
+  tick cycles {
+    // Logical xorshift64 (slices, never an arithmetic >>).
+    wrap lfsr = lfsr ^ (lfsr << 13)
+    wrap lfsr = lfsr ^ lfsr#[7..=63]
+    wrap lfsr = lfsr ^ (lfsr << 17)
+    r = lfsr
+    const reset = clock < 8
+
+    // A result left the FPU on this posedge.
+    if not reset and rd_ready == 1 and in_retry == 0 {
+      wrap done = done + 1
+      wrap sum = (sum * 31 + (rd_result ^ (rd_state << 54))) & 0x7fffffffffffffff
+    }
+
+    // Producer: hold what the FPU refused, otherwise maybe issue a new op.
+    if reset {
+      cur_start = 0
+    } elif cur_start == 1 and rd_retry == 1 {
+      wrap stalls = stalls + 1
+    } elif r#[0..=1] != 0 {
+      cur_start = 1
+      pick = r#[2..=4]
+      if pick == 3 {
+        cur_idx = 0
+      } elif pick == 7 {
+        cur_idx = 4
+      } else {
+        cur_idx = pick
+      }
+      cur_round = r#[5..=6]
+      cur_tag = tag
+      wrap tag = tag + 1
+      if cur_idx < 4 {
+        cur_op = 0x17 + cur_idx
+      } else {
+        cur_op = 7 + (cur_idx - 4)
+      }
+      wrap lfsr = lfsr ^ (lfsr << 13)
+      wrap lfsr = lfsr ^ lfsr#[7..=63]
+      wrap lfsr = lfsr ^ (lfsr << 17)
+      if cur_idx < 4 {
+        cur_src1 = (lfsr#[63..=63] << 63) | ((959 + lfsr#[52..=58]) << 52) | lfsr#[0..=51]
+      } else {
+        cur_src1 = (lfsr#[63..=63] << 31) | ((95 + lfsr#[23..=28]) << 23) | lfsr#[0..=22]
+      }
+      wrap lfsr = lfsr ^ (lfsr << 13)
+      wrap lfsr = lfsr ^ lfsr#[7..=63]
+      wrap lfsr = lfsr ^ (lfsr << 17)
+      if cur_idx < 4 {
+        cur_src2 = (lfsr#[63..=63] << 63) | ((959 + lfsr#[52..=58]) << 52) | lfsr#[0..=51]
+      } else {
+        cur_src2 = (lfsr#[63..=63] << 31) | ((95 + lfsr#[23..=28]) << 23) | lfsr#[0..=22]
+      }
+      wrap issued = issued + 1
+    } else {
+      cur_start = 0
+    }
+
+    // Consumer: never stalls (see the header).
+    in_retry = 0
+
+    acc.reset = U1(reset)
+    acc.start = cur_start
+    acc.op = cur_op
+    acc.round = cur_round
+    acc.state = cur_tag
+    acc.src1 = cur_src1
+    acc.src2 = cur_src2
+    acc.in_retry = in_retry
+    acc.rci.clk = 0
+    acc.rci.cmd = 0
+
+    step
+
+    rd_retry = acc.out_retry
+    rd_ready = acc.fpu_ready
+    rd_state = acc.fpu_state
+    rd_result = acc.fpu_result
+  }
+
+  puts("fpu: cycles={cycles} issued={issued} done={done} stalls={stalls} sum={sum}")
+}

@@ -684,6 +684,65 @@ CORES = {
         # Equal to sim_cycles: one matched leg, the same work on both sides.
         "verilator_cycles": 10000000,
     },
+    "fpu": {
+        # The mascrtl SCOORE FPU (fpu/README.md): a fluid valid/retry pipeline
+        # (denorm -> add | mult | 4x div | sqrt -> result queue -> normalize)
+        # built from the retry-stage library, IEEE 32/64-bit, out-of-order
+        # completion named by a 10-bit tag. verilog/ is the verbatim mascrtl
+        # source; pyrope/ is generated from it (README recipe).
+        "pkg": "//fpu",
+        # fpu/pyrope2 is the clean fluid tree (fluid stage per register, a
+        # divider pool on empty registers). With its default FIX_ROUNDING =
+        # false it gives the same sim_expect as pyrope/ and Verilator.
+        "pyrope2": True,
+        "top": "fpu",
+        # Timing constraints (clock, IO delays, reset false paths; ps, for the asap7 library in tech/asap7).
+        "sdc": "synth/constraint.sdc",
+        # The opcode predecoder: pure combinational, inside denorm (stage 1).
+        "unit": "fp_op_predec",
+        "seq_unit": "",
+        # bug1: the FP64-destination bit takes the FP32 one, so every double
+        # op is routed as single. Refutes fp_op_predec.double_ops_write_fp64.
+        "generated_variants": True,
+        "variant_bug_find": "  op_predec.e5 = `op_predec__bpo.e5`",
+        "variant_bug_replace": "  op_predec.e5 = `op_predec__bpo.e4`",
+        # mascrtl's fpu/rtl carries DELTA_ERROR_<n> fault-injection hooks; all
+        # but one default to the correct code. fp_add64.v's add_p_s stage is
+        # `ifdef DELTA_ERROR_24 .reset(reset) `else .reset(~reset)`, i.e. the
+        # default holds the adder's first stage in reset (permanent retry), so
+        # the define is what selects the working FPU.
+        "v_flags": "-DDELTA_ERROR_24",
+        "color_algs": ["synth"],
+        # Random-valid driver (sim/fpu_tb.prp): FADDD/FSUBD/FMULD and
+        # FADDS/FSUBS/FMULS, four rounding modes, the producer held by
+        # out_retry; checksum over every (tag, result). 4M cycles (2026-11-29,
+        # this box): lhd_simrt ~1.2 s, Verilator ~2 s with its oracle (86
+        # FADDD/FMULD 1-ulp misses in 3M ops, README). Pinned from Verilator
+        # and reproduced by lhd sim on the Pyrope tree and on the Verilog lg
+        # (the latter with the README's reader workarounds until livehd
+        # reads the verbatim tree). The twin also checks every result against
+        # host IEEE-754 arithmetic.
+        "sim_tb": "fpu_tb.prp",
+        "sim_cycles": 4000000,
+        "sim_tb_unit": "fpu",
+        "sim_tb_v": "",
+        "sim_sets": "",
+        "sim_marker": "fpu:",
+        "sim_expect": "issued=2998930 done=2998924 stalls=0 sum=999039697922368205",
+        "sim_top_tb": "",
+        "sim_top_tb_unit": "",
+        "sim_top_cycles": "",
+        "sim_prog_tb": "",
+        "sim_prog_tb_unit": "",
+        "sim_prog_cycles": "",
+        "sim_top_assert": False,
+        "lec_trust": "",
+        "verilator_tb": "fpu_tb_verilator.cpp",
+        # v_flags are slang spellings; the same define for verilator, and
+        # -frounding-math for the oracle's fesetround arithmetic.
+        "verilator_flags": "-DDELTA_ERROR_24 -CFLAGS -frounding-math",
+        "verilator_cycles": 4000000,
+    },
     "xs_alu": {
         "pkg": "//xiangshan/Backend",
         "top": "Alu",

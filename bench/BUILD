@@ -92,6 +92,11 @@ core_benches("xs_backend")
 core_benches("xs_mini16")
 core_benches("matched_filter")
 
+# The mascrtl SCOORE fluid (valid/retry) FPU: verbatim Verilog, generated
+# Pyrope (see fpu/README.md for the two livehd reader gaps it currently needs
+# worked around when regenerating).
+core_benches("fpu")
+
 # rocket-chip TinyConfig, RocketTile cone (see the CORES entry for why not the
 # whole SoC). Synth-only scenarios plus sim (pyrope2 + Verilator); no verify sidecar yet.
 core_benches("rocket")

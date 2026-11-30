@@ -73,6 +73,7 @@ load("//bench:defs.bzl", "CORES")
         "dino",
         "cva6",
         "minion",
+        "fpu",
     ]
 ]
 

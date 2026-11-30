@@ -1,0 +1,129 @@
+// Fluid-aware stress test for fpu/pyrope2: a harness `mod` drives the fluid
+// core (fpu.fpu_core) with random valid and random retry on both sides,
+// the way a fluid producer and consumer would: a request is presented until
+// it is taken (taken = presented and not req.[retry], decided in the same
+// cycle), and the consumer pushes back with resp.[retry]. The op stream
+// (FADD/FSUB/FMUL/FDIV/FSQRT in both precisions plus UMUL/SMUL, all four
+// rounding modes, normal operands) advances only when an op is taken, so it
+// is the same whatever the stalls. Each result is checked against the tag
+// scoreboard (no stray, duplicate or lost token) and folded into an
+// order-independent checksum, which must not depend on the stalls: the test
+// runs two harnesses side by side, one never stalled and one stalled, both
+// issuing the same `ops` operations, and requires equal sums after a drain. (Result values are checked against
+// IEEE arithmetic by the Verilator twin, fpu_tb_verilator.cpp, on Verilog
+// emitted from pyrope2.)
+const fpu = import("fpu")
+const ft  = import("fpu_types")
+
+comb xorshift(x:U64) -> (y:U64) {
+  const a:U64 = x ^ (x << 13)#[0..<64]
+  const b:U64 = a ^ a#[7..<64]
+  y = b ^ (b << 17)#[0..<64]
+}
+
+// normal operands only (no overflow, underflow, denormal or NaN result)
+comb operand(r:U64, single:Bool, positive:Bool) -> (v:U64) {
+  const s:U1 = if positive { 0 } else { r#[63] }
+  if single {
+    v = (U64(s) << 31) | ((95 + r#[23..<29]) << 23) | r#[0..<23]
+  } else {
+    v = (U64(s) << 63) | ((959 + r#[52..<59]) << 52) | r#[0..<52]
+  }
+}
+
+comb pick_op(k:U4) -> (op:U6) {
+  match k {
+    in (0, 1, 2) { op = 0x17 }     // FADDD
+    == 3         { op = 0x18 }     // FSUBD
+    == 4         { op = 0x19 }     // FMULD
+    == 5         { op = 0x1a }     // FDIVD
+    == 6         { op = 0x16 }     // FSQRTD
+    in (7, 8)    { op = 0x07 }     // FADDS
+    == 9         { op = 0x08 }     // FSUBS
+    == 10        { op = 0x09 }     // FMULS
+    == 11        { op = 0x0a }     // FDIVS
+    == 12        { op = 0x06 }     // FSQRTS
+    == 13        { op = 0x20 }     // UMUL
+    == 14        { op = 0x30 }     // SMUL
+    else         { op = 0x19 }     // FMULD
+  }
+}
+
+pub mod fpu2_stress(have:Bool, busy:Bool) -> (errors:U32@[0], issued:U32@[0], done:U32@[0], sum:U64@[0],
+                                             stalls:U32@[0], held:U32@[0], inflight:U32@[0]) {
+  reg lfsr:U64   = 0x123456789abcdef
+  reg tag:U10    = 0
+  reg pend:Bool  = false            // presented and not taken yet: keep presenting it
+  reg outst:[1024]U1 = 0            // scoreboard: tag in flight
+  reg nerr:U32   = 0
+  reg nissued:U32 = 0
+  reg ndone:U32  = 0
+  reg nstall:U32 = 0
+  reg nheld:U32  = 0
+  reg csum:U64   = 0
+
+  const r1 = xorshift(x=lfsr)
+  const r2 = xorshift(x=r1)
+  const op = pick_op(k=lfsr#[0..<4])
+  const single = op#[4] == 0 and op#[5] == 0
+  const sqrt = op == 0x16 or op == 0x06
+  const intop = op#[5] == 1
+  const src1 = if intop { r1 } else { operand(r=r1, single=single, positive=false) }
+  const src2 = if intop { r2 } else { operand(r=r2, single=single, positive=sqrt) }
+
+  const present = (have or pend) and outst[tag] == 0
+  fluid mut req:ft.FpuReq = nil
+  if present { req = (state=tag, round=lfsr#[4..<6], op=op, src1=src1, src2=src2) }
+  fluid (resp=resp) = fpu.fpu_core(req=req)
+  resp.[retry] = busy
+
+  const taken = present and !req.[retry]
+  pend = present and req.[retry]
+  if present and req.[retry] { wrap nstall += 1 }
+  if taken {
+    outst[tag] = 1
+    lfsr = r2
+    wrap tag += 1
+    wrap nissued += 1
+  }
+  if resp.[valid] and busy { wrap nheld += 1 }
+  if resp.[fire] {
+    if outst[resp.state] == 0 { wrap nerr += 1 }    // stray or duplicate
+    outst[resp.state] = 0
+    wrap ndone += 1
+    wrap csum += resp.result ^ (U64(resp.state) << 54)
+  }
+  errors   = nerr
+  issued   = nissued
+  done     = ndone
+  sum      = csum
+  stalls   = nstall
+  held     = nheld
+  wrap inflight = nissued - ndone
+}
+
+test fpu2_stress.random(cycles:U32=200000, ops:U32=10000) {
+  mut free = fpu2_stress         // never stalled by its consumer
+  mut slow = fpu2_stress         // consumer retry 1/2 of the cycles, producer gaps
+  mut rnd:U64 = 0xfeed_beef_1234_5678
+  tick cycles {
+    wrap rnd = rnd ^ (rnd << 13)
+    wrap rnd = rnd ^ rnd#[7..=63]
+    wrap rnd = rnd ^ (rnd << 17)
+    const reset = clock < 8
+    free.reset = reset
+    free.have  = free.issued < ops
+    free.busy  = false
+    slow.reset = reset
+    slow.have  = slow.issued < ops and rnd#[0..=1] != 0
+    slow.busy  = rnd#[8] == 1
+    step
+    assert(free.errors == 0 and slow.errors == 0, "no stray or duplicate result")
+  }
+  puts("fpu2_stress: cycles={cycles} free issued={free.issued} done={free.done} stalls={free.stalls} sum={free.sum}")
+  puts("fpu2_stress: cycles={cycles} slow issued={slow.issued} done={slow.done} stalls={slow.stalls} held={slow.held} sum={slow.sum}")
+  assert(free.issued == ops and slow.issued == ops, "both issued every op")
+  assert(free.done == ops and slow.done == ops, "every taken op came back")
+  assert(free.sum == slow.sum, "the same results whatever the stalls")
+  assert(slow.held > 0 and slow.stalls > 0, "both handshakes stalled")
+}

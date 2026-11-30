@@ -1,0 +1,123 @@
+// SCOORE fluid FPU, clean Pyrope (pyrope2). Derived from the mascrtl
+// code/fpu RTL (UC Santa Cruz, 2005-2008, BSD-3-Clause; see ../verilog for
+// the license text). Every pipeline register is a `fluid stage`; the
+// valid/retry handshake is inferred (no stage_*/retry flops in the source).
+
+// fpu: the same ports as ../verilog/fpu.v. The core is one fluid lambda:
+// start/out_retry and fpu_ready/in_retry are the generated valid/retry of
+// its request and result tokens. rci/rco (the re-clocking research chain of
+// the retry library) are gone: rci is ignored and rco is 0.
+const ft = import("fpu_types")
+const dn = import("fpu_denorm")
+const au = import("fpu_add")
+const mu = import("fpu_mul")
+const du = import("fpu_div")
+const su = import("fpu_sqrt")
+
+// fp_result_queue: a fluid merge, priority add > mult > sqrt > div (the
+// tag in each token keeps the out-of-order completion visible).
+fluid result_queue(add:ft.ExTok, mul:ft.ExTok, sqrt:ft.ExTok, div:ft.ExTok) -> (x:ft.ExTok) {
+  if add.[valid] {
+    x = add
+  } elif mul.[valid] {
+    x = mul
+  } elif sqrt.[valid] {
+    x = sqrt
+  } elif div.[valid] {
+    x = div
+  }
+}
+
+// fp_normalize + fp_normalize_fp: round and pack an FP result, or format an
+// integer one.
+comb normalize(x:ft.ExTok) -> (r:ft.FpuResp) {
+  const fp64 = x.predec#[ft.DST_FP64] == 1
+  const fp32 = x.predec#[ft.DST_FP32] == 1
+  const up   = (x.round == ft.RND_PLUSINF and x.sign == 0) or (x.round == ft.RND_MININF and x.sign == 1)
+  const near = x.round == ft.RND_NEAREST
+  mut inc:U40 = 0
+  if fp64 and !fp32 {
+    if near { inc = 0x400 } elif up { inc = 0x7FF }
+  } elif fp32 and !fp64 {
+    if near { inc = 0x80_0000_0000 } elif up { inc = 0xFF_FFFF_FFFF }
+  }
+  const rman:U65 = x.man + inc
+  wrap const exp:U11 = x.exp + rman#[64]
+
+  mut dp_man:U52 = rman#[11..<63]
+  if near and x.man#[0..<11] == 0x400 { dp_man#[0] = 0 }       // a tie rounds to even
+
+  mut sp_man:U23 = 0
+  mut sp_bits:U41 = 0
+  if x.exp == 0 and rman#[63] == 1 {
+    if up { wrap sp_man = rman#[41..<64] + 1 } else { sp_man = rman#[41..<64] }
+    sp_bits = x.man#[0..<41]
+  } else {
+    sp_man  = rman#[40..<63]
+    sp_bits = x.man#[0..<40] << 1
+  }
+  if near and sp_bits == (1 << 40) { sp_man#[0] = 0 }
+
+  // -0 for an exact zero sum under round-to-minus-infinity
+  const sign:U1 = if x.round == ft.RND_MININF and x.man_zero == 1 and x.sub_rnd == 1 { 1 } else { x.sign }
+
+  mut res:U64 = x.man
+  mut icc:U3  = 0
+  if fp64 and !fp32 {
+    res = (U64(sign) << 63) | (U64(exp) << 52) | dp_man
+  } elif fp32 and !fp64 {
+    res = (U64(sign) << 31) | (U64(exp#[0..<8]) << 23) | sp_man
+  } elif fp32 or fp64 {
+    res = 0
+  } else {
+    const hi:U32 = x.man#[32..<64]
+    if x.predec#[ft.DST_UINT32] == 1 {
+      res = hi
+      icc#[2] = U1(hi == 0xFFFF_FFFF)
+    }
+    if x.predec#[ft.DST_SINT32] == 1 {
+      if x.man == 0xFFFF_FFFF_FFFF_FFFF {
+        icc#[2] = 1
+        res = if x.sign == 1 { 0x8000_0000 } else { 0x7FFF_FFFF }
+      } elif x.sign == 1 {
+        res = (~hi + 1)#[0..<32]
+      } else {
+        res = hi#[0..<31]
+      }
+    }
+    if x.predec#[ft.DST_SINT64] == 1 and x.sign == 1 {
+      res = (~x.man + 1)#[0..<64]
+    }
+  }
+  r = (result=res, state=x.state, icc=icc)
+}
+
+pub fluid fpu_core(req:ft.FpuReq) -> (resp:ft.FpuResp) {
+  fluid (add=add, mul=mul, div=div, sqrt=sqrt) = dn.denorm(req=req)  // stage 1
+  fluid (ra=o) = au.add_unit(i=add)                                    // stage 2: the units
+  fluid (rm=o) = mu.mul_unit(i=mul)
+  fluid (rd=o) = du.div_unit(i=div)
+  fluid (rs=o) = su.sqrt_unit(i=sqrt)
+  fluid (x=x) = result_queue(add=ra, mul=rm, sqrt=rs, div=rd)
+  fluid stage[1] ex:ft.ExTok = ft.ex_copy(x=x)                         // s_res_q
+  fluid stage[1] n:ft.FpuResp = normalize(x=ex)                        // stage 3: s_norm
+  resp = n
+}
+
+pub mod fpu(clk:Clock, reset:Reset, start:U1, state:U10, round:U2, op:U6, src1:U64, src2:U64,
+            in_retry:U1, rci:(clk:U1, cmd:U4))
+    -> (fpu_result:U64@[], fpu_state:U10@[], fpu_ready:U1@[], fpu_icc:U3@[], out_retry:U1@[],
+        rco:(clk:U1, cmd:U4)@[]) {
+  fluid mut req:ft.FpuReq = nil
+  if start == 1 { req = (state=state, round=round, op=op, src1=src1, src2=src2) }
+  fluid (resp=resp) = fpu_core(req=req)
+  resp.[retry] = in_retry == 1
+
+  out_retry  = U1(req.[retry])
+  fpu_ready  = U1(resp.[valid])
+  fpu_result = if resp.[valid] { resp.result } else { 0 }
+  fpu_state  = if resp.[valid] { resp.state } else { 0 }
+  fpu_icc    = if resp.[valid] { resp.icc } else { 0 }
+  rco.clk = 0
+  rco.cmd = 0
+}

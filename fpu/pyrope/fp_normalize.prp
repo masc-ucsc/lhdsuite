@@ -1,0 +1,48 @@
+const fp_normalize_fp = import("fp_normalize_fp.fp_normalize_fp")
+const stage_p14 = import("stage_p14.stage_p14")
+
+pub mod fp_normalize::[timecheck=false](clk:Clock, `reset`:Reset, start:U1, state:U10, op_predec:(e5:U1, e4:U1, e3:U1, e2:U1, e1:U1, e0:U1), sub_rnd_flag:U1, round:U2, sign:U1, exp:U11, man:U64, man_zero:U1, norm_retry:U1, rci:(clk:U1, cmd:U4)) -> (norm_result:U64@[], norm_state:U10@[], norm_ready:U1@[], norm_icc:U3@[], ex_retry:U1@[], rco:(clk:U1, cmd:U4)@[]) {
+  mut norm_icc_next:U3 = 0
+  mut result_next:U64 = 0
+  norm_icc_next = 0sb?
+  result_next = 0sb?
+  mut fp = fp_normalize_fp::[name=fp](op_predec.e5 = op_predec.e5, op_predec.e4 = op_predec.e4, op_predec.e3 = op_predec.e3, op_predec.e2 = op_predec.e2, op_predec.e1 = op_predec.e1, op_predec.e0 = op_predec.e0, sub_rnd_flag = sub_rnd_flag, round = round, start = start, sign = sign, fp_exp = exp, fp_man = man, man_zero = man_zero)
+  norm_icc_next = 0
+  if (start & (op_predec.e4 | op_predec.e5)#[0..<1] & 1) != 0 {
+    result_next = fp.fp_result_next
+  } else {
+    result_next = man
+    if op_predec.e1 != 0 {
+      result_next = man >> 32
+      if man#[32..<0x40] == 0xffffffff {
+        norm_icc_next = 4
+        norm_icc_next#[2..<3] = 1
+      } else {
+        norm_icc_next#[2..<3] = 0
+      }
+    }
+    if op_predec.e0 != 0 {
+      const t25 = sign != 0
+      result_next = if t25 { (((~(man >> 32)#[0..=63]) + 1)#[0..<0x40] << 32)#[0..<0x40] >> 32 } else { man#[32..<63] }
+      if man == 0xffffffffffffffff {
+        norm_icc_next#[2..<3] = 1
+        result_next = if t25 { 0x80000000 } else { 0x7fffffff }
+      } else {
+        norm_icc_next#[2..<3] = 0
+      }
+    }
+    if op_predec.e2 != 0 {
+      if sign != 0 {
+        result_next = ((~man) + 1)#[0..<0x40]
+      }
+    }
+  }
+  mut s_norm = stage_p14::[name=s_norm](clk = clk, `reset` = `reset`, din = (result_next#[0..<0x40] << 13) | (state#[0..<10] << 3) | norm_icc_next#[0..<3], dinValid = start, qRetry = norm_retry, rci.clk = rci.clk, rci.cmd = rci.cmd)
+  rco.clk = s_norm.rco.clk
+  rco.cmd = s_norm.rco.cmd
+  norm_result = (s_norm.q >> 13)#[0..<0x40]
+  norm_state = (s_norm.q >> 3)#[0..<10]
+  norm_ready = s_norm.qValid
+  norm_icc = s_norm.q#[0..<3]
+  ex_retry = s_norm.dinRetry
+}

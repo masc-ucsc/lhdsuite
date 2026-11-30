@@ -1,0 +1,91 @@
+// SCOORE fluid FPU, clean Pyrope (pyrope2). Derived from the mascrtl
+// code/fpu RTL (UC Santa Cruz, 2005-2008, BSD-3-Clause; see ../verilog for
+// the license text). Every pipeline register is a `fluid stage`; the
+// valid/retry handshake is inferred (no stage_*/retry flops in the source).
+
+// Shared tokens, constants and combinational helpers.
+
+// The original datapath rounds three double ops 1 ulp wrong on rare
+// operands: FADDD drops the bit shifted out on a carry, FMULD drops the low
+// 63 product bits and FSQRTD the remainder, all without a sticky bit.
+// false (default): keep them, bit-exact with ../verilog (the shared bench
+// checksum, 86 FADDD/FMULD misses in 3M ops). true: sticky bits, every
+// result IEEE-exact (checked by the Verilator twin's oracle).
+pub comptime const FIX_ROUNDING = false
+
+// op_predec one-hot bits (scoore_fpu.h FP_PREDEC_DST_*)
+pub comptime const DST_SINT32 = 0
+pub comptime const DST_UINT32 = 1
+pub comptime const DST_SINT64 = 2
+pub comptime const DST_UINT64 = 3
+pub comptime const DST_FP32   = 4
+pub comptime const DST_FP64   = 5
+
+// RoundType (scoore_fpu.v)
+pub comptime const RND_NEAREST = 0
+pub comptime const RND_ZERO    = 1
+pub comptime const RND_PLUSINF = 2
+pub comptime const RND_MININF  = 3
+
+// The FPU interface: one request token in, one result token out (tagged by
+// state, results may come back out of order).
+pub type FpuReq  = (state:U10, round:U2, op:U6, src1:U64, src2:U64)
+pub type FpuResp = (result:U64, state:U10, icc:U3)
+
+// Unpacked operands per unit (mantissas carry the hidden bit at 63).
+pub type AddTok  = (predec:U6, round:U2, state:U10, exp:U11, sign1:U1, man1:U64,
+                    sign2:U1, man2:U64, shift:U6, sub_rnd:U1)
+pub type MulTok  = (predec:U6, round:U2, state:U10, exp:U11, exp1:U11, exp2:U11,
+                    sign1:U1, man1:U64, sign2:U1, man2:U64, overflow:U1, rshift:U1)
+pub type SqrtTok = (predec:U6, round:U2, state:U10, exp:U11, sign:U1, man:U64, shift:U1)
+
+// A unit result before rounding (the result queue / normalize input).
+pub type ExTok   = (predec:U6, round:U2, state:U10, sign:U1, exp:U11, man:U64,
+                    man_zero:U1, sub_rnd:U1)
+
+pub type Nan     = (sel:U1, fault:U1, sign:U1, exp:U11, man:U64)
+
+pub comb ex_copy(x:ExTok) -> (y:ExTok) { y = x }
+
+// fp_propagate_nan_comb: zero/inf/NaN operands of a mult or a divide.
+pub comb prop_nan(exp1:U11, sign1:U1, man1:U64, exp2:U11, sign2:U1, man2:U64) -> (n:Nan) {
+  mut sel:U1   = 0
+  mut fault:U1 = 0
+  mut sign:U1  = 0
+  mut exp:U11  = 0
+  mut man:U64  = 0
+  if exp1 == 0 {
+    sel = 1
+    if sign1 == 1 { sign = sign1 ^ sign2 } else { exp = exp1; man = man1; sign = sign1 }
+  } elif exp2 == 0 {
+    sel = 1
+    if sign2 == 1 { sign = sign1 ^ sign2 } else { exp = exp2; man = man2; sign = sign2 }
+  }
+  if exp1 == 0x7FF {
+    sel = 1
+    if sign1 == 1 or (exp2 == 0x7FF and sign2 == 1) {
+      exp = exp1; man = man1; sign = sign1
+    } elif exp2 == 0 and sign2 == 1 {
+      exp = 0x7FF; man = 0xFFFF_FFFF_FFFF_FFFF; sign = 1; fault = 1
+    } else {
+      exp = 0x7FF; man = 0; sign = sign1 ^ sign2
+    }
+  } elif exp2 == 0x7FF {
+    sel = 1
+    if sign2 == 1 { exp = exp1; man = man1; sign = sign1 } else { exp = 0x7FF; man = 0; sign = sign1 ^ sign2 }
+  } elif (exp1 == 0 and man1 == 0) or (exp2 == 0 and man2 == 0) {
+    sel = 1; exp = 0; man = 0; sign = sign1 ^ sign2
+  }
+  n = (sel=sel, fault=fault, sign=sign, exp=exp, man=man)
+}
+
+// fp_lead0: leading zeros of a 64-bit mantissa (0 for 0) and the mantissa
+// shifted left by them.
+pub comb lead0(data:U64) -> (n:U6, norm:U64) {
+  mut c:U6 = 0
+  for i in 0..<64 {
+    if data#[i] == 1 { c = 63 - i }
+  }
+  n    = c
+  norm = (data << c)#[0..<64]
+}

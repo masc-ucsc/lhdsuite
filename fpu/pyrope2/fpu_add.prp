@@ -1,0 +1,78 @@
+// SCOORE fluid FPU, clean Pyrope (pyrope2). Derived from the mascrtl
+// code/fpu RTL (UC Santa Cruz, 2005-2008, BSD-3-Clause; see ../verilog for
+// the license text). Every pipeline register is a `fluid stage`; the
+// valid/retry handshake is inferred (no stage_*/retry flops in the source).
+
+// fp_add64 + fp_add64_post_comb: align -> sticky/compare -> add or subtract
+// -> leading-zero normalize, one fluid stage per register of the original.
+const ft = import("fpu_types")
+
+type AddA = (predec:U6, round:U2, state:U10, exp:U11, sign1:U1, man1:U64,
+             sign2:U1, man2:U64, shift:U6, sub_rnd:U1, man2s:U64)
+type AddB = (predec:U6, round:U2, state:U10, exp:U11, sign1:U1, man1:U64,
+             sign2:U1, man2:U64, gt:U1, sub_rnd:U1)
+type AddC = (predec:U6, round:U2, state:U10, sign:U1, exp:U11, man:U64, sub_rnd:U1)
+
+comb align(t:ft.AddTok) -> (a:AddA) {
+  a = (predec=t.predec, round=t.round, state=t.state, exp=t.exp, sign1=t.sign1, man1=t.man1,
+       sign2=t.sign2, man2=t.man2, shift=t.shift, sub_rnd=t.sub_rnd, man2s=t.man2 >> t.shift)
+}
+
+// The shifted-out bits of man2 become a sticky bit 0; gt: |man1| > |man2|.
+comb sticky(a:AddA) -> (b:AddB) {
+  mut m2:U64 = a.man2s
+  if a.shift == 63 {
+    m2 = U64(U1(a.man2 != 0))
+  } else {
+    const lost = (a.man2s << a.shift)#[0..<64] != a.man2
+    if ft.FIX_ROUNDING {
+      m2#[0] = a.man2s#[0] | U1(lost)
+    } else {
+      m2#[0] = U1(lost)
+    }
+  }
+  const gt = a.shift != 0 or a.man1 > a.man2
+  b = (predec=a.predec, round=a.round, state=a.state, exp=a.exp, sign1=a.sign1, man1=a.man1,
+       sign2=a.sign2, man2=m2, gt=U1(gt), sub_rnd=a.sub_rnd)
+}
+
+comb sum(b:AddB) -> (c:AddC) {
+  mut tmp:U65 = 0
+  mut sign:U1 = 0
+  if b.sign1 == b.sign2 {
+    tmp  = b.man1 + b.man2
+    sign = b.sign1
+  } elif b.gt == 1 {
+    wrap tmp = b.man1 - b.man2
+    sign = b.sign1
+  } else {
+    wrap tmp = b.man2 - b.man1
+    sign = b.sign2
+  }
+  if b.man1 == b.man2 and b.sign1 != b.sign2 { sign = 0 }
+  mut exp:U11 = b.exp
+  mut man:U64 = tmp#[0..<64]
+  if tmp#[64] == 1 {
+    wrap exp = b.exp + 1
+    man = tmp#[1..<65]
+    if ft.FIX_ROUNDING { man#[0] = tmp#[1] | tmp#[0] }
+  } elif tmp#[1..<65] == 0 {
+    exp = 0
+  }
+  c = (predec=b.predec, round=b.round, state=b.state, sign=sign, exp=exp, man=man, sub_rnd=b.sub_rnd)
+}
+
+comb post(c:AddC) -> (x:ft.ExTok) {
+  const z = ft.lead0(data=c.man)
+  wrap const exp:U11 = c.exp - z.n
+  x = (predec=c.predec, round=c.round, state=c.state, sign=c.sign, exp=exp, man=z.norm,
+       man_zero=U1(c.man == 0), sub_rnd=c.sub_rnd)
+}
+
+pub fluid add_unit(i:ft.AddTok) -> (o:ft.ExTok) {
+  fluid stage[1] p0 = i                    // denorm_add_s
+  fluid stage[1] p1:AddA = align(t=p0)     // add_p_s
+  fluid stage[1] p2:AddB = sticky(a=p1)    // add_p1_s
+  fluid stage[1] p3:AddC = sum(b=p2)       // add_p2_s
+  o = post(c=p3)
+}

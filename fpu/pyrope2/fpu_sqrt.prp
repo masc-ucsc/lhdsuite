@@ -1,0 +1,92 @@
+// SCOORE fluid FPU, clean Pyrope (pyrope2). Derived from the mascrtl
+// code/fpu RTL (UC Santa Cruz, 2005-2008, BSD-3-Clause; see ../verilog for
+// the license text). Every pipeline register is a `fluid stage`; the
+// valid/retry handshake is inferred (no stage_*/retry flops in the source).
+
+// fp_sqrt64: one bit per step (y_n = y_n-1 + 2^-n while y_n^2 <= x), one
+// operation in flight; zero, inf, NaN and negative operands take the
+// special path. The iteration register is an empty register (its valid is
+// the busy latch of the original).
+const ft = import("fpu_types")
+
+type SqrtP1 = (predec:U6, round:U2, state:U10, sign:U1, exp:U11, man:U64, shift:U1, special:U1)
+type SqrtSt = (predec:U6, round:U2, state:U10, sign:U1, exp:U11, man:U64,
+               bits:U64, rem:U66, prem2:U64)
+
+comb prep(t:ft.SqrtTok) -> (p:SqrtP1) {
+  const special = (t.exp == 0 and t.man == 0) or t.sign == 1 or t.exp == 0x7FF
+  p = (predec=t.predec, round=t.round, state=t.state, sign=t.sign, exp=t.exp, man=t.man,
+       shift=t.shift, special=U1(special))
+}
+
+comb begin(p:SqrtP1) -> (s:SqrtSt) {
+  mut rem:U66 = 0
+  if p.shift == 0 { rem = ((p.man << 1) - (1 << 63))#[0..<66] } else { rem = (p.man - (1 << 63))#[0..<66] }
+  s = (predec=p.predec, round=p.round, state=p.state, sign=p.sign, exp=p.exp,
+       man=1 << 63, bits=1 << 62, rem=rem, prem2=(1 << 63) + (1 << 61))
+}
+
+comb advance(s:SqrtSt) -> (n:SqrtSt) {
+  const try_rem:U66 = ((s.rem - s.prem2) << 1)#[0..<66]
+  mut rem:U66 = try_rem
+  mut man:U64 = s.man | s.bits
+  if try_rem#[65] == 1 {                  // underflow: this bit stays 0
+    rem = (s.rem << 1)#[0..<66]
+    man = s.man
+  }
+  mut prem2:U64 = 0
+  if s.prem2 >= s.rem {
+    prem2 = (s.man + (s.bits >> 2))#[0..<64]
+  } else {
+    prem2 = ((s.man | s.bits) + (s.bits >> 2))#[0..<64]
+  }
+  n = (predec=s.predec, round=s.round, state=s.state, sign=s.sign, exp=s.exp,
+       man=man, bits=s.bits >> 1, rem=rem, prem2=prem2)
+}
+
+// The root has bits 63..1; with FIX_ROUNDING a non-zero remainder becomes
+// a sticky bit 0 (the original rounds a truncated root: 1 ulp off on ~1e-3
+// of the doubles).
+comb finish(s:SqrtSt) -> (x:ft.ExTok) {
+  mut man:U64 = s.man
+  if ft.FIX_ROUNDING { man#[0] = U1(s.rem != 0) }
+  x = (predec=s.predec, round=s.round, state=s.state, sign=s.sign, exp=s.exp, man=man, man_zero=0, sub_rnd=0)
+}
+
+comb special(p:SqrtP1) -> (x:ft.ExTok) {
+  mut exp:U11 = p.exp
+  mut man:U64 = p.man
+  if (p.exp == 0 and p.man == 0) or (p.exp == 0x7FF and p.man == (1 << 63) and p.sign == 0) {
+    // zero and +inf pass
+  } elif p.exp == 0x7FF {                 // NaN or -inf: quiet it
+    man = p.man | 0xC000_0000_0000_0000
+  } else {                                // negative: NaN
+    exp = 0x7FF
+    man = 0xC000_0000_0000_0000
+  }
+  x = (predec=p.predec, round=p.round, state=p.state, sign=p.sign, exp=exp, man=man, man_zero=0, sub_rnd=0)
+}
+
+fluid core(p:SqrtP1) -> (r:ft.ExTok) {
+  reg st:SqrtSt = nil
+  if st.[valid] {
+    if st.bits == 1 {
+      r  = finish(s=st)                   // waits (st kept) while r is retried
+      st = nil
+    } else {
+      st = advance(s=st)
+    }
+  } elif p.special == 1 {
+    r = special(p=p)
+  } else {
+    st = begin(p=p)
+  }
+}
+
+pub fluid sqrt_unit(i:ft.SqrtTok) -> (o:ft.ExTok) {
+  fluid stage[1] p0 = i                         // denorm_sqrt_s
+  fluid stage[1] p1:SqrtP1 = prep(t=p0)         // phase0_sqrt_s
+  fluid (r=r) = core(p=p1)                       // phase1_sqrt_s loop / phase_special_s
+  fluid stage[1] p2:ft.ExTok = ft.ex_copy(x=r)  // f_phase2_s
+  o = p2
+}
