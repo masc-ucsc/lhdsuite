@@ -1,26 +1,146 @@
-const mulAddSingle = import("MulAddRecFN_e8_s24.MulAddRecFN_e8_s24")
-const mulAddDouble = import("MulAddRecFN_e11_s53.MulAddRecFN_e11_s53")
+const preS   = import("MulAddRecFNToRaw_preMul_e8_s24.MulAddRecFNToRaw_preMul_e8_s24")
+const preD   = import("MulAddRecFNToRaw_preMul_e11_s53.MulAddRecFNToRaw_preMul_e11_s53")
+const postS  = import("MulAddRecFNToRaw_postMul_e8_s24.MulAddRecFNToRaw_postMul_e8_s24")
+const postD  = import("MulAddRecFNToRaw_postMul_e11_s53.MulAddRecFNToRaw_postMul_e11_s53")
+const roundS = import("RoundAnyRawFNToRecFN_ie8_is26_oe8_os24.RoundAnyRawFNToRecFN_ie8_is26_oe8_os24")
+const roundD = import("RoundAnyRawFNToRecFN_ie11_is55_oe11_os53.RoundAnyRawFNToRecFN_ie11_is55_oe11_os53")
 
 // BOOM's FMA: the operand rules (swap23 makes a*1+c; without rs3 the addend is a
 // zero carrying the product's sign) around hardfloat's MulAddRecFN, with the
 // result `latency` cycles after the request. The caller starts a token under its
-// request valid, so each stage loads only for an operation in flight.
+// request valid.
+// The body keeps the stage layout of BOOM's FMAPipe + MulAddRecFNPipe(latency=2): the
+// operands are registered, then preMul and the multiply-add (stage 2), then postMul
+// (stage 3), then the rounding; the pipe pads the remaining latency-3 stages at the
+// output. A comb body would put the whole FMA in one cycle ahead of `latency` output
+// flops (LiveHD does not retime pipe stages), which was the longest path of BoomTile.
 // The one output packs (data, exc): a token read through a field of a
 // multi-output pipe keeps its call-cycle valid (LiveHD bug, repros/pipe_tuple_stage.prp).
 pub pipe[latency] FmaPipe<bits, latency>(cmd:U2, in1:U65, in2:U65, in3:U65, ren3:U1, rm:U3, swap23:U1) -> (result:U70) {
   cassert((bits == 32 or bits == 64) and latency >= 3)
-  const a = in1#[0..+(bits+1)]
-  const b = if swap23 != 0 { 1 << (bits-1) } else { in2#[0..+(bits+1)] }
-  const c = if (ren3 | swap23) != 0 { in3#[0..+(bits+1)] } else { ((in1 ^ in2) & (1 << bits))#[0..+(bits+1)] }
+  comptime const W = bits + 1                      // recoded operand width
+  comptime const E = if bits == 32 { 10 } else { 13 }  // sExpSum / sExp
+  comptime const A = if bits == 32 { 5 } else { 6 }    // CDom_CAlignDist
+  comptime const H = if bits == 32 { 26 } else { 55 }  // highAlignedSigC
+  comptime const M = if bits == 32 { 49 } else { 107 } // mulAddResult
+  comptime const S = if bits == 32 { 27 } else { 56 }  // rawOut sig
+
+  // stage 1: the operands
+  reg op_cmd:U2:[reset_pin=false] = 0sb?
+  reg op_rm:U3:[reset_pin=false] = 0sb?
+  reg op_a:Unsigned(bits=W):[reset_pin=false] = 0sb?
+  reg op_b:Unsigned(bits=W):[reset_pin=false] = 0sb?
+  reg op_c:Unsigned(bits=W):[reset_pin=false] = 0sb?
+  op_cmd = cmd
+  op_rm = rm
+  op_a = in1#[0..+W]
+  op_b = if swap23 != 0 { 1 << (bits-1) } else { in2#[0..+W] }
+  op_c = if (ren3 | swap23) != 0 { in3#[0..+W] } else { ((in1 ^ in2) & (1 << bits))#[0..+W] }
+
+  // stage 2: preMul and the multiply-add
+  reg pm_isSigNaNAny:U1:[reset_pin=false] = 0sb?
+  reg pm_isNaNAOrB:U1:[reset_pin=false] = 0sb?
+  reg pm_isInfA:U1:[reset_pin=false] = 0sb?
+  reg pm_isZeroA:U1:[reset_pin=false] = 0sb?
+  reg pm_isInfB:U1:[reset_pin=false] = 0sb?
+  reg pm_isZeroB:U1:[reset_pin=false] = 0sb?
+  reg pm_signProd:U1:[reset_pin=false] = 0sb?
+  reg pm_isNaNC:U1:[reset_pin=false] = 0sb?
+  reg pm_isInfC:U1:[reset_pin=false] = 0sb?
+  reg pm_isZeroC:U1:[reset_pin=false] = 0sb?
+  reg pm_sExpSum:Unsigned(bits=E):[reset_pin=false] = 0sb?
+  reg pm_doSubMags:U1:[reset_pin=false] = 0sb?
+  reg pm_CIsDominant:U1:[reset_pin=false] = 0sb?
+  reg pm_CDom_CAlignDist:Unsigned(bits=A):[reset_pin=false] = 0sb?
+  reg pm_highAlignedSigC:Unsigned(bits=H):[reset_pin=false] = 0sb?
+  reg pm_bit0AlignedSigC:U1:[reset_pin=false] = 0sb?
+  reg pm_mulAddResult:Unsigned(bits=M):[reset_pin=false] = 0sb?
+  reg pm_rm:U3:[reset_pin=false] = 0sb?
+  pm_rm = op_rm
   if bits == 32 {
-    const fma = mulAddSingle(op=cmd, a, b, c, roundingMode=rm)
-    const data:U65 = fma.out
-    const exc:U5 = fma.exceptionFlags
+    const pre = preS(`io_op.e1`=op_cmd#[1], `io_op.e0`=op_cmd#[0], io_a=op_a, io_b=op_b, io_c=op_c)
+    pm_isSigNaNAny = pre.io_toPostMul_isSigNaNAny
+    pm_isNaNAOrB = pre.io_toPostMul_isNaNAOrB
+    pm_isInfA = pre.io_toPostMul_isInfA
+    pm_isZeroA = pre.io_toPostMul_isZeroA
+    pm_isInfB = pre.io_toPostMul_isInfB
+    pm_isZeroB = pre.io_toPostMul_isZeroB
+    pm_signProd = pre.io_toPostMul_signProd
+    pm_isNaNC = pre.io_toPostMul_isNaNC
+    pm_isInfC = pre.io_toPostMul_isInfC
+    pm_isZeroC = pre.io_toPostMul_isZeroC
+    pm_sExpSum = pre.io_toPostMul_sExpSum
+    pm_doSubMags = pre.io_toPostMul_doSubMags
+    pm_CIsDominant = pre.io_toPostMul_CIsDominant
+    pm_CDom_CAlignDist = pre.io_toPostMul_CDom_CAlignDist
+    pm_highAlignedSigC = pre.io_toPostMul_highAlignedSigC
+    pm_bit0AlignedSigC = pre.io_toPostMul_bit0AlignedSigC
+    pm_mulAddResult = ((pre.io_mulAddA*pre.io_mulAddB)#[0..<48] + pre.io_mulAddC)#[0..<49]
+  } else {
+    const pre = preD(`io_op.e1`=op_cmd#[1], `io_op.e0`=op_cmd#[0], io_a=op_a, io_b=op_b, io_c=op_c)
+    pm_isSigNaNAny = pre.io_toPostMul_isSigNaNAny
+    pm_isNaNAOrB = pre.io_toPostMul_isNaNAOrB
+    pm_isInfA = pre.io_toPostMul_isInfA
+    pm_isZeroA = pre.io_toPostMul_isZeroA
+    pm_isInfB = pre.io_toPostMul_isInfB
+    pm_isZeroB = pre.io_toPostMul_isZeroB
+    pm_signProd = pre.io_toPostMul_signProd
+    pm_isNaNC = pre.io_toPostMul_isNaNC
+    pm_isInfC = pre.io_toPostMul_isInfC
+    pm_isZeroC = pre.io_toPostMul_isZeroC
+    pm_sExpSum = pre.io_toPostMul_sExpSum
+    pm_doSubMags = pre.io_toPostMul_doSubMags
+    pm_CIsDominant = pre.io_toPostMul_CIsDominant
+    pm_CDom_CAlignDist = pre.io_toPostMul_CDom_CAlignDist
+    pm_highAlignedSigC = pre.io_toPostMul_highAlignedSigC
+    pm_bit0AlignedSigC = pre.io_toPostMul_bit0AlignedSigC
+    pm_mulAddResult = ((pre.io_mulAddA*pre.io_mulAddB)#[0..<0x6a] + pre.io_mulAddC)#[0..<0x6b]
+  }
+
+  // stage 3: postMul (the raw result)
+  reg raw_invalidExc:U1:[reset_pin=false] = 0sb?
+  reg raw_isNaN:U1:[reset_pin=false] = 0sb?
+  reg raw_isInf:U1:[reset_pin=false] = 0sb?
+  reg raw_isZero:U1:[reset_pin=false] = 0sb?
+  reg raw_sign:U1:[reset_pin=false] = 0sb?
+  reg raw_sExp:Unsigned(bits=E):[reset_pin=false] = 0sb?
+  reg raw_sig:Unsigned(bits=S):[reset_pin=false] = 0sb?
+  reg raw_rm:U3:[reset_pin=false] = 0sb?
+  raw_rm = pm_rm
+  if bits == 32 {
+    const post = postS(io_fromPreMul_isSigNaNAny=pm_isSigNaNAny, io_fromPreMul_isNaNAOrB=pm_isNaNAOrB, io_fromPreMul_isInfA=pm_isInfA, io_fromPreMul_isZeroA=pm_isZeroA, io_fromPreMul_isInfB=pm_isInfB, io_fromPreMul_isZeroB=pm_isZeroB, io_fromPreMul_signProd=pm_signProd, io_fromPreMul_isNaNC=pm_isNaNC, io_fromPreMul_isInfC=pm_isInfC, io_fromPreMul_isZeroC=pm_isZeroC, io_fromPreMul_sExpSum=pm_sExpSum, io_fromPreMul_doSubMags=pm_doSubMags, io_fromPreMul_CIsDominant=pm_CIsDominant, io_fromPreMul_CDom_CAlignDist=pm_CDom_CAlignDist, io_fromPreMul_highAlignedSigC=pm_highAlignedSigC, io_fromPreMul_bit0AlignedSigC=pm_bit0AlignedSigC,
+      io_mulAddResult=pm_mulAddResult, io_roundingMode=pm_rm)
+    raw_invalidExc = post.io_invalidExc
+    raw_isNaN = post.io_rawOut_isNaN
+    raw_isInf = post.io_rawOut_isInf
+    raw_isZero = post.io_rawOut_isZero
+    raw_sign = post.io_rawOut_sign
+    raw_sExp = post.io_rawOut_sExp
+    raw_sig = post.io_rawOut_sig
+  } else {
+    const post = postD(io_fromPreMul_isSigNaNAny=pm_isSigNaNAny, io_fromPreMul_isNaNAOrB=pm_isNaNAOrB, io_fromPreMul_isInfA=pm_isInfA, io_fromPreMul_isZeroA=pm_isZeroA, io_fromPreMul_isInfB=pm_isInfB, io_fromPreMul_isZeroB=pm_isZeroB, io_fromPreMul_signProd=pm_signProd, io_fromPreMul_isNaNC=pm_isNaNC, io_fromPreMul_isInfC=pm_isInfC, io_fromPreMul_isZeroC=pm_isZeroC, io_fromPreMul_sExpSum=pm_sExpSum, io_fromPreMul_doSubMags=pm_doSubMags, io_fromPreMul_CIsDominant=pm_CIsDominant, io_fromPreMul_CDom_CAlignDist=pm_CDom_CAlignDist, io_fromPreMul_highAlignedSigC=pm_highAlignedSigC, io_fromPreMul_bit0AlignedSigC=pm_bit0AlignedSigC,
+      io_mulAddResult=pm_mulAddResult, io_roundingMode=pm_rm)
+    raw_invalidExc = post.io_invalidExc
+    raw_isNaN = post.io_rawOut_isNaN
+    raw_isInf = post.io_rawOut_isInf
+    raw_isZero = post.io_rawOut_isZero
+    raw_sign = post.io_rawOut_sign
+    raw_sExp = post.io_rawOut_sExp
+    raw_sig = post.io_rawOut_sig
+  }
+
+  // the rounding, then latency-3 output stages
+  if bits == 32 {
+    const rounded = roundS(io_invalidExc=raw_invalidExc, io_infiniteExc=0, io_in_isNaN=raw_isNaN, io_in_isInf=raw_isInf,
+      io_in_isZero=raw_isZero, io_in_sign=raw_sign, io_in_sExp=raw_sExp, io_in_sig=raw_sig, io_roundingMode=raw_rm)
+    const data:U65 = rounded.io_out
+    const exc:U5 = rounded.io_exceptionFlags
     result = (data, exc)#[..]
   } else {
-    const fma = mulAddDouble(op=cmd, a, b, c, roundingMode=rm)
-    const data:U65 = if fma.out#[61..+3] == 7 { fma.out & 0x1efefffffffffffff } else { fma.out }
-    const exc:U5 = fma.exceptionFlags
+    const rounded = roundD(io_invalidExc=raw_invalidExc, io_infiniteExc=0, io_in_isNaN=raw_isNaN, io_in_isInf=raw_isInf,
+      io_in_isZero=raw_isZero, io_in_sign=raw_sign, io_in_sExp=raw_sExp, io_in_sig=raw_sig, io_roundingMode=raw_rm)
+    const data:U65 = if rounded.io_out#[61..+3] == 7 { rounded.io_out & 0x1efefffffffffffff } else { rounded.io_out }
+    const exc:U5 = rounded.io_exceptionFlags
     result = (data, exc)#[..]
   }
 }
