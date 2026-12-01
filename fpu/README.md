@@ -55,7 +55,7 @@ posedge. A consumer may change `in_retry` any time before the posedge.
 `verilog/` is a copy of the files in `fpu`'s cone (`verilog/filelist.f`):
 `code/fpu/rtl` plus `retry_common.v`, `stage.v` and `register.v` from
 `code/retry/rtl`, with three fixes (2026-11-30, owner request: every
-pipeline stage a real fluid flop):
+pipeline stage a real fluid flop) and a fourth (2026-12-01):
 
 * `stage.v` instantiates `fflop` (`verilog/fflop.v` = livehd
   `ware/fluid/fflop.v`) instead of `stage_flop_retry.v`, and ties `rco` to 0.
@@ -67,6 +67,11 @@ pipeline stage a real fluid flop):
 * `register.v` takes its flop branch (`LATCH_BASED` off): the busy flags of
   the dividers and of the square root are posedge flops.
 * `stage_flop_retry.v` is no longer in the cone.
+* `fp_result_queue.v` puts `add_ready & sub_rnd_flag_ready` in the result
+  stage, not `sub_rnd_flag_ready`: only an add result has a subtract-rounding
+  flag, and the original gave a multiply, divide or square-root result
+  whatever the adder's flag was that cycle (the clean `pyrope2/` tree sends 0,
+  and this was the one output difference `lhd lec` found between them).
 
 An iverilog scoreboard of the fixed tree (20000 cycles per mix, random
 `in_retry`, divides and square roots included, special operands included)
@@ -178,12 +183,12 @@ latch `register` and no `rci`/`rco` chain (`rci` is ignored, `rco` is 0).
 |------|----------|
 | `fpu.prp` | top `mod fpu`, `fluid fpu_core`, the result queue (a fluid priority merge add > mult > sqrt > div), normalize |
 | `fpu_denorm.prp` | predecode, unpack, and a fluid switch to the unit of the op (misc ops are read and dropped, as in the original) |
-| `fpu_add.prp`, `fpu_mul.prp` | the add (4 stages) and mult (5 stages) chains; the mult uses four 32x32 partial products |
+| `fpu_add.prp`, `fpu_mul.prp` | the add (4 stages) and mult (5 stages) chains; the mult has the Verilog's stage layout (sixteen 16x16 partial products, then three partial sums, then the 128-bit product), so `lhd lec` can relate every stage |
 | `fpu_div.prp` | a raw fluid block (`fluidcheck=false`) with the structure of the fixed `fp_div64`: the denorm stage, specials (NaN/inf/zero, overflow, x/x, x/1.0) through `prop_div_out_s`/`div_out_nan_s`, four `mod divider` instances (a busy register plus one fluid stage the divide loops through, as `fp_div64_to_64`), the free divider with the lowest index starts and the finished one with the lowest index leaves first into `div_out_s` |
 | `fpu_sqrt.prp` | a raw fluid block with the structure of the fixed `fp_sqrt64`: `phase0`, the root loop stage beside a busy register, the special stage (not blocked by a root in flight), `f_phase2` (root first) |
 | `fpu_types.prp` | tokens, constants, NaN propagation, leading-zero count, `FIX_ROUNDING` |
 
-865 lines in 7 files, against 2762 in 52 files for the generated `pyrope/`.
+931 lines in 7 files, against 2762 in 52 files for the generated `pyrope/`.
 
 * **Same results.** With the default `FIX_ROUNDING = false`, `lhd sim` of
   `sim/fpu_tb.prp` on `pyrope2/` prints the pinned `sim_expect` (4M
@@ -217,7 +222,11 @@ pyrope2's 24 pipeline registers are the same fluid flop as the Verilog's 24
 `stage` instances. `verif/pyrope2.map` pairs them (and the 5 busy flags) one to one:
 `//bench:fpu_lec_pyrope2` collapses both libraries, requires `lhd pass semdiff`
 to pair 100% of the state under that map (29/29) and runs `lhd lec` with it
-(no refutation; PROVEN-bounded(6) at `formal.effort=proof`, 2026-11-30).
+(no refutation). At `formal.effort=proof` with `--set formal.lec.valid_qualified=true
+--set formal.lec.valid_outputs=fpu_result:fpu_ready,fpu_state:fpu_ready,fpu_icc:fpu_ready`
+the proof is PROVEN-full (unbounded, ~35 s, 2026-12-01: the payload of an
+empty fluid flop and an output whose valid is low are don't-care); without
+those options it is PROVEN-bounded(6).
 
 Cycle-exact with the fixed `verilog/` (2026-11-30): an iverilog lockstep of
 `verilog/` against the Verilog emitted from `pyrope2/` (same stimulus, outputs

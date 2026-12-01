@@ -269,7 +269,7 @@ module fp_result_queue
 
    ,.din      ({ex_op_predec_next, ex_state_next, ex_round_next,
                   ex_sign_next, ex_exp_next, ex_man_next, 
-                    man_zero_next, sub_rnd_flag_ready})
+                    man_zero_next, add_ready & sub_rnd_flag_ready})
    ,.dinValid (ex_start_next)
    ,.dinRetry (res_retry)
 

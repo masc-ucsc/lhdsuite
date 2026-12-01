@@ -11,11 +11,11 @@ def generate():
 // One packet in flight per lane, registered XY hops and round-robin admission.
 // Lane 0 occupies the high packet slice, matching SV's unpacked-array boundary.
 '''
-    s += f'''pub mod mixed_mesh::[timecheck=false](`clock`:Clock, `reset`:U1, txv:U{n}, tx:U{138*n}, rxr:{flags}) -> (txr:U{n}@[], rxv:{flags}@[], rx:U{138*n}@[]) {{
-  reg active:U1:[initial=0, reset_pin=`reset`, async=false] = nil
-  reg position:U5:[initial=0, reset_pin=`reset`, async=false] = nil
-  reg cursor:U5:[initial=0, reset_pin=`reset`, async=false] = nil
-  reg held:U138:[initial=0, reset_pin=`reset`, async=false] = nil
+    s += f'''pub mod mixed_mesh::[timecheck=false](clock:Clock, reset:U1, txv:U{n}, tx:U{138*n}, rxr:{flags}) -> (txr:U{n}@[], rxv:{flags}@[], rx:U{138*n}@[]) {{
+  reg active:U1:[initial=0, reset_pin=reset, async=false] = nil
+  reg position:U5:[initial=0, reset_pin=reset, async=false] = nil
+  reg cursor:U5:[initial=0, reset_pin=reset, async=false] = nil
+  reg held:U138:[initial=0, reset_pin=reset, async=false] = nil
   mut grant:U5 = {n}
   mut chosen:U138 = 0
   mut take:U1 = 0
