@@ -1,11 +1,11 @@
 const fmaPipe = import("FmaPipe.FmaPipe")
-const delay = import("../../util/pyrope/EnabledPipe.ValidPipe")
 const FPToFP = import("FPToFP.FPToFP")
 const FPToInt = import("FPToInt.FPToInt")
 
+type FpmuReq = (in1:U65, in2:U65, ren2:U1, rm:U3, typeTagOut:U2, wflags:U1)
+
 pub mod FPU<latency=4>(clock:Clock, io_req_bits_rs1_data:U65, io_req_bits_rs2_data:U65, io_req_bits_rs3_data:U65, io_req_bits_uop_fcn_op:U5, io_req_bits_uop_fp_ctrl_fastpipe:U1, io_req_bits_uop_fp_ctrl_fma:U1, io_req_bits_uop_fp_ctrl_ren2:U1, io_req_bits_uop_fp_ctrl_ren3:U1, io_req_bits_uop_fp_ctrl_swap23:U1, io_req_bits_uop_fp_ctrl_toint:U1, io_req_bits_uop_fp_ctrl_typeTagIn:(e1:U1, e0:U1), io_req_bits_uop_fp_ctrl_typeTagOut:U2, io_req_bits_uop_fp_ctrl_wflags:U1, io_req_bits_uop_fp_rm:U3, io_req_bits_uop_fp_typ:U2, io_req_valid:U1, reset:U1) -> (io_resp_bits_data:U65@[], io_resp_bits_fflags_bits:U5@[]) {
   comptime const tailStages = latency-1
-  reg fpiu_out_REG:U1:[reset_pin=false] = 0sb?
   const _sfma_io_in_valid_T__w1 = io_req_valid & io_req_bits_uop_fp_ctrl_fma & 1
   const _fpmu_double_T_1__w1 = U1(io_req_bits_uop_fp_ctrl_typeTagOut == 1)
   const _fpiu_io_in_bits_T__w1 = U1(io_req_bits_uop_fp_ctrl_typeTagOut == 0)
@@ -69,26 +69,44 @@ pub mod FPU<latency=4>(clock:Clock, io_req_bits_rs1_data:U65, io_req_bits_rs2_da
     U1(((io_req_bits_uop_fp_ctrl_typeTagIn.e1 << 1) | io_req_bits_uop_fp_ctrl_typeTagIn.e0) != 0) & 1
   }
   mut fpiu = FPToInt::[name=fpiu](clock=clock, io_in_valid=fpiu_io_in_valid__w1, io_in_bits_ren2=io_req_bits_uop_fp_ctrl_ren2, io_in_bits_typeTagOut=io_req_bits_uop_fp_ctrl_typeTagOut, io_in_bits_wflags=io_req_bits_uop_fp_ctrl_wflags, io_in_bits_rm=io_req_bits_uop_fp_rm, io_in_bits_typ=io_req_bits_uop_fp_typ, io_in_bits_fmt=_mux_21, io_in_bits_in1=_mux_9, io_in_bits_in2=_mux_15)
-  mut fpmu = FPToFP<latency=latency>(clock=clock, reset=reset, io_in_valid=fpmu_io_in_valid__w1, io_in_bits_ren2=io_req_bits_uop_fp_ctrl_ren2, io_in_bits_typeTagOut=io_req_bits_uop_fp_ctrl_typeTagOut, io_in_bits_wflags=io_req_bits_uop_fp_ctrl_wflags, io_in_bits_rm=io_req_bits_uop_fp_rm, io_in_bits_in1=_mux_9, io_in_bits_in2=_mux_15, io_lt=fpiu.io_out_bits_lt)
-  const intResult = delay<bits=69, stages=tailStages>(clock, reset, valid=fpiu_out_REG,
-    data=(fpiu.io_out_bits_exc << 64) | fpiu.io_out_bits_toint)
-  const wideResult = delay<bits=1, stages=latency>(clock, reset, valid=fpmu_io_in_valid__w1, data=_fpmu_double_T_1__w1)
-  mut _mux_22:U65 = if wideResult.out != 0 {
-    fpmu.io_out_bits_data#[0..<0x41]
-  } else {
-    (0xfff << 53) | (fpmu.io_out_bits_data#[31..<32] << 52) | (0xfffff << 32) | (fpmu.io_out_bits_data#[32..<33] << 31) | fpmu.io_out_bits_data#[0..<31]
+  // FPToFP takes its operands one cycle after the request, beside FPToInt's
+  // comparison (lt); the operands wait in a one-cycle stage of the same token.
+  mut fpmu:U70 = nil
+  mut fpmuDouble:Bool = nil
+  if fpmu_io_in_valid__w1 != 0 {
+    stage[1] req:FpmuReq = (in1=_mux_9, in2=_mux_15, ren2=io_req_bits_uop_fp_ctrl_ren2, rm=io_req_bits_uop_fp_rm,
+      typeTagOut=io_req_bits_uop_fp_ctrl_typeTagOut, wflags=io_req_bits_uop_fp_ctrl_wflags)
+    stage[tailStages] moved = FPToFP<stages=tailStages>(in1=req.in1, in2=req.in2, ren2=req.ren2, rm=req.rm,
+      typeTagOut=req.typeTagOut, wflags=req.wflags, lt=fpiu.io_out_bits_lt)
+    stage[latency] double = _fpmu_double_T_1__w1 != 0
+    fpmu = moved
+    fpmuDouble = double
   }
-  mut _mux_23:U65 = if intResult.outValid != 0 { intResult.out#[0..+64] } else { _mux_22#[0..<0x41] }
+  // FPToInt's result (one cycle after the request) rides the remaining stages.
+  mut intResult:U69 = nil
+  if (fpiu_io_in_valid__w1 & ~io_req_bits_uop_fp_ctrl_fastpipe) != 0 {
+    stage[tailStages] toint = (fpiu.io_out_bits_exc << 64) | fpiu.io_out_bits_toint
+    intResult = toint
+  }
+  // The data and flags are meaningful only for a token that lands this cycle.
+  mut _mux_22:U65 = 0sb?
+  mut _mux_26:U5 = 0sb?
+  if fpmu.[valid] {
+    _mux_22 = if fpmuDouble { fpmu#[0..<65] } else {
+      (0xfff << 53) | (fpmu#[31..<32] << 52) | (0xfffff << 32) | (fpmu#[32..<33] << 31) | fpmu#[0..<31]
+    }
+    _mux_26 = fpmu#[65..+5]
+  }
+  mut _mux_23:U65 = if intResult.[valid] { intResult#[0..+64] } else { _mux_22#[0..<0x41] }
   mut _mux_24:U65 = if sfma.[valid] {
     (0xfff << 53) | (sfma#[31..<32] << 52) | (0xfffff << 32) | (sfma#[32..<33] << 31) | sfma#[0..<31]
   } else {
     _mux_23#[0..<0x41]
   }
   mut _mux_25:U65 = if dfma.[valid] { dfma#[0..<65] } else { _mux_24#[0..<0x41] }
-  mut _mux_26:U5 = if intResult.outValid != 0 { intResult.out#[64..+5] } else { fpmu.io_out_bits_exc#[0..<5] }
+  if intResult.[valid] { _mux_26 = intResult#[64..+5] }
   mut _mux_27:U5 = if sfma.[valid] { sfma#[65..+5] } else { _mux_26#[0..<5] }
   mut _mux_28:U5 = if dfma.[valid] { dfma#[65..+5] } else { _mux_27#[0..<5] }
-  fpiu_out_REG = fpiu_io_in_valid__w1 & (~io_req_bits_uop_fp_ctrl_fastpipe) & 1
   io_resp_bits_data = _mux_25
   io_resp_bits_fflags_bits = _mux_28
 }
