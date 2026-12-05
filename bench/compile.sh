@@ -79,7 +79,7 @@ incr)
     shift
     run_timed "compile_$tag" lhd compile "tree/$CORE_TOP.prp" \
       --top "$CORE_TOP" --emit-dir lg:out_lg --workdir w \
-      --result-json "compile_$tag.json" --set compile.formal.timeout=0 \
+      --result-json "compile_$tag.json" --set compile.formal.question_budget=0 \
       ${PYROPE_ARGS[@]+"${PYROPE_ARGS[@]}"} "$@"
   }
 
@@ -155,7 +155,7 @@ EOF
   # run_timed, so it never contaminates compile_edit_ms.
   rm -rf edit_cold_lg edit_cold_w
   lhd compile "tree/$CORE_TOP.prp" --top "$CORE_TOP" --emit-dir lg:edit_cold_lg \
-    --workdir edit_cold_w --set lhd.incremental=false --set compile.formal.timeout=0 \
+    --workdir edit_cold_w --set lhd.incremental=false --set compile.formal.question_budget=0 \
     -q --result-json edit_cold.json \
     ${PYROPE_ARGS[@]+"${PYROPE_ARGS[@]}"} \
     || { echo "FAIL: cache-disabled H5 reference compile failed" >&2; exit 1; }
@@ -250,7 +250,7 @@ EOF
     CURRENT_STEP=parallel_lec
     lhd lec --impl lg:out_lg --ref lg:parallel_oracle_lg --top "$CORE_TOP" \
       --workdir parallel_lec_w --result-json parallel_lec.json \
-      --set "formal.timeout=$LEC_BUDGET_S" --set formal.effort=proof \
+      --set "formal.work_budget=$LEC_BUDGET_S" --set formal.effort=proof \
       >step_parallel_lec.log 2>&1 \
       || { step_failed parallel_lec "separate compilation failed whole-design equivalence"; exit 1; }
     python3 - parallel_lec.json <<'PYVERDICT' || {
@@ -259,7 +259,7 @@ import sys
 r = json.load(open(sys.argv[1]))
 v = r.get("lec", {}).get("verdict", "")
 assert r.get("status") == "pass", r
-if v in ("timeout-time", "timeout-memory"):
+if v in ("timeout-budget", "timeout-memory"):
     print("NOTE: separate-compilation equivalence is inconclusive: " + v)
 else:
     assert v.startswith("proven-"), r

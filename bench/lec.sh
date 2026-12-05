@@ -59,11 +59,11 @@ lec_run() {  # IMPL_LG [WORKDIR] [INCREMENTAL]
   # under `set -u` in the sandbox's bash.
   if [ -n "$CORE_LEC_TRUST" ]; then
     lhd lec --impl "lg:$impl" --ref lg:ref.lg --top "$CORE_TOP" --workdir "$wd" \
-      --set "formal.timeout=$LEC_BUDGET_S" ${LEC_EFFORT_ARGS[@]+"${LEC_EFFORT_ARGS[@]}"} \
+      --set "formal.work_budget=$LEC_BUDGET_S" ${LEC_EFFORT_ARGS[@]+"${LEC_EFFORT_ARGS[@]}"} \
       --set "formal.lec.trust=$CORE_LEC_TRUST" ${incr_args[@]+"${incr_args[@]}"}
   else
     lhd lec --impl "lg:$impl" --ref lg:ref.lg --top "$CORE_TOP" --workdir "$wd" \
-      --set "formal.timeout=$LEC_BUDGET_S" ${LEC_EFFORT_ARGS[@]+"${LEC_EFFORT_ARGS[@]}"} \
+      --set "formal.work_budget=$LEC_BUDGET_S" ${LEC_EFFORT_ARGS[@]+"${LEC_EFFORT_ARGS[@]}"} \
       ${incr_args[@]+"${incr_args[@]}"}
   fi
 }
@@ -76,13 +76,13 @@ lec_run() {  # IMPL_LG [WORKDIR] [INCREMENTAL]
 # context, and a block refutation that context absorbs (a module boundary is
 # not part of the specification) still prints that line under a PROVEN-full
 # top. When the top itself stays undecided it reports its OWN cause
-# (TIMEOUT-time, ...) and names the block only as a diagnostic. So the block
+# (TIMEOUT-budget, ...) and names the block only as a diagnostic. So the block
 # lines are reported below (a NOTE), never scored. The speculative
 # `lec: '<top>' REFUTED under collapse (...) -> flat confirmation` carries no
 # modifier and is not a verdict either.
 
 # lec_timed_out LOGFILE — true when lhd's OWN budget ended the run: the top
-# reports TIMEOUT-time (formal.timeout) or TIMEOUT-memory, exit 0 plus a
+# reports TIMEOUT-budget (formal.work_budget) or TIMEOUT-memory, exit 0 plus a
 # warning diagnostic. Never a proof, never a failure (owner ruling); recorded
 # as ${label}_timeout so the ledger can tell it from a proof.
 lec_timed_out() { case "$(lec_top_verdict "$1")" in TIMEOUT-*) return 0 ;; esac; return 1; }
@@ -96,7 +96,7 @@ lec_no_refutation() {  # LABEL IMPL_LG [WORKDIR] [INCREMENTAL]
   local label=$1
   shift
   # WALL clock, not the solver budget: LEC_BUDGET_S already went to
-  # `--set formal.timeout=` inside lec_run. See bench/common.sh.
+  # `--set formal.work_budget=` inside lec_run. See bench/common.sh.
   run_timed_deadline "$label" "$LEC_WALL_S" lec_run "$@"
   local log="step_${label}.log" verdict nblk
   verdict=$(lec_top_verdict "$log")
@@ -204,7 +204,7 @@ pyrope2)
     exit 1
   fi
   run_timed_deadline lec_pyrope2 "$LEC_WALL_S" lhd lec --impl lg:impl_ff.lg --ref lg:ref_ff.lg --top "$CORE_TOP" \
-    --workdir LW2 --set "formal.timeout=$LEC_BUDGET_S" --set "formal.lec.match=@$map" \
+    --workdir LW2 --set "formal.work_budget=$LEC_BUDGET_S" --set "formal.lec.match=@$map" \
     ${LEC_EFFORT_ARGS[@]+"${LEC_EFFORT_ARGS[@]}"}
   verdict=$(lec_top_verdict step_lec_pyrope2.log)
   case "$verdict" in
@@ -234,7 +234,7 @@ bug)
   #    lhd reports the top's own TIMEOUT-* (exit 0, already failed above by
   #    run_expect_fail), and the bug was NOT caught at the design level.
   #    Exception (2026-11-12): a refuted block with every other def proved and an
-  #    in-context confirmation that did not settle within formal.lec.confirm_timeout
+  #    in-context confirmation that did not settle within formal.lec.confirm_work
   #    makes the top REFUTED-cex itself (`lec[hier]: BLOCK REFUTATION`), with the
   #    block's boundary witness and no top-level trace.
   #  - any REFUTED-* is not enough: REFUTED-<why> (exit 7) is lhd failing to

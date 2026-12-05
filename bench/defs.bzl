@@ -58,7 +58,7 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 #   verify_sets  extra `--set k=v` flags for this core's `lhd formal verify`
 #             invocations, space separated, each already spelled `--set k=v`.
 #             The counterpart of sim_sets. picorv32 needs a larger
-#             `formal.timeout` because one of its four properties does not
+#             `formal.work_budget` because one of its four properties does not
 #             discharge inside the default budget at the deeper bound.
 #   seq_unit  module carrying a SEQUENTIAL verify sidecar
 #             (<core>/verif/<seq_unit>.verify.prp), i.e. one whose properties
@@ -307,10 +307,10 @@ CORES = {
         # picorv32 holds reset for 22 cycles, so the default bound=2 window
         # (cycles 22-23) sits before the CPU's first fetch: `verify` would be
         # near-vacuous and `verify_bug` could not refute at all. Measured: bug1
-        # PROVES at bound 2 and REFUTES at 8. The larger formal.timeout is what
+        # PROVES at bound 2 and REFUTES at 8. The larger formal.work_budget is what
         # la_only_when_settled needs to discharge at that depth.
         "verify_bound": 8,
-        "verify_sets": "--set formal.timeout=600",
+        "verify_sets": "--set formal.work_budget=600",
         # The generated variants mutate pyrope/picorv32.prp in place: a second
         # checked-in copy of a 1352-line whole CPU would have to be regenerated
         # in lockstep with the tree for one changed line.
@@ -444,7 +444,7 @@ CORES = {
         "history": True,
         "history_top": "ibex_env",
         "history_sets": "--set formal.bound=10 --set formal.engine=bmc --set formal.assume_check=false " +
-                        "--set formal.abc_mem=true --set formal.abc_budget=3000",
+                        "--set formal.abc_mem=true --set formal.abc_conflicts=3000",
         "v_flags": "",
         "color_algs": ["synth"],
         # The picorv32 program (10 x `acc += 3`, stored to 0x100) with the

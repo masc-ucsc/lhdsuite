@@ -4,7 +4,7 @@
 The LEC and formal-verify checks pass when lhd reports the design equivalent
 (proven or sampled): PROVEN-full, PROVEN-bounded(n) or TESTED-sampled(N) at
 lhd's default formal.effort, with the bound / vector count recorded in
-results.json. TIMEOUT-time / TIMEOUT-memory pass too (only a refute is a
+results.json. TIMEOUT-budget / TIMEOUT-memory pass too (only a refute is a
 failure): recorded with "proof": false and printed as a NOTE. Any REFUTED-*
 fails. The injected-bug checks still require REFUTED-cex with exit 10.
 """
@@ -26,7 +26,7 @@ TOP = "PipelinedDualIssueCPU"
 # Accepted outcomes (owner rulings 2026-10-14: only a refute is a failure;
 # timeout and bounded are okay), under lhdsuite's own (default) formal.effort.
 # "Equivalent (proven or sampled)": lhd's PROVEN-full, PROVEN-bounded(n) or
-# TESTED-sampled(N). TIMEOUT-time / TIMEOUT-memory also PASS -- never a proof,
+# TESTED-sampled(N). TIMEOUT-budget / TIMEOUT-memory also PASS -- never a proof,
 # never a failure -- and are recorded with "proof": false. Any refuted-*, and
 # a missing, inconsistent or pre-2026-10-14 record, is rejected (None).
 def equivalence(lec):
@@ -37,7 +37,7 @@ def equivalence(lec):
         return {"verdict": verdict, "bound": lec.get("bound"), "proof": True}
     if verdict == "tested-sampled":
         return {"verdict": verdict, "vectors": lec.get("vectors"), "proof": False}
-    if verdict in ("timeout-time", "timeout-memory"):
+    if verdict in ("timeout-budget", "timeout-memory"):
         return {"verdict": verdict, "proof": False}
     return None
 

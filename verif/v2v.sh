@@ -4,7 +4,7 @@
 # Both equivalence checks compare the generated Verilog against the original
 # Verilog. Each check has a 10-minute equivalence budget (native LEC's is
 # soft; its worker backstop can take longer). The gate accepts a timeout
-# (lhd's TIMEOUT-time / TIMEOUT-memory, or a deadline kill) and a bounded or
+# (lhd's TIMEOUT-budget / TIMEOUT-memory, or a deadline kill) and a bounded or
 # sampled result under the policy below, but a counterexample, any other
 # refutation (lhd's REFUTED-<why>: no answer), or failure to run a check is
 # always a failure.
@@ -90,7 +90,7 @@ run_deadline() {
 
 # The LEC budget for every leg of this gate, soft and hard (owner ruling
 # 2026-09-15). Override with LEC_BUDGET_S for a one-off deeper run.
-LEC_BUDGET_S=${LEC_BUDGET_S:-120}   # TOTAL lhd lec budget -> --set formal.timeout= (owner 2026-10-15: effort=test, 2 min is enough)
+LEC_BUDGET_S=${LEC_BUDGET_S:-120}   # TOTAL lhd lec budget -> --set formal.work_budget= (owner 2026-10-15: effort=test, 2 min is enough)
 LEC_EFFORT=${LEC_EFFORT-test}       # formal.effort for the native leg (bench/common.sh); empty = lhd's default
 LEC_EFFORT_ARGS=()
 [ -z "$LEC_EFFORT" ] || LEC_EFFORT_ARGS=(--set "formal.effort=$LEC_EFFORT")
@@ -351,13 +351,13 @@ esac
 # owns the memory budget at a time.
 printf 'CMD lec:'
 printf ' %q' "$LHD_BIN" lec --impl verilog:"$WORK/impl_all.v" \
-  --ref lg:"$WORK/ref_lg" --top "$CORE_TOP" --set "formal.timeout=$LEC_BUDGET_S" \
+  --ref lg:"$WORK/ref_lg" --top "$CORE_TOP" --set "formal.work_budget=$LEC_BUDGET_S" \
   --set lhd.jobs=1 ${LEC_EFFORT_ARGS[@]+"${LEC_EFFORT_ARGS[@]}"} \
   --workdir work_lec
 printf '\n'
 lec_rc=0
 set +e
-# Same gap the lgcheck leg had: `formal.timeout` bounds only the PROOF, while
+# Same gap the lgcheck leg had: `formal.work_budget` bounds only the PROOF, while
 # reading and elaborating the whole core ahead of it is unbounded -- xs_rob sat
 # in this step for over an hour, and xs_backend's read alone is a 190 MB
 # SystemVerilog parse. Give the whole invocation the same generous wall clock,
@@ -366,14 +366,14 @@ set +e
 LEC_NATIVE_BUDGET_S=${LEC_NATIVE_BUDGET_S:-$((LEC_BUDGET_S * 4))}
 run_deadline "$LEC_NATIVE_BUDGET_S" step_lec.log \
   "$LHD_BIN" lec --impl verilog:"$WORK/impl_all.v" \
-  --ref lg:"$WORK/ref_lg" --top "$CORE_TOP" --set "formal.timeout=$LEC_BUDGET_S" \
+  --ref lg:"$WORK/ref_lg" --top "$CORE_TOP" --set "formal.work_budget=$LEC_BUDGET_S" \
   --set lhd.jobs=1 ${LEC_EFFORT_ARGS[@]+"${LEC_EFFORT_ARGS[@]}"} \
   --workdir work_lec
 lec_rc=$?
 set -e
 native_ok=1
 # Verdict policy for THIS gate (owner rulings 2026-09-11 and 2026-10-14): the
-# native leg runs under a soft budget (formal.timeout above) and only a
+# native leg runs under a soft budget (formal.work_budget above) and only a
 # refutation is fatal -- any REFUTED-*. A TIMEOUT-* (lhd exits 0 on it), a
 # deadline kill, PROVEN-bounded(n) and TESTED-sampled(N) are accepted, because
 # a multi-hour undecided LEC of a whole core says nothing the 10-minute one

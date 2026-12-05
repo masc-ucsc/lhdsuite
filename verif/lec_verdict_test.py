@@ -50,7 +50,7 @@ class VerdictTests(unittest.TestCase):
             (self.result('proven-bounded', 0, bounded=True, lec=dict(bound=6)), 'PROVEN-bounded(6)'),
             (self.result('proven-bounded', 0, bounded=True, lec=dict(bound=6, effort='test')), 'PROVEN-bounded(6)'),
             (self.result('tested-sampled', 0, lec=dict(vectors=2048, effort='test')), 'TESTED-sampled(2048)'),
-            (self.result('timeout-time', 0), 'TIMEOUT-time'),
+            (self.result('timeout-budget', 0), 'TIMEOUT-budget'),
             (self.result('timeout-memory', 0), 'TIMEOUT-memory'),
         ]
         for log, want in cases:
@@ -73,7 +73,7 @@ class VerdictTests(unittest.TestCase):
         # A record claiming a pass cannot be believed when the process itself
         # failed for a reason that is NOT the deadline, or when the record's own
         # exit code disagrees with the process.
-        for verdict in ('proven-full', 'tested-sampled', 'timeout-time'):
+        for verdict in ('proven-full', 'tested-sampled', 'timeout-budget'):
             self.assertEqual(classify(self.result(verdict, 0), 6), 'NOVERDICT')
             self.assertEqual(classify(self.result(verdict, 7), 7), 'NOVERDICT')
             self.assertEqual(classify(self.result(verdict, 7), 0), 'NOVERDICT')

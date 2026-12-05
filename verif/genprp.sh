@@ -151,7 +151,7 @@ run_deadline() {
 
 # The LEC budget for every leg of this gate, soft and hard (owner ruling
 # 2026-09-15). Override with LEC_BUDGET_S for a one-off deeper run.
-LEC_BUDGET_S=${LEC_BUDGET_S:-120}   # TOTAL lhd lec budget -> --set formal.timeout= (owner 2026-10-15: effort=test, 2 min is enough)
+LEC_BUDGET_S=${LEC_BUDGET_S:-120}   # TOTAL lhd lec budget -> --set formal.work_budget= (owner 2026-10-15: effort=test, 2 min is enough)
 LEC_EFFORT=${LEC_EFFORT-test}       # formal.effort for the native leg (bench/common.sh); empty = lhd's default
 LEC_EFFORT_ARGS=()
 [ -z "$LEC_EFFORT" ] || LEC_EFFORT_ARGS=(--set "formal.effort=$LEC_EFFORT")
@@ -168,14 +168,14 @@ step compile_impl "$LHD_BIN" compile "gen/$CORE_TOP.prp" --top "$CORE_TOP" \
 # REFUTED-cex is a counterexample (exit 10), and every other REFUTED-<why>
 # (interface / unsupported / unchecked / vacuous / unexplained, exit 7) is lhd
 # failing to answer, e.g. an encoder refusal. PROVEN-full, PROVEN-bounded(n),
-# TESTED-sampled(N), TIMEOUT-time / TIMEOUT-memory (lhd exits 0 on all of them)
+# TESTED-sampled(N), TIMEOUT-budget / TIMEOUT-memory (lhd exits 0 on all of them)
 # and a harness deadline kill pass with the verdict named. lec is NOT run
 # through `step` (a refutation or a deadline kill exits non-zero and must still
 # be told apart), it is classified by verif/lec_verdict.py below.
 #
 # BOTH engines run: the native solver and the independent lgyosys oracle. A
 # single engine cannot police itself -- if the native LEC silently stopped
-# proving anything, every leg would go TIMEOUT-time and this gate would look
+# proving anything, every leg would go TIMEOUT-budget and this gate would look
 # green, which is exactly what the second engine is here to catch.
 #
 # LEC_LEG_VERDICT is set rather than echoed: a `$(lec_leg ...)` would capture
@@ -188,12 +188,12 @@ lec_leg() {  # LABEL EXTRA_SET...
   local log="step_${label}.log" rc=0
   printf 'CMD %s:' "$label"
   printf ' %q' "$LHD_BIN" lec --impl lg:impl.lg --ref lg:ref.lg --top "$CORE_TOP" \
-    --workdir "LW_${label}" --set "formal.timeout=$LEC_BUDGET_S" "$@"
+    --workdir "LW_${label}" --set "formal.work_budget=$LEC_BUDGET_S" "$@"
   printf '\n'
   set +e
   run_deadline "$LEC_WALL_S" "$log" \
     "$LHD_BIN" lec --impl lg:impl.lg --ref lg:ref.lg --top "$CORE_TOP" \
-    --workdir "LW_${label}" --set "formal.timeout=$LEC_BUDGET_S" "$@"
+    --workdir "LW_${label}" --set "formal.work_budget=$LEC_BUDGET_S" "$@"
   rc=$?
   set -e
   LEC_LEG_VERDICT=$(python3 "$(rloc _main/verif/lec_verdict.py)" "$log" "$rc")

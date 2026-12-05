@@ -71,7 +71,17 @@ as the PDK version. Each core's timing constraints live next to its sources in
 `<core>/synth/*.sdc` (the `sdc` field in `bench/defs.bzl`): a 1 GHz clock
 (numbers are in ps, the Liberty's unit), 20% IO delays, and the reset as a false
 path (cut at the reset ports and, where the design has one, at the reset
-synchronizer).
+synchronizer). For placement and native CTS, select a LiveHD checkout with
+`--override_module=livehd=../livehd` and pass these options to a `*_synth` target.
+
+```sh
+--test_env=BENCH_ASAP7_LEFS=/path/to/tech.lef,/path/to/cells.lef
+--test_env=BENCH_ASAP7_RC=/path/to/asap7/setRC.tcl
+```
+
+The benchmark generates SRAM views for eligible memories and runs native
+placement and CTS through final legalization. It saves the clock report and
+estimated post-CTS timing. Signal routing is disabled.
 
 Verilator is optional. Install it for the comparison scenarios; set
 `VERILATOR` to override discovery. These scenarios skip when it is absent.

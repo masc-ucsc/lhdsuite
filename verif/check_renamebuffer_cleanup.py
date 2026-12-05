@@ -4,7 +4,7 @@
 Retains sources, logs, and result JSON in a fresh temporary directory. The LEC
 check passes when lhd reports the two equivalent (proven or sampled):
 PROVEN-full, PROVEN-bounded(n) or TESTED-sampled(N), with the bound / vector
-count recorded in checks.json. lhd's TIMEOUT-time / TIMEOUT-memory pass too
+count recorded in checks.json. lhd's TIMEOUT-budget / TIMEOUT-memory pass too
 (only a refute is a failure; recorded with "proof": false and printed as a
 NOTE). An LEC run this script's own --timeout kills passes the same way, as
 TIMEOUT-deadline, unless its partial log already shows a top-level REFUTED-*.
@@ -29,7 +29,7 @@ SOURCE = "xiangshan/Backend/pyrope2/RenameBuffer.prp"
 # Accepted outcomes (owner rulings 2026-10-14: only a refute is a failure;
 # timeout and bounded are okay), under lhdsuite's own (default) formal.effort.
 # "Equivalent (proven or sampled)": lhd's PROVEN-full, PROVEN-bounded(n) or
-# TESTED-sampled(N). TIMEOUT-time / TIMEOUT-memory also PASS -- never a proof,
+# TESTED-sampled(N). TIMEOUT-budget / TIMEOUT-memory also PASS -- never a proof,
 # never a failure -- and are recorded with "proof": false. Any refuted-*, and
 # a missing, inconsistent or pre-2026-10-14 record, is rejected (None).
 def equivalence(lec):
@@ -40,7 +40,7 @@ def equivalence(lec):
         return {"verdict": verdict, "bound": lec.get("bound"), "proof": True}
     if verdict == "tested-sampled":
         return {"verdict": verdict, "vectors": lec.get("vectors"), "proof": False}
-    if verdict in ("timeout-time", "timeout-memory"):
+    if verdict in ("timeout-budget", "timeout-memory"):
         return {"verdict": verdict, "proof": False}
     return None
 

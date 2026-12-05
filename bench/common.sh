@@ -279,7 +279,7 @@ for line in sys.stdin:
 # TWO SEPARATE BUDGETS. They were one variable until 2026-09-16 and that was
 # wrong (owner: "by timeout I mean formal timeout, not total time timeout").
 #
-# LEC_BUDGET_S -- `--set formal.timeout=` for every native `lhd lec` leg: the
+# LEC_BUDGET_S -- `--set formal.work_budget=` for every native `lhd lec` leg: the
 #   TOTAL budget of one lhd lec run (current lhd enforces it as one wall
 #   deadline over the whole run, every engine/profile arm included). Owner
 #   ruling 2026-10-15: lhdsuite runs formal.effort=test, which is not even a
@@ -317,7 +317,7 @@ LEC_EFFORT_ARGS=()
 # lec_top_verdict LOGFILE -- the whole-design verdict of `lhd lec`, read from
 # its LAST top-level headline `lec: '<top>' <WORD> (...)`, printed exactly as
 # lhd spells it: PROVEN-full, PROVEN-bounded(n), TESTED-sampled(N),
-# TIMEOUT-time, TIMEOUT-memory, REFUTED-cex or REFUTED-<why> (interface /
+# TIMEOUT-budget, TIMEOUT-memory, REFUTED-cex or REFUTED-<why> (interface /
 # unsupported / unchecked / vacuous / unexplained). Empty when there is none.
 #
 # Only the TOP is a design verdict (owner ruling 2026-10-14). The per-def

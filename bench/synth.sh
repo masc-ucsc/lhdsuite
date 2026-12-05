@@ -80,6 +80,28 @@ fi
 SYNTH_SDC_ARGS=()
 [ -z "$SDC" ] || SYNTH_SDC_ARGS=(--set "synth.sdc=$SDC")
 
+# A tech LEF followed by the ASAP7 RVT cell LEF enables the post-CTS
+# benchmark. Keep signal routing disabled throughout this scenario.
+PLACE_ARGS=()
+MEMORY_MODE=macro
+if [ -n "${BENCH_ASAP7_LEFS:-}" ]; then
+  [ "$MODE" = cold ] || { echo "FAIL: BENCH_ASAP7_LEFS requires cold synthesis" >&2; exit 2; }
+  IFS=, read -r -a place_lefs <<<"$BENCH_ASAP7_LEFS"
+  [ "${#place_lefs[@]}" -ge 2 ] || { echo "FAIL: supply technology and cell LEFs" >&2; exit 2; }
+  for lef in "${place_lefs[@]}"; do
+    [ -s "$lef" ] || { echo "FAIL: no LEF at $lef" >&2; exit 2; }
+  done
+  rc_file=${BENCH_ASAP7_RC:?set BENCH_ASAP7_RC to the ASAP7 setRC.tcl}
+  [ -s "$rc_file" ] || { echo "FAIL: no wire RC data at $rc_file" >&2; exit 2; }
+  # Clock sinks need characterized timing and physical pins. Generate SRAM
+  # views for eligible memories and map small ones into standard cells.
+  MEMORY_MODE=sram
+  PLACE_ARGS=(--set synth.place=true --set synth.place.pcrs.clock=true
+    --set "synth.wire_rc=$rc_file"
+    --set synth.place.legroute=false --set synth.place.preroute=false
+    --set synth.place.satlegalize.route=false --set "synth.lef=$BENCH_ASAP7_LEFS")
+fi
+
 # Experiment-only synthesis knobs. Bazel tests can set BENCH_ABC_*=...,
 # BENCH_COLOR_SYNTH_ALG=pipe|synth|cones, or BENCH_COLOR_REDUCE=1 so one candidate is
 # applied uniformly across targets without editing LiveHD defaults between
@@ -88,7 +110,7 @@ SYNTH_SDC_ARGS=()
 # Keep SRAMs and register files native for every core and scenario. Gate/area
 # totals cover mapped standard cells, excluding these memory blocks. Do not
 # bit-blast a cache merely because its port count has no macro realization.
-ABC_ARGS=(--set synth.memory=macro --set "synth.liberty=$LIB")
+ABC_ARGS=(--set "synth.memory=$MEMORY_MODE" --set "synth.liberty=$LIB")
 [ -z "${BENCH_ABC_ADDER:-}" ] || ABC_ARGS+=(--set "abc.adder=$BENCH_ABC_ADDER")
 [ -z "${BENCH_ABC_BLOCK_SIZE:-}" ] || ABC_ARGS+=(--set "abc.block_size=$BENCH_ABC_BLOCK_SIZE")
 [ -z "${BENCH_ABC_DELAY:-}" ] || ABC_ARGS+=(--set "abc.delay=$BENCH_ABC_DELAY")
@@ -168,7 +190,7 @@ report_sta() {
     step_failed "${1}_sta" "$1: pass.opentimer did not report a whole-design max_delay"
     exit 1
   }
-  metric "${1}_sta_delay" "$STA_DELAY" ns
+  metric "${1}_sta_delay" "$STA_DELAY" ps
 }
 
 # report_sta_incr LABEL RESULT_JSON — pass.opentimer's STA result-cache tier.
@@ -212,7 +234,7 @@ synth_oneshot() {
   lhd_timed_rss "${label}_synth" synth "$src/$CORE_TOP.prp" ${stubs[@]+"${stubs[@]}"} --top "$CORE_TOP" \
     --workdir "$wd" --emit-dir "lg:net_$label" --result-json "r_$label.json" --stats \
     ${PYROPE_ARGS[@]+"${PYROPE_ARGS[@]}"} ${COLOR_ARGS[@]+"${COLOR_ARGS[@]}"} ${SYNTH_PART_ARGS[@]+"${SYNTH_PART_ARGS[@]}"} ${ABC_ARGS[@]+"${ABC_ARGS[@]}"} \
-    ${SYNTH_SDC_ARGS[@]+"${SYNTH_SDC_ARGS[@]}"} ${incr_args[@]+"${incr_args[@]}"} || rc=$?
+    "${SYNTH_SDC_ARGS[@]}" "${PLACE_ARGS[@]}" "${incr_args[@]}" || rc=$?
   # A failed STA still completed compile/color/ABC. Keep those phase timers in
   # the ledger so a red full row is diagnosable rather than one opaque
   # time-to-failure number.
@@ -238,7 +260,7 @@ EOF
     # non-zero STA phase plus complete QoR proves compile/color/ABC finished.
     # Resource refusals and ABC failures have no such STA phase and still stop
     # immediately because continuing would manufacture invalid cache evidence.
-    if [ -n "${ph_sta:-}" ] && [ "${ph_sta:-0}" -gt 0 ] && [ -f "$wd/synth/qor.json" ]; then
+    if [ "$MODE" = incr ] && [ "${ph_sta:-0}" -gt 0 ] && [ -f "$wd/synth/qor.json" ]; then
       # A failed one-shot envelope only retains compile-tier incremental
       # counters; the already-written QoR file is the authoritative ABC tier.
       report_abc "$label" "$wd/synth/qor.json" "step_${label}_synth.log"
@@ -255,6 +277,11 @@ EOF
   # Preserve the reports even when a later gate fails (netlist LEC, budget):
   # the run remains measurable without weakening the downstream gate.
   report_sta "$label" "$wd/synth/timing.json"
+  if [ "${#PLACE_ARGS[@]}" -ne 0 ]; then
+    local clock_report="$wd/synth/place/pcrs_clock.json"
+    [ -s "$clock_report" ] || { step_failed "${label}_synth" "no post-CTS clock report"; return 1; }
+    cp "$clock_report" "$OUT_DIR/${label}_clock.json"
+  fi
   report_sta_incr "$label" "r_$label.json"
   report_abc "$label" "r_$label.json" "step_${label}_synth.log"
 }
@@ -289,7 +316,7 @@ EOF
   metric "${1}_regions" "$q_regions" regions
   metric "${1}_gates" "$q_gates" gates
   metric "${1}_area" "$q_area" um2
-  metric "${1}_max_delay" "$q_delay" ns
+  metric "${1}_max_delay" "$q_delay" ps
   metric "${1}_div_blackbox" "$q_div_blackbox" cones
   q_max_region_ms=$(qor_max_region_ms "$2")
   [ "$q_max_region_ms" = MISSING ] || {
@@ -314,7 +341,9 @@ EOF
 
 case "${MODE:?}" in
 cold)
-  for alg in $CORE_COLOR_ALGS; do
+  color_algs=$CORE_COLOR_ALGS
+  [ "${#PLACE_ARGS[@]}" -eq 0 ] || color_algs=synth
+  for alg in $color_algs; do
     if [ "$alg" = synth ]; then
       # The one-shot, straight from the checked-in sources (read-only; the
       # compiled design lands in W_synth/synth/lg).
@@ -328,7 +357,7 @@ cold)
     [ -n "$(ls -A "net_$alg" 2>/dev/null)" ] || { echo "FAIL: empty netlist for $alg" >&2; exit 1; }
   done
   metric synthesis_elapsed_ms "$(( $(now_ms) - SYNTH_START_MS ))" ms
-  echo "PASS: QoR reported for coloring(s):$(printf ' color %s' $CORE_COLOR_ALGS) (see METRIC lines)"
+  echo "PASS: QoR reported for coloring(s):$(printf ' color %s' $color_algs) (see METRIC lines)"
   ;;
 incr)
   copy_core_pyrope src/pyrope
@@ -425,10 +454,10 @@ lec_flat | lec_synth)
   if [ -n "$CORE_LEC_TRUST" ]; then
     run_timed netlist_lec lhd lec --impl lg:net_pass2 --ref "lg:$design" \
       --lib lg:models --top "$TOP" \
-      --set "formal.lec.trust=$CORE_LEC_TRUST" --set "formal.timeout=$LEC_BUDGET_S" ${LEC_EFFORT_ARGS[@]+"${LEC_EFFORT_ARGS[@]}"} --workdir LW
+      --set "formal.lec.trust=$CORE_LEC_TRUST" --set "formal.work_budget=$LEC_BUDGET_S" ${LEC_EFFORT_ARGS[@]+"${LEC_EFFORT_ARGS[@]}"} --workdir LW
   else
     run_timed netlist_lec lhd lec --impl lg:net_pass2 --ref "lg:$design" \
-      --lib lg:models --top "$TOP" --set "formal.timeout=$LEC_BUDGET_S" ${LEC_EFFORT_ARGS[@]+"${LEC_EFFORT_ARGS[@]}"} --workdir LW
+      --lib lg:models --top "$TOP" --set "formal.work_budget=$LEC_BUDGET_S" ${LEC_EFFORT_ARGS[@]+"${LEC_EFFORT_ARGS[@]}"} --workdir LW
   fi
   # Score the TOP verdict (lec_top_verdict, bench/common.sh), not the word
   # "refut": per-def `lec[hier]: '<def>' REFUTED` block records and the

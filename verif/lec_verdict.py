@@ -9,7 +9,7 @@ from the step log and prints ONE class word, in lhd's own outcome vocabulary
   proven-full           0            PROVEN-full         PASS  unbounded proof
   proven-bounded        0            PROVEN-bounded(n)   PASS  n = lec.bound design cycles
   tested-sampled        0            TESTED-sampled(N)   PASS  N = lec.vectors, no mismatch
-  timeout-time          0            TIMEOUT-time        PASS  formal.timeout reached, nothing claimed
+  timeout-budget          0            TIMEOUT-budget        PASS  formal.work_budget reached, nothing claimed
   timeout-memory        0            TIMEOUT-memory      PASS  out of memory, nothing claimed
   (harness kill)        124/137/143  TIMEOUT-deadline    PASS  this script's wall clock, not lhd's
   refuted-cex           10           REFUTED-cex         FAIL  a real counterexample
@@ -27,7 +27,7 @@ does not know fails closed.
 The pre-2026-10-14 classes map onto these: PROVEN -> PROVEN-full; BOUNDED and
 BOUNDED_EFFORT -> PROVEN-bounded(n) (accepted under any effort now: ruling);
 TESTED -> TESTED-sampled(N); INCONCLUSIVE (the solver ran out) -> lhd reports
-that as TIMEOUT-time; TIMEOUT -> TIMEOUT-deadline; UNDECIDED (an encoder or
+that as TIMEOUT-budget; TIMEOUT -> TIMEOUT-deadline; UNDECIDED (an encoder or
 admission refusal) -> REFUTED-unsupported (and the other REFUTED-<why>), still
 fatal; REFUTED -> REFUTED-cex; NOVERDICT unchanged."""
 
@@ -47,7 +47,8 @@ PASSING = {
     'proven-full': 'PROVEN-full',
     'proven-bounded': 'PROVEN-bounded',
     'tested-sampled': 'TESTED-sampled',
-    'timeout-time': 'TIMEOUT-time',
+    'timeout-budget': 'TIMEOUT-budget',
+    'timeout-time': 'TIMEOUT-time',  # LiveHD before 2026-12-02 (wall-clock formal.timeout)
     'timeout-memory': 'TIMEOUT-memory',
 }
 
