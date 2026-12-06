@@ -120,7 +120,7 @@ lec_no_refutation() {  # LABEL IMPL_LG [WORKDIR] [INCREMENTAL]
   fi
   if [ "$LAST_RC" = 124 ] || lec_timed_out "$log"; then
     metric "${label}_timeout" 1 bool
-    echo "NOTE: $label reached the ${LEC_BUDGET_S}s LEC budget without refuting (${verdict:-killed at the wall clock}) -- accepted (owner ruling)"
+    echo "NOTE: $label ended with ${verdict:-wall-clock stop} (formal.work_budget=$LEC_BUDGET_S); equivalence remains inconclusive"
     return 124
   fi
   if [ "$LAST_RC" != 0 ]; then
@@ -158,7 +158,7 @@ case "${MODE:?}" in
 pass)
   run_timed compile_impl compile_impl impl1
   if ! lec_no_refutation lec_pass impl1; then
-    echo "PASS: pyrope impl == verilog ref, as far as the ${LEC_BUDGET_S}s budget reached (no refutation)"
+    echo "PASS: no refutation before the resource limit; equivalence remains inconclusive"
     exit 0
   fi
   # A collapsed-box attempt may refute speculatively and then be flat-confirmed
@@ -252,7 +252,7 @@ incr)
   if lec_no_refutation lec_full impl1 LF false; then
     lec_record_result lec_full false  # the baseline helper already recorded its timeout metric
   else
-    echo "NOTE: lec_full reached the ${LEC_BUDGET_S}s budget without refuting; continuing every incremental leg"
+    echo "NOTE: the full LEC was inconclusive; continuing every incremental leg"
     cp step_lec_full.log "$OUT_DIR/lec_full_lec.log"
   fi
   run_timed lec_cold lec_run impl1

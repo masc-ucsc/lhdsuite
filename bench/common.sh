@@ -279,20 +279,11 @@ for line in sys.stdin:
 # TWO SEPARATE BUDGETS. They were one variable until 2026-09-16 and that was
 # wrong (owner: "by timeout I mean formal timeout, not total time timeout").
 #
-# LEC_BUDGET_S -- `--set formal.work_budget=` for every native `lhd lec` leg: the
-#   TOTAL budget of one lhd lec run (current lhd enforces it as one wall
-#   deadline over the whole run, every engine/profile arm included). Owner
-#   ruling 2026-10-15: lhdsuite runs formal.effort=test, which is not even a
-#   proof, so 2 minutes total is more than enough -> default 120 s. Owner
-#   ruling 2026-09-15: a LEC that does not REFUTE within the budget found no
-#   issue, so the gate accepts it (TIMEOUT-* exits 0).
-#
-# LEC_WALL_S -- a HARD wall-clock stop for the whole leg, purely a hang guard.
-#   0 (the default) means NO wall-clock stop: bazel's own test timeout is the
-#   backstop. Setting it equal to LEC_BUDGET_S -- which is what the single
-#   variable used to do -- truncates a legitimate multi-solve run and reports it
-#   as "reached the budget without refuting", hiding how little was actually
-#   examined.
+# LEC_BUDGET_S is the existing environment variable for formal.work_budget.
+# Native LEC counts deterministic work across preparation and solving. The
+# default is 120 work units. A TIMEOUT verdict leaves equivalence inconclusive.
+# LEC_WALL_S is a separate elapsed-seconds hang guard. Zero leaves the outer
+# Bazel test timeout as the backstop.
 LEC_BUDGET_S=${LEC_BUDGET_S:-120}
 LEC_WALL_S=${LEC_WALL_S:-0}
 
