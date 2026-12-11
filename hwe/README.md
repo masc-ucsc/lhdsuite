@@ -83,7 +83,22 @@ Pairs that do not load in lhd, reported as `not loaded`:
 - 282: the fixed side uses an undeclared `NUM_REQS`;
 - 1584: the fixed side needs a cast to `nmi_int_cause_e`.
 
-Measured 2026-12 with a local LiveHD build, one worker, 30 loaded pairs: lpr is
-1.71x faster than cold on the fixed version (512 s vs 877 s), with 0 wrong
-answers. Ibex's own assertions do not catch these bugs: no assertion goes from
-refuted to proven.
+Results, 2026-12-11, all 34 pairs (30 load), one lhd run at a time, one ABC worker:
+
+| Method | fixed version | buggy + fixed | speed-up on fixed |
+| --- | --- | --- | --- |
+| cold | 880 s | 1766 s | 1.00x |
+| hash | 786 s | 1662 s | 1.12x |
+| lpr | 517 s | 1494 s | 1.70x |
+
+- 0 wrong answers: no reuse method changed a proven or refuted verdict.
+- On the fixed versions lpr settled 672 assertions: 631 straight from stored
+  results (core 329, hash 176, invariant 92, counterexample 31, equivalence 3),
+  25 by PDR seeded with the stored invariant, 16 solved from scratch.
+- Ibex's own assertions do not catch these bugs: no assertion goes from
+  refuted to proven.
+
+These numbers come from a local LiveHD build that tries the stored invariant
+before the equivalence check (`dsec`). LiveHD master at f154060e7 runs `dsec`
+first, which is correct but slow here: on pair 48 its lpr run of the fixed
+version took 2166 s against 14 s cold.
