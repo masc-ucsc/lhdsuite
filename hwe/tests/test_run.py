@@ -52,6 +52,86 @@ class SourceKey(unittest.TestCase):
         self.assertNotEqual(ka, run.source_key(a, {"line": 2, "instance": "v"}))
 
 
+class Sva(unittest.TestCase):
+    REGION = '''module m(input clk_i, rst_ni, a, b);
+  // pragma translate_off
+  `define SIMULATION
+  initial begin
+    assert (1) else $fatal(1, "x");
+  end
+  tracer u_trace (.a(top.x.y));
+  for (genvar i = 0; i < 2; i++) begin : gen_k
+    known_i : assert property (@(posedge clk_i) disable iff (!rst_ni) a |-> b) else $error("k;");
+  end
+  if (W > 1) begin : g1
+    assert property (@(posedge clk_i) a |=> b);
+  end else begin : g2
+    always @(posedge clk_i) $display("x");
+  end
+  a2: assert property (@(posedge clk_i) a |-> ##[1:3] b) else begin $error("s;"); $stop(); end
+  // pragma translate_on
+endmodule
+'''
+
+    def test_region_keeps_only_assertions(self):
+        import sva_lower
+        k = sva_lower.keep_sva(self.REGION)
+        for gone in ("initial", "u_trace", "$display", "`define SIMULATION"):
+            self.assertNotIn(gone, k)
+        for kept in ("gen_k", "known_i", "g1", "a |=> b"):
+            self.assertIn(kept, k)
+        self.assertEqual(k.count("begin"), k.count("end") - k.count("endmodule"))
+
+    def test_lowering(self):
+        import sva_lower
+        t, low, drop = sva_lower.lower(sva_lower.keep_sva(self.REGION))
+        self.assertEqual((low, drop), (1, 1))
+        self.assertIn("|-> (b)", t)
+        self.assertNotIn("|=>", t)
+        self.assertNotIn("$stop", t)
+
+    def test_next_cycle_condition_stays_out_of_flop(self):
+        import sva_lower
+        t, _, _ = sva_lower.lower("assert property (@(posedge c) disable iff (!r) x |=> y |-> z);")
+        flop = t.split(";")[1]
+        self.assertTrue(flop.rstrip().endswith("1'b0 : (x)"), flop)
+        self.assertIn("&& (y) |-> (z)", t)
+
+    def test_flop_hoisted_out_of_always(self):
+        import sva_lower
+        t, _, _ = sva_lower.lower("always_comb begin\n  x = y;\n  k: assert property (@(posedge c) a |=> b);\nend\n")
+        self.assertTrue(t.startswith("logic __hwe_nx0_q; always_ff"), t)
+        self.assertIn("k: assert property", t)
+
+    def test_chain_isunknown_and_assume(self):
+        import sva_lower
+        t, _, _ = sva_lower.lower("p: assume property (@(posedge c) a |-> b |-> !$isunknown(d[i].x));")
+        self.assertIn("p: assert property", t)
+        self.assertIn("((a) && (b)) |-> (!1'b0)", t)
+
+
+class FlistFlatten(unittest.TestCase):
+    def test_vars_includes_and_top(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            (d / "inc").mkdir()
+            (d / "inc/defs.svh").write_text("`define W 4\n")
+            (d / "pkg.sv").write_text("package p; endpackage\n")
+            (d / "top.sv").write_text('`include "defs.svh"\nmodule top; sub u(); endmodule\n')
+            (d / "sub.sv").write_text("module sub; endmodule\n")
+            (d / "example.sv").write_text("module example #(parameter type t = logic) (); endmodule\n")
+            (d / "list.f").write_text("+incdir+${R}/inc\n${R}/pkg.sv\n${R}/top.sv\n${R}/sub.sv\n${R}/example.sv\n"
+                                      "${R}/missing.sv\n")
+            r = subprocess.run([sys.executable, str(HWE / "flist_flatten.py"), str(d / "list.f"), "-o", str(d / "o.sv"),
+                                "--var", f"R={d}", "--top", "top"], capture_output=True, text=True, check=True)
+            o = (d / "o.sv").read_text()
+            self.assertIn("`define W 4", o)
+            self.assertIn("package p", o)
+            self.assertIn("module sub", o)
+            self.assertNotIn("module example", o)
+            self.assertIn("1 missing", r.stderr)
+
+
 class Judge(unittest.TestCase):
     def test_same_verdicts_pass_and_speed(self):
         rows = [row(1, "cold", "buggy", 10, {"A": "refuted-cex", "B": "proven-full"}),

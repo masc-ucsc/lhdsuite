@@ -102,3 +102,49 @@ These numbers come from a local LiveHD build that tries the stored invariant
 before the equivalence check (`dsec`). LiveHD master at f154060e7 runs `dsec`
 first, which is correct but slow here: on pair 48 its lpr run of the fixed
 version took 2166 s against 14 s cold.
+
+## CVA6
+
+35 cases (2023-2026), config `cv32a6_ima_sv32_fpga` (no FPU), checked with
+CVA6's own assertions. Two config edits, the same on both sides
+(`[[edit]]` in `cva6.toml`):
+- `FpgaEn=0`: the FPGA memories write one array from two `always_ff` blocks,
+  which slang rejects; this selects the generic register file and SRAMs;
+- `MmuPresent=0`: with the MMU, slang rejects dead hypervisor code in
+  `cva6_ptw`, so the core does not load.
+
+CVA6 keeps its assertions inside `translate_off` regions next to
+simulation-only code. `flist_flatten.py --keep-sva` keeps only the concurrent
+assertions and `sva_lower.py` rewrites them into what lhd reads: `|=>` and
+`|-> ##1` become a flop plus `|->`, chained `|->` are merged, `$isunknown` is
+0 (two-valued model), and an `assume property` inside a module is checked as
+an assert. Other sequences are dropped (1 per tree).
+
+- 5 cases are `same design` (1482, 2248, 2420, 3042, 3107): the fix is outside
+  this config.
+- 5 pairs do not load (2468, 2469, 2476, 2549, 2589): a PMP `[-1:0]` range
+  with this config's PMP settings (for 2589 only the buggy side).
+- 4 fixes change only MMU code (2802, 2916, 2945, 2989). With `MmuPresent=0`
+  that code is not reached, so these pairs change nothing that is checked.
+
+Results, 2026-12-13, the 25 pairs where both sides load (101 to 312
+assertions per version), one lhd run at a time, one ABC worker. Run with
+`--sets "--set formal.bound=10 --set formal.engine=bmc --set
+formal.assume_check=false --set formal.abc_mem=true --set
+formal.abc_budget=3000"` (the local build's name for `abc_conflicts`):
+
+| Method | fixed version | buggy + fixed | speed-up on fixed |
+| --- | --- | --- | --- |
+| cold | 49449 s | 98406 s | 1.00x |
+| lpr | 13942 s | 68518 s | 3.55x |
+
+- 0 wrong answers. 8 proven-full/bounded flips (6 bounded to full, 2 full to
+  bounded).
+- On the fixed versions lpr settled 5737 assertions: hash 4617, core 863,
+  equivalence 94, invariant 60, PDR seeded with the invariant 6, solved 97.
+- `lock_req` (`i_tx_id_rr`) is a timeout in every cold run (120 s budget used
+  up at cycle 46) and refuted at cycle 47 in 19 lpr fixed runs: the time
+  saved by reuse lets the BMC go one cycle deeper. The report labels it
+  `equiv:struct`, but the log shows it was solved in that run.
+- As with Ibex, CVA6's assertions do not catch these bugs: no assertion goes
+  from refuted to proven.

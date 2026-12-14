@@ -69,6 +69,27 @@ def blank_asserts(text, macros, names):
     return text, gone
 
 
+def submodules(cfg, src, sha, dest):
+    """Export each cfg.submodules path at the commit its parent points to (nested ones after their parent)."""
+    at = {}
+    for sub in cfg.get("submodules", []):
+        par = max((p for p in at if sub.startswith(p + "/")), key=len, default="")
+        repo, psha, rel = (src / par, at[par], sub[len(par) + 1:]) if par else (src, sha, sub)
+        ls = subprocess.run(["git", "-C", str(repo), "ls-tree", psha, rel], capture_output=True, text=True).stdout.split()
+        if len(ls) < 3 or ls[1] != "commit":
+            continue  # not a submodule at this commit
+        at[sub] = ls[2]
+        git = ["git", "-C", str(src / sub)]
+        if subprocess.run([*git, "cat-file", "-e", ls[2] + "^{commit}"], capture_output=True).returncode:
+            subprocess.run([*git, "fetch", "-q", "origin", ls[2]], capture_output=True)
+        arc = subprocess.run([*git, "archive", ls[2]], capture_output=True)
+        if arc.returncode:
+            return f"submodule {sub} at {ls[2][:10]}: " + arc.stderr.decode()[-150:]
+        (dest / sub).mkdir(parents=True, exist_ok=True)
+        subprocess.run(["tar", "-x", "-C", str(dest / sub)], input=arc.stdout, check=True)
+    return None
+
+
 def tree(cfg, src, sha, dest, patch=None):
     """Export cfg.paths at sha into dest; apply the fix to those paths only. Returns an error or None."""
     shutil.rmtree(dest, ignore_errors=True)
@@ -82,6 +103,9 @@ def tree(cfg, src, sha, dest, patch=None):
     if arc.returncode:
         return "git archive failed: " + arc.stderr.decode()[-200:]
     subprocess.run(["tar", "-x", "-C", str(dest)], input=arc.stdout, check=True)
+    err = submodules(cfg, src, sha, dest)
+    if err:
+        return err
     if patch:
         inc = [f"--include={p}/*" for p in cfg["paths"]]  # docs and dv files in the PR are dropped
         env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(dest.parent))  # dest may sit inside a repo
@@ -100,6 +124,10 @@ def flatten(cfg, t, sv):
         w = t / d["if_file"]
         if w.exists() and d.get("if_contains", "") in w.read_text():
             (t / d["file"]).unlink(missing_ok=True)
+    for e in cfg.get("edit", []):  # same edit on buggy and fixed, e.g. a config switch
+        f = t / e["file"]
+        if f.exists():
+            f.write_text(re.sub(e["find"], e["replace"], f.read_text(), flags=re.M))
     cmd = [x.format(suite=SUITE, tree=t, out=sv, python=sys.executable) for x in cfg["flatten"]]
     f = subprocess.run(cmd, capture_output=True, text=True)
     if f.returncode:
