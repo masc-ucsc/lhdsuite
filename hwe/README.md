@@ -143,8 +143,9 @@ formal.abc_budget=3000"` (the local build's name for `abc_conflicts`):
 - On the fixed versions lpr settled 5737 assertions: hash 4617, core 863,
   equivalence 94, invariant 60, PDR seeded with the invariant 6, solved 97.
 - `lock_req` (`i_tx_id_rr`) is a timeout in every cold run (120 s budget used
-  up at cycle 46) and refuted at cycle 47 in 19 lpr fixed runs: the time
-  saved by reuse lets the BMC go one cycle deeper. The report labels it
+  up at cycle 37-48) and refuted in 19 lpr fixed runs, each one cycle past
+  where cold stopped on that pair: the time saved by reuse lets the BMC go
+  one cycle deeper. The report labels it
   `equiv:struct`, but the log shows it was solved in that run.
 - As with Ibex, CVA6's assertions do not catch these bugs: no assertion goes
   from refuted to proven.
