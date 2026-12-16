@@ -677,8 +677,11 @@ try:
         by[p["name"]] = by.get(p["name"], 0.0) + float(p["ms"])
 except Exception:
     pass
-color, abc, sta = by.pop("pass.color", 0.0), by.pop("pass.abc", 0.0), by.pop("pass.opentimer", 0.0)
-print(round(sum(by.values())), round(color), round(abc), round(sta))
+# Keep the historical abc_ms column comparable across mapping engines.
+color = by.pop("pass.color", 0.0)
+mapping = sum(by.pop(k) for k in list(by) if k in ("pass.abc", "pass.usyn") or k.startswith("pass.tmap."))
+sta = by.pop("pass.opentimer", 0.0) + by.pop("signoff.timing", 0.0)
+print(round(sum(by.values())), round(color), round(mapping), round(sta))
 PY
 }
 

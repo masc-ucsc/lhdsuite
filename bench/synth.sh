@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Coloring + ABC tech-map (asap7, tech/asap7) + STA of the design under test, at
+# Set BENCH_SYNTH_MAPPER=bsyn or usyn to compare the native one-shot flows.
+# The separate manual flat coloring always uses ABC.
+# Coloring + technology mapping (asap7, tech/asap7) + STA of the design at
 # $CORE_TOP (the whole design). Everything here runs with the default
 # hier=true; what separates the two colorings is how many distinct
 # colors/partitions they create:
@@ -102,6 +104,27 @@ if [ -n "${BENCH_ASAP7_LEFS:-}" ]; then
     --set synth.place.satlegalize.route=false --set "synth.lef=$BENCH_ASAP7_LEFS")
 fi
 
+# The mapper is an explicit input to every one-shot leg, including the
+# cache-disabled reference. Keep the standalone ABC flow independent.
+MAPPER_ARGS=()
+case "${BENCH_SYNTH_MAPPER:-}" in
+  "") ;;
+  bsyn|usyn)
+    [ "$MODE" != lec_flat ] || { echo "FAIL: lec_flat only supports ABC" >&2; exit 2; }
+    MAPPER_ARGS=(--set "synth.mapper=$BENCH_SYNTH_MAPPER" --set pass.usyn.tmap=native)
+    ;;
+  *) echo "FAIL: BENCH_SYNTH_MAPPER must be bsyn or usyn" >&2; exit 2 ;;
+esac
+
+# Replay is only an experiment on the known comment edit. A fresh map
+# still performs the normal search, as does the subsequent logic edit.
+if [ -n "${BENCH_BSYN_REPLAY:-}" ]; then
+  if [ "$BENCH_BSYN_REPLAY" != only ] || [ "${BENCH_SYNTH_MAPPER:-}" != bsyn ] || [ "$MODE" != incr ]; then
+    echo "FAIL: BENCH_BSYN_REPLAY=only requires incremental bsyn" >&2
+    exit 2
+  fi
+fi
+
 # Experiment-only synthesis knobs. Bazel tests can set BENCH_ABC_*=...,
 # BENCH_COLOR_SYNTH_ALG=pipe|synth|cones, or BENCH_COLOR_REDUCE=1 so one candidate is
 # applied uniformly across targets without editing LiveHD defaults between
@@ -169,7 +192,7 @@ EOF
     # a permanent tax, and a livehd bug rather than a property of the design.
     [ "${ic_failed:-0}" = 0 ] || {
       step_failed "${1}_abc" \
-        "$1: $ic_failed region(s) could not be stored in the abc cache — they re-synthesize forever"
+        "$1: $ic_failed region(s) could not be stored in the mapping cache — they re-synthesize forever"
       # The offending regions are named by `cache-store` lines; surface a couple
       # so the first one is diagnosable without opening the saved step log.
       # `|| true`, and AFTER step_failed: `ic_failed` comes from the result JSON
@@ -230,11 +253,14 @@ synth_oneshot() {
   local label=$1 src=$2 wd=$3 incremental=${4:-true}
   local incr_args=()
   [ "$incremental" != false ] || incr_args=(--set lhd.incremental=false)
+  if [ "$label" = pass2 ] && [ "${BENCH_BSYN_REPLAY:-}" = only ]; then
+    incr_args+=(--set synth.backsynth.replay=only)
+  fi
   local rc=0
   lhd_timed_rss "${label}_synth" synth "$src/$CORE_TOP.prp" ${stubs[@]+"${stubs[@]}"} --top "$CORE_TOP" \
     --workdir "$wd" --emit-dir "lg:net_$label" --result-json "r_$label.json" --stats \
     ${PYROPE_ARGS[@]+"${PYROPE_ARGS[@]}"} ${COLOR_ARGS[@]+"${COLOR_ARGS[@]}"} ${SYNTH_PART_ARGS[@]+"${SYNTH_PART_ARGS[@]}"} ${ABC_ARGS[@]+"${ABC_ARGS[@]}"} \
-    "${SYNTH_SDC_ARGS[@]}" "${PLACE_ARGS[@]}" "${incr_args[@]}" || rc=$?
+    "${MAPPER_ARGS[@]}" "${SYNTH_SDC_ARGS[@]}" "${PLACE_ARGS[@]}" "${incr_args[@]}" || rc=$?
   # A failed STA still completed compile/color/ABC. Keep those phase timers in
   # the ledger so a red full row is diagnosable rather than one opaque
   # time-to-failure number.
@@ -342,7 +368,7 @@ EOF
 case "${MODE:?}" in
 cold)
   color_algs=$CORE_COLOR_ALGS
-  [ "${#PLACE_ARGS[@]}" -eq 0 ] || color_algs=synth
+  if [ "${#PLACE_ARGS[@]}" -ne 0 ] || [ -n "${BENCH_SYNTH_MAPPER:-}" ]; then color_algs=synth; fi
   for alg in $color_algs; do
     if [ "$alg" = synth ]; then
       # The one-shot, straight from the checked-in sources (read-only; the
@@ -371,8 +397,15 @@ incr)
   core_variant comment1 src/pyrope
   synth_oneshot pass2 src/pyrope W
   h2=$ic_hits m2=$ic_misses warm_miss_ms=$ic_miss_ms
+  pass2_qor="${q_gates:-} ${q_area:-} ${q_delay:-}"
+  if [ "${BENCH_BSYN_REPLAY:-}" = only ]; then
+    # Keep validation outside the timed synthesis. A missing or partial
+    # transaction log must never win a benchmark by omitting cold edits.
+    run_timed replay_check lhd tool diff lg:net_pass1 lg:net_pass2 --structural -q
+    grep -qx identical step_replay_check.log || { step_failed replay_check "BSYN replay changed the cold netlist"; exit 1; }
+  fi
   sta_h2=${sc_hits:-}
-  [ "${h2:-0}" -gt 0 ] || { echo "FAIL: comment-only pass got no abc cache hits ($ABC_COUNTS)" >&2; exit 1; }
+  [ "${h2:-0}" -gt 0 ] || { echo "FAIL: comment-only pass got no mapping cache hits ($ABC_COUNTS)" >&2; exit 1; }
   # STA is 47-97% of a warm synth, so an abc cache that hits everything still
   # buys only ~1.3x if pass.opentimer re-times. The gate is conditional on the
   # abc tier, and deliberately so: the STA cache is keyed on the NETLIST, and a
@@ -387,7 +420,7 @@ incr)
     echo "NOTE: comment-only pass re-mapped $m2 region(s), so the netlist may differ; STA reuse=$sta_h2" >&2
   else
     [ "${sta_h2:-0}" -gt 0 ] || {
-      echo "FAIL: comment-only pass reused every abc region and still re-timed the identical netlist ($STA_COUNTS)" >&2
+      echo "FAIL: comment-only pass reused every mapped region and still re-timed the identical netlist ($STA_COUNTS)" >&2
       exit 1
     }
   fi
@@ -409,6 +442,25 @@ incr)
   core_variant "${CORE_INCR_VARIANT:-bug1}" src/pyrope
   synth_oneshot pass3 src/pyrope W
   h3=$ic_hits m3=$ic_misses
+  if [ -n "${BENCH_SYNTH_MAPPER:-}" ]; then
+    # The native mappers keep their own definition-region cache (qor.usyn.cache);
+    # the abc region counters stay all-hits there even when the edit re-maps.
+    read -r h3 m3 < <(python3 - r_pass3.json <<'PY'
+import json, sys
+q = json.load(open(sys.argv[1])).get("qor") or {}
+c = ((q.get("usyn") or {}).get("cache")) or ((q.get("bsyn") or {}).get("cache")) or {}
+print(c.get("reused", 0), c.get("misses", 0))
+PY
+)
+    ABC_COUNTS="usyn cache reused=$h3 misses=$m3"
+    # Not every mapped cone sits in a cached definition region (ibex: 2
+    # regions, both reused, while the edit changed the netlist). A changed
+    # whole-design QoR is direct evidence the edit was re-mapped.
+    if [ "${m3:-0}" -lt 1 ] && [ "$pass2_qor" != "${q_gates:-} ${q_area:-} ${q_delay:-}" ]; then
+      echo "INFO: no cache miss, but the netlist changed (gates/area/delay: $pass2_qor -> ${q_gates:-} ${q_area:-} ${q_delay:-})"
+      m3=1
+    fi
+  fi
   [ "${m3:-0}" -ge 1 ] || { echo "FAIL: real edit re-synthesized nothing ($ABC_COUNTS)" >&2; exit 1; }
   [ "${h3:-0}" -gt 0 ] || { echo "FAIL: real edit lost every cache hit ($ABC_COUNTS)" >&2; exit 1; }
 
@@ -428,7 +480,7 @@ lec_flat | lec_synth)
     synth_oneshot pass1 src/pyrope W
     core_variant comment1 src/pyrope
     synth_oneshot pass2 src/pyrope W
-    [ "${ic_hits:-0}" -gt 0 ] || { echo "FAIL: 2nd run got no abc cache hits ($ABC_COUNTS) — nothing cloned to validate" >&2; exit 1; }
+    [ "${ic_hits:-0}" -gt 0 ] || { echo "FAIL: 2nd run got no mapping cache hits ($ABC_COUNTS) — nothing cloned to validate" >&2; exit 1; }
     design=W/synth/lg  # the one-shot's compiled design, as of pass 2
   else
     run_timed compile_pass1 compile_p src/pyrope lg_p1
