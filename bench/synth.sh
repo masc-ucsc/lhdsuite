@@ -108,7 +108,8 @@ fi
 # cache-disabled reference. Keep the standalone ABC flow independent.
 MAPPER_ARGS=()
 case "${BENCH_SYNTH_MAPPER:-}" in
-  "") ;;
+  # Keep the ABC benchmark on the mapper used by the previous LiveHD pin.
+  "") MAPPER_ARGS=(--set synth.mapper=abc) ;;
   bsyn|usyn)
     [ "$MODE" != lec_flat ] || { echo "FAIL: lec_flat only supports ABC" >&2; exit 2; }
     MAPPER_ARGS=(--set "synth.mapper=$BENCH_SYNTH_MAPPER" --set pass.usyn.tmap=native)
@@ -141,21 +142,7 @@ ABC_ARGS=(--set "synth.memory=$MEMORY_MODE" --set "synth.liberty=$LIB")
 [ -z "${BENCH_ABC_FLOW:-}" ] || ABC_ARGS+=(--set "abc.flow=$BENCH_ABC_FLOW")
 [ -z "${BENCH_ABC_CACHE:-}" ] || ABC_ARGS+=(--set "lhd.incremental=$BENCH_ABC_CACHE")
 ABC_ARGS+=(--set "abc.verbose=${BENCH_ABC_VERBOSE:-true}")
-COLOR_ARGS=()
-[ -z "${BENCH_COLOR_CTRL_CONES:-}" ] || COLOR_ARGS+=(--set "color.synth.ctrl_cones=$BENCH_COLOR_CTRL_CONES")
-[ -z "${BENCH_COLOR_SYNTH_ALG:-}" ] || COLOR_ARGS+=(--set "color.synth.mode=$BENCH_COLOR_SYNTH_ALG")
-[ -z "${BENCH_COLOR_MAX_GE:-}" ] || COLOR_ARGS+=(--set "color.synth.max_ge=$BENCH_COLOR_MAX_GE")
-# cones mode's clustering threshold, in PREDICTED generic-AIG size. A different
-# unit from max_ge (which is synthesis GE and shapes the synth/pipe size
-# window), so both can be set in one run without one overriding the other.
-[ -z "${BENCH_COLOR_MAX_GATE:-}" ] || COLOR_ARGS+=(--set "color.synth.max_gate=$BENCH_COLOR_MAX_GATE")
-# synth.partition: the region granularity of `lhd synth` (see defs.bzl synth_partition).
-# `lhd synth` only: the manual `lhd pass color` flow has no such option.
-SYNTH_PART_ARGS=()
-[ -z "${BENCH_SYNTH_PARTITION:-}" ] || SYNTH_PART_ARGS+=(--set "synth.partition=$BENCH_SYNTH_PARTITION")
-# cones phase 2: false|pair|all -- merge a register's color FORWARD across its Q
-# after the backward overlap merge has taken its share of the budget.
-[ -z "${BENCH_COLOR_FORWARD:-}" ] || COLOR_ARGS+=(--set "color.synth.forward=$BENCH_COLOR_FORWARD")
+# LiveHD partitions synthesis regions at natural boundaries and shared cones.
 # BENCH_PYROPE_SETS="k=v k=v": `--set` flags for every Pyrope compile in this
 # benchmark configuration — e.g. `compile.unroll=true` to
 # measure a loop benchmark with its source loops unrolled (the default keeps
@@ -259,7 +246,7 @@ synth_oneshot() {
   local rc=0
   lhd_timed_rss "${label}_synth" synth "$src/$CORE_TOP.prp" ${stubs[@]+"${stubs[@]}"} --top "$CORE_TOP" \
     --workdir "$wd" --emit-dir "lg:net_$label" --result-json "r_$label.json" --stats \
-    ${PYROPE_ARGS[@]+"${PYROPE_ARGS[@]}"} ${COLOR_ARGS[@]+"${COLOR_ARGS[@]}"} ${SYNTH_PART_ARGS[@]+"${SYNTH_PART_ARGS[@]}"} ${ABC_ARGS[@]+"${ABC_ARGS[@]}"} \
+    ${PYROPE_ARGS[@]+"${PYROPE_ARGS[@]}"} ${ABC_ARGS[@]+"${ABC_ARGS[@]}"} \
     "${MAPPER_ARGS[@]}" "${SYNTH_SDC_ARGS[@]}" "${PLACE_ARGS[@]}" "${incr_args[@]}" || rc=$?
   # A failed STA still completed compile/color/ABC. Keep those phase timers in
   # the ledger so a red full row is diagnosable rather than one opaque
@@ -322,7 +309,7 @@ synth_pass() {
   if [ "$3" = flat ]; then
     run_timed "${1}_color" lhd pass color flat --top "$TOP" "lg:$2" --workdir "$4"
   else
-    run_timed "${1}_color" lhd pass color synth --top "$TOP" "lg:$2" --workdir "$4" ${COLOR_ARGS[@]+"${COLOR_ARGS[@]}"}
+    run_timed "${1}_color" lhd pass color synth --top "$TOP" "lg:$2" --workdir "$4"
   fi
   lhd_timed_rss "${1}_abc" pass abc --top "$TOP" "lg:$2" \
     --emit-dir "lg:net_$1" --workdir "$4" --result-json "r_$1.json" ${ABC_ARGS[@]+"${ABC_ARGS[@]}"}
