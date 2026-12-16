@@ -98,7 +98,7 @@ if [ -n "${BENCH_ASAP7_LEFS:-}" ]; then
   # Clock sinks need characterized timing and physical pins. Generate SRAM
   # views for eligible memories and map small ones into standard cells.
   MEMORY_MODE=sram
-  PLACE_ARGS=(--set synth.place=true --set synth.place.pcrs.clock=true
+  PLACE_ARGS=(--set synth.place=true --set synth.clock.tree=true
     --set "synth.wire_rc=$rc_file"
     --set synth.place.legroute=false --set synth.place.preroute=false
     --set synth.place.satlegalize.route=false --set "synth.lef=$BENCH_ASAP7_LEFS")

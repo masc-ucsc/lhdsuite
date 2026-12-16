@@ -341,7 +341,7 @@ Findings:
 - Not worth a source change: the shared-shifter ALU (area -1 % vs dc2dch, +3.5 % delay),
   run-wide adder variants on picorv32/matched_filter (rca best), multiplier choices on
   picorv32 (no multiplier in the region).
-- Left as run options (no source spelling): `pass.abc.max_fanout=32` -1.3 % dino area.
+- Left as run options (no source spelling): `synth.fanout.max=32` -1.3 % dino area.
 
 ### C20. minion (asap7, abc, 1000 ps; memories blackboxed)
 Targets synthesized separately: `core_top`, `vpu_top`, and the whole `minion_top`
@@ -354,7 +354,7 @@ Targets synthesized separately: `core_top`, `vpu_top`, and the whole `minion_top
 What each step was worth (vpu_top | core_top):
 1. Clock nets: every critical path started at an unbuffered ICG output (1.5-2.5 ns
    driving thousands of flops) or the shared negedge inverter. A buffer tree on any
-   clock net with more than 16 register cells (`pass.abc.icg_fanout`, default 16;
+   clock net with more than 16 register cells (`synth.clock.icg_fanout`, default 16;
    64 left 3500 ps on core_top, 32 gave 2188): 3680 -> 2269 ps | 4865 -> ~2190 ps
    for +0.1 % area. A buffer, not an inverter pair: LEC cannot model a derived clock
    through a Not.
@@ -363,7 +363,7 @@ What each step was worth (vpu_top | core_top):
    it cost ordinary designs +17..70 % STA (picorv32 970 -> 1120 ps, br_arb_lru 315 ->
    376). A net the design's own gate/inverter/another region drives is always bounded;
    a net fed straight from the primary port only when the design has at least
-   `pass.abc.icg_input_min` register bits (default 8192; vpu_top 27774, core_top
+   `synth.clock.icg_input_min` register bits (default 8192; vpu_top 27774, core_top
    ~25k, picorv32 ~1.7k, dino ~1k). Result: picorv32/dino/lhdtrack back at baseline,
    core_top 2156 ps and vpu_top 1678 ps kept. The bit count is hierarchical (children
    included) and part of the region-cache recipe.
