@@ -188,7 +188,7 @@ The boot test feeds a complete instruction-cache line over TileLink and checks r
 | `pyrope/` | 37 modules: the RocketTile cone, emitted by `lhd compile verilog --top RocketTile` + `manifest.json` | Regenerated 2026-11-03 with lhd `d088d9039`; PROVEN-full vs the Verilog (25/25 defs, 22 s) |
 | `pyrope2/` | Loop-cleaned Pyrope. The 37 RocketTile-cone modules were rebased onto the current emit (d080e5f, 2026-11-03); the other 164 files are the old whole-SoC emit (lowercase `u` types) and do NOT compile with current lhd | Cone 9,885 -> 7,700 lines (-22%). RocketTile from `pyrope2/` PROVEN-full vs the Verilog cone after every step; each step also LEC'd per module vs the previous step and vs its `.sv` |
 | `sim/` | `rocket_tb.prp` (free-running driver: one-deep TileLink responder answering with LFSR data, checksum of the outputs) + `rocket_tb_verilator.cpp` (Verilator twin) | Same checksum from lhd sim and Verilator (500k cycles, `sum=4760450083537923318`) |
-| `verif/`, `tests/` | empty | No verify sidecar yet |
+| `verif/`, `tests/` | empty | The contracts are in `pyrope2/` and its `*.verify.prp` files, see Proofs |
 
 `BUILD` exposes `:verilog`, `:verilog_filelist`, `:pyrope`, `:pyrope_top`
 (RocketTile), `:pyrope2`, `:sim`, `:verif`, `:tests`. The bench entry
@@ -254,6 +254,31 @@ lhd lec --impl lg:/tmp/impl --ref lg:/tmp/ref --top RocketTile --set formal.effo
 Each cleanup step is also LEC'd module-level against the previous step and
 against the module's `.sv` before it is committed (one commit per step).
 
+## Proofs
+
+The contracts are in the units of `pyrope2/`, the claims that need several units in
+`*.verify.prp`. All the goals of the core in one run stall in one hard solver call,
+so prove a group at a time:
+
+```bash
+cd rocket/pyrope2
+lhd formal verify Rocket.prp Rocket.verify.prp --top Rocket \
+  --set formal.bound=3 --set formal.work_budget=120 --set 'formal.goal=*token.inst*'
+```
+
+| `formal.goal` | Goals | Every cycle | Up to the bound |
+|---|---|---|---|
+| `*cpu_tag*` | 1 | 1 | |
+| `*token.load*` | 3 | 2 | 1 (3 cycles) |
+| `*token.inst*` | 8 | 6 | 2 (3 cycles) |
+| `*operand*` | 3 | 1 | 2 (1 cycle, `formal.bound=1`) |
+
+A run of the core takes several GB: do not run the groups in parallel on a small machine.
+
+`--emit-dir lean:DIR` writes the model and the goals of a unit for Lean, for
+example for `MulDiv.prp`. `Rocket.prp` is refused, its combinational arrays are not
+supported there. `pyrope2/lean` has the architecture and the claims, not their proofs.
+
 ## How the Verilog was produced
 
 ```bash
@@ -303,7 +328,7 @@ extracted 2026-08-29.
    (`pyro_scratch/rocket_style/RANKING.md`): DCache (207 of 1,629 lines in
    loop-like blocks) and PTW (95 of 810) are only lightly touched; 27 of the 37
    modules have no loop findings.
-3. A verify sidecar.
+3. The Lean proof that what retires is what the architecture says (`pyrope2/lean`).
 4. Unblock the whole-SoC Pyrope emission (clock-as-data, case4 above).
 
 ### Importing Rocket alongside BOOM

@@ -40,9 +40,21 @@ copy_core_sources src
 run_timed compile_ref lhd compile verilog --top "$CORE_TOP" \
   --emit-dir lg:ref.lg --workdir cw_ref -- -F "$CORE_V_DIR/filelist.f" -DSYNTHESIS $CORE_V_FLAGS
 
+# CORE_LEC_WRAPPER (defs.bzl lec_wrapper): the Pyrope top has optional ports the
+# RTL lacks, so compare a wrapper that ties them off and has the RTL's ports.
+IMPL_TOP=$CORE_TOP
+REF_TOP=$CORE_TOP
+IMPL_SRC=src/pyrope/$CORE_TOP.prp
+if [ -n "${CORE_LEC_WRAPPER:-}" ]; then
+  IMPL_TOP=$(basename "$CORE_LEC_WRAPPER" .prp)
+  IMPL_SRC=src/pyrope/$IMPL_TOP.prp
+  # copy_core_pyrope flattens the tree; the wrapper's imports follow it.
+  sed -E 's#import\("(\.\./)+([A-Za-z0-9_]+/)*pyrope/#import("#g' "$(rloc "$CORE_LEC_WRAPPER")" >"$IMPL_SRC"
+fi
+
 compile_impl() {  # OUT_LG — compile the (possibly variant-overlaid) copy
   rm -rf "$1"
-  lhd compile "src/pyrope/$CORE_TOP.prp" --top "$CORE_TOP" \
+  lhd compile "$IMPL_SRC" --top "$IMPL_TOP" \
     --emit-dir "lg:$1" --workdir "cw_$1" ${PYROPE_ARGS[@]+"${PYROPE_ARGS[@]}"}
 }
 
@@ -58,11 +70,11 @@ lec_run() {  # IMPL_LG [WORKDIR] [INCREMENTAL]
   # forms rather than one array — an empty "${arr[@]}" is an unbound error
   # under `set -u` in the sandbox's bash.
   if [ -n "$CORE_LEC_TRUST" ]; then
-    lhd lec --impl "lg:$impl" --ref lg:ref.lg --top "$CORE_TOP" --workdir "$wd" \
+    lhd lec --impl "lg:$impl" --ref lg:ref.lg --impl-top "$IMPL_TOP" --ref-top "$REF_TOP" --workdir "$wd" \
       --set "formal.work_budget=$LEC_BUDGET_S" ${LEC_EFFORT_ARGS[@]+"${LEC_EFFORT_ARGS[@]}"} \
       --set "formal.lec.trust=$CORE_LEC_TRUST" ${incr_args[@]+"${incr_args[@]}"}
   else
-    lhd lec --impl "lg:$impl" --ref lg:ref.lg --top "$CORE_TOP" --workdir "$wd" \
+    lhd lec --impl "lg:$impl" --ref lg:ref.lg --impl-top "$IMPL_TOP" --ref-top "$REF_TOP" --workdir "$wd" \
       --set "formal.work_budget=$LEC_BUDGET_S" ${LEC_EFFORT_ARGS[@]+"${LEC_EFFORT_ARGS[@]}"} \
       ${incr_args[@]+"${incr_args[@]}"}
   fi
@@ -221,8 +233,16 @@ pyrope2)
   echo "PASS: pyrope2 == verilog: semdiff 100% of the state, lec $verdict"
   ;;
 bug)
+  # Every other leg reads "no mismatch" as a pass; here it is the failure, so a
+  # core whose bug1 is rare on random inputs names a deeper effort.
+  [ -z "${CORE_LEC_BUG_EFFORT:-}" ] || LEC_EFFORT_ARGS=(--set "formal.effort=$CORE_LEC_BUG_EFFORT")
   core_variant bug1 src/pyrope
   run_timed compile_bug compile_impl implb
+  # Both sides are compiled whole above; only the comparison is narrowed.
+  if [ -n "${CORE_LEC_BUG_TOP:-}" ]; then
+    IMPL_TOP=$CORE_LEC_BUG_TOP
+    REF_TOP=$CORE_LEC_BUG_TOP
+  fi
   run_expect_fail lec_bug lec_run implb
   # Match the TOP VERDICT, not the word "refut", and demand the counterexample
   # kind. Three traps:
@@ -245,7 +265,7 @@ bug)
     step_failed lec_bug "lec failed on bug1 but not with a counterexample: top '${verdict:-no top-level verdict}', exit $LAST_RC (want REFUTED-cex, exit 10)"
     exit 1
   fi
-  echo "PASS: injected $CORE_UNIT bug REFUTED-cex (lec ${LAST_MS} ms)"
+  echo "PASS: injected $CORE_UNIT bug REFUTED-cex at $REF_TOP (lec ${LAST_MS} ms)"
   ;;
 incr)
   run_timed compile_p1 compile_impl impl1

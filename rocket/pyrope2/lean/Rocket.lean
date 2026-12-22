@@ -1,8 +1,10 @@
 import Riscv
 /-
 The claim: what retires is what the architecture says. Review this file and
-Riscv.lean. The proof is not written: it needs the per-unit export of LiveHD,
-which does not exist yet. Until then the core is a parameter, `Core`.
+Riscv.lean. The proof is not written, and the core is a parameter, `Core`.
+`lhd formal verify MulDiv.prp --emit-dir lean:DIR` exports the model and the goals
+of a unit. The core itself is still refused: the export has no combinational
+arrays.
 -/
 namespace Rocket
 open Riscv

@@ -247,7 +247,7 @@ synth_oneshot() {
   lhd_timed_rss "${label}_synth" synth "$src/$CORE_TOP.prp" ${stubs[@]+"${stubs[@]}"} --top "$CORE_TOP" \
     --workdir "$wd" --emit-dir "lg:net_$label" --result-json "r_$label.json" --stats \
     ${PYROPE_ARGS[@]+"${PYROPE_ARGS[@]}"} ${ABC_ARGS[@]+"${ABC_ARGS[@]}"} \
-    "${MAPPER_ARGS[@]}" "${SYNTH_SDC_ARGS[@]}" "${PLACE_ARGS[@]}" "${incr_args[@]}" || rc=$?
+    ${MAPPER_ARGS[@]+"${MAPPER_ARGS[@]}"} ${SYNTH_SDC_ARGS[@]+"${SYNTH_SDC_ARGS[@]}"} ${PLACE_ARGS[@]+"${PLACE_ARGS[@]}"} ${incr_args[@]+"${incr_args[@]}"} || rc=$?
   # A failed STA still completed compile/color/ABC. Keep those phase timers in
   # the ledger so a red full row is diagnosable rather than one opaque
   # time-to-failure number.

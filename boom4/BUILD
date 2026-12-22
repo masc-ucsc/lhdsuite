@@ -34,6 +34,13 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+# BoomTile with the ports of verilog/BoomTile.sv (bench/lec.sh).
+filegroup(
+    name = "lec_wrapper",
+    srcs = ["verif/BoomTileRtl.prp"],
+    visibility = ["//visibility:public"],
+)
+
 filegroup(
     name = "tests",
     srcs = glob(["tests/**"], allow_empty = True),

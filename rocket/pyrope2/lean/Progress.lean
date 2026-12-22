@@ -1,6 +1,7 @@
 /-
 How long a token may take. Pyrope reserves `progress` for this; until it exists
-the claims are here. None is proven: they need the per-unit export of LiveHD.
+the claims are here. None is proven: `here` and `excused` still have to be written
+over the unit that `lhd formal verify --emit-dir lean:DIR` exports.
 -/
 
 /-- `here k t`: token `k` is in the unit, or offered to it, in cycle `t`.

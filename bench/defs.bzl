@@ -41,6 +41,16 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 #             synth incremental semantic-edit pass. Empty means bug1; use a
 #             localized real edit when bug1 deliberately changes every shared
 #             occurrence and therefore cannot retain an untouched ABC region.
+#   lec_wrapper  the core BUILD's filegroup holding NAME.prp, a module NAME that
+#             instantiates the top with exactly the reference RTL's ports (for a
+#             Pyrope top with optional ports the RTL lacks). lec.sh then compares
+#             NAME with the RTL's top. It imports
+#             the tree as ../pyrope/, ../common/pyrope/ and so on.
+#   lec_bug_effort  `formal.effort` of lec_bug when the default preset is too
+#             shallow to reach this core's bug1. Empty means LEC_EFFORT.
+#   lec_bug_top  module that lec_bug compares instead of `top`, for a core whose
+#             whole top cannot be decided within the budget. It must contain
+#             `unit`; the verdict is then about that module only.
 #   generated_variants  make comment1/bug1 directly on `unit` rather than
 #             overlaying tests/<name>. `variant_bug_find` and
 #             `variant_bug_replace` are the exact one-line replacement. This
@@ -213,6 +223,9 @@ CORES = {
         "sim_top_assert": True,
         # dino is latch-free — the encoder proves every def, no trust needed.
         "lec_trust": "",
+        # bug1 needs an ADDW in the random instruction stream whose upper half
+        # differs: `test` (2048 vectors) misses it, `long-check` finds it.
+        "lec_bug_effort": "long-check",
         # The Verilator comparison. dino/sim/dino_prog_tb_verilator.cpp is a
         # line-by-line twin of dino_prog_tb.prp (same ROM, same poke/peek
         # order), and all three simulators print the same
@@ -455,6 +468,9 @@ CORES = {
         # Timing constraints (clock, IO delays, reset false paths; ps, for the asap7 library in tech/asap7).
         "sdc": "synth/constraint.sdc",
         "unit": "txfma_adder",
+        # The budget runs out before the whole core is encoded, with or without
+        # bug1. This is the complete FMA around `unit`, and it proves without bug1.
+        "lec_bug_top": "txfma_top",
         # No sequential sidecar yet. vpu_trans or a dcache handshake would be
         # the natural target — both are stateful and already in the top's cone.
         "seq_unit": "",
@@ -684,7 +700,7 @@ CORES = {
         # bug1: the FP64-destination bit takes the FP32 one, so every double
         # op is routed as single. Refutes fp_op_predec.double_ops_write_fp64.
         "generated_variants": True,
-        "variant_bug_find": "  op_predec.e5 = t56",
+        "variant_bug_find": "  op_predec.e5 = `op_predec__bpo.e5`",
         "variant_bug_replace": "  op_predec.e5 = `op_predec__bpo.e4`",
         # mascrtl's fpu/rtl carries DELTA_ERROR_<n> fault-injection hooks; all
         # but one default to the correct code. fp_add64.v's add_p_s stage is
@@ -900,6 +916,8 @@ CORES = {
         # Timing constraints (clock, IO delays, reset false paths; ps, for the asap7 library in tech/asap7).
         "sdc": "synth/constraint.sdc",
         "unit": "BoomTile",
+        # The trace, log, RoCC and NMI ports have no counterpart in the RTL.
+        "lec_wrapper": "lec_wrapper",
         # BoomTile has no `io_x = ... & 1` line for the generic bug1 anchor;
         # flip an ALU result instead (a real behaviour change in the core).
         "incremental_edit_unit": "ALUUnit",
@@ -1146,6 +1164,9 @@ def _lhd_bench(name, core, cfg, script, mode, timeout):
     lec_map = cfg.get("pyrope2_lec_map", "") if script == "lec.sh" else ""
     if lec_map:
         data.append("%s:%s" % (pkg, lec_map))
+    lec_wrapper = cfg.get("lec_wrapper", "") if script == "lec.sh" else ""
+    if lec_wrapper:
+        data.append("%s:%s" % (pkg, lec_wrapper))
     # Synthesis maps to and times with asap7 (tech/asap7) under the core's SDC (`sdc`, relative to the package).
     sdc = cfg.get("sdc", "")
     if script == "synth.sh":
@@ -1197,6 +1218,9 @@ def _lhd_bench(name, core, cfg, script, mode, timeout):
             "CORE_SIM_EDIT_CYCLE": str(sample[1]),
             "CORE_INCR_VARIANT": cfg.get("incremental_variant", ""),
             "CORE_GENERATED_VARIANTS": "1" if cfg.get("generated_variants", False) else "",
+            "CORE_LEC_WRAPPER": "$(rlocationpath %s:%s)" % (pkg, lec_wrapper) if lec_wrapper else "",
+            "CORE_LEC_BUG_EFFORT": cfg.get("lec_bug_effort", ""),
+            "CORE_LEC_BUG_TOP": cfg.get("lec_bug_top", ""),
             "CORE_VARIANT_BUG_FIND": cfg.get("variant_bug_find", ""),
             "CORE_VARIANT_BUG_REPLACE": cfg.get("variant_bug_replace", ""),
             "CORE_SEQ_UNIT": cfg.get("seq_unit", ""),
