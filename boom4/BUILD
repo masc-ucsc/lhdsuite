@@ -11,6 +11,18 @@ filegroup(
 )
 
 filegroup(
+    name = "pyrope2",
+    srcs = glob(["pyrope2/*.prp", "*/pyrope2/*.prp"]) + ["//chipyard:pyrope/Fibonacci16.prp"],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "pyrope2_top",
+    srcs = ["pyrope2/BoomTile.prp"],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
     name = "verilog",
     srcs = glob(["verilog/*.sv", "*/verilog/*.sv", "*/verilog/*.v"]) + [":verilog_filelist"],
     visibility = ["//visibility:public"],

@@ -1,0 +1,45 @@
+const stages = import("PredictorResponse")
+const bim    = import("BimCounters")
+
+pub mod BIMBranchPredictorBank<fetchShift=3, geometry=bim.standard, pcBits=40>(
+  base1:stages.BankStage<pcBits>,
+  base2:stages.BankStage<pcBits>,
+  base3:stages.BankStage<pcBits>,
+  clock:Clock,
+  fetch:U1,
+  pc:Unsigned(bits=pcBits),
+  reset:Reset,
+  update:stages.Update<pcBits>,
+  updateMeta:U120,
+) -> (
+  f1:stages.BankStage<pcBits>@[],
+  f2:stages.BankStage<pcBits>@[],
+  f3:stages.BankStage<pcBits>@[],
+  metadata:U120@[],
+) {
+  reg training:bim.Training<pcBits>:[ordering="old"] = nil
+  reg trainMeta:U8:[ordering="old"]                  = nil
+  trainMeta = updateMeta#[0..+8]
+  training  = (
+    branches=update.branches,
+    cfi=update.cfiValid,
+    commit=U1(update.valid != 0 and update.mispredict == 0 and update.repair == 0 and update.wrongTargets == 0),
+    isBr=update.branch,
+    jal=update.jal,
+    lane=update.cfi,
+    pc=update.pc,
+    taken=update.taken,
+  )
+  const bank = bim.counters<geometry=geometry, pcBits=pcBits, shift=fetchShift>(
+    clock,
+    reset,
+    valid=fetch,
+    pc,
+    update=training,
+    meta=trainMeta,
+  )
+  metadata = bank.meta3
+  f1       = base1
+  f2       = stages.direction<addrBits=pcBits>(incoming=base2, taken=if geometry.slow { base2.taken } else { bank.taken2 })
+  f3       = stages.direction<addrBits=pcBits>(incoming=base3, taken=bank.taken3)
+}

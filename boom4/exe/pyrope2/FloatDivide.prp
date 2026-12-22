@@ -1,0 +1,108 @@
+const decode   = import("FloatBits.decode")
+const roundRaw = import("FloatRound.roundRaw")
+
+// HardFloat DivSqrtRecFN_small, one result bit per cycle. A result may
+// retire on the cycle the next request enters.
+pub mod divide<e, p>(
+  clock:Clock,
+  io_a:Unsigned(bits=e + p + 1),
+  io_b:Unsigned(bits=e + p + 1),
+  io_inValid:U1,
+  io_roundingMode:U3,
+  io_sqrtOp:U1,
+  reset:Reset,
+) -> (
+  io_exceptionFlags:U5@[],
+  io_inReady:U1@[],
+  io_out:Unsigned(bits=e + p + 1)@[],
+  io_outValid_div:U1@[],
+  io_outValid_sqrt:U1@[],
+) {
+  comptime const countBits = std.clog2(p + 3)
+  type Mantissa = Unsigned(bits=p + 2)
+  type Metadata = (root:Bool, major:Bool, nan:Bool, inf:Bool, zero:Bool, sign:U1, rm:U3, exponent:Unsigned(bits=e + 2))
+  reg cycles:Unsigned(bits=countBits):[ordering="old"]           = 0
+  reg result:Metadata:[ordering="old", reset_pin=false]          = 0b?
+  reg divisor:Unsigned(bits=p):[ordering="old", reset_pin=false] = 0b?
+  reg remainder:Mantissa:[ordering="old", reset_pin=false]       = 0b?
+  reg quotient:Mantissa:[ordering="old", reset_pin=false]        = 0b?
+  reg sticky:Bool:[ordering="old", reset_pin=false]              = 0b?
+
+  const a        = decode<e=e, p=p>(value=io_a)
+  const b        = decode<e=e, p=p>(value=io_b)
+  const root     = io_sqrtOp != 0
+  const odd      = root and a.exponent#[0] != 0
+  const ready    = cycles <= 1
+  const entering = ready and io_inValid != 0
+  const specialA = a.nan or a.inf or a.zero
+  const specialB = b.nan or b.inf or b.zero
+  const bypass   = specialA or (if root { a.sign != 0 } else { specialB })
+  if entering {
+    cycles      = if bypass { 1 } elif odd { p } elif root { p + 1 } else { p + 2 }
+    result.root = root
+    result.rm   = io_roundingMode
+    result.sign = if root { a.sign } else { a.sign ^ b.sign }
+    result.inf  = a.inf or (!root and b.zero)
+    result.zero = a.zero or (!root and b.inf)
+    if root {
+      const invalid = !a.nan and !a.zero and a.sign != 0
+      result.nan      = a.nan or invalid
+      result.major    = a.signaling or invalid
+      result.exponent = (a.exponent >> 1) + (1 << (e - 1))
+      divisor         = if odd { 1 << (p - 2) } else { 1 << (p - 1) }
+    } else {
+      const invalid = (a.zero and b.zero) or (a.inf and b.inf)
+      result.nan   = a.nan or b.nan or invalid
+      result.major = a.signaling or b.signaling or invalid or (!a.nan and !a.inf and b.zero)
+      const exp = a.exponent - b.exponent + (1 << e) - 1
+      result.exponent = exp#[0..+(e + 2)]
+      if exp >= 7 << (e - 2) {
+        result.exponent#[(e - 2)..+4] = 6
+      }
+      divisor = b.significand#[0..<(p - 1)] << 1
+    }
+  } elif cycles != 0 {
+    // With the high quotient bit set there is one fewer bit to generate.
+    cycles = if cycles == 3 and quotient#[p + 1] != 0 { 1 } else { (cycles - 1)#[0..+countBits] }
+    if !ready and result.root {
+      divisor = divisor >> 1
+    }
+  }
+
+  if entering or !ready {
+    // A square root with an odd exponent starts with two known leading bits.
+    const initialOdd = ((a.significand#[(p - 2)..+2] - 1)#[0..+2] << (p + 1)) | (a.significand#[0..<(p - 2)] << 3)
+    const dividend   = if !ready { remainder << 1 } elif odd { initialOdd } else { a.significand << 1 }
+    const trial      = if !ready { divisor | (if result.root { quotient << 1 } else { 1 << p }) }
+      elif !root { b.significand << 1 }
+      elif odd { 5 << (p - 1) }
+      else { 1 << p }
+    const take       = dividend >= trial
+    remainder = (if take { dividend - trial } else { dividend })#[0..+(p + 2)]
+    if ready or take {
+      sticky = dividend != trial
+    }
+    if ready {
+      quotient = if !root { U1(take) << (p + 1) } elif odd and take { 3 << (p - 1) } else { 1 << p }
+    } elif take {
+      quotient = quotient | (1 << cycles)#[2..+(p + 2)]
+    }
+  }
+
+  const rounded = roundRaw<e=e, p=p>(
+    sig=(quotient << 1) | U1(sticky),
+    exponent=result.exponent,
+    sign=result.sign,
+    nan=U1(result.nan),
+    inf=U1(result.inf),
+    zero=U1(result.zero),
+    rm=result.rm,
+    invalid=U1(result.major and result.nan),
+    infinite=U1(result.major and !result.nan),
+  )
+  io_out            = rounded.data
+  io_exceptionFlags = rounded.flags
+  io_inReady        = U1(ready)
+  io_outValid_div   = U1(cycles == 1 and !result.root)
+  io_outValid_sqrt  = U1(cycles == 1 and result.root)
+}

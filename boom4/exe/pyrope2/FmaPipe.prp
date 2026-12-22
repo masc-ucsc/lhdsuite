@@ -1,0 +1,52 @@
+const roundRaw = import("FloatRound.roundRaw")
+const stages   = import("FmaStages")
+// BOOM FMAPipe with the two internal HardFloat stage boundaries preserved.
+// The caller starts a token on request valid. The pipe adds latency-3 output
+// stages after rounding. FPU unpacks the result as (data:U65, flags:U5).
+pub pipe[latency] FmaPipe<bits, latency>(cmd:U2, in1:U65, in2:U65, in3:U65, ren3:U1, rm:U3, swap23:U1) -> (result:U70) {
+  cassert((bits == 32 or bits == 64) and latency >= 3)
+  comptime const W = bits + 1 // recoded operand width
+  comptime const e = if bits == 32 { 8 } else { 11 }
+  comptime const p = bits - e
+  // stage 1: the operands
+  reg op_cmd:U2:[ordering="old", reset_pin=false]             = 0b?
+  reg op_rm:U3:[ordering="old", reset_pin=false]              = 0b?
+  reg op_a:Unsigned(bits=W):[ordering="old", reset_pin=false] = 0b?
+  reg op_b:Unsigned(bits=W):[ordering="old", reset_pin=false] = 0b?
+  reg op_c:Unsigned(bits=W):[ordering="old", reset_pin=false] = 0b?
+  op_cmd = cmd
+  op_rm  = rm
+  op_a   = in1#[0..+W]
+  op_b   = if swap23 != 0 { 1 << (bits - 1) } else { in2#[0..+W] }
+  op_c   = if (ren3 | swap23) != 0 { in3#[0..+W] } else { ((in1 ^ in2) & (1 << bits))#[0..+W] }
+
+  // Stage 2 carries alignment and class information alongside the product.
+  reg info:stages.Alignment<e,p>:[ordering="old", reset_pin=false]     = 0b?
+  reg product:Unsigned(bits=2*p + 1):[ordering="old", reset_pin=false] = 0b?
+  reg productRm:U3:[ordering="old", reset_pin=false]                   = 0b?
+  const pre = stages.align<e=e, p=p>(a=op_a, b=op_b, c=op_c, op=op_cmd)
+  info      = pre.info
+  product   = (pre.left*pre.right + pre.addend)#[0..+(2*p + 1)]
+  productRm = op_rm
+
+  // Stage 3 normalizes without losing the sticky bit needed by the rounder.
+  reg raw:stages.Raw<e,p>:[ordering="old", reset_pin=false] = 0b?
+  reg raw_rm:U3:[ordering="old", reset_pin=false]           = 0b?
+  raw    = stages.normalize<e=e, p=p>(info, product, rm=productRm)
+  raw_rm = productRm
+
+  const rounded     = roundRaw<e=e, p=p>(
+    exponent=raw.exponent,
+    sig=raw.significand,
+    sign=raw.sign,
+    invalid=raw.invalid,
+    nan=raw.nan,
+    inf=raw.inf,
+    zero=raw.zero,
+    rm=raw_rm,
+  )
+  const bitsOut:U65 = rounded.data
+  const data:U65    = if bits == 64 and bitsOut#[61..+3] == 7 { bitsOut & 0x1efefffffffffffff } else { bitsOut }
+  const flags:U5    = rounded.flags
+  result = (data, flags)#[..]
+}

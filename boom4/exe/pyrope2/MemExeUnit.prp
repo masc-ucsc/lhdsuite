@@ -1,0 +1,209 @@
+const forwardedOperand = import("ExecutionPorts.operand")
+pub mod MemExeUnit<hasAgen=true, agenStage=false, bypasses=2, pregBits=6, branches=8, ldBits=4, stBits=4, immBits=5>::[
+  timecheck=false
+](
+  bypassData:Unsigned(bits=bypasses*64),
+  bypassTags:Unsigned(bits=bypasses*pregBits),
+  bypassValid:Unsigned(bits=bypasses),
+  clock:Clock,
+  io_arb_irf_reqs_0_ready:U1,
+  io_arb_rebusys_0_bits_rebusy:U1,
+  io_arb_rebusys_0_bits_uop_pdst:Unsigned(bits=pregBits),
+  io_arb_rebusys_0_valid:U1,
+  io_brupdate_b1_mispredict_mask:Unsigned(bits=branches),
+  io_brupdate_b1_resolve_mask:Unsigned(bits=branches),
+  io_iss_uop_bits_br_mask:Unsigned(bits=branches),
+  io_iss_uop_bits_dst_rtype:U2,
+  io_iss_uop_bits_fp_val:U1,
+  io_iss_uop_bits_fu_code_1:U1,
+  io_iss_uop_bits_fu_code_2:U1,
+  io_iss_uop_bits_imm_sel:U3,
+  io_iss_uop_bits_iw_p1_bypass_hint:U1,
+  io_iss_uop_bits_ldq_idx:Unsigned(bits=ldBits),
+  io_iss_uop_bits_lrs1_rtype:U2,
+  io_iss_uop_bits_pdst:Unsigned(bits=pregBits),
+  io_iss_uop_bits_pimm:Unsigned(bits=immBits),
+  io_iss_uop_bits_prs1:Unsigned(bits=pregBits),
+  io_iss_uop_bits_stq_idx:Unsigned(bits=stBits),
+  io_iss_uop_bits_uses_ldq:U1,
+  io_iss_uop_bits_uses_stq:U1,
+  io_iss_uop_valid:U1,
+  io_kill:U1,
+  io_rrd_immrf_resp:U64,
+  io_rrd_irf_resps_0:U64,
+  reset:Reset,
+) -> (
+  io_agen_bits_data:U64@[],
+  io_agen_bits_uop_br_mask:Unsigned(bits=branches)@[],
+  io_agen_bits_uop_dst_rtype:U2@[],
+  io_agen_bits_uop_fp_val:U1@[],
+  io_agen_bits_uop_ldq_idx:Unsigned(bits=ldBits)@[],
+  io_agen_bits_uop_pdst:Unsigned(bits=pregBits)@[],
+  io_agen_bits_uop_stq_idx:Unsigned(bits=stBits)@[],
+  io_agen_bits_uop_uses_ldq:U1@[],
+  io_agen_bits_uop_uses_stq:U1@[],
+  io_agen_valid:U1@[],
+  io_arb_immrf_req_bits:Unsigned(bits=immBits)@[],
+  io_arb_irf_reqs_0_bits:Unsigned(bits=pregBits)@[],
+  io_arb_irf_reqs_0_valid:U1@[],
+  io_dgen_bits_data:U64@[],
+  io_dgen_bits_uop_stq_idx:Unsigned(bits=stBits)@[],
+  io_dgen_valid:U1@[],
+  io_ready_fu_types_1:U1@[],
+  io_rrd_immrf_wakeup_bits_uop_pimm:Unsigned(bits=immBits)@[],
+  io_rrd_immrf_wakeup_valid:U1@[],
+  io_squash_iss:U1@[],
+) {
+  // All memory ports arbitrate and forward rs1. Only the address ports
+  // need the immediate value and the optional extra pipeline stage.
+  type Op = (
+    agen:U1,
+    dgen:U1,
+    mask:Unsigned(bits=branches),
+    imm:U3,
+    pimm:Unsigned(bits=immBits),
+    ldq:Unsigned(bits=ldBits),
+    stq:Unsigned(bits=stBits),
+    dst:Unsigned(bits=pregBits),
+    src:Unsigned(bits=pregBits),
+    load:U1,
+    store:U1,
+    kind:U2,
+    srcType:U2,
+    fp:U1,
+  )
+  reg arb:Op:[ordering="old", reset_pin=false]         = 0b?
+  reg read:Op:[ordering="old", reset_pin=false]        = 0b?
+  reg exe:Op:[ordering="old", reset_pin=false]         = 0b?
+  reg arbValid:Bool:[ordering="old", reset_pin=false]  = 0b?
+  reg readValid:Bool:[ordering="old", reset_pin=false] = 0b?
+  reg exeValid:Bool:[ordering="old", reset_pin=false]  = 0b?
+  reg bypass:Bool:[ordering="old", reset_pin=false]    = 0b?
+  reg data:U64:[ordering="old", reset_pin=false]       = 0b?
+
+  const resolved = io_brupdate_b1_resolve_mask
+  const killed   = io_brupdate_b1_mispredict_mask
+  const needRead = arbValid and arb.srcType == 0 and !bypass
+  const squash   = needRead and io_arb_irf_reqs_0_ready == 0
+  const rebusy   = arb.srcType == 0
+    and io_arb_rebusys_0_valid != 0
+    and io_arb_rebusys_0_bits_rebusy != 0
+    and io_arb_rebusys_0_bits_uop_pdst == arb.src
+  const alive    = arbValid and io_kill == 0 and (arb.mask & killed) == 0
+  const replay   = squash or rebusy
+  bypass = !replay and io_iss_uop_bits_iw_p1_bypass_hint != 0
+  if replay {
+    arbValid = alive and !rebusy
+    arb.mask = arb.mask & ~resolved
+  } else {
+    arbValid = io_iss_uop_valid != 0 and io_kill == 0 and (io_iss_uop_bits_br_mask & killed) == 0
+    arb      = (
+      agen=io_iss_uop_bits_fu_code_1,
+      dgen=io_iss_uop_bits_fu_code_2,
+      dst=io_iss_uop_bits_pdst,
+      fp=io_iss_uop_bits_fp_val,
+      imm=io_iss_uop_bits_imm_sel,
+      kind=io_iss_uop_bits_dst_rtype,
+      ldq=io_iss_uop_bits_ldq_idx,
+      load=io_iss_uop_bits_uses_ldq,
+      mask=io_iss_uop_bits_br_mask & ~resolved,
+      pimm=io_iss_uop_bits_pimm,
+      src=io_iss_uop_bits_prs1,
+      srcType=io_iss_uop_bits_lrs1_rtype,
+      store=io_iss_uop_bits_uses_stq,
+      stq=io_iss_uop_bits_stq_idx,
+    )
+  }
+  read      = arb
+  read.mask = arb.mask & ~resolved
+  readValid = !replay and alive
+  exe       = read
+  exe.mask  = read.mask & ~resolved
+  exeValid  = readValid and io_kill == 0 and (read.mask & killed) == 0
+  const operand = forwardedOperand<bits=pregBits, ports=bypasses>(
+    source=read.src,
+    file=io_rrd_irf_resps_0,
+    valid=bypassValid,
+    destinations=bypassTags,
+    data=bypassData,
+  )
+  data                              = if read.srcType == 3 { 0 } else { operand }
+  io_arb_irf_reqs_0_valid           = U1(needRead)
+  io_arb_irf_reqs_0_bits            = arb.src
+  io_squash_iss                     = U1(squash)
+  io_rrd_immrf_wakeup_valid         = U1(readValid and read.imm != 5 and read.imm != 6)
+  io_rrd_immrf_wakeup_bits_uop_pimm = read.pimm
+  io_dgen_valid                     = U1(exeValid) & exe.dgen
+  io_dgen_bits_uop_stq_idx          = exe.stq
+  io_dgen_bits_data                 = data
+  io_arb_immrf_req_bits             = arb.pimm
+  type Address = (
+    valid:U1,
+    mask:Unsigned(bits=branches),
+    ldq:Unsigned(bits=ldBits),
+    stq:Unsigned(bits=stBits),
+    dst:Unsigned(bits=pregBits),
+    load:U1,
+    store:U1,
+    kind:U2,
+    fp:U1,
+    data:U64,
+  )
+  wire address:Address = nil
+  if hasAgen {
+    reg immediate:U64:[ordering="old", reset_pin=false] = 0b?
+    const ip = io_rrd_immrf_resp#[0..+20]
+    // BOOM packs both the store and load displacement into the same bits.
+    const low          = (ip#[9..+10] << 1) | (if read.imm < 2 { ip#[8] } else { 0 })
+    const bit11        = if read.imm == 2 or read.imm == 4 { ip#[8] } else { ip#[19] }
+    const displacement = (bit11 << 11) | low
+    wrap immediate = if read.imm == 6 { 0 }
+      elif read.imm == 5 { read.pimm#sext[0..<immBits] }
+      elif read.imm == 3 { ip#sext[0..+20] << 12 }
+      elif read.imm == 4 { ((ip#[19] << 20) | (ip#[0..+8] << 12) | displacement)#sext[0..+21] }
+      else { ((ip#[19] << 12) | displacement)#sext[0..+13] }
+
+    reg loads:U5:[ordering="old"]                       = 0
+    reg lastLoad:Bool:[ordering="old", reset_pin=false] = 0b?
+    const load = exeValid and exe.load != 0 and exe.agen != 0
+    lastLoad            = load
+    loads               = if load { (loads + 1)#[0..+5] } else { 0 }
+    io_ready_fu_types_1 = U1(!lastLoad or loads != 31)
+    const sum             = (data + immediate)#[0..+64]
+    const sign            = if sum#[38] != 0 { sum#[39..+25] == 0x1ffffff } else { sum#[39..+25] != 0 }
+    const request:Address = (
+      data=((if sign { 0x1ffffff } else { 0 }) << 39) | sum#[0..+39],
+      dst=exe.dst,
+      fp=exe.fp,
+      kind=exe.kind,
+      ldq=exe.ldq,
+      load=exe.load,
+      mask=exe.mask,
+      store=exe.store,
+      stq=exe.stq,
+      valid=U1(exeValid) & exe.agen,
+    )
+    if agenStage {
+      reg saved:Address:[ordering="old"] = nil
+      saved       = request
+      saved.valid = request.valid & U1(io_kill == 0 and (request.mask & killed) == 0)
+      saved.mask  = request.mask & ~resolved
+      address     = saved
+    } else {
+      address = request
+    }
+  } else {
+    io_ready_fu_types_1 = 0
+    address             = (data=0, dst=0, fp=0, kind=0, ldq=0, load=0, mask=0, store=0, stq=0, valid=0)
+  }
+  io_agen_valid              = address.valid
+  io_agen_bits_uop_br_mask   = address.mask
+  io_agen_bits_uop_ldq_idx   = address.ldq
+  io_agen_bits_uop_stq_idx   = address.stq
+  io_agen_bits_uop_pdst      = address.dst
+  io_agen_bits_uop_uses_ldq  = address.load
+  io_agen_bits_uop_uses_stq  = address.store
+  io_agen_bits_uop_dst_rtype = address.kind
+  io_agen_bits_uop_fp_val    = address.fp
+  io_agen_bits_data          = address.data
+}

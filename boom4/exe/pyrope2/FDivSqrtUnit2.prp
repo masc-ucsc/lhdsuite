@@ -1,0 +1,144 @@
+const divide = import("FloatDivide.divide")
+
+// Widen a NaN-boxed single for the common operand path. Special values
+// retain their recoded exponent category during both width conversions.
+comb widen(value:U65, wide:U1) -> (data:U65) {
+  const exp      = (value#[52] << 8) | value#[23..+8]
+  const category = exp#[6..+3]
+  const adjusted = if category == 0 or category > 5 { (category << 9) | exp#[0..+6] } else { exp + 0x700 }
+  data = if wide != 0 { value }
+    elif value#[60..+5] != 31 { 0xe008000000000000 }
+    else { (value#[31] << 64) | (adjusted << 52) | (value#[0..+23] << 29) }
+}
+
+comb narrow(value:U65) -> (data:U33) {
+  const category = value#[61..+3]
+  const exp      = if category == 0 or category > 5 { (category << 6) | value#[52..+6] } else { (value#[52..+9] - 0x100)#[0..+9] }
+  data = (value#[64] << 32) | (exp << 23) | value#[29..+23]
+}
+
+pub mod FDivSqrtUnit2<pregBits=6, robBits=5, branches=8>::[
+  timecheck=false
+](
+  clock:Clock,
+  io_brupdate_b1_mispredict_mask:Unsigned(bits=branches),
+  io_brupdate_b1_resolve_mask:Unsigned(bits=branches),
+  io_kill:U1,
+  io_req_bits_rs1_data:U65,
+  io_req_bits_rs2_data:U65,
+  io_req_bits_uop_br_mask:Unsigned(bits=branches),
+  io_req_bits_uop_dst_rtype:U2,
+  io_req_bits_uop_fp_ctrl_div:U1,
+  io_req_bits_uop_fp_ctrl_sqrt:U1,
+  io_req_bits_uop_fp_ctrl_typeTagIn:U2,
+  io_req_bits_uop_fp_ctrl_typeTagOut:U2,
+  io_req_bits_uop_fp_rm:U3,
+  io_req_bits_uop_pdst:Unsigned(bits=pregBits),
+  io_req_bits_uop_rob_idx:Unsigned(bits=robBits),
+  io_req_valid:U1,
+  io_resp_ready:U1,
+  reset:Reset,
+) -> (
+  io_req_ready:U1@[],
+  io_resp_bits_data:U65@[],
+  io_resp_bits_fflags_bits:U5@[],
+  io_resp_bits_fflags_valid:U1@[],
+  io_resp_bits_uop_dst_rtype:U2@[],
+  io_resp_bits_uop_pdst:Unsigned(bits=pregBits)@[],
+  io_resp_bits_uop_rob_idx:Unsigned(bits=robBits)@[],
+  io_resp_valid:U1@[],
+) {
+  // The operation in flight and its result: empty registers. The request leaves
+  // when its response is taken, or dies with a mispredicted branch or io_kill.
+  reg req:(
+    br_mask:Unsigned(bits=branches),
+    rob_idx:Unsigned(bits=robBits),
+    pdst:Unsigned(bits=pregBits),
+    dst_rtype:U2,
+    typeTagOut:U2,
+    div:U1,
+    sqrt:U1,
+  ):[ordering="old"] = nil
+  reg out:(flags:U5, wdata:U65):[ordering="old"]                       = nil
+  reg operands:(a:U65, b:U65, rm:U3):[ordering="old", reset_pin=false] = 0b?
+  if io_req_valid != 0 {
+    const wide = io_req_bits_uop_fp_ctrl_typeTagIn#[0]
+    operands = (
+      a=widen(value=io_req_bits_rs1_data, wide),
+      b=widen(value=io_req_bits_rs2_data, wide),
+      rm=io_req_bits_uop_fp_rm,
+    )
+  }
+
+  // A killed operation may still occupy the divider. Wait for its completion
+  // before reusing the operand registers or accepting a new request.
+  wire busy:Bool = nil
+  const launch = req.[valid] and (req.div | req.sqrt) != 0 and !busy and !out.[valid]
+  const single = divide<e=8, p=24>(
+    clock,
+    reset,
+    io_inValid=U1(launch and req.typeTagOut == 0),
+    io_sqrtOp=req.sqrt,
+    io_a=narrow(value=operands.a),
+    io_b=narrow(value=operands.b),
+    io_roundingMode=operands.rm,
+  )
+  const double = divide<e=11, p=53>(
+    clock,
+    reset,
+    io_inValid=U1(launch and req.typeTagOut == 1),
+    io_sqrtOp=req.sqrt,
+    io_a=operands.a,
+    io_b=operands.b,
+    io_roundingMode=operands.rm,
+  )
+  const doneS  = (single.io_outValid_div | single.io_outValid_sqrt) != 0
+  const doneD  = (double.io_outValid_div | double.io_outValid_sqrt) != 0
+  busy = single.io_inReady == 0 or double.io_inReady == 0 or doneS or doneD
+  const ready  = !req.[valid] and !out.[valid] and !busy
+  const valid  = req.[valid] and out.[valid]
+  const killed = (io_brupdate_b1_mispredict_mask & req.br_mask) != 0 or io_kill != 0
+  if ready and io_req_valid != 0 {
+    req = (
+      br_mask=io_req_bits_uop_br_mask & ~io_brupdate_b1_resolve_mask,
+      div=io_req_bits_uop_fp_ctrl_div,
+      dst_rtype=io_req_bits_uop_dst_rtype,
+      pdst=io_req_bits_uop_pdst,
+      rob_idx=io_req_bits_uop_rob_idx,
+      sqrt=io_req_bits_uop_fp_ctrl_sqrt,
+      typeTagOut=io_req_bits_uop_fp_ctrl_typeTagOut,
+    )
+    if (io_brupdate_b1_mispredict_mask & io_req_bits_uop_br_mask) != 0 or io_kill != 0 {
+      req = nil
+    }
+  } else {
+    req.br_mask = req.br_mask & ~io_brupdate_b1_resolve_mask
+    if killed {
+      req = nil
+    }
+  }
+  if doneS or doneD {
+    const d         = if double.io_out#[61..+3] == 7 { double.io_out & 0x1efefffffffffffff } else { double.io_out }
+    const value:U65 = if doneD { d } else { single.io_out }
+    const boxed     = (0xfff << 53) | (value#[31] << 52) | (0xfffff << 32) | (value#[32] << 31) | value#[0..+31]
+    out = (
+      flags=if doneD { double.io_exceptionFlags } else { single.io_exceptionFlags },
+      wdata=if req.typeTagOut#[0] != 0 { value } else { boxed },
+    )
+  }
+  if ((doneS or doneD) and !req.[valid]) or killed {
+    out = nil
+  }
+  if io_resp_ready != 0 and valid {
+    req = nil
+    out = nil
+  }
+  io_req_ready               = U1(ready)
+  io_resp_valid              = U1(valid)
+  io_resp_bits_uop_rob_idx   = req.rob_idx
+  io_resp_bits_uop_pdst      = req.pdst
+  io_resp_bits_uop_dst_rtype = req.dst_rtype
+  io_resp_bits_data          = out.wdata
+  io_resp_bits_fflags_valid  = U1(valid)
+  io_resp_bits_fflags_bits   = out.flags
+}

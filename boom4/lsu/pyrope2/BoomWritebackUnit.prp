@@ -1,0 +1,129 @@
+// BOOM v4 D-cache writeback and probe responses (lsu/dcache.scala).
+pub mod BoomWritebackUnit<sources=2, sourceBits=2, indexBits=6, ways=4>::[
+  timecheck=false
+](
+  clock:Clock,
+  io_data_req_ready:U1,
+  io_data_resp:U64,
+  io_lsu_release_ready:U1,
+  io_mem_grant:U1,
+  io_meta_read_ready:U1,
+  io_release_ready:U1,
+  io_req_bits_idx:Unsigned(bits=indexBits),
+  io_req_bits_param:U3,
+  io_req_bits_source:Unsigned(bits=sourceBits),
+  io_req_bits_tag:Unsigned(bits=26 - indexBits),
+  io_req_bits_voluntary:U1,
+  io_req_bits_way_en:Unsigned(bits=ways),
+  io_req_valid:U1,
+  reset:Reset,
+) -> (
+  io_data_req_bits_addr:Unsigned(bits=6 + indexBits)@[],
+  io_data_req_bits_way_en:Unsigned(bits=ways)@[],
+  io_data_req_valid:U1@[],
+  io_idx_bits:Unsigned(bits=indexBits)@[],
+  io_idx_valid:U1@[],
+  io_lsu_release_bits_address:U32@[],
+  io_lsu_release_valid:U1@[],
+  io_meta_read_bits_idx:Unsigned(bits=indexBits)@[],
+  io_meta_read_bits_tag:Unsigned(bits=26 - indexBits)@[],
+  io_meta_read_valid:U1@[],
+  io_release_bits_address:U32@[],
+  io_release_bits_data:U64@[],
+  io_release_bits_opcode:U3@[],
+  io_release_bits_param:U3@[],
+  io_release_bits_source:Unsigned(bits=sourceBits)@[],
+  io_release_valid:U1@[],
+  io_req_ready:U1@[],
+  io_resp:U1@[],
+) {
+  // One cache line consists of eight 64-bit beats on this TileLink port.
+  comptime const beatCount = 8
+  enum State = (idle=0, filling=1, notify=2, releasing=3, waiting=4)
+  reg state:State:[ordering="old"]                       = State.idle
+  reg index:Unsigned(bits=indexBits):[ordering="old"]    = nil
+  reg tag:Unsigned(bits=26 - indexBits):[ordering="old"] = nil
+  reg source:Unsigned(bits=sourceBits):[ordering="old"]  = nil
+  reg permissions:U3:[ordering="old"]                    = nil
+  reg way:Unsigned(bits=ways):[ordering="old"]           = nil
+  reg voluntary:U1:[ordering="old"]                      = nil
+  reg acked:Bool:[ordering="old"]                        = false
+  reg count:U4:[ordering="old"]                          = 0
+  reg beats:[beatCount]U64:[ordering="old"]              = nil
+  reg firstValid:Bool:[ordering="old"]                   = false
+  reg secondValid:Bool:[ordering="old"]                  = false
+  reg firstBeat:U3:[ordering="old"]                      = nil
+  reg secondBeat:U3:[ordering="old"]                     = nil
+
+  const read     = state == State.filling and count < beatCount
+  const send     = state == State.releasing and count < beatCount
+  const complete = state == State.filling and secondValid and secondBeat == beatCount - 1
+  const address  = (tag << (6 + indexBits)) | (index << 6)
+  io_req_ready                = U1(state == State.idle)
+  io_idx_valid                = U1(state != State.idle)
+  io_idx_bits                 = index
+  io_meta_read_valid          = U1(read)
+  io_meta_read_bits_idx       = index
+  io_meta_read_bits_tag       = tag
+  io_data_req_valid           = U1(read)
+  io_data_req_bits_way_en     = way
+  io_data_req_bits_addr       = (index << 6) | (count#[0..+3] << 3)
+  io_resp                     = U1(complete)
+  io_lsu_release_valid        = U1(state == State.notify)
+  io_lsu_release_bits_address = address
+  io_release_valid            = U1(send)
+  io_release_bits_opcode      = if voluntary != 0 { 7 } else { 5 }
+  io_release_bits_param       = permissions
+  io_release_bits_source      = if voluntary != 0 { sources } else { source }
+  io_release_bits_address     = address
+  io_release_bits_data        = beats[count#[0..+3]]
+
+  if state == State.idle and io_req_valid != 0 {
+    tag         = io_req_bits_tag
+    index       = io_req_bits_idx
+    source      = io_req_bits_source
+    permissions = io_req_bits_param
+    way         = io_req_bits_way_en
+    voluntary   = io_req_bits_voluntary
+    state       = State.filling
+    count       = 0
+    acked       = false
+  } elif state == State.filling {
+    // Data returns two cycles after both arrays accept the same request.
+    const accepted = read and io_data_req_ready != 0 and io_meta_read_ready != 0
+    firstValid  = accepted
+    secondValid = firstValid
+    if accepted {
+      firstBeat = count#[0..+3]
+    }
+    secondBeat = firstBeat
+    if secondValid {
+      beats[secondBeat] = io_data_resp
+    }
+    if complete {
+      count = 0
+      state = State.notify
+    } elif accepted {
+      wrap count += 1
+    }
+  } elif state == State.notify and io_lsu_release_ready != 0 {
+    state = State.releasing
+  } elif state == State.releasing {
+    if io_mem_grant != 0 {
+      acked = true
+    }
+    if send and io_release_ready != 0 {
+      wrap count += 1
+      if count == beatCount - 1 {
+        state = if voluntary != 0 { State.waiting } else { State.idle }
+      }
+    }
+  } elif state == State.waiting {
+    if io_mem_grant != 0 {
+      acked = true
+    }
+    if acked {
+      state = State.idle
+    }
+  }
+}

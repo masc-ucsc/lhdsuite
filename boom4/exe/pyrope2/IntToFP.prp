@@ -1,0 +1,51 @@
+const recode  = import("FloatBits.recode")
+const leading = import("FloatBits.leading")
+// Round a normalized integer directly to the HardFloat recoded format.
+// The input has at most 64 significant bits and cannot overflow either format.
+comb roundInteger<e, f>(magnitude:U64, rm:U3, shift:U6, sign:U1) -> (data:Unsigned(bits=e + f + 2), flags:U5) {
+  comptime const drop = 63 - f
+  const guard     = magnitude#[drop - 1] != 0
+  const sticky    = magnitude#[0..<(drop - 1)] != 0
+  const inexact   = guard or sticky
+  const increment = ((rm == 0 or rm == 4) and guard) or (
+      inexact and ((rm == 2 and sign != 0) or (rm == 3 and sign == 0))
+    )
+  const retained  = magnitude#[drop..+(f + 1)]
+  mut rounded:Unsigned(bits=f + 2) = retained + U1(increment)
+  if rm == 0 and guard and !sticky {
+    rounded#[0] = 0
+  }
+  if rm == 6 and inexact {
+    rounded#[0] = 1
+  }
+  const exponent = (1 << e) + 63 - shift + rounded#[f + 1]
+  // Zero is recoded by clearing the category, keeping the low exponent bits.
+  const encoded = if magnitude == 0 { exponent#[0..+(e - 2)] } else { exponent }
+  data  = (sign << (e + f + 1)) | (encoded << f) | rounded#[0..+f]
+  flags = U5(inexact)
+}
+
+// Integer to single/double recoded float with the exception flags, the result
+// `latency` cycles after the request. The caller starts a token under its
+// request valid (IntToFPUnit), so each stage loads only for a conversion in
+// flight. The one output packs (data:U65, exc:U5), exc in the high bits.
+pub pipe[latency] IntToFP<latency=2>(in1:U64, rm:U3, typ:U2, typeTagIn:U2, wflags:U1) -> (result:U70) {
+  cassert(latency >= 1)
+  const wide          = typeTagIn#[0]
+  const signedInput   = typ#[0] == 0
+  const operand:U64   = if typ#[1] != 0 { in1 }
+    elif signedInput and in1#[31] != 0 { 0xffffffff00000000 | in1#[0..+32] }
+    else { in1#[0..+32] }
+  const negative      = U1(signedInput and operand#[63] != 0)
+  const magnitude:U64 = if negative != 0 { (-operand)#[0..+64] } else { operand }
+  const shift         = leading<width=64>(value=magnitude)
+  const significand   = (magnitude << shift)#[0..+64]
+  const single        = roundInteger<e=8, f=23>(magnitude=significand, rm, shift, sign=negative)
+  const double        = roundInteger<e=11, f=52>(magnitude=significand, rm, shift, sign=negative)
+  const boxed         = if double.data#[61..+3] == 7 { double.data & 0x1efefffffffffffff } else { double.data }
+  const converted     = if wide != 0 { boxed } else { (boxed#[33..+32] << 33) | single.data }
+  const flags         = if wide != 0 { double.flags } else { single.flags }
+  const data:U65      = if wflags != 0 { converted } else { recode(data=in1, wide=wide) }
+  const exc:U5        = if wflags != 0 { flags } else { 0 }
+  result = (data, exc)#[..]
+}

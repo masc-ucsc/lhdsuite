@@ -909,8 +909,8 @@ CORES = {
     },
     "boom": {
         # chipyard SmallBoomV4Config BoomTile: the BOOM v4 out-of-order core + L1
-        # I/D caches + PTW, the cone of the firtool emit. boom4/ replaced the old
-        # boom/ tree (one Pyrope port, no separate pyrope2 directory).
+        # I/D caches + PTW, the cone of the firtool emit. Both trees share the
+        # Small tile interface and Pyrope driver.
         "pkg": "//boom4",
         "top": "BoomTile",
         # Timing constraints (clock, IO delays, reset false paths; ps, for the asap7 library in tech/asap7).
@@ -924,7 +924,7 @@ CORES = {
         "v_flags": "",
         "color_algs": ["synth"],
         "synth_only": True,
-        "pyrope2": False,
+        "pyrope2": True,
         # Free-running throughput driver + cross-language oracle (like rocket):
         # a TileLink-C responder serves a fixed RV64 loop on the boot line
         # (0x10000) and LFSR data elsewhere; the loop walks memory one cache
@@ -937,12 +937,8 @@ CORES = {
         "sim_tb_unit": "BoomTile",
         "sim_marker": "boom:",
         "sim_sets": "--set compile.unknown_zero=true",
-        # Identical from lhd sim on the boom4 .prp tree and Verilator at 100k
-        # cycles (re-pinned 2026-11-29: the TLBuffer channel queues became fluid
-        # stages whose payload is unknown while not valid, so both drivers fold
-        # out_a/out_c bits only while that channel is valid; lhd sim, Verilator
-        # on Verilog emitted from the Pyrope and Verilator on boom4/verilog all
-        # agreed). Do NOT re-pin from one side's output.
+        # Pinned 100k-cycle Pyrope checksum. Both Pyrope trees must match.
+        # The older Chisel elaboration has different timing (boom4/README.md).
         "sim_expect": "sum=3207369430028467968",
         "verilator_tb": "boom_tb_verilator.cpp",
         "verilator_flags": "",

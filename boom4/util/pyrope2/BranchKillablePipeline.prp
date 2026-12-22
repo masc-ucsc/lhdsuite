@@ -1,0 +1,52 @@
+// BOOM's BranchKillablePipeline: a fixed-latency micro-op pipeline. A token dies
+// when a branch it depends on mispredicts (mask & mispredict_mask, per token), and
+// every stage clears resolved branches from the mask it carries (mask &
+// ~resolve_mask), so the kill stays explicit. Each stage's mask is an empty
+// register whose valid is the stage's live bit: a killed token only drops its
+// valid while the payload keeps shifting. io_flush is the unit's Clear: like
+// reset, it empties every stage.
+pub mod BranchKillablePipeline<stages=3, pregBits=6, robBits=5, branches=8>(
+  clock:Clock,
+  io_brupdate_b1_mispredict_mask:Unsigned(bits=branches),
+  io_brupdate_b1_resolve_mask:Unsigned(bits=branches),
+  io_flush:Clear,
+  io_req_bits_uop_br_mask:Unsigned(bits=branches),
+  io_req_bits_uop_dst_rtype:U2,
+  io_req_bits_uop_pdst:Unsigned(bits=pregBits),
+  io_req_bits_uop_rob_idx:Unsigned(bits=robBits),
+  io_req_valid:U1,
+  reset:Reset,
+) -> (
+  io_resp_bits_uop_br_mask:Unsigned(bits=branches)@[],
+  io_resp_bits_uop_dst_rtype:U2@[],
+  io_resp_bits_uop_pdst:Unsigned(bits=pregBits)@[],
+  io_resp_bits_uop_rob_idx:Unsigned(bits=robBits)@[],
+  io_resp_valid:U1@[],
+) {
+  cassert(stages >= 1)
+  type BrMask = Unsigned(bits=branches)
+  type Tag    = Unsigned(bits=robBits + pregBits + 2)
+  // The token entering the next stage: its valid rides on the mask.
+  mut mask:BrMask = io_req_bits_uop_br_mask
+  mut tag:Tag     = (io_req_bits_uop_rob_idx, io_req_bits_uop_pdst, io_req_bits_uop_dst_rtype)#[..]
+  mask.[valid] = io_req_valid == 1
+  for i in 0..<stages {
+    reg stage_mask:BrMask = nil // stage_mask.[valid] is this stage's live bit
+    reg stage_tag:Tag     = nil // meaningful only while stage_mask is valid
+    const held_mask = stage_mask
+    const held_tag  = stage_tag
+    stage_mask = mask & ~io_brupdate_b1_resolve_mask // invalid when the token is
+    stage_tag  = tag
+    if (mask & io_brupdate_b1_mispredict_mask) != 0 {
+      stage_mask = nil
+    }
+    mask = held_mask
+    tag  = held_tag
+  }
+  const live = mask.[valid]
+  io_resp_valid              = if live { 1 } else { 0 }
+  io_resp_bits_uop_br_mask   = if live { mask } else { 0b? }
+  io_resp_bits_uop_rob_idx   = tag#[0..+robBits]
+  io_resp_bits_uop_pdst      = tag#[robBits..+pregBits]
+  io_resp_bits_uop_dst_rtype = tag#[(robBits + pregBits)..+2]
+}

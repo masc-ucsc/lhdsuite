@@ -1,0 +1,126 @@
+const decode  = import("FloatBits.decode")
+const leading = import("FloatBits.leading")
+
+// HardFloat MulAddRecFN. e is the IEEE exponent width, p includes the hidden bit.
+// Only the values needed after the multiply travel with the product.
+pub type Alignment<e, p> = (
+  isSigNaNAny:U1,
+  isNaNAOrB:U1,
+  isNaNC:U1,
+  isInfA:U1,
+  isInfB:U1,
+  isInfC:U1,
+  isZeroA:U1,
+  isZeroB:U1,
+  isZeroC:U1,
+  signProd:U1,
+  doSubMags:U1,
+  CIsDominant:U1,
+  sExpSum:Unsigned(bits=e + 2),
+  CDom_CAlignDist:Unsigned(bits=std.clog2(p + 1)),
+  highAlignedSigC:Unsigned(bits=p + 2),
+  bit0AlignedSigC:U1,
+)
+
+pub type Raw<e, p> = (
+  invalid:U1,
+  nan:U1,
+  inf:U1,
+  zero:U1,
+  sign:U1,
+  exponent:Unsigned(bits=e + 2),
+  significand:Unsigned(bits=p + 3),
+)
+
+pub comb align<e, p>(
+  a:Unsigned(bits=e + p + 1),
+  b:Unsigned(bits=e + p + 1),
+  c:Unsigned(bits=e + p + 1),
+  op:U2,
+) -> (addend:Unsigned(bits=2*p), info:Alignment<e,p>, left:Unsigned(bits=p), right:Unsigned(bits=p)) {
+  const x          = decode<e=e, p=p>(value=a)
+  const y          = decode<e=e, p=p>(value=b)
+  const z          = decode<e=e, p=p>(value=c)
+  const sign       = x.sign ^ y.sign ^ op#[1]
+  const subtract   = sign ^ z.sign ^ op#[0]
+  const alignedExp = x.exponent + y.exponent - (1 << e) + p + 3
+  const distance   = (alignedExp - z.exponent)#[0..+(e + 3)]
+  const minimum    = x.zero or y.zero or distance#[e + 2] != 0
+  const dominant   = !z.zero and (minimum or distance <= p)
+  comptime const limit = 3*p + 2
+  const shift = if minimum { 0 } elif distance < limit { distance#[0..+std.clog2(limit + 1)] } else { limit }
+
+  // Complement after the shift so subtraction fills both the high and low padding.
+  const magnitude:Unsigned(bits=3*p + 6) = (z.significand << (2*p + 5)) >> shift
+  const aligned                          = if subtract != 0 { ~magnitude } else { magnitude }
+  // HardFloat ORs the low groups of four displaced beyond the three guard bits.
+  comptime const pad = (2*p + 2) & 3
+  const groups = z.significand << pad
+  mut extra = false
+  for i in 0..<(((3*p + 2) >> 2) - ((2*p + 2) >> 2)) {
+    extra = extra or ((shift >> 2) > ((2*p + 2) >> 2) + i and groups#[(4*i)..+4] != 0)
+  }
+  left                 = x.significand
+  right                = y.significand
+  addend               = aligned#[3..+(2*p)]
+  info.isSigNaNAny     = U1(x.signaling or y.signaling or z.signaling)
+  info.isNaNAOrB       = U1(x.nan or y.nan)
+  info.isNaNC          = U1(z.nan)
+  info.isInfA          = U1(x.inf)
+  info.isInfB          = U1(y.inf)
+  info.isInfC          = U1(z.inf)
+  info.isZeroA         = U1(x.zero)
+  info.isZeroB         = U1(y.zero)
+  info.isZeroC         = U1(z.zero)
+  info.signProd        = sign
+  info.doSubMags       = subtract
+  info.CIsDominant     = U1(dominant)
+  info.sExpSum         = if dominant { z.exponent } else { (alignedExp - p)#[0..+(e + 2)] }
+  info.CDom_CAlignDist = shift#[0..+std.clog2(p + 1)]
+  info.highAlignedSigC = aligned#[(2*p + 3)..+(p + 2)]
+  info.bit0AlignedSigC = subtract ^ U1(extra or magnitude#[0..+3] != 0)
+}
+
+pub comb normalize<e, p>(info:Alignment<e,p>, product:Unsigned(bits=2*p + 1), rm:U3) -> (raw:Raw<e,p>) {
+  const subtract = info.doSubMags
+  const signC    = info.signProd ^ subtract
+  const high     = (info.highAlignedSigC + product#[2*p])#[0..+(p + 2)]
+  const low      = product#[0..+(2*p)]
+
+  // The addend dominates. Restore its alignment and collect the discarded product bits.
+  const upper:Unsigned(bits=2*p + 2) = if subtract != 0 {
+    ~((high << p) | low#[p..+p])#[0..+(2*p + 2)]
+  } else {
+    (info.highAlignedSigC#[p..+2] << (2*p - 1)) | (high#[0..+p] << (p - 1)) | low#[(p + 1)..+(p - 1)]
+  }
+  const discarded                    = if subtract != 0 { low#[0..+p] != (1 << p) - 1 } else { low#[0..+(p + 1)] != 0 }
+  const restored                     = (upper << info.CDom_CAlignDist)#[0..+(2*p + 2)]
+  const cSig                         = (restored#[p..+(p + 2)] << 1) | U1(discarded or restored#[0..+p] != 0)
+
+  // Otherwise normalize in pairs. The rounder consumes the final single-bit shift.
+  const negative                   = high#[2]
+  const sum:Unsigned(bits=2*p + 3) = (high#[0..+2] << (2*p + 1)) | (low << 1) | info.bit0AlignedSigC
+  const absolute                   = if negative != 0 { ~sum } else { (sum + subtract)#[0..+(2*p + 3)] }
+  const shift                      = leading<stride=2, width=(2*p + 3)>(value=absolute) << 1
+  const normalized                 = (absolute << shift)#[0..+(2*p + 4)]
+  const cancelled                  = normalized#[(2*p + 2)..+2] == 0
+  const sumSig                     = (normalized#[(p + 2)..+(p + 2)] << 1) | U1(normalized#[0..+(p + 2)] != 0)
+  const sumSign                    = if cancelled { U1(rm == 2) } else { info.signProd ^ negative }
+  const dominant                   = info.CIsDominant != 0
+  const infProduct                 = info.isInfA | info.isInfB
+  const inf                        = infProduct | info.isInfC
+  const bothZero                   = (info.isZeroA | info.isZeroB) & info.isZeroC
+  const zeroSign                   = if rm == 2 { info.signProd | signC } else { info.signProd & signC }
+  const finiteSign                 = if dominant { signC } else { sumSign }
+  const invalidSum                 = ~info.isNaNAOrB & infProduct & info.isInfC & subtract
+  raw.invalid     = info.isSigNaNAny | (info.isInfA & info.isZeroB) | (info.isZeroA & info.isInfB) | invalidSum
+  raw.nan         = info.isNaNAOrB | info.isNaNC
+  raw.inf         = inf
+  raw.zero        = bothZero | U1(!dominant and cancelled)
+  raw.sign        = (infProduct & info.signProd)
+    | (info.isInfC & signC)
+    | (bothZero & zeroSign)
+    | (U1(inf == 0 and bothZero == 0) & finiteSign)
+  raw.exponent    = (info.sExpSum - (if dominant { subtract } else { shift }))#[0..+(e + 2)]
+  raw.significand = if dominant { cSig } else { sumSig }
+}

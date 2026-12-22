@@ -1,13 +1,41 @@
 # BOOM v4
 
-The tile entry point is `pyrope/BoomTile.prp`. Its relative imports reach the
-five subsystem directories. `exe` corresponds to upstream `v4/exu`.
-`verilog/filelist.f` names the complete SmallBoomV4Config tile RTL, including
-its memory models. Its entries resolve relative to the filelist with `-F`.
-The RTL comes from the firtool-1.75.0 Chipyard elaboration recorded in
-`../boom/BUILD`. Source annotations identify modules from the BOOM generator.
-Shared Chisel and Rocket Chip support cells reside with their consumers or in
-`util`.
+The hand-maintained tile starts at [pyrope2/BoomTile.prp](pyrope2/BoomTile.prp).
+It imports matching `pyrope2` packages in `common`, `exe`, `ifu`, `lsu` and `util`.
+The original [pyrope/BoomTile.prp](pyrope/BoomTile.prp) remains the simulation
+reference. Both trees use Chipyard’s shared `Fibonacci16` helper.
+
+The Scala reference is `chipyard/generators/boom/src/main/scala/v4`.
+Here `exe` corresponds to `v4/exu`. `verilog/filelist.f` names the complete
+SmallBoomV4Config RTL, including memory models. Its paths are relative to the
+filelist when read with `-F`.
+
+## Where to change the implementation
+
+- [BoomConfig](common/pyrope2/BoomConfig.prp) takes the `BoomCoreParams` field
+  names and derives widths, queue sizes and cache geometry at compile time.
+  [BoomPresets](common/pyrope2/BoomPresets.prp) describes the resource mixes.
+  The integrated tile is RV64 with virtual memory, four or eight fetch slots
+  and one or two LSU address ports. The configuration assertions describe
+  additional constraints on combinations of settings.
+- [MicroOp](common/pyrope2/MicroOp.prp) defines records carried by the memory
+  and unique execution paths. [MemExeUnit](exe/pyrope2/MemExeUnit.prp)
+  shares operand forwarding, replay and branch recovery across data ports.
+  `hasAgen` selects address generation and `agenStage` adds its extra stage.
+- [Priority](util/pyrope2/Priority.prp) selects among requests for the FTQ,
+  integer and FP writeback, cache data and metadata. Port zero wins ties.
+  The four `IssueUnitCollapsing` entry points keep the public names used
+  by the shared drivers. They handle FP, memory, unique and ALU issue
+  respectively and share scheduling and wakeup logic.
+- [FloatBits](exe/pyrope2/FloatBits.prp), [FmaStages](exe/pyrope2/FmaStages.prp),
+  [FloatRound](exe/pyrope2/FloatRound.prp) and [FloatDivide](exe/pyrope2/FloatDivide.prp)
+  follow `generators/hardfloat/hardfloat/src/main/scala`. `e` counts IEEE exponent
+  bits and `p` includes the implicit leading bit. The same code handles
+  `(e=8, p=24)` and `(e=11, p=53)`. [FmaPipe](exe/pyrope2/FmaPipe.prp) keeps
+  the stage boundaries explicit.
+- [CoherentBuffer](common/pyrope2/CoherentBuffer.prp) uses fluid channels.
+  [BoomWritebackUnit](lsu/pyrope2/BoomWritebackUnit.prp) sequences the cache
+  reads, beats and release acknowledgement.
 
 ## Configure a tile
 
@@ -16,9 +44,9 @@ BOOM4 directory can derive a three-wide core with its own protection settings an
 shared predictor geometry.
 
 ```pyrope
-const config = import("boom4/common/pyrope/BoomConfig")
-const presets = import("boom4/common/pyrope/BoomPresets")
-const tile = import("boom4/pyrope/BoomTile.BoomTile")
+const config = import("boom4/common/pyrope2/BoomConfig")
+const presets = import("boom4/common/pyrope2/BoomPresets")
+const tile = import("boom4/pyrope2/BoomTile.BoomTile")
 comptime const core = config.params<B=presets.large>(
   nPMPs=16, nLocalInterrupts=4, ftq=config.fetchTargetQueue(nEntries=48), alpha21264BPD=true)
 ```
@@ -30,13 +58,11 @@ can supply its Pyrope bank module via `branchPredictor`. The bank receives one
 physical fetch bank and its training update and returns three prediction stages
 and FTQ metadata. A Medium tile using the example bank completed the 256-line memory walk. [Example predictor](ifu/sim/fixtures/LastTargetBank.prp)
 
-The coherent example binds four records to the same tile and forwards TileLink
+The mixed SoC example uses the original `pyrope` tree. It binds four records to the same tile and forwards TileLink
 probes and dirty releases. The tile uses a 32-bit physical address and 64-bit external TileLink data. Its frontend supports the four- and eight-slot fetch widths of the supplied v4 presets. Its regression also runs with one, two and three
 populated BOOM sockets. [Mixed SoC configurations](../mixed_soc/pyrope/TileProfiles.prp)
 
-The Pyrope port starts from the reachable `../boom/pyrope2` small-tile
-implementation. `common/pyrope/BoomConfig.prp` defines the supported tile
-parameters. The `cs152BaselineCore` preset uses the upstream single-lane teaching core’s four-entry ROB, 33 integer registers, disabled predictor and RAS, and its four issue-queue sizes. It inherits the upstream 32-way data TLB. `common/pyrope/BoomPresets.prp` supplies the Medium, Large, Mega, Mega Tapeout and Giga resource records. The Medium, Large, Mega, Mega Tapeout and Giga execution widths run complete tiles with the current LSU. The coherent system runs complete tiles with one, two, five and three dispatch lanes on harts 12–15 respectively. The harts have one integer ALU per dispatch lane. Hart 14 has two FP issue ports and each other hart has one. Hart 14 has three memory issue ports. Each other hart has two. The five-wide hart uses two address generators. All four harts have one unique unit. The issue queues support a configurable number of slow entries.
+The `cs152BaselineCore` preset uses the upstream single-lane teaching core’s four-entry ROB, 33 integer registers, disabled predictor and RAS, and its four issue-queue sizes. It inherits the upstream 32-way data TLB. `common/pyrope2/BoomPresets.prp` supplies the Medium, Large, Mega, Mega Tapeout and Giga resource records. The Medium, Large, Mega, Mega Tapeout and Giga execution widths run complete tiles with the current LSU. The coherent system runs complete tiles with one, two, five and three dispatch lanes on harts 12–15 respectively. The harts have one integer ALU per dispatch lane. Hart 14 has two FP issue ports and each other hart has one. Hart 14 has three memory issue ports. Each other hart has two. The five-wide hart uses two address generators. All four harts have one unique unit. The issue queues support a configurable number of slow entries.
 Column issue uses one queue per ALU. Large and Giga rotate dispatch across three and five columns. Mega Tapeout dispatches one operation per column using the integer rename allocation and configures a four-stage multiplier and registers address generation. The multiplier test exercises latencies one through five, including signed high products, bubbles and flushes. The optional LSU load-to-store-data path matches younger integer stores by physical source and verifies the load generation at writeback.
 
 The upstream three-wide CS152 default assigns all 32 ALU issue slots to the slow region. BOOM requires three fast slots to accept a dispatch row. Its eight-entry fetch buffer also fails the upstream divisibility requirement for a three-wide core. `BoomPresets.cs152Default()` reproduces that upstream elaboration error. The profile checker runs `cs152Default(numSlowAluEntries=28, fetchEntries=12)`, which leaves four fast slots and four complete fetch-buffer rows. Mega Tapeout also exposes the upstream shared cache/predictor port switch via `megaTapeoutCore(singlePorted=false)`.
@@ -134,7 +160,43 @@ The CSR file supports zero through 29 hardware performance counters. Medium sele
 
 ## Reproduce the checks
 
-Run from the suite root with the local LiveHD build on PATH. The profile checker runs single tiles, homogeneous and heterogeneous meshes, and the subsystem simulations.
+Run from the suite root using the sibling LiveHD checkout. The local override
+includes the fixes for loop carry values, record assignments and match arms.
+
+```sh
+export PATH="$PWD/../livehd/bazel-bin/lhd:$PATH"
+bazel test //bench:boom_compile_pyrope2 //bench:boom_sim_pyrope2 \
+    //bench:boom_compile_pyrope //bench:boom_sim_pyrope --override_module=livehd=../livehd
+lhd pyrope style boom4/pyrope2/*.prp boom4/*/pyrope2/*.prp
+python3 boom4/scripts/check_pyrope2.py --lhd "$(command -v lhd)" --jobs 4
+lhd formal verify boom4/verif/PriorityCheck.prp --top PriorityCheck.PriorityCheck \
+    --set formal.effort=proof --workdir /tmp/boom4-priority-proof
+lhd sim boom4/verif/DivideCheck.prp --set compile.unknown_zero=true \
+    --set sim.init_zero=true --workdir /tmp/boom4-divide
+lhd lec --ref boom4/exe/pyrope/RocketALU.prp --impl boom4/exe/pyrope2/RocketALU.prp \
+    --top RocketALU.RocketALU --set formal.effort=proof --workdir /tmp/boom4-alu-proof
+```
+
+The profile script stages only the new BOOM tree, rebinds the existing
+subsystem drivers in a temporary directory and exercises 12 tile configurations.
+Set `TMPDIR` to a filesystem with enough free inodes for concurrent graph builds.
+The six named sizes run the memory walk and dependent FP programs. Other
+cases vary FMA latency, divider availability, atomics and FPU presence.
+`PriorityCheck` proves the six-port selection and ready mask for arbitrary
+requests and backpressure. `DivideCheck` compares both precisions with the
+original divide/square-root units for 65,536 cycles.
+
+The 100,000-cycle checksum for both Pyrope trees is `3207369430028467968`.
+The older Verilator signature `6034797118373429972` comes from a different
+tile timing model. Matching the Pyrope checksum is a regression check.
+It does not establish cycle equivalence with the Chisel RTL. The RTL wrapper
+in `verif/BoomTileRtl.prp` excludes optional Pyrope ports. Compilation can
+defer assertion and one-hot checks to simulation.
+
+### Reference tree and mixed SoC
+
+These commands exercise the original drivers and Verilator alongside the
+mixed tile configurations.
 
 ```sh
 python3 mixed_soc/scripts/check_profiles.py --lhd ../livehd/bazel-bin/lhd/lhd
@@ -155,7 +217,6 @@ verilator --cc --exe --build -j 4 -Wno-fatal -DSYNTHESIS --top-module BoomTile \
 /tmp/boom4-verilator/VBoomTile --cycles 100000
 ```
 
-The default Pyrope and Verilator runs both print `sum=6034797118373429972`.
 The cache driver checks returned refill data for each combination of the two
 port and timing flags. The issue driver checks backpressure with zero and four
 slow entries. The priority search driver checks all 32 five-bit masks in both

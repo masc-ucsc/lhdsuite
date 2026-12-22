@@ -1,0 +1,89 @@
+// Round a HardFloat raw result with two extra bits. Tininess is detected
+// after rounding. The least significant bit of sig is sticky.
+pub comb roundRaw<e, p, ew=e, normalize=true>(
+  exponent:Unsigned(bits=ew + 2),
+  inf:U1,
+  infinite:U1=0,
+  invalid:U1,
+  nan:U1,
+  rm:U3,
+  sig:Unsigned(bits=p + 3),
+  sign:U1,
+  zero:U1,
+) -> (data:Unsigned(bits=e + p + 1), flags:U5) {
+  comptime const minNorm = (1 << (e - 1)) + 2
+  comptime const minExp  = minNorm - p + 1
+  comptime const infExp  = 6 << (e - 2)
+  const nearest = rm == 0 or rm == 4
+  const up      = (rm == 2 and sign != 0) or (rm == 3 and sign == 0)
+  const down    = normalize and sig#[p + 2] != 0
+
+  // For a subnormal result the rounding position moves up one bit per
+  // exponent step. One additional position accounts for a significand >= 2.
+  mut mask:Unsigned(bits=p + 3) = if down { 7 } else { 3 }
+  for i in 0..=p {
+    if exponent#[0..+(e + 1)] < minNorm - i {
+      mask#[i + 2] = 1
+    }
+  }
+  const position = mask ^ (mask >> 1)
+  const guard    = (sig & position) != 0
+  const extra    = (sig & (mask >> 1)) != 0
+  const lost     = guard or extra
+  mut rounded:Unsigned(bits=p + 2) = (sig & ~mask) >> 2
+  if (nearest and guard) or (up and lost) {
+    rounded = ((sig | mask) >> 2) + 1
+    if rm == 0 and !extra {
+      rounded = rounded & ~(mask#[1..+(p + 2)])
+    }
+  } elif rm == 6 and lost {
+    rounded = rounded | (position >> 1)
+  }
+
+  const exp        = exponent#sext[0..+(ew + 2)] + rounded#[p..+2]
+  const isNaN      = invalid != 0 or nan != 0
+  const specialInf = infinite != 0 or inf != 0
+  const finite     = !isNaN and !specialInf and zero == 0
+  const tiny       = exp < minExp
+  const overflow   = finite and exp >= infExp
+  const saturate   = overflow and !(nearest or up)
+  const minimum    = finite and tiny and (up or rm == 6)
+  const isInf      = specialInf or (overflow and !saturate)
+
+  // A carry at the normal/subnormal boundary can bring the result back
+  // into the normal range before tininess is tested.
+  const normalGuard     = if down { sig#[2] } else { sig#[1] }
+  const normalLost      = (down and sig#[2] != 0) or sig#[0..+2] != 0
+  const normalIncrement = (nearest and normalGuard != 0) or (up and normalLost)
+  const carry           = if down { rounded#[p + 1] } else { rounded#[p] }
+  const boundary        = if down { mask#[3..+2] } else { mask#[2..+2] }
+  const recovered       = boundary == 1 and carry != 0 and guard and normalIncrement
+  const subnormal       = exponent#sext[e..+(ew + 2 - e)] <= 0 and boundary#[0] != 0
+  const underflow       = finite and (tiny or (lost and subnormal and !recovered))
+  const inexact         = overflow or (finite and (tiny or lost))
+
+  // Preserve the low exponent bits for zero, infinity and NaN encodings.
+  mut encoded:Unsigned(bits=e + 1) = exp#[0..+(e + 1)]
+  if zero != 0 or tiny {
+    encoded#[(e - 2)..+3] = 0
+  }
+  if minimum {
+    encoded = minExp
+  }
+  if saturate {
+    encoded = infExp - 1
+  }
+  if isInf {
+    encoded#[(e - 2)..+3] = 6
+  }
+  if isNaN {
+    encoded#[(e - 2)..+3] = 7
+  }
+  const fraction = if isNaN { 1 << (p - 2) }
+    elif saturate { (1 << (p - 1)) - 1 }
+    elif zero != 0 or tiny { 0 }
+    elif down { rounded#[1..+(p - 1)] }
+    else { rounded#[0..+(p - 1)] }
+  data  = (U1(!isNaN and sign != 0) << (e + p)) | (encoded << (p - 1)) | fraction
+  flags = (invalid << 4) | (infinite << 3) | (U1(overflow) << 2) | (U1(underflow) << 1) | U1(inexact)
+}

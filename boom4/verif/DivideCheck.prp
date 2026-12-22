@@ -1,0 +1,66 @@
+const single = import("../exe/pyrope/DivSqrtRecFM_small_e8_s24.DivSqrtRecFM_small_e8_s24")
+const double = import("../exe/pyrope/DivSqrtRecFM_small_e11_s53.DivSqrtRecFM_small_e11_s53")
+const divide = import("../exe/pyrope2/FloatDivide.divide")
+
+// Exercise back-to-back requests and stalls. Both implementations see the
+// same bit patterns, including zero, NaNs, infinities and subnormals.
+pub mod DivideCheck(
+  clock:Clock,
+  reset:Reset,
+  a:U65,
+  b:U65,
+  root:U1,
+  valid:U1,
+  rm:U3,
+) -> (doubleMatch:Bool@[], handshake:Bool@[], singleMatch:Bool@[]) {
+  const refS = single(
+    clock,
+    reset,
+    io_a=a#[0..+33],
+    io_b=b#[0..+33],
+    io_sqrtOp=root,
+    io_inValid=valid,
+    io_roundingMode=rm,
+  )
+  const refD = double(clock, reset, io_a=a, io_b=b, io_sqrtOp=root, io_inValid=valid, io_roundingMode=rm)
+  const newS = divide<e=8, p=24>(
+    clock,
+    reset,
+    io_a=a#[0..+33],
+    io_b=b#[0..+33],
+    io_sqrtOp=root,
+    io_inValid=valid,
+    io_roundingMode=rm,
+  )
+  const newD = divide<e=11, p=53>(clock, reset, io_a=a, io_b=b, io_sqrtOp=root, io_inValid=valid, io_roundingMode=rm)
+  handshake   = refS.io_inReady == newS.io_inReady
+    and refS.io_outValid_div == newS.io_outValid_div
+    and refS.io_outValid_sqrt == newS.io_outValid_sqrt
+    and refD.io_inReady == newD.io_inReady
+    and refD.io_outValid_div == newD.io_outValid_div
+    and refD.io_outValid_sqrt == newD.io_outValid_sqrt
+  singleMatch = (refS.io_outValid_div | refS.io_outValid_sqrt) == 0
+    or (refS.io_out == newS.io_out and refS.io_exceptionFlags == newS.io_exceptionFlags)
+  doubleMatch = (refD.io_outValid_div | refD.io_outValid_sqrt) == 0
+    or (refD.io_out == newD.io_out and refD.io_exceptionFlags == newD.io_exceptionFlags)
+}
+
+test DivideCheck.results {
+  mut dut       = DivideCheck
+  mut value:U65 = 0x123456789abcdef01
+  tick 65536 {
+    dut.reset = clock < 2
+    dut.valid = U1(clock >= 2 and clock%7 != 0)
+    dut.root  = value#[7]
+    dut.rm    = value#[12..+3]
+    dut.a     = value
+    wrap value = value*6364136223846793005 + 1
+    dut.b = value
+    step
+    if clock >= 2 {
+      assert(dut.handshake, "request and result timing")
+      assert(dut.singleMatch, "single-precision data and flags")
+      assert(dut.doubleMatch, "double-precision data and flags")
+    }
+  }
+}

@@ -1,0 +1,101 @@
+// BOOM uses the five-bit function codes of rocket/ALU.scala. The compare
+// result here is SLT. Branch inversion is handled by the branch unit.
+comb unary<width>(a:Unsigned(bits=width), op:U2) -> (count:U7) {
+  mut leading:U7  = width
+  mut trailing:U7 = width
+  for i in 0..<width {
+    if a#[i] != 0 {
+      leading = width - 1 - i
+    }
+    if a#[width - 1 - i] != 0 {
+      trailing = width - 1 - i
+    }
+  }
+  count = if op == 0 { leading } elif op == 1 { trailing } else { a#+[..] }
+}
+
+pub comb RocketALU(io_dw:U1, io_fn:U5, io_in1:U64, io_in2:U64) -> (io_out:U64) {
+  const word       = io_dw == 0
+  const a:U64      = io_in1
+  const b:U64      = io_in2
+  const source:U64 = if word { a#[0..+32] } else { a }
+  const shift      = if word { b#[0..+5] } else { b#[0..+6] }
+  const inverse    = if word { (-shift)#[0..+5] } else { (-shift)#[0..+6] }
+  const less       = if io_fn#[1] != 0 { a < b } else { a#sext[..] < b#sext[..] }
+  mut result:U64 = 0
+  match io_fn {
+    == 0 {
+      wrap result = a + b
+    }
+    == 1 {
+      wrap result = source << shift
+    }
+    == 4 {
+      result = a ^ b
+    }
+    == 5 {
+      result = source >> shift
+    }
+    == 6 {
+      result = a | b
+    }
+    == 7 {
+      result = a & b
+    }
+    == 10 {
+      wrap result = a - b
+    }
+    == 11 {
+      const signed = if word { a#sext[0..+32] } else { a#sext[..] }
+      wrap result = signed >> shift
+    }
+    in (12, 13, 14, 15) {
+      result = U1(less)
+    }
+    == 16 {
+      const imm = b#[0..+12]
+      if imm == 0x287 or imm == 0x6b8 {
+        for i in 0..<8 {
+          const byte = a#[(8*i)..+8]
+          if imm == 0x287 {
+            result#[(8*i)..+8] = if byte != 0 { 255 } else { 0 }
+          } else {
+            result#[(56 - 8*i)..+8] = byte
+          }
+        }
+      } elif imm == 0x80 {
+        result = a#[0..+16]
+      } elif imm == 0x604 {
+        wrap result = a#sext[0..+8]
+      } elif imm == 0x605 {
+        wrap result = a#sext[0..+16]
+      } elif word {
+        result = unary<width=32>(a=a#[0..+32], op=b#[0..+2])
+      } else {
+        result = unary<width=64>(a, op=b#[0..+2])
+      }
+    }
+    == 17 {
+      wrap result = (source << shift) | (source >> inverse)
+    }
+    == 18 {
+      wrap result = (source >> shift) | (source << inverse)
+    }
+    == 19 {
+      result = a#[shift]
+    }
+    == 24 {
+      result = a & ~b
+    }
+    == 25 {
+      result = a | ~b
+    }
+    == 26 {
+      result = a ^ ~b
+    }
+    in (28, 29, 30, 31) {
+      result = if less != (io_fn#[0] != 0) { b } else { a }
+    }
+  }
+  io_out = if word { result#sext[0..+32]#[0..+64] } else { result }
+}

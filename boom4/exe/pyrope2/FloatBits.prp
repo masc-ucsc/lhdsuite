@@ -1,0 +1,82 @@
+// Convert HardFloat's recoded sign, exponent and fraction to IEEE bits.
+comb ieee<e, f>(x:Unsigned(bits=e + f + 2)) -> (bits:Unsigned(bits=e + f + 1)) {
+  const exp         = x#[f..+(e + 1)]
+  const fraction    = x#[0..+f]
+  const category    = exp#[(e - 2)..+3]
+  const subnormal   = exp < (1 << (e - 1)) + 2
+  const encoded     = if category >= 6 { (1 << e) - 1 } elif subnormal { 0 } else { (exp + (1 << (e - 1)) - 1)#[0..+e] }
+  const shift       = (1 - exp)#[0..+std.clog2(f)]
+  const significand = if subnormal { ((U1(category != 0) << (f - 1)) | (fraction >> 1)) >> shift }
+    elif category == 6 { 0 }
+    else { fraction }
+  bits = (x#[e + f + 1] << (e + f)) | (encoded << f) | significand
+}
+
+pub comb unbox(value:U65) -> (bits:U64) {
+  const d = ieee<e=11, f=52>(x=value)
+  const s = ieee<e=8, f=23>(x=(value#[31] << 32) | (value#[52] << 31) | value#[0..+31])
+  bits = if value#[61..+3] == 7 { (d#[32..+32] << 32) | s } else { d }
+}
+
+// Distance to the highest nonzero group, saturated at the last group.
+// A zero significand is distinguished separately by the exponent logic.
+pub comb leading<width, stride=1>(
+  value:Unsigned(bits=width)
+) -> (distance:Unsigned(bits=std.clog2((width + stride - 1)/stride))) {
+  comptime const last = (width - 1)/stride
+  distance = last
+  for i in 1..=last {
+    comptime const count = if (i + 1)*stride <= width { stride } else { width - i*stride }
+    if value#[(i*stride)..+count] != 0 {
+      distance = last - i
+    }
+  }
+}
+
+comb encode<e, f>(raw:Unsigned(bits=e + f + 1)) -> (bits:Unsigned(bits=e + f + 2)) {
+  const exponent = raw#[f..+e]
+  const fraction = raw#[0..+f]
+  const shift    = leading<width=f>(value=fraction)
+  comptime const bias = (1 << (e - 1)) + 1
+  const adjusted:Unsigned(bits=e + 1) = if exponent == 0 { bias - shift } else { bias + exponent }
+  const normalized                    = if exponent == 0 { (fraction << (shift + 1))#[0..+f] } else { fraction }
+  const category                      = if exponent == 0 and fraction == 0 { 0 }
+    elif exponent == (1 << e) - 1 and fraction != 0 { 7 }
+    else { adjusted#[(e - 2)..+3] }
+  bits = (raw#[e + f] << (e + f + 1)) | (category << (e + f - 2)) | (adjusted#[0..+(e - 2)] << f) | normalized
+}
+
+// NaN boxes carry the single's sign in bit 31 and exponent MSB in bit 52.
+pub comb recode(data:U64, wide:U1) -> (bits:U65) {
+  const raw:U64 = if wide != 0 { data } else { data | 0xffffffff00000000 }
+  const d       = encode<e=11, f=52>(raw)
+  const s       = encode<e=8, f=23>(raw=raw#[0..+32])
+  bits = d
+  if d#[61..+3] == 7 {
+    bits#[60]     = d#&[32..<52]
+    bits#[52]     = s#[31]
+    bits#[31]     = s#[32]
+    bits#[0..+31] = s#[0..+31]
+  }
+}
+
+pub comb decode<e, p>(
+  value:Unsigned(bits=e + p + 1)
+) -> (
+  exponent:Unsigned(bits=e + 1),
+  inf:Bool,
+  nan:Bool,
+  sign:U1,
+  signaling:Bool,
+  significand:Unsigned(bits=p),
+  zero:Bool,
+) {
+  const category = value#[(e + p - 3)..+3]
+  sign        = value#[e + p]
+  zero        = category == 0
+  inf         = category == 6
+  nan         = category == 7
+  signaling   = nan and value#[p - 2] == 0
+  exponent    = value#[(p - 1)..+(e + 1)]
+  significand = (U1(!zero) << (p - 1)) | value#[0..<(p - 1)]
+}
