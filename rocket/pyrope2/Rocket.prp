@@ -45,6 +45,8 @@ pub mod Rocket<C=defaultConfig>(clock:Clock, dTLBMiss:U1=0, dataAcquire:U1=0, da
             tag=dmemResponse.respTag, pair=tag, when=!dmemResponse.respValid and dmem.tag#[1..<6] != 0),
     pair = stage,
   )
+  // An answer that is not late belongs to the load accepted two cycles before.
+  requires((dmemResponse.respValid and dmemResponse.respHasData and !dmemResponse.respReplay) implies load.s2.[valid], "hit")
   ensures(dmem.valid implies dmem.tag < 64, "cpu_tag")
 {
   // One instruction. A stage is occupied by an instruction that executes, one
@@ -110,7 +112,7 @@ pub mod Rocket<C=defaultConfig>(clock:Clock, dTLBMiss:U1=0, dataAcquire:U1=0, da
   for i in 0..<2 {
     // Decode picked the source; the value is taken here. It is the register as
     // every older instruction leaves it, for each instruction that retires.
-    const operand@[inst.ex]
+    const operand:Unsigned(bits=C.xLen)@[inst.ex]
       ensures[inst]((hazardEnabled[i] and !decodeTrap) implies self == if hazardRegs[i] == 0 { 0 } else { rf.regs[hazardRegs[i]] })
       = if ex_bypass[i] { bypass[ex_lsb[i]] } else { (ex_msb[i] << 2) | ex_lsb[i] }
     ex_rs[i] = operand
@@ -262,7 +264,7 @@ pub mod Rocket<C=defaultConfig>(clock:Clock, dTLBMiss:U1=0, dataAcquire:U1=0, da
   const needsFence = decode.fence or (decode.amo and ibuf.inst#[26] != 0)
   const extInFlight = (C.roccOpcodes != 0 and roccBusy) or (C.vLen != 0 and vectorBusy) or ((exStage.valid and (exWB.rocc or exWB.vector)) or (memStage.valid and (memWB.rocc or memWB.vector)) or (wbStage.valid and (wbControl.rocc or wbControl.vector)))
   const waitFence = (extInFlight and (decode.fence or decode.csr != 0)) or (memoryBusy and ((decode.amo and ibuf.inst#[25] != 0) or decode.fence_i or (fencePending and decode.mem)))
-  const decodeTrap = csr.interrupt or csr.triggerDebug#[2] != 0 or fetchTrap or virtualInstruction or illegalInstruction
+  const decodeTrap@[inst.id] = csr.interrupt or csr.triggerDebug#[2] != 0 or fetchTrap or virtualInstruction or illegalInstruction
   const fault = if ibuf.firstFault != 0 { ibuf.firstFault } else { ibuf.secondFault }
   const decodeCause:U32 = if csr.interrupt { csr.io_interrupt_cause#[0..<32] }
     elif csr.triggerDebug#[2] != 0 { 14 }
@@ -332,8 +334,8 @@ pub mod Rocket<C=defaultConfig>(clock:Clock, dTLBMiss:U1=0, dataAcquire:U1=0, da
   comptime const regBits = if C.useRVE { 4 } else { 5 }
   const rf = RegFile<RegBits=regBits, XLEN=C.xLen>(clk=pipeClock, rs1=id_raddr1#[0..<regBits], rs2=id_raddr2#[0..<regBits], rd=writeRd#[0..<regBits], write=writeRF, data=writeData)
   const operands:[2]Unsigned(bits=C.xLen) = [rf.a, rf.b]
-  const hazardRegs:[3]U5 = [id_raddr1, id_raddr2, id_waddr]
-  const hazardEnabled:[3]Bool = [decode.rxs1, decode.rxs2, decode.wxd]
+  const hazardRegs:[3]U5@[inst.id] = [id_raddr1, id_raddr2, id_waddr]
+  const hazardEnabled:[3]Bool@[inst.id] = [decode.rxs1, decode.rxs2, decode.wxd]
   const dependency = hazards(busyRegs=busyRegs#[0..<32], exRd, hazardEnabled, hazardRegs, lateRd, lateWrite, memRd, wbRd)
   const slowLoad = if !C.fastLoadWord { true } elif C.fastLoadByte { false } else { memStage.slow_bypass }
   const exCannotBypass = exWB.rocc or exWB.vector or exWB.csr != 0 or exOp.jalr or exWB.mem or exOp.mul or exWB.div or exWB.fp
