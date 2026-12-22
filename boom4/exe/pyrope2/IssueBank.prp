@@ -1,0 +1,179 @@
+const control   = import("IssueSchedule")
+const permitted = import("IssueSelect.permitted")
+const entry     = import("IssueSlot.IssueSlot")
+const format    = import("IssuePayload")
+const wake      = import("IssueWakeup")
+
+// A column owns its own age matrix or collapsing window. The function
+// mask restricts each port to operations implemented by its execution unit.
+pub mod IssueBank<
+  Q,
+  ftqBits,
+  pregBits,
+  robBits,
+  alus,
+  branches,
+  ldBits,
+  stBits,
+  immBits,
+  addrBits,
+  fpPorts,
+  floatingPoint,
+  alu,
+  sni,
+  uopBits,
+>::[
+  timecheck=false
+](
+  bus:wake.Bus<alus,pregBits,fpPorts>,
+  clock:Clock,
+  disValid:Unsigned(bits=Q.dispatchWidth),
+  flush:U1,
+  fuMask:Unsigned(bits=Q.issueWidth*10),
+  kept:Unsigned(bits=Q.dispatchWidth),
+  mispredict:Unsigned(bits=branches),
+  payloads:Unsigned(bits=Q.dispatchWidth*uopBits),
+  predTag:Unsigned(bits=ftqBits),
+  predValid:U1,
+  reset:Reset,
+  resolve:Unsigned(bits=branches),
+  robHead:Unsigned(bits=robBits),
+  robPnr:Unsigned(bits=robBits),
+  squash:U1,
+) -> (
+  disReady:Unsigned(bits=Q.dispatchWidth)@[],
+  issValid:Unsigned(bits=Q.issueWidth)@[],
+  selected:Unsigned(bits=Q.issueWidth*uopBits)@[],
+) {
+  comptime const ports     = Q.issueWidth
+  comptime const n         = Q.numEntries
+  comptime const functions = if floatingPoint { 0x2c0 } elif alu { 1 } else { 0x138 }
+  comptime const w         = Q.dispatchWidth
+  mut candidates:Unsigned(bits=w*uopBits) = payloads
+  mut survives:Unsigned(bits=n + w)       = kept << n
+  wire live:Unsigned(bits=n)           = nil
+  wire requests:Unsigned(bits=n*ports) = nil
+  mut liveOut:Unsigned(bits=n)          = 0
+  mut requestOut:Unsigned(bits=n*ports) = 0
+  mut freeNext:Unsigned(bits=n)         = 0
+
+  wire remaining:Unsigned(bits=n)  = nil
+  wire vacantNext:Unsigned(bits=n) = nil
+  const incomingPayloads = candidates
+  const plan             = control.schedule<Q>(
+    clock,
+    reset,
+    live,
+    requests,
+    surviving=remaining,
+    vacantNext,
+    dispatch=disValid,
+    keep=survives#[n..+w],
+  )
+  disReady = plan.ready
+  issValid = if squash != 0 { 0 } else { plan.valid }
+  selected = 0
+  // Walk youngest to oldest so the next window contains all possible replacements.
+  for j in 0..<n {
+    const i        = n - 1 - j
+    const move     = control.incoming<Q=Q, bits=uopBits, slot=i>(
+      lanes=plan.allocations,
+      distance=plan.distance,
+      surviving=survives,
+      moving=candidates,
+      dispatch=incomingPayloads,
+    )
+    const shift    = move.shift
+    const fill     = move.fill
+    const incoming = format.unpack<
+      addrBits=addrBits,
+      alus=alus,
+      branches=branches,
+      ftqBits=ftqBits,
+      immBits=immBits,
+      ldBits=ldBits,
+      pregBits=pregBits,
+      robBits=robBits,
+      stBits=stBits,
+    >(value=move.payload)
+    const granted  = plan.grants#[(i*ports)..+ports]
+
+    const slot = entry<
+      addrBits=addrBits,
+      alus=alus,
+      branches=branches,
+      floatingPoint=floatingPoint,
+      fpPorts=fpPorts,
+      ftqBits=ftqBits,
+      immBits=immBits,
+      ldBits=ldBits,
+      pregBits=pregBits,
+      robBits=robBits,
+      stBits=stBits,
+    >(
+      clock,
+      reset,
+      incoming,
+      fill,
+      shift,
+      grant=granted != 0,
+      mispredict,
+      resolve,
+      flush,
+      squash,
+      bus,
+      predValid,
+      predTag,
+    )
+    const uop  = slot.current
+    // Conservative SNI delays branches and multiply/divide until the PNR.
+    const allowed = if sni {
+      permitted<bits=robBits>(
+        tag=uop.rob_idx,
+        head=robHead,
+        pnr=robPnr,
+        waitForPnr=if alu { uop.br_type != 0 } else { (uop.functions & 0x18) != 0 },
+        address=false,
+      )
+    } else {
+      1
+    }
+    for port in 0..<ports {
+      const supported = functions & fuMask#[(port*10)..+10]
+      requestOut#[(i*ports) + port] = allowed & slot.request & U1((uop.functions & supported) != 0)
+      // Never let an empty slot invalidate the other issue lanes.
+      if granted#[port] != 0 {
+        selected#[(port*uopBits)..+uopBits] = format.pack<
+          addrBits=addrBits,
+          alus=alus,
+          branches=branches,
+          ftqBits=ftqBits,
+          immBits=immBits,
+          ldBits=ldBits,
+          pregBits=pregBits,
+          robBits=robBits,
+          stBits=stBits,
+        >(uop)
+      }
+    }
+    liveOut#[i]  = slot.live
+    freeNext#[i] = U1((slot.survives == 0 or shift) and not fill)
+    survives#[i] = slot.survives
+    wrap candidates = (candidates << uopBits)
+      | format.pack<
+        addrBits=addrBits,
+        alus=alus,
+        branches=branches,
+        ftqBits=ftqBits,
+        immBits=immBits,
+        ldBits=ldBits,
+        pregBits=pregBits,
+        robBits=robBits,
+        stBits=stBits,
+      >(uop=slot.moving)
+  }
+  requests   = requestOut
+  remaining  = survives#[0..+n]
+  live       = liveOut
+  vacantNext = freeNext
+}

@@ -18,15 +18,24 @@ filelist when read with `-F`.
   The integrated tile is RV64 with virtual memory, four or eight fetch slots
   and one or two LSU address ports. The configuration assertions describe
   additional constraints on combinations of settings.
-- [MicroOp](common/pyrope2/MicroOp.prp) defines records carried by the memory
-  and unique execution paths. [MemExeUnit](exe/pyrope2/MemExeUnit.prp)
-  shares operand forwarding, replay and branch recovery across data ports.
-  `hasAgen` selects address generation and `agenStage` adds its extra stage.
+- [MicroOp](common/pyrope2/MicroOp.prp) defines the dispatch row shared by
+  the core, the issue queues and the LSU. Each field contains all lanes.
+  [IssuePayload](exe/pyrope2/IssuePayload.prp) defines the per-slot operation.
+  Its codec packs lanes for arbitration and selects a port at register read.
+  Update both codec directions when changing the slot layout.
+- [IssueQueue](exe/pyrope2/IssueQueue.prp) prepares FP, unique and ALU
+  operations. Each [IssueBank](exe/pyrope2/IssueBank.prp) owns the age
+  matrix or collapsing window for one column. [IssueSlot](exe/pyrope2/IssueSlot.prp)
+  exposes the old operation for issue and its updated state for compaction.
+  Integer slots can retry after a failed speculative wakeup.
+- [MemoryIssueQueue](exe/pyrope2/MemoryIssueQueue.prp) shares scheduling
+  and wakeup logic with the other queues. [MemoryIssueSlot](exe/pyrope2/MemoryIssueSlot.prp)
+  tracks partial store grants so the address and data can issue separately.
+  [MemExeUnit](exe/pyrope2/MemExeUnit.prp) shares operand forwarding,
+  replay and branch recovery across data ports. `hasAgen` selects address
+  generation and `agenStage` adds its extra stage.
 - [Priority](util/pyrope2/Priority.prp) selects among requests for the FTQ,
   integer and FP writeback, cache data and metadata. Port zero wins ties.
-  The four `IssueUnitCollapsing` entry points keep the public names used
-  by the shared drivers. They handle FP, memory, unique and ALU issue
-  respectively and share scheduling and wakeup logic.
 - [FloatBits](exe/pyrope2/FloatBits.prp), [FmaStages](exe/pyrope2/FmaStages.prp),
   [FloatRound](exe/pyrope2/FloatRound.prp) and [FloatDivide](exe/pyrope2/FloatDivide.prp)
   follow `generators/hardfloat/hardfloat/src/main/scala`. `e` counts IEEE exponent
@@ -184,6 +193,8 @@ lhd pyrope style boom4/pyrope2/*.prp boom4/*/pyrope2/*.prp
 python3 boom4/scripts/check_pyrope2.py --lhd "$(command -v lhd)" --jobs 4
 lhd formal verify boom4/verif/PriorityCheck.prp --top PriorityCheck.PriorityCheck \
     --set formal.effort=proof --workdir /tmp/boom4-priority-proof
+lhd formal verify boom4/verif/IssueCheck.prp --top IssueCheck.IssueCheck \
+    --set formal.effort=proof --workdir /tmp/boom4-issue-proof
 lhd sim boom4/verif/DivideCheck.prp --set compile.unknown_zero=true \
     --set sim.init_zero=true --workdir /tmp/boom4-divide
 lhd lec --ref boom4/exe/pyrope/RocketALU.prp --impl boom4/exe/pyrope2/RocketALU.prp \
@@ -191,7 +202,10 @@ lhd lec --ref boom4/exe/pyrope/RocketALU.prp --impl boom4/exe/pyrope2/RocketALU.
 ```
 
 The profile script stages the new BOOM tree and shared drivers in a
-temporary directory. Drivers in `lsu/sim2` exercise the record interface,
+temporary directory. The driver in `exe/sim2` checks the three issue policies
+with record inputs. The issue proof checks the four-slot, three-port selector
+under full and restricted selection, with arbitrary requests.
+Drivers in `lsu/sim2` exercise the record interface,
 including eight concurrent cache misses, replay recovery under stalls
 and wakeup suppression across 32 slots. The script also exercises 12 tile configurations.
 Set `TMPDIR` to a filesystem with enough free inodes for concurrent graph builds.

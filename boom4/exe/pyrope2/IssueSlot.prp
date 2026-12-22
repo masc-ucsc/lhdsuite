@@ -1,0 +1,106 @@
+const wake   = import("IssueWakeup")
+const format = import("IssuePayload")
+
+// Issue reads the old entry. Compaction forwards its updated scheduling
+// state in the same cycle, even when another entry replaces this one.
+pub mod IssueSlot<
+  ftqBits,
+  pregBits,
+  robBits,
+  alus,
+  branches,
+  ldBits,
+  stBits,
+  immBits,
+  addrBits,
+  fpPorts,
+  floatingPoint,
+>::[
+  timecheck=false
+](
+  bus:wake.Bus<alus,pregBits,fpPorts>,
+  clock:Clock,
+  fill:Bool,
+  flush:U1,
+  grant:Bool,
+  incoming:format.Uop<ftqBits,pregBits,robBits,alus,branches,ldBits,stBits,immBits,addrBits>,
+  mispredict:Unsigned(bits=branches),
+  predTag:Unsigned(bits=ftqBits),
+  predValid:U1,
+  reset:Reset,
+  resolve:Unsigned(bits=branches),
+  shift:Bool,
+  squash:U1,
+) -> (
+  current:format.Uop<ftqBits,pregBits,robBits,alus,branches,ldBits,stBits,immBits,addrBits>@[],
+  live:U1@[],
+  moving:format.Uop<ftqBits,pregBits,robBits,alus,branches,ldBits,stBits,immBits,addrBits>@[],
+  request:U1@[],
+  survives:U1@[],
+) {
+  reg slot:format.Uop<ftqBits,pregBits,robBits,alus,branches,ldBits,stBits,immBits,addrBits>:[ordering="old"] = nil
+  const src1 = wake.operand<alus=alus, bits=pregBits, floatingPoint=floatingPoint, fpPorts=fpPorts>(
+    bus,
+    tag=slot.prs1,
+    wasBusy=slot.prs1_busy,
+    integer=U1(slot.lrs1_rtype == 0),
+    parents=slot.iw_p1_speculative_child,
+  )
+  const src2 = wake.operand<alus=alus, bits=pregBits, floatingPoint=floatingPoint, fpPorts=fpPorts>(
+    bus,
+    tag=slot.prs2,
+    wasBusy=slot.prs2_busy,
+    integer=U1(slot.lrs2_rtype == 0),
+    parents=slot.iw_p2_speculative_child,
+  )
+  const src3 = wake.operand<alus=alus, bits=pregBits, floatingPoint=floatingPoint, fpPorts=fpPorts>(
+    bus,
+    tag=slot.prs3,
+    wasBusy=slot.prs3_busy,
+    integer=0,
+    parents=0,
+  )
+
+  // An issued integer operation retries if a speculative source was retracted.
+  const retry  = (src1.rebusy | src2.rebusy) != 0
+  const killed = flush != 0 or (mispredict & slot.br_mask) != 0
+  live     = U1(slot.[valid])
+  survives = U1(slot.[valid] and !killed and (slot.iw_issued == 0 or retry))
+  request  = U1(
+    slot.[valid] and slot.iw_issued == 0 and slot.ppred_busy == 0 and slot.prs1_busy == 0 and slot.prs2_busy == 0 and (
+        !floatingPoint or slot.prs3_busy == 0
+      )
+  )
+  current  = slot
+
+  mut updated = slot
+  updated.iw_issued         = U1(grant and squash == 0)
+  updated.iw_p1_bypass_hint = src1.bypass
+  updated.iw_p2_bypass_hint = src2.bypass
+  updated.iw_p3_bypass_hint = src3.bypass
+  updated.br_mask           = slot.br_mask & ~resolve
+  updated.prs1_busy         = src1.busy
+  updated.prs2_busy         = src2.busy
+  updated.prs3_busy         = src3.busy
+  if !floatingPoint {
+    updated.iw_p1_speculative_child = src1.speculative
+    updated.iw_p2_speculative_child = src2.speculative
+    updated.ppred_busy              = slot.ppred_busy & U1(predValid == 0 or slot.ppred != predTag)
+  }
+  moving = updated
+
+  // Flush wins over refill. A misprediction kills the old entry only.
+  if flush != 0 {
+    slot = nil
+  } elif fill {
+    slot = incoming
+  } elif shift or survives == 0 {
+    slot = nil
+  } else {
+    if floatingPoint {
+      updated.iw_p1_speculative_child = 0
+      updated.iw_p2_speculative_child = 0
+    }
+    slot = updated
+  }
+}

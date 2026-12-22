@@ -1,41 +1,13 @@
-// Memory issue queue. The shared drivers use this public module name.
+// Memory issue has separate address and data grants, including partial replay.
 const control   = import("IssueSchedule")
 const permitted = import("IssueSelect.permitted")
 const wake      = import("IssueWakeup.source")
 const configs   = import("../../common/pyrope2/BoomConfig")
 comptime const fastQueue = configs.memory
-const MemoryIssueSlot = import("MemoryIssueSlot.MemoryIssueSlot")
-type Uop<pregBits, alus, branches, ldBits, stBits, immBits> = (
-  fu_code_1:U1,
-  fu_code_2:U1,
-  iw_issued:U1,
-  iw_issued_partial_agen:U1,
-  iw_issued_partial_dgen:U1,
-  iw_p1_speculative_child:Unsigned(bits=alus),
-  iw_p2_speculative_child:Unsigned(bits=alus),
-  iw_p1_bypass_hint:U1,
-  iw_p2_bypass_hint:U1,
-  br_mask:Unsigned(bits=branches),
-  imm_sel:U3,
-  pimm:Unsigned(bits=immBits),
-  ldq_idx:Unsigned(bits=ldBits),
-  stq_idx:Unsigned(bits=stBits),
-  pdst:Unsigned(bits=pregBits),
-  prs1:Unsigned(bits=pregBits),
-  prs2:Unsigned(bits=pregBits),
-  prs1_busy:U1,
-  prs2_busy:U1,
-  ppred_busy:U1,
-  uses_ldq:U1,
-  uses_stq:U1,
-  dst_rtype:U2,
-  lrs1_rtype:U2,
-  lrs2_rtype:U2,
-  fp_val:U1,
-)
+const memory = import("MemoryIssueSlot")
 
 comb pack<pregBits, alus, branches=8, ldBits=4, stBits=4, immBits=5>(
-  uop:Uop<pregBits,alus,branches,ldBits,stBits,immBits>
+  uop:memory.Entry<alus,pregBits,branches,ldBits,stBits,immBits>
 ) -> (bits:Unsigned(bits=22 + immBits + ldBits + stBits + branches + 2*alus + 3*pregBits)) {
   bits = (
     uop.fu_code_1,
@@ -68,7 +40,7 @@ comb pack<pregBits, alus, branches=8, ldBits=4, stBits=4, immBits=5>(
 }
 comb unpack<pregBits, alus, branches=8, ldBits=4, stBits=4, immBits=5>(
   bits:Unsigned(bits=22 + immBits + ldBits + stBits + branches + 2*alus + 3*pregBits)
-) -> (uop:Uop<pregBits,alus,branches,ldBits,stBits,immBits>) {
+) -> (uop:memory.Entry<alus,pregBits,branches,ldBits,stBits,immBits>) {
   uop.fu_code_1               = bits#[0..+1]
   uop.fu_code_2               = bits#[1..+1]
   uop.iw_issued               = bits#[2..+1]
@@ -97,7 +69,7 @@ comb unpack<pregBits, alus, branches=8, ldBits=4, stBits=4, immBits=5>(
   uop.fp_val                  = bits#[21..+1]
 }
 
-pub mod IssueUnitCollapsing_1<
+pub mod MemoryIssueQueue<
   sni=false,
   robBits=5,
   Q=fastQueue,
@@ -317,7 +289,7 @@ pub mod IssueUnitCollapsing_1<
       stBits=stBits,
     >(bits=move.payload#[0..+payloadBits])
     const granted  = plan.grants#[(i*ports)..+ports]
-    const slot     = MemoryIssueSlot<
+    const slot     = memory.MemoryIssueSlot<
       alus=alus,
       branches=branches,
       immBits=immBits,
@@ -329,32 +301,7 @@ pub mod IssueUnitCollapsing_1<
       reset=reset,
       io_grant=U1(granted != 0),
       io_in_uop_valid=U1(fill),
-      io_in_uop_bits_fu_code_1=incoming.fu_code_1,
-      io_in_uop_bits_fu_code_2=incoming.fu_code_2,
-      io_in_uop_bits_iw_issued=incoming.iw_issued,
-      io_in_uop_bits_iw_issued_partial_agen=incoming.iw_issued_partial_agen,
-      io_in_uop_bits_iw_issued_partial_dgen=incoming.iw_issued_partial_dgen,
-      io_in_uop_bits_iw_p1_speculative_child=incoming.iw_p1_speculative_child,
-      io_in_uop_bits_iw_p2_speculative_child=incoming.iw_p2_speculative_child,
-      io_in_uop_bits_iw_p1_bypass_hint=incoming.iw_p1_bypass_hint,
-      io_in_uop_bits_iw_p2_bypass_hint=incoming.iw_p2_bypass_hint,
-      io_in_uop_bits_br_mask=incoming.br_mask,
-      io_in_uop_bits_imm_sel=incoming.imm_sel,
-      io_in_uop_bits_pimm=incoming.pimm,
-      io_in_uop_bits_ldq_idx=incoming.ldq_idx,
-      io_in_uop_bits_stq_idx=incoming.stq_idx,
-      io_in_uop_bits_pdst=incoming.pdst,
-      io_in_uop_bits_prs1=incoming.prs1,
-      io_in_uop_bits_prs2=incoming.prs2,
-      io_in_uop_bits_prs1_busy=incoming.prs1_busy,
-      io_in_uop_bits_prs2_busy=incoming.prs2_busy,
-      io_in_uop_bits_ppred_busy=incoming.ppred_busy,
-      io_in_uop_bits_uses_ldq=incoming.uses_ldq,
-      io_in_uop_bits_uses_stq=incoming.uses_stq,
-      io_in_uop_bits_dst_rtype=incoming.dst_rtype,
-      io_in_uop_bits_lrs1_rtype=incoming.lrs1_rtype,
-      io_in_uop_bits_lrs2_rtype=incoming.lrs2_rtype,
-      io_in_uop_bits_fp_val=incoming.fp_val,
+      incoming,
       io_brupdate_b1_resolve_mask=io_brupdate_b1_resolve_mask,
       io_brupdate_b1_mispredict_mask=io_brupdate_b1_mispredict_mask,
       io_kill=io_flush_pipeline,
@@ -417,34 +364,7 @@ pub mod IssueUnitCollapsing_1<
     }
     wrap candidates = (candidates << uopBits)
       | pack<alus=alus, branches=branches, immBits=immBits, ldBits=ldBits, pregBits=pregBits, stBits=stBits>(
-        uop=(
-          br_mask=slot.io_out_uop_br_mask,
-          dst_rtype=slot.io_out_uop_dst_rtype,
-          fp_val=slot.io_out_uop_fp_val,
-          fu_code_1=slot.io_out_uop_fu_code_1,
-          fu_code_2=slot.io_out_uop_fu_code_2,
-          imm_sel=slot.io_out_uop_imm_sel,
-          iw_issued=slot.io_out_uop_iw_issued,
-          iw_issued_partial_agen=slot.io_out_uop_iw_issued_partial_agen,
-          iw_issued_partial_dgen=slot.io_out_uop_iw_issued_partial_dgen,
-          iw_p1_bypass_hint=slot.io_out_uop_iw_p1_bypass_hint,
-          iw_p1_speculative_child=slot.io_out_uop_iw_p1_speculative_child,
-          iw_p2_bypass_hint=slot.io_out_uop_iw_p2_bypass_hint,
-          iw_p2_speculative_child=slot.io_out_uop_iw_p2_speculative_child,
-          ldq_idx=slot.io_out_uop_ldq_idx,
-          lrs1_rtype=slot.io_out_uop_lrs1_rtype,
-          lrs2_rtype=slot.io_out_uop_lrs2_rtype,
-          pdst=slot.io_out_uop_pdst,
-          pimm=slot.io_out_uop_pimm,
-          ppred_busy=slot.io_out_uop_ppred_busy,
-          prs1=slot.io_out_uop_prs1,
-          prs1_busy=slot.io_out_uop_prs1_busy,
-          prs2=slot.io_out_uop_prs2,
-          prs2_busy=slot.io_out_uop_prs2_busy,
-          stq_idx=slot.io_out_uop_stq_idx,
-          uses_ldq=slot.io_out_uop_uses_ldq,
-          uses_stq=slot.io_out_uop_uses_stq,
-        )
+        uop=slot.moving
       )
     if sni {
       candidates#[payloadBits..+robBits] = tag
