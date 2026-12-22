@@ -19,7 +19,34 @@ enum Phase:U3 = (normalize=1, multiply=2, divide=3, negate=5, doneMul=6, doneDiv
 pub type Request<C> = (fn:U4, dw:U1, in1:Unsigned(bits=C.xLen), in2:Unsigned(bits=C.xLen), tag:U5)
 pub type Response<C> = (data:Unsigned(bits=C.xLen), tag:U5)
 
-pub fluid MulDiv<C=defaultConfig, DIVIDE_ONLY=false>(req:Request<C>) -> (resp:Response<C>) {
+// The M-extension result of one request, written as the ISA states it.
+pub comb mResult<W>(a:Unsigned(bits=W), b:Unsigned(bits=W), fn:U3, word:Bool) -> (value:Unsigned(bits=W)) {
+  const half = W == 64 and word
+  const x  = if half { a#[0..<32] } else { a }
+  const y  = if half { b#[0..<32] } else { b }
+  const sx = if half { a#sext[0..<32] } else { a#sext[0..<W] }
+  const sy = if half { b#sext[0..<32] } else { b#sext[0..<W] }
+  const result = match fn {
+    == 0 { x*y }
+    == 1 { (sx*sy) >> W }
+    == 2 { (sx*y) >> W }
+    == 3 { (x*y) >> W }
+    == 4 { if sy == 0 { -1 } else { sx/sy } }
+    == 5 { if y == 0 { -1 } else { x/y } }
+    == 6 { if sy == 0 { sx } else { sx - ((sx/sy)*sy) } }
+    else { if y == 0 { x } else { x - ((x/y)*y) } }
+  }
+  value = if half { result#sext[0..<32]#[0..<W] } else { result#[0..<W] }
+}
+
+pub fluid MulDiv<C=defaultConfig, DIVIDE_ONLY=false>(req:Request<C>) -> (resp:Response<C>)
+  token op(req, resp, pair=one)
+  requires[op](req.fn < 8, "function")
+  requires[op](DIVIDE_ONLY implies req.fn >= 4, "divider_only")
+  requires[op]((C.xLen == 64 and req.dw == 0) implies (req.fn == 0 or req.fn >= 4), "word_function")
+  ensures[op](resp.tag == req.tag, "tag")
+  ensures[op](resp.data == mResult<C.xLen>(a=req.in1, b=req.in2, fn=req.fn#[0..<3], word=req.dw == 0), "result")
+{
   comptime const w = C.xLen
   comptime const digit = C.mulUnroll
   cassert((w == 32 or w == 64) and digit > 0 and digit <= w)
@@ -31,9 +58,9 @@ pub fluid MulDiv<C=defaultConfig, DIVIDE_ONLY=false>(req:Request<C>) -> (resp:Re
   type Word = Unsigned(bits=w)
   type Wide = Unsigned(bits=(2*w) + 1)
   reg state:Phase = nil                 // the operation in flight; empty when idle
-  reg count:Unsigned(bits=std.clog2(w + 1)) = nil
+  reg count:Unsigned(bits=std.clog2(w + 1)):[ordering="old"] = nil
   reg high:Bool = nil
-  reg negative:Bool = nil
+  reg negative:Bool:[ordering="old"] = nil
   reg half:Bool = nil
   reg tag:U5 = nil
   reg divisor:Unsigned(bits=w + 1) = nil
@@ -163,7 +190,10 @@ pub fluid MulDiv<C=defaultConfig, DIVIDE_ONLY=false>(req:Request<C>) -> (resp:Re
 // The full-unroll multiplier (pipelinedMul): a combinational body whose one
 // pipe stage is Rocket's EX -> MEM boundary. MULH and MULHSU sign-extend the
 // left operand; only MULH the right one.
-pub pipe[1] pipelined<W>(a:Unsigned(bits=W), b:Unsigned(bits=W), fn:U2, word:Bool) -> (result:Unsigned(bits=W)) {
+pub pipe[1] pipelined<W>(a:Unsigned(bits=W), b:Unsigned(bits=W), fn:U2, word:Bool) -> (result:Unsigned(bits=W))
+  requires((W == 64 and word) implies fn == 0, "word_function")
+  ensures(result == mResult<W>(a, b, fn, word), "product")
+{
   const lhs:Signed(bits=W + 1) = if fn == 1 or fn == 2 { a#sext[0..<W] } else { a }
   const rhs:Signed(bits=W + 1) = if fn == 1 { b#sext[0..<W] } else { b }
   const bits = (lhs*rhs)#[0..<(2*W)]

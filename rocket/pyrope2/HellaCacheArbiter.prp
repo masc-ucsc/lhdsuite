@@ -1,12 +1,22 @@
 const defaultConfig = import("RocketConfig.selected")
 // The low tag bit selects a client at response time. Pipeline ownership selects
 // the stage-one store data and routes nacks two cycles after a request.
-pub mod HellaCacheArbiter<C=defaultConfig>::[timecheck=false](accAddress:U32=0, accData:Unsigned(bits=C.dLen)=0, accPrivilege:U2=0, accSize:U2=0, accValid:Bool=false, accWrite:Bool=false, cacheLoadError:Bool, cacheNack:Bool, cacheReady:Bool, cacheResponseError:Bool, cacheStageError:Bool=false, cacheTag:U7, cacheValid:Bool, clk:Clock, cpuAddress:Unsigned(bits=C.dLen), cpuCommand:U5, cpuData:Unsigned(bits=C.dLen), cpuKill:Bool, cpuPrivilege:U2, cpuSigned:Bool, cpuSize:U2, cpuTag:U7, cpuValid:Bool, cpuVirtual:Bool, rst:Reset, slaveAddress:U32, slaveCommand:U5, slaveData:Unsigned(bits=C.dLen), slaveKill:Bool, slaveMask:Unsigned(bits=C.dLen/8), slaveSize:U2, slaveValid:Bool, walkAddress:U32=0, walkRead:Bool=false) -> (accDone:Bool@[], accError:Bool@[], accReady:Bool@[], cpuNack:Bool@[], cpuReady:Bool@[], cpuResponse:Bool@[], cpuResponseTag:U7@[], cpuStage2:Bool@[], request:(address:Unsigned(bits=C.dLen), command:U5, storeData:Unsigned(bits=C.dLen), virtual:Bool, isSigned:Bool, kill:Bool, storeMask:Unsigned(bits=C.dLen/8), physical:Bool, privilege:U2, size:U2, skipException:Bool, tag:U7, valid:Bool)@[], slaveNack:Bool@[], slaveReady:Bool@[], slaveResponse:Bool@[], walkDone:Bool@[], walkError:Bool@[], walkReady:Bool@[]) {
-  reg s1CPU:Bool = nil
-  reg s2CPU:Bool = nil
-  reg s1Walk:Bool = nil
-  reg s2Walk:Bool = nil
-  mut wantWalk:Bool = false
+pub mod HellaCacheArbiter<C=defaultConfig>(accAddress:U32=0, accData:Unsigned(bits=C.dLen)=0, accPrivilege:U2=0, accSize:U2=0, accValid:Bool=false, accWrite:Bool=false, cacheLoadError:Bool, cacheNack:Bool, cacheReady:Bool, cacheResponseError:Bool, cacheStageError:Bool=false, cacheTag:U7, cacheValid:Bool, clk:Clock, cpuAddress:Unsigned(bits=C.dLen), cpuCommand:U5, cpuData:Unsigned(bits=C.dLen), cpuKill:Bool, cpuPrivilege:U2, cpuSigned:Bool, cpuSize:U2, cpuTag:U7, cpuValid:Bool, cpuVirtual:Bool, rst:Reset, slaveAddress:U32, slaveCommand:U5, slaveData:Unsigned(bits=C.dLen), slaveKill:Bool, slaveMask:Unsigned(bits=C.dLen/8), slaveSize:U2, slaveValid:Bool, walkAddress:U32=0, walkRead:Bool=false) -> (accDone:Bool@[], accError:Bool@[], accReady:Bool@[], cpuNack:Bool@[], cpuReady:Bool@[], cpuResponse:Bool@[], cpuResponseTag:U7@[], cpuStage2:Bool@[], request:(address:Unsigned(bits=C.dLen), command:U5, storeData:Unsigned(bits=C.dLen), virtual:Bool, isSigned:Bool, kill:Bool, storeMask:Unsigned(bits=C.dLen/8), physical:Bool, privilege:U2, size:U2, skipException:Bool, tag:U7, valid:Bool)@[], slaveNack:Bool@[], slaveReady:Bool@[], slaveResponse:Bool@[], walkDone:Bool@[], walkError:Bool@[], walkReady:Bool@[])
+  requires(cpuValid implies cpuTag < 64, "tag_fits")
+{
+  // One cache access. The cache answers it two cycles later, and no register
+  // here holds a valid bit for it.
+  token access(
+    s0   = (valid=request.valid, retry=!cacheReady),
+    s1   = (),
+    s2   = (),
+    pair = stage,
+  )
+  reg s1CPU:Bool@[access.s1]:[ordering="old"] = nil
+  reg s2CPU:Bool@[access.s2]:[ordering="old"] = nil
+  reg s1Walk:Bool@[access.s1]:[ordering="old"] = nil
+  reg s2Walk:Bool@[access.s2]:[ordering="old"] = nil
+  mut wantWalk:Bool@[access.s0] = false
   mut pteAddress:U32 = 0
   walkReady = false
   walkDone = false
@@ -29,9 +39,9 @@ pub mod HellaCacheArbiter<C=defaultConfig>::[timecheck=false](accAddress:U32=0, 
     walkError = (s2Walk and cacheLoadError) or (cacheValid and cacheTag == 3 and cacheResponseError)
     walkDone = walkError or (cacheValid and cacheTag == 3)
   }
-  mut accelerator = false
+  mut accelerator:Bool@[access.s0] = false
   mut accS1 = false
-  mut accS2 = false
+  mut accS2:Bool@[access.s2] = false
   mut accPA:U32 = 0
   mut accOp:U5 = 0
   mut accWidth:U2 = 0
@@ -42,11 +52,11 @@ pub mod HellaCacheArbiter<C=defaultConfig>::[timecheck=false](accAddress:U32=0, 
   accError = false
   if C.vLen != 0 or C.roccOpcodes != 0 {
     reg active:Bool = false
-    reg pending:Bool = false
+    reg pending:Bool:[ordering="old"] = false
     reg preferCPU:Bool = false
-    reg stage1:Bool = false
-    reg stage2:Bool = false
-    reg saved:(addr:U32, write:Bool, size:U2, privilege:U2, data:Unsigned(bits=C.dLen)) = nil
+    reg stage1:Bool@[access.s1]:[ordering="old"] = false
+    reg stage2:Bool@[access.s2]:[ordering="old"] = false
+    reg saved:(addr:U32, write:Bool, size:U2, privilege:U2, data:Unsigned(bits=C.dLen)):[ordering="old"] = nil
     accReady = !active and !rst
     if accValid and accReady {
       saved = (addr=accAddress, data=accData, privilege=accPrivilege, size=accSize, write=accWrite)
@@ -81,7 +91,7 @@ pub mod HellaCacheArbiter<C=defaultConfig>::[timecheck=false](accAddress:U32=0, 
       pending = false
     }
   }
-  const cpu = cpuValid and !wantWalk and !accelerator
+  const cpu@[access.s0] = cpuValid and !wantWalk and !accelerator
   const slave = !cpu and !wantWalk and !accelerator
   s1CPU = cpu and cacheReady
   s2CPU = s1CPU
@@ -108,4 +118,8 @@ pub mod HellaCacheArbiter<C=defaultConfig>::[timecheck=false](accAddress:U32=0, 
   cpuResponse = cacheTag#[0] == 0 and cacheValid
   slaveResponse = cacheTag == 1 and cacheValid
   cpuResponseTag = cacheTag >> 1
+
+  assert[access](s2CPU == cpu, "cpu_owner")
+  assert[access](s2Walk == wantWalk, "walk_owner")
+  assert[access](accS2 == accelerator, "acc_owner")
 }
