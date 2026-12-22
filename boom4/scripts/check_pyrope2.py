@@ -39,6 +39,11 @@ def stage(work):
         target = root / driver.relative_to(ROOT)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(driver.read_text().replace('/pyrope/', '/pyrope2/'))
+    # Native record drivers can replace a flat driver or add coverage.
+    for driver in ROOT.glob('*/sim2/*.prp'):
+        target = root / driver.parent.parent.name / 'sim' / driver.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(driver, target)
     return root
 
 

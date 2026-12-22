@@ -158,10 +158,23 @@ single-instruction decode.
 
 The CSR file supports zero through 29 hardware performance counters. Medium selects six and Small selects two. Each tile can configure the initial machine trap vector with `mtvecInit` and its writeability with `mtvecWritable`.
 
+## Memory requests and replay
+
+The LSU, tile, cache, miss handlers and replay queue share the
+[Memory micro-op](common/pyrope2/MicroOp.prp). The LSU takes a dispatch
+snapshot and updates queue tags, destinations, exceptions and branch masks
+when they change. The [cache command decoder](lsu/pyrope2/CacheCommand.prp)
+distinguishes a write from an exclusive request that leaves a line clean.
+
+The [scheduler](lsu/pyrope2/LSU.prp) arbitrates translation, cache access
+and the load search port in the priority order of Chisel's `lsu_sched`.
+[LoadWakeup](lsu/pyrope2/LoadWakeup.prp) checks both prior cycles of
+blocked slots across the configured queue width.
+
 ## Reproduce the checks
 
 Run from the suite root using the sibling LiveHD checkout. The local override
-includes the fixes for loop carry values, record assignments and match arms.
+uses the working compiler. The suite also pins the tested compiler revision.
 
 ```sh
 export PATH="$PWD/../livehd/bazel-bin/lhd:$PATH"
@@ -177,8 +190,10 @@ lhd lec --ref boom4/exe/pyrope/RocketALU.prp --impl boom4/exe/pyrope2/RocketALU.
     --top RocketALU.RocketALU --set formal.effort=proof --workdir /tmp/boom4-alu-proof
 ```
 
-The profile script stages only the new BOOM tree, rebinds the existing
-subsystem drivers in a temporary directory and exercises 12 tile configurations.
+The profile script stages the new BOOM tree and shared drivers in a
+temporary directory. Drivers in `lsu/sim2` exercise the record interface,
+including eight concurrent cache misses, replay recovery under stalls
+and wakeup suppression across 32 slots. The script also exercises 12 tile configurations.
 Set `TMPDIR` to a filesystem with enough free inodes for concurrent graph builds.
 The six named sizes run the memory walk and dependent FP programs. Other
 cases vary FMA latency, divider availability, atomics and FPU presence.
