@@ -1,0 +1,238 @@
+// SRT16DividerDataModule and DivUnit's RV64 operand conversions.
+// Each iteration performs two radix-four steps, except for a possible
+// final half iteration. Digits -2 to +2 occupy one-hot bits 0 through 4.
+comb operand(sign:U1, word:U1, x:U64) -> (value:U64) {
+  value = if word == 0 { x } elif sign != 0 { x#sext[0..+32]#[0..+64] } else { x#[0..+32] }
+}
+
+comb leading(x:U64) -> (count:U6) {
+  count = 63
+  for i in 1..<64 {
+    if x#[i] != 0 {
+      count = 63 - i
+    }
+  }
+}
+
+// Selection thresholds indexed by the three bits below the hidden one.
+// Store signed thresholds as twelve-bit residues, including table scaling.
+comb thresholds(index:U3) -> (first:U5, m:U48, second:U5) {
+  const m0 = match index {
+    == 0 { 26 }
+    == 1 { 30 }
+    == 2 { 32 }
+    == 3 { 36 }
+    == 4 { 38 }
+    == 5 { 42 }
+    == 6 { 44 }
+    else { 48 }
+  }
+  const m1 = if index == 0 { 4 } elif index < 4 { 6 } else { 8 }
+  const m2 = if index == 0 { 3 } elif index < 4 { 4 } elif index == 4 { 5 } else { 6 }
+  const m3 = match index {
+    == 0 { 24 }
+    == 1 { 28 }
+    == 2 { 30 }
+    == 3 { 34 }
+    == 4 { 36 }
+    == 5 { 40 }
+    == 6 { 42 }
+    else { 46 }
+  }
+  m      = (m0 << 1) | (m1 << 14) | ((4096 - 4*m2) << 24) | ((4096 - 2*m3) << 36)
+  first  = if index < 3 { 4 } elif index < 7 { 6 } else { 8 }
+  second = match index {
+    == 0 { 12 }
+    == 1 { 14 }
+    == 2 { 15 }
+    == 3 { 16 }
+    == 4 { 18 }
+    == 5 { 20 }
+    else { 22 }
+  }
+}
+
+comb digit(signs:U4) -> (q:U5) {
+  const a = signs#[0]
+  const b = signs#[1]
+  const c = signs#[2]
+  const d = signs#[3]
+  q     = 0
+  q#[0] = a & b & c
+  q#[1] = (a ^ 1) & b & c
+  q#[2] = c & (b ^ 1)
+  q#[3] = d & (c ^ 1) & (b ^ 1)
+  q#[4] = (d ^ 1) & (c ^ 1) & (b ^ 1)
+}
+
+// Carry-save remainder recurrence and on-the-fly conversion of Q and Q-1.
+type Step = (sum:U68, carry:U68, quot:U64, less:U64)
+comb advance(multiple:U68, old:Step, q:U5) -> (n:Step) {
+  const x     = old.sum ^ old.carry
+  const same  = old.sum & old.carry
+  const base  = if q#[0..+2] != 0 { old.less } else { old.quot }
+  const prior = if q#[0..+3] != 0 { old.less } else { old.quot }
+  const tail  = if q#[0] != 0 or q#[4] != 0 { 2 } elif q#[1] != 0 { 3 } else { q#[3] }
+  n = (
+    carry=((same | (x & multiple)) << 3)#[0..+68],
+    less=(prior#[0..+62] << 2) | (tail - 1)#[0..+2],
+    quot=(base#[0..+62] << 2) | tail,
+    sum=((x ^ multiple) << 2)#[0..+68],
+  )
+}
+
+pub mod SRT16(
+  a:U64,
+  active:U1,
+  b:U64,
+  clock:Clock,
+  fn:U2,
+  kill:U1,
+  reset:Reset,
+  word:U1,
+) -> (ahead:U1@[], done:U1@[], ready:U1@[], value:U64@[]) {
+  reg phase:U7:[reset_pin=reset] = 1
+  reg raw:U64                    = nil
+  reg num:U64                    = nil
+  reg den:U64                    = nil
+  reg n:U64                      = nil
+  reg d:U64                      = nil
+  reg negQ:U1                    = nil
+  reg negR:U1                    = nil
+  reg negD:U1                    = nil
+  reg shift:U6                   = nil
+  reg diff:U7                    = nil
+  reg special:U1                 = nil
+  reg left:U4                    = nil
+  reg work:Step                  = nil
+  reg prev:U5                    = nil
+  reg multiples:[5]U68           = nil
+  reg sel:[5]U40                 = nil
+  reg spec:[5]U52                = nil
+  reg rem:U65                    = nil
+  reg plus:U65                   = nil
+  reg shortQ:U64                 = nil
+  reg shortR:U64                 = nil
+  reg resultQ:U64                = nil
+  reg resultR:U64                = nil
+
+  const fast = den == 1 or den == 0 or diff#[6] != 0
+  const last = left == 0
+  const out  = if fn#[1] != 0 { resultR } else { resultQ }
+  ready = phase#[0]
+  ahead = U1((phase#[3] != 0 and last) or (phase#[2] != 0 and fast))
+  done  = phase#[6] & (special ^ 1)
+  value = operand(sign=1, word, x=out)
+
+  if kill != 0 {
+    phase = 1
+  } elif phase == 1 {
+    if active != 0 {
+      const sign = fn#[0] ^ 1
+      const x    = operand(sign, word, x=a)
+      const y    = operand(sign, word, x=b)
+      const sx   = x#[63] & sign
+      const sy   = y#[63] & sign
+      raw   = x
+      num   = if sx != 0 { (-x)#[0..+64] } else { x }
+      den   = if sy != 0 { (-y)#[0..+64] } else { y }
+      negQ  = sx ^ sy
+      negR  = sx
+      negD  = sy
+      phase = 2
+    }
+  } elif phase == 2 {
+    const lzA = leading(x=num)
+    const lzD = leading(x=den)
+    n     = (num << lzA)#[0..+64]
+    d     = (den << lzD)#[0..+64]
+    diff  = (lzD - lzA)#[0..+7]
+    shift = lzD
+    phase = 4
+  } elif phase == 4 {
+    special = U1(fast)
+    shortQ  = if den == 0 { 0xffffffffffffffff } elif diff#[6] != 0 { 0 } elif negD != 0 { (-raw)#[0..+64] } else { raw }
+    shortR  = if den == 0 or diff#[6] != 0 { raw } else { 0 }
+    const init  = if diff#[0] != 0 { n } else { n << 1 }
+    const top   = init#[61..+4]
+    const table = thresholds(index=d#[60..+3])
+    prev = if top >= table.second { 16 } elif top >= table.first { 8 } else { 4 }
+    work = (carry=0, less=0, quot=0, sum=init)
+    left = (diff + 1)#[2..+4]
+    for i in 0..<5 {
+      const u = ((2 - i)*d*2)#[0..+68]
+      multiples[i] = u
+      mut lo:U40 = 0
+      mut hi:U52 = 0
+      for j in 0..<4 {
+        const m = table.m#[12*j..+12]
+        lo#[10*j..+10] = (u#sext[58..+9] + m#[1..+10])#[0..+10]
+        hi#[13*j..+13] = (u#sext[55..+12] + m#sext[0..+12])#[0..+13]
+      }
+      sel[i]  = lo
+      spec[i] = hi
+    }
+    phase = if fast { 32 } else { 8 }
+  } elif phase == 8 {
+    mut u:U68  = 0
+    mut lo:U40 = 0
+    mut hi:U52 = 0
+    for i in 0..<5 {
+      if prev#[i] != 0 {
+        u  |= multiples[i]
+        lo |= sel[i]
+        hi |= spec[i]
+      }
+    }
+    mut signs:U4 = 0
+    for j in 0..<4 {
+      signs#[j] = (work.sum#[58..+10] + work.carry#[58..+10] + lo#[10*j..+10])#[9]
+    }
+    const q = digit(signs)
+    // Compute all five speculative second selections in parallel.
+    mut next:U5 = 0
+    mut v:U68   = 0
+    for i in 0..<5 {
+      const delta   = multiples[i]#sext[57..+10]
+      const partial = work.sum#[55..+13] + work.carry#[55..+13] + delta
+      mut testBits:U4 = 0
+      for j in 0..<4 {
+        testBits#[j] = (partial + hi#[13*j..+13])#[12]
+      }
+      const candidate = digit(signs=testBits)
+      if q#[i] != 0 {
+        next |= candidate
+        v    |= multiples[i]
+      }
+    }
+    const half = advance(multiple=u, old=work, q=prev)
+    const full = advance(multiple=v, old=half, q)
+    work = if last and diff#[1] == diff#[0] { half } else { full }
+    prev = next
+    wrap left -= 1
+    if last {
+      phase = 16
+    }
+  } elif phase == 16 {
+    const r  = work.sum + work.carry
+    const rp = r + (d << 3)
+    rem  = (if negR != 0 { -r } else { r })#[3..+65]
+    plus = (if negR != 0 { -rp } else { rp })#[3..+65]
+    if negQ != 0 {
+      work.quot = (-work.quot)#[0..+64]
+      work.less = (-work.less)#[0..+64]
+    }
+    phase = 32
+  } elif phase == 32 {
+    const correct   = if negR != 0 { rem#[64] == 0 and rem != 0 } else { rem#[64] != 0 }
+    const corrected = if correct { plus } else { rem }
+    resultR = if special != 0 { shortR } else { (corrected#sext[0..+65] >> shift)#[0..+64] }
+    resultQ = if special != 0 { shortQ } elif correct { work.less } else { work.quot }
+    phase   = 64
+  } else {
+    if special == 0 {
+      phase = 1
+    }
+    special = 0
+  }
+}

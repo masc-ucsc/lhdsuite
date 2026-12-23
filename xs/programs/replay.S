@@ -11,7 +11,17 @@ sd t0, 0(s0)
 li t1, 99
 # An older store waits for the division. The younger load has a ready
 # base. Its consumer must see 99 after memory-order recovery.
+.ifdef LONG
+# Divide by one uses the SRT shortcut. Keep the address unresolved
+# through the stalled load by forcing a multi-iteration quotient.
+slli t3, s0, 4
+li t2, 2
+.rept 4
+divu t3, t3, t2
+.endr
+.else
 divu t3, s0, t0
+.endif
 sd t1, 0(t3)
 ld t4, 0(s0)
 addi t5, t4, 1

@@ -22,7 +22,7 @@ check() {
   grep -E 'PASS |^lhd ' "$work/$name.log" || true
 }
 
-for src in */pyrope2/*.prp sim2/*.prp; do
+for src in */pyrope2/*.prp sim2/*.prp sim2/ipc/*.prp sim2/reference/*.prp; do
   "$tool" pyrope style "$src" --diag-fmt pretty
 done
 for src in */pyrope2/*.prp; do
@@ -46,3 +46,9 @@ for profile in standard wide base ooo oooSmall ooo256 oooBase oooWait; do
   python3 sim2/programs.py "$profile" > "$src"
   check "run_$profile" sim "$src" --set sim.vcd=false --set sim.init_zero=true --set compile.unknown_zero=true
 done
+
+# Ensure the common program images still run and that the comparison
+# rejects incomplete traces. The real XiangShan build is a separate test.
+python3 -B sim2/ipc/test_compare.py
+python3 -B sim2/ipc/prepare.py "$work/ipc"
+check sim_ipc sim "$work/ipc/xs/sim2/ipc/Monitor.prp" --set sim.vcd=false --set sim.init_zero=true --set compile.unknown_zero=true

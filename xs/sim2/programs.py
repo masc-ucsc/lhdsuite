@@ -5,14 +5,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1] / 'programs'
 
 
-def emit(program, vlen, profile, training=False):
+def emit(program, vlen, profile, training=False, long=False):
     ooo = profile.startswith("ooo")
     name = program.stem
-    image = bytes.fromhex((ROOT / "training" / program.name if training else program).read_text())
+    path = ROOT / 'training' / ('long.hex' if long else program.name) if training or long else program
+    image = bytes.fromhex(path.read_text())
     if len(image) > 1024:
         raise ValueError(f'{name} overlaps the signature')
     print(f'''
-test Boot.{name}{'Training' if training else ''} {{
+test Boot.{name}{'Training' if training else 'Long' if long else ''} {{
   mut d=Boot
   d.run=0
   d.fetchEnable=0
@@ -66,7 +67,7 @@ test Boot.{name}{'Training' if training else ''} {{
         print('  assert(seen#[0]!=0,"store forwarding")')
         if profile == 'ooo256':
             print('  assert((seen & 14)==0,"speculation disabled")')
-        else:
+        elif training or long:
             print('  assert((seen & 14)==14,"speculate, detect and replay")')
     if name == 'throughput':
         print('  assert(count==426)')
@@ -132,3 +133,5 @@ pub mod Boot(clock:Clock,reset:Reset,run:U1,load:U1,slot:U9,word:U64,fetchEnable
             emit(path, vlen, profile)
         if ooo and path.stem == 'replay':
             emit(path, vlen, profile, training=True)
+            if profile != 'oooWait':
+                emit(path, vlen, profile, long=True)

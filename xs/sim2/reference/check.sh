@@ -28,7 +28,7 @@ echo "Component comparison in $work"
 # CIRCT appends separate verification-layer files using split markers.
 # Icarus cannot bind those modules. Keep the design and all its submodules.
 sed '/^\/\/ ----- 8< ----- FILE /,$d' "$work/Reference.sv" >"$work/design.sv"
-for src in backend/pyrope2/AgeDetector.prp frontend/pyrope2/MicroBtb.prp cache/pyrope2/DataStorage.prp; do
+for src in backend/pyrope2/AgeDetector.prp backend/pyrope2/SRT16.prp frontend/pyrope2/MicroBtb.prp cache/pyrope2/DataStorage.prp sim2/reference/Policy.prp; do
   top=$(basename "$src" .prp)
   "${LHD:-lhd}" compile "$src" --workdir "$work/build_$top" --emit "$work/$top.v" --diag-fmt pretty
 done
@@ -53,3 +53,21 @@ iverilog -g2012 -I"$LIVEHD/tech/rtl" -s BankPair -o "$work/banks" \
 vvp "$work/banks" | tee "$work/bank-comparison.log"
 grep -q '^PASS ' "$work/bank-comparison.log"
 if grep -Eq '^(FATAL|ERROR):' "$work/bank-comparison.log"; then exit 1; fi
+
+sed '/^\/\/ ----- 8< ----- FILE /,$d' "$work/Banks.sv.policy" >"$work/policy.sv"
+iverilog -g2012 -I"$LIVEHD/tech/rtl" -s PolicyPair -o "$work/policy" \
+  "$work/policy.sv" "$work/Policy.v" sim2/reference/PolicyPair.sv 2>"$work/policy.log" || {
+  tail -40 "$work/policy.log" >&2
+  exit 1
+}
+vvp "$work/policy" | tee "$work/policy-comparison.log"
+grep -q '^PASS ' "$work/policy-comparison.log"
+
+sed '/^\/\/ ----- 8< ----- FILE /,$d' "$work/Reference.sv.divider" >"$work/divider.sv"
+iverilog -g2012 -I"$LIVEHD/tech/rtl" -s DividerPair -o "$work/divider" \
+  "$work/divider.sv" "$work/SRT16.v" sim2/reference/DividerPair.sv 2>"$work/divider.log" || {
+  tail -40 "$work/divider.log" >&2
+  exit 1
+}
+vvp "$work/divider" | tee "$work/divider-comparison.log"
+grep -q '^PASS ' "$work/divider-comparison.log"

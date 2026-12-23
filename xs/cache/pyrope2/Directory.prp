@@ -1,3 +1,5 @@
+const encode  = import("DataECC.encode")
+const repl    = import("RRIP")
 const l1data  = import("L1Data.L1Data")
 const storage = import("DataStorage.DataStorage")
 const line    = import("Line")
@@ -25,9 +27,11 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   clock:Clock,
   dirty:U1,
   drop:line.Query,
+  hint:U1,
   masks:[P]U64,
   put:line.Block,
   read:[P]line.Query,
+  refillHint:U1,
   reset:Reset,
 ) -> (modified:U1@[], result:[P]line.Block@[], victim:line.Block@[]) {
   comptime const b = std.clog2(W)
@@ -42,22 +46,13 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   mut way:Unsigned(bits=b)     = 0
   for j in 0..<P {
     rows[j]   = index<C=C, S=S, hashed=hashed, sliced=rrip>(key=read[j].key)
-    result[j] = (bits=0, key=read[j].key, valid=0)
+    result[j] = (bits=0, corrupt=0, key=read[j].key, valid=0)
   }
-  reg policy:[S]Unsigned(bits=2*W)   = nil
-  reg selector:U10:[reset_pin=reset] = 512
-  reg throttle:U5:[reset_pin=reset]  = 0
+  reg policy:[S]Unsigned(bits=2*W) = nil
   const state = policy[dst]
   mut replace:Unsigned(bits=b) = 0
-  mut maxAge:U2                = 0
   if rrip {
-    for i in 0..<W {
-      const age = state#[i*2..+2]
-      if age > maxAge {
-        maxAge  = age
-        replace = i
-      }
-    }
+    replace = repl.victim<W=W>(state)
   } else {
     for level in 0..<b {
       const node = (1 << level) - 1 + replace
@@ -67,9 +62,20 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   // Invalid ways beat policy and an existing copy beats an empty way.
   mut hit                       = false
   mut cold                      = true
-  mut live:Unsigned(bits=W)     = 0
+  mut invalid                   = false
   mut selected:Unsigned(bits=b) = 0
-  reg tags:[S*W]line.Key                           = nil
+  // The local set and bank are implicit in a slice. Reassemble
+  // them on eviction. Hashed L1 indices still require the alias bits.
+  comptime const lo = if rrip { s + std.clog2(C.l2Banks) } else { 0 }
+  comptime const n  = if rrip { C.paBits - 6 - lo } else { 58 }
+  cassert(n >= 1)
+  comptime const checkBits = std.clog2(n + 1)
+  comptime const h         = if (1 << checkBits) < n + checkBits + 1 { checkBits + 1 } else { checkBits }
+  comptime const ecc       = rrip and C.enableTagECC
+  comptime const width     = if ecc { n + h + 1 } else { n }
+  const tag = put.key#[lo..+n]
+  reg tags:[S*W]Unsigned(bits=width)               = nil
+  reg poison:[S*W]U1                               = nil
   reg valid:Unsigned(bits=S*W):[reset_pin=reset]   = 0
   reg changed:Unsigned(bits=S*W):[reset_pin=reset] = 0
   mut next = valid
@@ -77,24 +83,29 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
     comptime const i = W - 1 - k
     const wr  = dst*W + i
     const inv = invalidate*W + i
-    live#[i] = valid#[wr]
     if valid#[wr] == 0 {
       replace = i
+      invalid = true
     } else {
       cold = false
-      if tags[wr] == put.key {
+      if tags[wr]#[0..<n] == tag {
         hit      = true
         selected = i
       }
     }
-    if drop.valid != 0 and valid#[inv] != 0 and tags[inv] == drop.key {
+    if drop.valid != 0 and valid#[inv] != 0 and tags[inv]#[0..<n] == drop.key#[lo..+n] {
       next#[inv] = 0
     }
     for j in 0..<P {
       const a = rows[j]*W + i
-      if read[j].valid != 0 and valid#[a] != 0 and tags[a] == read[j].key {
-        ways[j]         = i
-        result[j].valid = 1
+      if read[j].valid != 0 and valid#[a] != 0 and tags[a]#[0..<n] == read[j].key#[lo..+n] {
+        ways[j]           = i
+        result[j].valid   = 1
+        result[j].corrupt = poison[a]
+        if ecc {
+          const code = tags[a]
+          result[j].corrupt |= U1(code != encode<H=h, N=n>(data=code#[0..<n]))
+        }
       }
     }
   }
@@ -116,11 +127,17 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
       tap=ways[1]*S + rows[1],
       wr=pick*S + dst,
       enable=put.valid,
+      lookup=result[0].valid,
       data=put.bits,
     )
     previous       = ds.old
     result[0].bits = ds.read
-    result[1].bits = ds.debug
+    // S3 metadata accompanies its data to S5.
+    reg errors:U2:[reset_pin=reset] = 0
+    const meta = result[0].corrupt
+    result[0].corrupt = errors#[1] | ds.error
+    errors            = ((errors << 1) | meta)#[0..+2]
+    result[1].bits    = ds.debug
   } else {
     comptime const banks = if hashed { C.dBanks } else { C.iBanks }
     // Unusually wide instruction windows can need both ends of one bank.
@@ -143,12 +160,20 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
       result[j].bits = data#[ways[j]*512..+512]
     }
   }
-  victim   = (key=tags[loc], bits=previous, valid=U1(put.valid != 0 and !hit and valid#[loc] != 0))
+  const old    = tags[loc]
+  const oldTag = old#[0..<n]
+  const oldKey = (oldTag << lo) | (put.key & ((1 << lo) - 1))
+  mut bad = poison[loc]
+  if ecc {
+    bad |= U1(old != encode<H=h, N=n>(data=oldTag))
+  }
+  victim   = (corrupt=bad, key=oldKey, bits=previous, valid=U1(put.valid != 0 and !hit and valid#[loc] != 0))
   modified = changed#[loc]
   if put.valid != 0 {
     next#[loc]    = 1
     changed#[loc] = dirty
-    tags[loc]     = put.key
+    poison[loc]   = put.corrupt
+    tags[loc]     = if ecc { encode<H=h, N=n>(data=tag) } else { tag }
     way           = pick
     access        = dst
   }
@@ -158,25 +183,39 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
     updated = 0
   }
   if rrip {
-    if put.valid != 0 and !hit {
-      // Set dueling between SRRIP and bimodal insertion. Age all
-      // resident ways together when no candidate yet has maximum RRPV.
-      const leader  = dst%64
-      const bimodal = leader == 1 or (leader > 1 and selector >= 512)
-      if leader == 0 and selector < 1023 {
-        wrap selector += 1
-      } elif leader == 1 and selector != 0 {
-        wrap selector -= 1
+    reg selector:U10:[reset_pin=reset]                 = 512
+    reg origin:[S*W]U1                                 = nil
+    reg prefetched:[S*W]U1                             = nil
+    reg initialized:Unsigned(bits=S):[reset_pin=reset] = 0
+    // Reuse and prefetch history belong to the touched way. The first
+    // ReleaseData after an allocation differs from one after a demand hit.
+    const cell   = access*W + way
+    const write  = put.valid != 0
+    const found  = if write { U1(hit) } else { U1(touched) }
+    const reuse  = found & origin[cell]
+    const pf     = if !write { hint } elif dirty != 0 { prefetched[cell] & found } else { refillHint }
+    const refill = U1(write and dirty == 0)
+    const kind   = (reuse << 3) | (dirty << 2) | (pf << 1) | refill
+    const prior  = if initialized#[access] != 0 { policy[access] } else { 0 }
+    const change = repl.update<S=S, W=W, dynamic=C.l2DynamicRRIP>(
+      state=prior,
+      way,
+      row=access,
+      hit=found,
+      invalid=U1(invalid),
+      kind,
+      selector,
+    )
+    updated = change.next
+    if touched or write {
+      origin[cell]         = found
+      initialized#[access] = 1
+      selector             = change.psel
+      if refill != 0 {
+        prefetched[cell] = refillHint
+      } elif pf == 0 {
+        prefetched[cell] = 0
       }
-      for i in 0..<W {
-        if live#[i] != 0 {
-          updated#[2*i..+2] = (state#[2*i..+2] + 3 - maxAge)#[0..+2]
-        }
-      }
-      updated#[2*way..+2] = if bimodal and throttle != 0 { 3 } else { 2 }
-      wrap throttle += 1
-    } else {
-      updated#[2*way..+2] = 0
     }
   } else {
     for level in 0..<b {

@@ -10,6 +10,7 @@ pub mod L2Slice<C=cfg.standard, words=512>(
   allow:U1,
   clients:U2,
   clock:Clock,
+  hint:U1,
   host:line.Key,
   load:U1,
   offset:U3,
@@ -42,8 +43,10 @@ pub mod L2Slice<C=cfg.standard, words=512>(
   reg busy:Unsigned(bits=m):[reset_pin=reset]                    = 0
   reg ready:Unsigned(bits=m):[reset_pin=reset]                   = 0
   reg keys:[m]line.Key                                           = nil
+  reg hints:[m]U1                                                = nil
   reg dest:[m]U2                                                 = nil
   reg payload:[m]U512                                            = nil
+  reg poison:[m]U1                                               = nil
   reg s2:Unsigned(bits=b):[reset_pin=reset]                      = 0
   reg s3:Unsigned(bits=b):[reset_pin=reset]                      = 0
   reg lookup:U2:[reset_pin=reset]                                = 0
@@ -76,6 +79,7 @@ pub mod L2Slice<C=cfg.standard, words=512>(
     }
   }
   const tagKey = keys[s3%m]
+  wire refillHint:U1  = nil
   wire put:line.Block = nil
   mut query:[2]line.Query = nil
   query[0] = (key=tagKey, valid=lookup#[1] & busy#[s3])
@@ -88,13 +92,15 @@ pub mod L2Slice<C=cfg.standard, words=512>(
     masks,
     put,
     dirty=store.valid,
+    hint=hints[s3%m],
+    refillHint,
     drop=probe,
   )
   const resident     = tags.result[1]
   const resolved     = tags.result[0]
   hit   = resolved.valid
   miss  = query[0].valid & (hit ^ 1)
-  snoop = (bits=resident.bits, key=resident.key, valid=resident.valid & probe.valid)
+  snoop = (bits=resident.bits, corrupt=resident.corrupt, key=resident.key, valid=resident.valid & probe.valid)
   const hostRow = (host/C.l2Banks)%n
   const prior   = ram[hostRow]
   const view    = if resident.valid != 0 { resident.bits } else { prior }
@@ -118,10 +124,11 @@ pub mod L2Slice<C=cfg.standard, words=512>(
       }
     }
   }
-  waiting = U1(pending)
-  fill    = U1(pending and allow != 0 and store.valid == 0 and probe.valid == 0)
+  refillHint = hints[outer%m]
+  waiting    = U1(pending)
+  fill       = U1(pending and allow != 0 and store.valid == 0 and probe.valid == 0)
   const refill             = keys[outer%m]
-  const fetched:line.Block = (bits=ram[(refill/C.l2Banks)%n], key=refill, valid=fill)
+  const fetched:line.Block = (bits=ram[(refill/C.l2Banks)%n], corrupt=0, key=refill, valid=fill)
   put = if store.valid != 0 { store } else { fetched }
   const victim = tags.victim
   evict = (key=victim.key, valid=victim.valid)
@@ -153,7 +160,7 @@ pub mod L2Slice<C=cfg.standard, words=512>(
   const at      = chosen%m
   const done    = sending and last and invalid#[chosen] == 0
   owners   = if done { dest[at] } else { 0 }
-  response = (bits=payload[at], key=keys[at], valid=U1(done))
+  response = (bits=payload[at], corrupt=poison[at], key=keys[at], valid=U1(done))
   if sending {
     const left = dest[at] & (ack ^ 3)
     if invalid#[chosen] != 0 or (last and left == 0) {
@@ -172,12 +179,14 @@ pub mod L2Slice<C=cfg.standard, words=512>(
   }
   if fill != 0 {
     payload[outer%m]  = fetched.bits
+    poison[outer%m]   = fetched.corrupt
     available#[outer] = 1
   }
   // The SRAM data and the S3 slot take two edges to S5. Store them
   // before the first beat is visible at the output of the grant queue.
   if valid#[1] != 0 {
     payload[index[1]%m] = resolved.bits
+    poison[index[1]%m]  = resolved.corrupt
   }
   if valid#[stages - 1] != 0 {
     available#[index[stages - 1]] = 1
@@ -211,6 +220,7 @@ pub mod L2Slice<C=cfg.standard, words=512>(
     next#[idx]    = 1
     invalid#[idx] = 0
     keys[idx%m]   = request.key
+    hints[idx%m]  = hint
     dest[idx%m]   = clients
   }
   stale = invalid

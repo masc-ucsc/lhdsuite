@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Diagnostic only. Compare each guest up to its first breakpoint.
+set -euo pipefail
+cd "$(dirname "$0")"
+export NOOP_HOME=$(realpath "${NOOP_HOME:?Set NOOP_HOME to the XiangShan checkout with build/emu}")
+revision=d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2
+cache=823359466494eb56dce7d8ce1496d9f58c0c1da3
+[[ $(git -C "$NOOP_HOME" rev-parse HEAD) == "$revision" ]] || { echo "Expected $revision" >&2; exit 1; }
+if [[ -e $NOOP_HOME/XSCache/.git ]]; then
+  [[ $(git -C "$NOOP_HOME/XSCache" rev-parse HEAD) == "$cache" ]] || { echo "Expected XSCache $cache" >&2; exit 1; }
+else
+  # Also accept unpacked sources from the exact pinned submodule.
+  (cd "$NOOP_HOME/XSCache" && find src/main/scala -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum) | grep -q '^31f74d6511065e83e3efbee592af08b5197428b4f27a3bd58d01a07630d2c39b ' ||
+    { echo "XSCache sources differ from $cache" >&2; exit 1; }
+fi
+emu=$(realpath "${EMU:-$NOOP_HOME/build/emu}")
+ref="$NOOP_HOME/ready-to-run/riscv64-nemu-interpreter-so"
+work=$(mktemp -d "${TMPDIR:-/tmp}/xs-ipc.XXXXXXXX")
+echo "Logs and traces in $work" >&2
+if (($# == 0)); then
+  mapfile -t programs < <(python3 -B -c 'from prepare import DEFAULT; print(*DEFAULT, sep="\n")')
+  set -- "${programs[@]}"
+fi
+python3 -B prepare.py "$work" "$@"
+"${CXX:-g++}" -std=c++17 -I"$NOOP_HOME/build/generated-src" read_trace.cpp -o "$work/read"
+"${LHD:-lhd}" sim "$work/xs/sim2/ipc/Monitor.prp" --set sim.vcd=false \
+  --set sim.init_zero=true --set compile.unknown_zero=true --workdir "$work/build" \
+  --diag-fmt pretty >"$work/run" 2>&1 || { tail -25 "$work/run" >&2; exit 1; }
+
+# These are stop limits only, measured at the first breakpoint plus one
+# cycle in the pinned emulator. A bare guest has no trap handler installed.
+# No counts from this list enter the IPC calculation.
+failed=0
+for name in "$@"; do
+  case "$name" in
+    dependent) cycles=8541 ;;
+    throughput) cycles=8407 ;;
+    hot) cycles=8565 ;;
+    conflict) cycles=9284 ;;
+    integer) cycles=8375 ;;
+    replay) cycles=8339 ;;
+    vmove) cycles=8309 ;;
+    *) cycles=24000 ;;
+  esac
+  echo "Running $name" >&2
+  if ! (cd "$NOOP_HOME" && "$emu" --diff "$ref" -i "$work/$name.bin" \
+        --dump-difftrace="$work/$name" -C "${CYCLES:-$cycles}" --ram-size=128MB) \
+        >"$work/$name.log" 2>&1; then
+    grep -E 'stuck|ABORT|CROB-STUCK' "$work/$name.log" >&2 || tail -8 "$work/$name.log" >&2
+    failed=1
+  fi
+  mapfile -t traces < <(find "$work/$name" -name '*.bin' | sort -V)
+  "$work/read" "${traces[@]}" >"$work/$name.txt" || failed=1
+done
+python3 -B compare.py "$work" "$@" | tee "$work/summary.csv" || failed=1
+exit "$failed"

@@ -1,0 +1,58 @@
+// CoupledL2 Directory.scala and utils/Replacer.scala. The first maximum
+// wins ties (MaskToOH). Invalid and reserved ways are handled by Directory.
+pub comb victim<W=8>(state:Unsigned(bits=2*W)) -> (pick:Unsigned(bits=std.clog2(W))) {
+  mut oldest:U2 = 0
+  pick = 0
+  for i in 0..<W {
+    const age = state#[i*2..+2]
+    if age > oldest {
+      oldest = age
+      pick   = i
+    }
+  }
+}
+
+// The request type packs reuse, release, prefetch and refill, high to low.
+// Acquires and demand refills enter at zero for both policies. BRRIP
+// differs only on a first-use release or a release of prefetched data.
+pub comb update<W=8, S=1024, dynamic=true>(
+  state:Unsigned(bits=2*W),
+  way:Unsigned(bits=std.clog2(W)),
+  row:Unsigned(bits=std.clog2(S)),
+  hit:U1,
+  invalid:U1,
+  kind:U4,
+  selector:U10,
+) -> (next:Unsigned(bits=2*W), psel:U10) {
+  comptime const n    = std.clog2(S)
+  comptime const half = n/2
+  const high       = row#[half..<n]
+  const low        = row#[0..<(n - half)]
+  const staticSet  = high == low
+  const bimodalSet = (high ^ low) == (1 << (n - half)) - 1
+  const bimodal    = dynamic and !staticSet and (bimodalSet or selector >= 512)
+  psel = selector
+  if dynamic and hit == 0 and kind#[0] != 0 {
+    if staticSet and selector < 1023 {
+      psel = (selector + 1)#[0..+10]
+    } elif bimodalSet and selector > 0 {
+      psel = (selector - 1)#[0..+10]
+    }
+  }
+  const age = state#[way*2..+2]
+  const op  = kind#[0..+3]
+  next = state
+  for i in 0..<W {
+    if i == way {
+      if (op == 0 and hit != 0) or op == 1 or kind == 12 {
+        next#[i*2..+2] = 0
+      } elif op == 3 {
+        next#[i*2..+2] = 1
+      } elif kind == 4 or op == 6 {
+        next#[i*2..+2] = if bimodal { 3 } else { 2 }
+      }
+    } elif hit == 0 and invalid == 0 {
+      next#[i*2..+2] = (state#[i*2..+2] + 3 - age)#[0..+2]
+    }
+  }
+}

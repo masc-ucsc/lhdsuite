@@ -1,3 +1,4 @@
+const srt    = import("../../backend/pyrope2/SRT16.SRT16")
 const cfg    = import("../../common/pyrope2/XSConfig")
 const scalar = import("../../backend/pyrope2/Scalar.Scalar")
 const divide = import("../../backend/pyrope2/Divide")
@@ -54,7 +55,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   const access = lsu.access<C>(x, a, b, readData=memData)
   wire setStart:U1    = nil
   wire startValue:U64 = nil
-  const vec                   = vector<C>(
+  const vec  = vector<C>(
     clock,
     reset,
     active=U1(vecEnable),
@@ -69,18 +70,18 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     divReady,
     divValue,
   )
-  const intDiv:divide.Request = (
-    a=a,
-    b=b,
-    fn=x#[12..+2],
-    size=if x#[3] != 0 { 2 } else { 3 },
-    active=U1(good and calc.divide != 0),
-  )
-  const div                   = divide.Divide<C>(clock, reset, req=if vop { vec.div } else { intDiv })
-  divReady = div.done
-  divValue = div.value
-  vl       = vec.vl
-  vstart   = vec.vstart
+  const lane = divide.Divide<C>(clock, reset, req=vec.div)
+  divReady = lane.done
+  divValue = lane.value
+  mut finished     = false
+  mut quotient:U64 = 0
+  if single and C.hasDiv {
+    const unit = srt(clock, reset, a, b, fn=x#[12..+2], word=x#[3], active=U1(good and calc.divide != 0), kill=0)
+    finished = unit.done != 0
+    quotient = unit.value
+  }
+  vl     = vec.vl
+  vstart = vec.vstart
   const csr        = mach.access<C>(x, a, state, kind=vec.vtype, start=vec.vstart, vl=vec.vl)
   const id         = x#[20..+12]
   const ret        = x == 0x30200073
@@ -104,7 +105,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   const taken    = busy != 0 and (badInst or unaligned or badMem or calc.misaligned != 0 or ecall or breakpoint)
   const complete = if vop { vec.done != 0 }
     elif access.legal != 0 { memReady != 0 }
-    elif calc.divide != 0 { div.done != 0 }
+    elif calc.divide != 0 { finished }
     else { true }
   const retire   = busy != 0 and !taken and complete
   commit = U1(retire)
@@ -125,7 +126,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   result = if csr.legal != 0 { csr.value }
     elif vop { vec.value }
     elif access.legal != 0 { access.loaded }
-    elif calc.divide != 0 { div.value }
+    elif calc.divide != 0 { quotient }
     else { calc.value }
   const writes = calc.write != 0 or op == 3 or op == 0x2f or (vop and vec.write != 0) or csr.legal != 0
   rd = if retire and writes { dst } else { 0 }

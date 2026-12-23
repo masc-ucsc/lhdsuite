@@ -17,6 +17,7 @@ pub mod ICache<C=cfg.standard, words=512>(
   packet:Unsigned(bits=32*C.decodeWidth)@[],
   available:Unsigned(bits=std.clog2(4*C.decodeWidth + 1))@[],
   ready:U1@[],
+  hints:Unsigned(bits=1)@[],
   request:line.Query@[],
   grant:U1@[],
   miss:U1@[],
@@ -55,11 +56,21 @@ pub mod ICache<C=cfg.standard, words=512>(
   read[2] = (valid=U1(C.prefetch and valid and next < limit), key=next)
   const same = drop.valid != 0 and fill.key == drop.key
   grant = U1(fill.valid != 0 and !same)
-  const put:line.Block = (bits=fill.bits, key=fill.key, valid=grant)
+  const put:line.Block = (bits=fill.bits, corrupt=fill.corrupt, key=fill.key, valid=grant)
   mut masks:[3]U64 = 0
   masks[0] = ((1 << C.iBanks) - 1) & (0xffffffffffffffff << (pc#[0..+6]/(64/C.iBanks)))
   masks[1] = masks[0] ^ ((1 << C.iBanks) - 1)
-  const tags = directory<C=C, P=3, S=C.iSets, W=C.iWays>(clock, reset, read, masks, put, drop, dirty=0)
+  const tags = directory<C=C, P=3, S=C.iSets, W=C.iWays>(
+    clock,
+    reset,
+    read,
+    masks,
+    put,
+    drop,
+    hint=0,
+    refillHint=0,
+    dirty=0,
+  )
   mut misses:[2]line.Query = nil
   for i in 0..<2 {
     misses[i] = (key=read[i].key, valid=read[i].valid & (tags.result[i].valid ^ 1))
@@ -75,6 +86,7 @@ pub mod ICache<C=cfg.standard, words=512>(
     hint,
     miss=misses,
   )
+  hints    = mq.hints
   request  = mq.issue[0]
   miss     = mq.allocated & (mq.prefetched ^ 1)
   prefetch = mq.prefetched
@@ -89,5 +101,10 @@ pub mod ICache<C=cfg.standard, words=512>(
   }
   packet    = (window >> ((offset%bankBytes) << 3))#[0..+(width*8)]
   available = if !valid { 0 } elif ip + width <= words*8 { width } else { (words*8 - ip)#[0..<std.clog2(width + 1)] }
-  ready     = U1(lookup != 0 and ok)
+  if tags.result[0].corrupt != 0 {
+    available = 0
+  } elif cross and tags.result[1].corrupt != 0 {
+    available = (64 - offset)#[0..<std.clog2(width + 1)]
+  }
+  ready = U1(lookup != 0 and ok)
 }

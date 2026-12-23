@@ -1,4 +1,5 @@
-const cfg = import("../../common/pyrope2/XSConfig")
+const encode = import("DataECC.encode")
+const cfg    = import("../../common/pyrope2/XSConfig")
 
 // One payload SRAM. The two taps expose the old victim for eviction and
 // the debug/probe value to the host. Only the lookup port feeds execution.
@@ -28,20 +29,34 @@ pub mod DataStorage<C=cfg.standard>(
   tap:Unsigned(bits=std.clog2(C.l2Sets*C.l2Ways)),
   wr:Unsigned(bits=std.clog2(C.l2Sets*C.l2Ways)),
   enable:U1,
+  lookup:U1,
   data:U512,
-) -> (debug:U512@[], old:U512@[], read:U512@[]) {
+) -> (debug:U512@[], error:U1@[], old:U512@[], read:U512@[]) {
   comptime const banks = C.dataSetSplit
   comptime const depth = C.l2Sets*C.l2Ways/banks
-  comptime const width = 512/C.dataSRAMSplit
-  mut word:U512 = 0
-  old   = 0
-  debug = 0
+  comptime const lane  = if C.enableDataECC { 137 } else { 128 }
+  comptime const bits  = 4*lane
+  comptime const width = bits/C.dataSRAMSplit
+  cassert(bits%C.dataSRAMSplit == 0)
+  mut source:Unsigned(bits=bits) = 0
+  mut word:Unsigned(bits=bits)   = 0
+  mut victim:Unsigned(bits=bits) = 0
+  mut host:Unsigned(bits=bits)   = 0
+  for j in 0..<4 {
+    const payload = data#[j*128..+128]
+    if C.enableDataECC {
+      // Chisel Cat places the first encoded lane at the high end.
+      source#[(3 - j)*lane..+lane] = encode<H=8, N=128>(data=payload)
+    } else {
+      source#[j*lane..+lane] = payload
+    }
+  }
   for i in 0..<banks {
     for k in 0..<C.dataSRAMSplit {
       const part = Ram<depth=depth, width=width>(
         addr=addr/banks,
         clock,
-        data=data#[k*width..+width],
+        data=source#[k*width..+width],
         enable=U1(enable != 0 and wr%banks == i),
         tap=tap/banks,
         wr=wr/banks,
@@ -50,16 +65,35 @@ pub mod DataStorage<C=cfg.standard>(
         word#[k*width..+width] = part.read
       }
       if tap%banks == i {
-        debug#[k*width..+width] = part.debug
+        host#[k*width..+width] = part.debug
       }
       if wr%banks == i {
-        old#[k*width..+width] = part.old
+        victim#[k*width..+width] = part.old
       }
     }
   }
-  reg s4:U512 = nil
-  reg s5:U512 = nil
-  read = s5
-  s5   = s4
-  s4   = word
+  reg s4:Unsigned(bits=bits) = nil
+  reg s5:Unsigned(bits=bits) = nil
+  reg active:U2              = 0
+  read  = 0
+  old   = 0
+  debug = 0
+  error = 0
+  for j in 0..<4 {
+    const offset  = if C.enableDataECC { (3 - j)*lane } else { j*lane }
+    const payload = s5#[offset..+128]
+    old#[j*128..+128]   = victim#[offset..+128]
+    debug#[j*128..+128] = host#[offset..+128]
+    if active#[1] != 0 {
+      read#[j*128..+128] = payload
+      // DataStorage returns uncorrected data and flags any parity
+      // or syndrome failure. MainPipe marks the grant corrupt at S5.
+      if C.enableDataECC {
+        error |= U1(encode<H=8, N=128>(data=payload) != s5#[offset..+lane])
+      }
+    }
+  }
+  active = ((active << 1) | lookup)#[0..+2]
+  s5     = s4
+  s4     = word
 }

@@ -74,4 +74,8 @@ object EmitComponents extends App {
     "--disable-all-randomization", "--strip-debug-info",
     "--lowering-options=disallowLocalVariables,disallowPackedArrays"))
   java.nio.file.Files.writeString(java.nio.file.Paths.get(args.head), rtl)
+  val divider = ChiselStage.emitSystemVerilog(new xiangshan.backend.fu.SRT16DividerDataModule(64), firtoolOpts = Array(
+    "--disable-all-randomization", "--strip-debug-info",
+    "--lowering-options=disallowLocalVariables,disallowPackedArrays"))
+  java.nio.file.Files.writeString(java.nio.file.Paths.get(args.head + ".divider"), divider)
 }

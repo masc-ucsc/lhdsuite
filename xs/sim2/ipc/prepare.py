@@ -1,0 +1,84 @@
+"""Build byte-identical boot images and a no-stall Pyrope retirement monitor."""
+import argparse
+from pathlib import Path
+import shutil
+
+XS = Path(__file__).resolve().parents[2]
+IMAGES = XS / 'programs'
+DEFAULT = ['dependent', 'hot', 'conflict', 'throughput', 'divide', 'integer', 'replay', 'vector', 'vindex', 'vmove']
+
+
+def source(name):
+    if name not in DEFAULT:
+        raise ValueError(f'Unsupported IPC program {name}')
+    return next(p for p in [IMAGES / f'{name}.hex', IMAGES / 'ipc' / f'{name}.hex'] if p.is_file())
+
+
+def emit(out, name, image, signature):
+    print(f'''
+test Monitor.{name} {{
+  mut d = Monitor
+  d.reset=true
+  d.run=0
+  d.load=0
+  d.slot=0
+  d.word=0
+  step
+  d.reset=false
+  d.load=1''', file=out)
+    for i in range(0, len(image), 8):
+        word = int.from_bytes(image[i:i+8], 'little')
+        print(f'  d.slot={i//8}\n  d.word={word:#x}\n  step', file=out)
+    print(f'''  d.load=0
+  mut done=false
+  tick 4096 {{
+    d.run=U1(!done)
+    step
+    if !done {{
+      if d.flags!=0 {{ puts("EVENT {name} {{clock}} {{d.flags}}") }}
+      for i in 0..<8 {{
+        if i<d.count {{
+          const pc=d.pcs#[64*i..+64]
+          puts("PC {name} {{clock}} {{pc}}")
+        }}
+      }}
+      if d.trap!=0 {{
+        puts("END {name} {{clock}} {{d.cause}}")
+        assert(d.cause==3)
+        done=true
+      }}
+    }}
+  }}
+  assert(done)
+  d.run=0''', file=out)
+    for i, word in enumerate(signature):
+        value = 16 if word == 'VLENB' else int(word, 16)
+        print(f'  d.slot={128+i}\n  step\n  assert(d.readback=={value:#x})', file=out)
+    print('}', file=out)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('work', type=Path)
+    p.add_argument('names', nargs='*')
+    args = p.parse_args()
+    dest = args.work / 'xs'
+    for folder in ['core', 'cache', 'common', 'frontend', 'backend', 'mem']:
+        shutil.copytree(XS / folder, dest / folder, dirs_exist_ok=True)
+    shared = args.work / 'chipyard/pyrope2'
+    shared.mkdir(exist_ok=True, parents=True)
+    for unit in ['AMOALU', 'CSRMap', 'RVCExpander']:
+        shutil.copy(XS.parent / 'chipyard/pyrope2' / f'{unit}.prp', shared)
+    monitor = dest / 'sim2/ipc/Monitor.prp'
+    monitor.parent.mkdir(exist_ok=True, parents=True)
+    with monitor.open('w') as out:
+        out.write(Path(__file__).with_name('Monitor.prp').read_text())
+        for name in args.names or DEFAULT:
+            path = source(name)
+            image = bytes.fromhex(path.read_text())
+            (args.work / f'{name}.bin').write_bytes(image)
+            emit(out, name, image, path.with_suffix('.sig').read_text().split())
+
+
+if __name__ == '__main__':
+    main()

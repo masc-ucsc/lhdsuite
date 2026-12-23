@@ -11,6 +11,8 @@ pub mod SharedL2<C=cfg.standard, words=512>(
   load:U1,
   slot:Unsigned(bits=std.clog2(words)),
   word:U64,
+  iHint:U1,
+  dHint:Unsigned(bits=C.channels),
   fetch:line.Query,
   iGrant:U1,
   dGrant:U1,
@@ -52,19 +54,27 @@ pub mod SharedL2<C=cfg.standard, words=512>(
   conflict   = 0
   for bank in 0..<n {
     const wantI = fetch.valid != 0 and fetch.key%n == bank
+    mut hint:U1        = 0
     mut req:line.Query = line.idle
     for j in 0..<C.channels {
       if data[j].valid != 0 and data[j].key%n == bank {
-        req = data[j]
+        hint = dHint#[j]
+        req  = data[j]
       }
     }
     const wantD = req.valid != 0
     const clash = wantI and req.valid != 0 and req.key != fetch.key
     conflict |= U1(clash)
     if wantI and (!clash or turn != 0) {
-      req = fetch
+      hint = if wantD and !clash { hint & iHint } else { iHint }
+      req  = fetch
     }
-    const replace:line.Block = (bits=store.bits, key=store.key, valid=U1(store.valid != 0 and store.key%n == bank))
+    const replace:line.Block = (
+      bits=store.bits,
+      corrupt=store.corrupt,
+      key=store.key,
+      valid=U1(store.valid != 0 and store.key%n == bank),
+    )
     const drop:line.Query    = (key=probe.key, valid=U1(probe.valid != 0 and probe.key%n == bank))
     if drop.valid != 0 {
       req.valid = 0
@@ -76,6 +86,7 @@ pub mod SharedL2<C=cfg.standard, words=512>(
       word,
       allow=allow#[bank],
       request=req,
+      hint,
       ack=ack#[bank*2..+2],
       clients=(U1(wantI and fetch.key == req.key) << 1) | U1(wantD and (!clash or turn == 0)),
       offset=slot#[0..+3],

@@ -21,10 +21,10 @@ def build(src, work, vlen=None, train=False):
     size = 8 * len(src.with_suffix('.sig').read_text().split())
     define = f'.set USER, 1\n.set BYTES, {size}\n' if vlen else ''
     if train:
-        define += '.set TRAIN, 1\n'
+        define += f'.set {train}, 1\n'
     source = define + (ROOT / 'host.inc').read_text() + '\n' + src.read_text()
     if vlen:
-        source += '\n.org 2048\n.byte 0\n'
+        source += f'\n.org {131072 if src.parent.name == "ipc" else 2048}\n.byte 0\n'
     subprocess.run([tool('clang'), '--target=riscv64', '-march=rv64imacv_zicsr',
                     '-mno-relax', '-x', 'assembler', '-c', '-', '-o', obj],
                    input=source, text=True, check=True)
@@ -54,11 +54,12 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         cases = [(src, False) for src in sorted(ROOT.glob('*.S'))]
-        cases.append((ROOT / 'replay.S', True))
+        cases.extend((src, False) for src in sorted((ROOT / 'ipc').glob('*.S')))
+        cases.extend((ROOT / 'replay.S', mode) for mode in ('TRAIN', 'LONG'))
         for src, train in cases:
             dest = src.with_suffix('.hex')
             if train:
-                dest = ROOT / 'training' / dest.name
+                dest = ROOT / 'training' / ('long.hex' if train == 'LONG' else dest.name)
             data = build(src, Path(directory), train=train)
             if args.write:
                 dest.parent.mkdir(exist_ok=True)

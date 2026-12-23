@@ -27,6 +27,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   commit:line.Reply@[],
   conflict:U1@[],
   grant:U1@[],
+  hints:Unsigned(bits=C.channels)@[],
   merged:U1@[],
   miss:U1@[],
   prefetch:U1@[],
@@ -114,14 +115,24 @@ pub mod DCache<C=cfg.standard, words=512>(
   read[p] = want
   wire put:line.Block = nil
   comptime const sets = 1 << C.indexBits
-  const tags = directory<C=C, P=count, S=sets, W=C.ways, hashed=true>(clock, reset, read, masks, put, dirty=0, drop)
+  const tags = directory<C=C, P=count, S=sets, W=C.ways, hashed=true>(
+    clock,
+    reset,
+    read,
+    masks,
+    put,
+    hint=0,
+    refillHint=0,
+    dirty=0,
+    drop,
+  )
   mut misses:[p]line.Query    = nil
   mut responses:[p]line.Reply = nil
   for i in 0..<p {
     const hit   = tags.result[i]
     const ready = U1(access#[i] != 0 and enable != 0 and (full#[i] != 0 or bad#[i] != 0 or hit.valid != 0))
     const data  = (hit.bits >> (port[i].address#[0..+6] << 3))#[0..+64]
-    responses[i] = (ready=ready, bad=bad#[i] | injectFault, data=data)
+    responses[i] = (ready=ready, bad=bad#[i] | injectFault | hit.corrupt, data=data)
     misses[i]    = (key=read[i].key, valid=read[i].valid & (hit.valid ^ 1))
   }
   for i in 0..<C.loads {
@@ -133,7 +144,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   const sc      = mem.command == cmd.sc
   const owns    = reserved != 0 and lrAddr == mem.address and lrSize == mem.size
   const done    = responses[0].ready
-  const fault   = bad#[0] | injectFault
+  const fault   = responses[0].bad
   const success = done != 0 and fault == 0
   const modify  = success and mem.store != 0 and (!sc or owns)
   const prior   = responses[0].data
@@ -144,7 +155,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   const old    = tags.result[0].bits
   const direct = (old ^ ((old ^ (alu << shift)) & (mask << shift)))#[0..+512]
   const bits   = if update.valid != 0 { old ^ ((old ^ update.bits) & update.mask) } else { direct }
-  write = (valid=U1(modify), key=mem.address#[6..+58], bits=bits)
+  write = (corrupt=0, valid=U1(modify), key=mem.address#[6..+58], bits=bits)
   if success and mem.command == cmd.lr {
     reserved = 1
     lrAddr   = mem.address
@@ -156,11 +167,12 @@ pub mod DCache<C=cfg.standard, words=512>(
   }
   grant   = U1(fill.valid != 0 and !modify and !(drop.valid != 0 and drop.key == fill.key))
   release = (key=tags.victim.key, valid=tags.victim.valid)
-  const fetched:line.Block = (bits=fill.bits, key=fill.key, valid=grant)
+  const fetched:line.Block = (bits=fill.bits, corrupt=fill.corrupt, key=fill.key, valid=grant)
   put = if modify { write } else { fetched }
   const ack:line.Query  = (key=fill.key, valid=grant)
   const hint:line.Query = (key=want.key, valid=want.valid & (tags.result[p].valid ^ 1))
   const mq              = file<N=C.misses, P=p, delay=1, pf=reserve, ports=C.channels>(clock, reset, grant=ack, hint, miss=misses)
+  hints    = mq.hints
   request  = mq.issue
   miss     = mq.allocated & (mq.prefetched ^ 1)
   prefetch = mq.prefetched

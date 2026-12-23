@@ -1,0 +1,50 @@
+const cfg       = import("../common/pyrope2/XSConfig")
+const line      = import("../cache/pyrope2/Line")
+const directory = import("../cache/pyrope2/Directory.Directory")
+
+// Three addresses with the same local set and bank. The first tag
+// includes PA bit 47. A cold fill must use way zero, which wins the
+// eventual tie when two demand refills leave equal RRPVs.
+pub mod tagTiming(
+  clock:Clock,
+  reset:Reset,
+  load:U1,
+  key:line.Key,
+) -> (bad:U1@[], data:U64@[], evict:U1@[], old:line.Key@[]) {
+  const C              = cfg.params(l2Sets=8, l2Ways=2)
+  const put:line.Block = (bits=key, corrupt=0, key=key, valid=load)
+  mut read:[2]line.Query = nil
+  read[0] = line.idle
+  read[1] = line.idle
+  const masks:[2]U64 = 0
+  const d            = directory<C=C, P=2, S=8, W=2, rrip=true>(
+    clock,
+    reset,
+    read,
+    masks,
+    put,
+    dirty=0,
+    hint=0,
+    refillHint=0,
+    drop=line.idle,
+  )
+  reg victim:line.Block = nil
+  evict  = victim.valid
+  old    = victim.key
+  bad    = victim.corrupt
+  data   = victim.bits#[0..+64]
+  victim = d.victim
+}
+test tagTiming.highAddress {
+  mut d = tagTiming
+  tick 7 {
+    d.reset = clock == 0
+    d.load  = U1(clock%2 == 1)
+    d.key   = if clock == 1 { 0x20000000013 } elif clock == 3 { 0x33 } else { 0x53 }
+    step
+    assert(d.evict == U1(clock == 5))
+    if clock == 5 {
+      assert(d.old == 0x20000000013 and d.data == d.old and d.bad == 0)
+    }
+  }
+}
