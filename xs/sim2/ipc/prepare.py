@@ -43,6 +43,7 @@ test Monitor.{name} {{
         }}
       }}
       if d.trap!=0 {{
+        puts("BREAK {name} {{clock}} {{d.trapPC}}")
         puts("END {name} {{clock}} {{d.cause}}")
         assert(d.cause==3)
         done=true

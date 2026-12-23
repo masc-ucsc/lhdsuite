@@ -16,16 +16,19 @@ def pyrope(log, name):
         raise ValueError('missing Pyrope signature check')
     pcs, events = [], []
     done = False
-    for op, t, v in re.findall(rf'puts:(PC|EVENT|END) {name} (\d+) (\d+)', log):
+    trap = None
+    for op, t, v in re.findall(rf'puts:(PC|EVENT|BREAK|END) {name} (\d+) (\d+)', log):
         if op == 'PC':
             pcs.append((int(t), int(v)))
         elif op == 'EVENT':
             events.append((int(t), int(v)))
+        elif op == 'BREAK':
+            trap = int(v)
         else:
             done = int(v) == 3
-    if not done or not pcs:
+    if not done or not pcs or trap is None:
         raise ValueError('missing Pyrope breakpoint or retirement stream')
-    return pcs, events
+    return pcs, events, trap
 
 
 def instruction(image, pc):
@@ -38,7 +41,7 @@ def instruction(image, pc):
     return int.from_bytes(image[off:off+size], 'little'), size
 
 
-def upstream(trace, image, sig):
+def upstream(trace, image, sig, trap):
     pcs, memory = [], {}
     boot = 0
     expected = None
@@ -71,6 +74,8 @@ def upstream(trace, image, sig):
             pc, cause, interrupt = args
             if interrupt or cause != 3 or instruction(image, pc)[0] not in (0x9002, 0x100073):
                 raise ValueError(f'exception {cause} interrupt {interrupt} at {pc:#x}')
+            if pc != trap:
+                raise ValueError(f'breakpoint PC differs, reference {pc:#x}, port {trap:#x}')
             if len(pcs) + boot != expected:
                 raise ValueError('expanded PC count differs from DiffTest instrCnt')
             for i, word in enumerate(sig):
@@ -89,9 +94,9 @@ def compare(work, name, log):
     image = bytes.fromhex(path.read_text())
     if image != (work / f'{name}.bin').read_bytes():
         raise ValueError('image changed since preparation')
-    port, events = pyrope(log, name)
+    port, events, trap = pyrope(log, name)
     ref = upstream((work / f'{name}.txt').read_text(), image,
-                   path.with_suffix('.sig').read_text().split())
+                   path.with_suffix('.sig').read_text().split(), trap)
     status = (work / f'{name}.log').read_text()
     if 'Difftest enabled' not in status or any(token in status for token in
                                               ('ABORT', 'CRITICAL ERROR', 'BAD TRAP', 'different at pc')):
