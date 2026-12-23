@@ -34,6 +34,16 @@ filelist when read with `-F`.
   [MemExeUnit](exe/pyrope2/MemExeUnit.prp) shares operand forwarding,
   replay and branch recovery across data ports. `hasAgen` selects address
   generation and `agenStage` adds its extra stage.
+- [BranchUopPipeline](util/pyrope2/BranchUopPipeline.prp) shifts writeback
+  metadata and resolves branch masks at each stage. The local Writeback
+  records in [IntToFPUnit](exe/pyrope2/IntToFPUnit.prp) and
+  [FPUUnit](exe/pyrope2/FPUUnit.prp) define the four and six fields
+  their downstream consumers need. Add new fields at the consumer first.
+- [BoomMSHR](lsu/pyrope2/BoomMSHR.prp) handles cache line acquisition,
+  refill and replay. [BoomIOMSHR](lsu/pyrope2/BoomIOMSHR.prp) handles
+  uncached requests. Follow the named state transitions in each handler.
+  [CacheCommand](lsu/pyrope2/CacheCommand.prp) holds the permission
+  checks, coherence updates and load-data selection.
 - [Priority](util/pyrope2/Priority.prp) selects among requests for the FTQ,
   integer and FP writeback, cache data and metadata. Port zero wins ties.
 - [FloatBits](exe/pyrope2/FloatBits.prp), [FmaStages](exe/pyrope2/FmaStages.prp),
