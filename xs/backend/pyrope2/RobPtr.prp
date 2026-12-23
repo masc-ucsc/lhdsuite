@@ -1,0 +1,39 @@
+// Two instructions may occupy a compressed ROB entry. The former slot
+// precedes the latter, even though their entry index and wrap flag agree.
+pub type Ptr<C>      = (flag:U1, value:Unsigned(bits=C.robBits), former:U1)
+pub type Redirect<C> = (valid:U1, selfFlush:U1, at:Ptr<C>)
+
+pub comb order<C>(a:Ptr<C>, b:Ptr<C>) -> (after:U1, before:U1, sameEntry:U1, sameSlot:U1) {
+  const wrapBit = a.flag ^ b.flag
+  sameEntry = U1(wrapBit == 0 and a.value == b.value)
+  sameSlot  = U1(sameEntry != 0 and a.former == b.former)
+  before    = (wrapBit ^ U1(a.value < b.value)) | (sameEntry & a.former & (b.former ^ 1))
+  after     = (wrapBit ^ U1(a.value > b.value)) | (sameEntry & (a.former ^ 1) & b.former)
+}
+
+pub comb flush<C>(p:Ptr<C>, redirect:Redirect<C>) -> (kill:U1) {
+  const pos = order<C>(a=p, b=redirect.at)
+  kill = redirect.valid & (pos.after | (redirect.selfFlush & pos.sameSlot))
+}
+
+pub comb beforeChannel<C>(a:Ptr<C>, b:Ptr<C>, left:U8, right:U8) -> (earlier:U1) {
+  const pos = order<C>(a, b)
+  earlier = pos.before | (pos.sameSlot & U1(left < right))
+}
+
+// Advance by at most one revolution, including on a 160-entry ring.
+pub comb advance<C>(p:Ptr<C>, n:Unsigned(bits=std.clog2(C.robSize + 1))) -> (ptr:Ptr<C>) {
+  const sum  = p.value + n
+  const flip = sum >= C.robSize
+  const idx  = if flip { sum - C.robSize } else { sum }
+  ptr = (flag=p.flag ^ U1(flip), former=p.former, value=idx#[0..<C.robBits])
+}
+
+pub comb retreat<C>(p:Ptr<C>, n:Unsigned(bits=std.clog2(C.robSize + 1))) -> (ptr:Ptr<C>) {
+  const reversed = advance<C>(p, n=(C.robSize - n)#[0..<std.clog2(C.robSize + 1)])
+  ptr = (flag=reversed.flag ^ 1, former=p.former, value=reversed.value)
+}
+
+pub comb lineHead<C>(p:Ptr<C>) -> (ptr:Ptr<C>) {
+  ptr = (flag=p.flag, former=1, value=(p.value/C.commitWidth)*C.commitWidth)
+}

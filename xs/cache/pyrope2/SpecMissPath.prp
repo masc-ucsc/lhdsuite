@@ -1,0 +1,100 @@
+const cfg    = import("../../common/pyrope2/XSConfig")
+const tl     = import("../../common/pyrope2/TileLink")
+const fabric = import("../../common/pyrope2/CustomL1L2Fabric.CustomL1L2Fabric")
+const op     = import("MemoryOp")
+const mt     = import("MissTrack")
+const mq     = import("SpecMissQueue")
+
+pub type Probe<C> = (
+  fire:U1,
+  nack:U1,
+  kill:U1,
+  cmd:U5,
+  va:Unsigned(bits=C.vaBits),
+  pa:Unsigned(bits=C.paBits),
+  pc:Unsigned(bits=C.vaBits),
+)
+pub type Confirm  = (valid:U1, tagMatch:U1, tlError:U1, tagError:U1, occupyFail:U1, kill:U1)
+
+// Single downstream slice. LoadPipe supplies accurate tag and fault results
+// in S2. The ordinary miss allocator supplies fire and allocate for each port.
+pub mod SpecMissPath<C=cfg.standard>(
+  clear:U1,
+  clock:Clock,
+  confirm:[C.loads]Confirm,
+  demand:[C.ports]mq.Demand<C>,
+  entries:[C.misses]mq.Block<C>,
+  first:U1,
+  install:mt.Resident<C>,
+  invalidate:mt.Invalidate<C>,
+  loads:[C.loads]mt.Query<C>,
+  ordinary:tl.A<C>,
+  pipeline:[C.ports]mq.Block<C>,
+  primaryReady:Unsigned(bits=C.misses),
+  probe:[C.loads]Probe<C>,
+  ready:U1,
+  reset:Reset,
+  sourceBase:[C.channels]Unsigned(bits=C.sourceBits),
+  storeOnly:U1,
+  valid:U1,
+  wfi:U1,
+) -> (accept:U1@[], full:U1@[], grant:[C.loads]mq.Grant<C>@[], request:tl.A<C>@[], send:U1@[], specFire:U1@[]) {
+  const history = mt.MissTrack<C>(clock, reset, clear, loads, install, invalidate)
+  wire reserved:Unsigned(bits=C.loads) = nil
+  wire noSpace:U1                      = nil
+  wire owned:Unsigned(bits=C.loads)    = nil
+  mut query:[C.loads]mq.Query<C>    = nil
+  mut checked:[C.ports]mq.Demand<C> = nil
+  for i in 0..<C.ports {
+    mut d = demand[i]
+    if i > 0 and i <= C.loads {
+      const w       = i - 1
+      const a       = probe[w]
+      const b       = confirm[w]
+      const issue   = history.spec#[w] != 0 and noSpace == 0 and a.fire != 0 and a.nack == 0 and a.kill == 0
+      const command = op.classify(cmd=a.cmd)
+      query[w] = (grow=command.writeIntent, pa=a.pa, pc=a.pc, va=a.va, valid=U1(issue))
+      d.spec = U1(
+        b.valid != 0 and owned#[w] != 0 and b.tagMatch == 0 and b.tlError == 0 and b.tagError == 0 and b.occupyFail == 0 and b.kill == 0
+      )
+    }
+    checked[i] = d
+  }
+  const m = mq.SpecMissQueue<C>(
+    clock,
+    reset,
+    query,
+    demand=checked,
+    entries,
+    pipeline,
+    primaryReady,
+    wfi,
+    storeOnly,
+    reserved,
+  )
+  noSpace = m.full
+  full    = m.full
+  mut owners:Unsigned(bits=C.loads) = 0
+  for w in 0..<C.loads {
+    grant[w]   = m.grant[w]
+    owners#[w] = m.grant[w].valid
+  }
+  owned = owners
+  const a = fabric<C>(
+    clock,
+    reset,
+    ordinary,
+    valid,
+    first,
+    ready,
+    sourceBase,
+    candidate=m.candidate,
+    resolve=m.resolve,
+    route=(1 << C.loads) - 1,
+  )
+  reserved = a.reserved
+  accept   = a.accept
+  send     = a.send
+  request  = a.request
+  specFire = a.specFire
+}

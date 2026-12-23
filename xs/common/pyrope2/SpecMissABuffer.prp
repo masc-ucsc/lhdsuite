@@ -1,0 +1,58 @@
+// XiangShan SpecMissABuffer. Only the registered head can leave this cycle.
+// A resolution belongs to an (owner, id) pair, never to a new arrival.
+pub type Pending<T, owners, idBits> = (
+  data:T,
+  speculative:U1,
+  committed:U1,
+  owner:Unsigned(bits=if owners == 1 { 1 } else { std.clog2(owners) }),
+  id:Unsigned(bits=idBits),
+)
+pub type Resolve<idBits>            = (valid:U1, id:Unsigned(bits=idBits), commit:U1)
+
+pub mod SpecMissABuffer<T, depth, owners, idBits>(
+  clock:Clock,
+  ready:U1,
+  request:Pending<T,owners,idBits>,
+  reset:Reset,
+  resolve:[owners]Resolve<idBits>,
+  valid:U1,
+) -> (accept:U1@[], data:T@[], send:U1@[], speculative:U1@[]) {
+  cassert(depth >= 2 and owners >= 1 and idBits >= 1)
+  comptime const width = std.clog2(depth + 1)
+  reg entries:[depth]Pending<T,owners,idBits>      = nil
+  reg count:Unsigned(bits=width):[reset_pin=reset] = 0
+  accept      = U1(count < depth)
+  data        = entries[0].data
+  speculative = entries[0].speculative
+
+  mut survivors:Unsigned(bits=width) = 0
+  mut next                           = entries
+  for i in 0..<depth {
+    mut item   = entries[i]
+    mut cancel = false
+    if item.speculative != 0 and item.committed == 0 {
+      for w in 0..<owners {
+        const r = resolve[w]
+        if item.owner == w and r.valid != 0 and item.id == r.id {
+          item.committed = r.commit
+          cancel         = r.commit == 0
+        }
+      }
+    }
+    mut keep = i < count and !cancel
+    if i == 0 {
+      send = U1(count != 0 and (item.speculative == 0 or item.committed != 0))
+      keep = keep and !(send != 0 and ready != 0)
+    }
+    if keep {
+      next[survivors%depth] = item
+      survivors             = (survivors + 1)#[0..<width]
+    }
+  }
+  if valid != 0 and accept != 0 {
+    next[survivors%depth] = request
+    survivors             = (survivors + 1)#[0..<width]
+  }
+  count   = survivors
+  entries = next
+}

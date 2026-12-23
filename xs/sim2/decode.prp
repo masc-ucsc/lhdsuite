@@ -1,0 +1,114 @@
+const cfg = import("../common/pyrope2/XSConfig")
+const trg = import("../frontend/pyrope2/FrontendTrigger")
+const pc  = import("../frontend/pyrope2/PredChecker")
+const fd  = import("../frontend/pyrope2/FetchDecode")
+const vt  = import("../backend/pyrope2/VTypeGen")
+
+pub mod decode(
+  clock:Clock,
+  reset:Reset,
+  cycle:U8,
+) -> (
+  action:U4@[],
+  first:U3@[],
+  fold:U10@[],
+  ftq:U7@[],
+  half:U1@[],
+  inst:U32@[],
+  last:U1@[],
+  mask:U2@[],
+  second:U3@[],
+  send:U1@[],
+  target:U40@[],
+) {
+  mut group:[cfg.small.fetchWidth]pc.Parcel<cfg.small> = nil
+  mut meta:[2]fd.Metadata<cfg.small>                   = nil
+  const csr:trg.Control<cfg.small> = (
+    canRaise=1,
+    data=(action=1, address=0x804, chain=0, mode=0, select=0, timing=0),
+    debugMode=0,
+    enable=1,
+    index=0,
+    update=U1(cycle == 1),
+  )
+  for i in 0..<cfg.small.fetchWidth {
+    group[i] = (cross=0, endOffset=0, inst=0, invalidTaken=0, pc=0, predicted=0, rvc=0, second=0, valid=0)
+  }
+  for i in 0..<2 {
+    meta[i] = (backend=0, exception=0, ftq=0, satpFlush=0, startsHalf=0)
+  }
+  meta[0].ftq        = 3
+  meta[1].ftq        = 4
+  meta[0].exception  = if cycle == 3 { 3 } else { 0 }
+  meta[1].exception  = if cycle == 2 or cycle == 4 { 1 } else { 0 }
+  meta[1].startsHalf = U1(cycle == 4)
+  group[1].valid     = 1
+  group[1].rvc       = 1
+  group[1].inst      = if cycle == 2 or cycle == 3 { 0 } else { 1 }
+  group[1].pc        = 0x804
+  group[2].valid     = 1
+  group[2].pc        = 0x806
+  group[2].inst      = if cycle == 1 { 0x0080006f } else { 0x13 }
+  group[2].cross     = 1
+  group[3].valid     = U1(cycle == 1)
+  group[3].inst      = 0x13
+  group[3].second    = 1
+  const control:vt.Control = (commit=0, committed=0, fromVl=0, setVl=0, toArch=0, walk=0, walked=0)
+  const q                  = fd.FetchDecode<cfg.small>(
+    clock,
+    reset,
+    valid=U1(cycle > 0),
+    discard=U1(cycle == 5),
+    flush=0,
+    fsOff=0,
+    group,
+    csr,
+    meta,
+    offset=1,
+    errorLane=if cycle == 3 { 1 } else { 2 },
+    prevInstrCount=3,
+    accept=1,
+    resuming=0,
+    control,
+  )
+  mask   = q.mask
+  inst   = q.out[0].entry.inst
+  fold   = q.out[0].entry.foldpc
+  action = q.out[0].entry.trigger
+  last   = q.out[0].entry.last
+  ftq    = q.out[1].entry.ftq
+  target = q.redirect.target
+  send   = q.send
+  first  = q.out[0].fault.kind
+  second = q.out[1].fault.kind
+  half   = q.out[1].fault.crossPage
+}
+
+test decode.cached {
+  mut d = decode
+  tick 6 {
+    d.reset = clock == 0
+    d.cycle = clock
+    step
+    if clock == 1 {
+      assert(d.action == 15)
+      assert(d.send == 1 and d.inst == 0x13 and d.target == 0x80e and d.fold == 3)
+    }
+    if clock >= 1 and clock <= 4 {
+      assert(d.mask == 3 and d.last == 1 and d.ftq == 4)
+    }
+    if clock == 2 {
+      assert(d.action == 1)
+      assert(d.inst == 0 and d.first == 4 and d.second == 0)
+    }
+    if clock == 3 {
+      assert(d.first == 3 and d.second == 0)
+    }
+    if clock == 4 {
+      assert(d.first == 0 and d.second == 1 and d.half == 1)
+    }
+    if clock == 5 {
+      assert(d.mask == 0)
+    }
+  }
+}

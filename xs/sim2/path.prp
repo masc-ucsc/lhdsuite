@@ -1,0 +1,110 @@
+const cfg   = import("../common/pyrope2/XSConfig")
+const tl    = import("../common/pyrope2/TileLink")
+const cache = import("../cache/pyrope2/SpecMissPath")
+const mt    = import("../cache/pyrope2/MissTrack")
+const mq    = import("../cache/pyrope2/SpecMissQueue")
+
+pub mod path(
+  clock:Clock,
+  reset:Reset,
+  cycle:U8,
+) -> (address:U48@[], grant:U1@[], perm:U3@[], sent:U1@[], source:U8@[]) {
+  const install:mt.Resident<cfg.small>      = (va=0, valid=0, way=0)
+  const invalidate:mt.Invalidate<cfg.small> = (index=0, way=0)
+  const ordinary:tl.A<cfg.small>            = (
+    address=0,
+    alias=0,
+    corrupt=0,
+    data=0,
+    keyword=0,
+    mask=0,
+    mm=0,
+    nc=0,
+    opcode=0,
+    param=0,
+    pc=0,
+    prefetch=0,
+    reqSource=0,
+    size=6,
+    source=3,
+    virtualLine=0,
+  )
+  const sourceBase:[1]U8                    = [16]
+  mut loads:[2]mt.Query<cfg.small>    = nil
+  mut probe:[2]cache.Probe<cfg.small> = nil
+  mut confirm:[2]cache.Confirm        = nil
+  mut entries:[4]mq.Block<cfg.small>  = nil
+  mut demand:[3]mq.Demand<cfg.small>  = nil
+  mut pipeline:[3]mq.Block<cfg.small> = nil
+  const s0      = cycle == 1 or cycle == 4 or cycle == 7
+  const s1valid = cycle == 2 or cycle == 5 or cycle == 8
+  const s2valid = cycle == 3 or cycle == 6 or cycle == 9
+  for i in 0..<2 {
+    loads[i]   = (hit=install, va=0x400a, valid=U1(i == 0 and s0))
+    probe[i]   = (
+      cmd=if cycle == 2 { 3 } else { 0 },
+      fire=U1(i == 0 and s1valid),
+      kill=0,
+      nack=0,
+      pa=0x2024,
+      pc=0x888,
+      va=0x400a,
+    )
+    confirm[i] = (kill=0, occupyFail=0, tagError=0, tagMatch=U1(cycle == 6), tlError=0, valid=U1(i == 0 and s2valid))
+  }
+  for e in 0..<4 {
+    entries[e] = (pa=0, valid=0)
+  }
+  for i in 0..<3 {
+    demand[i]   = (allocate=1, cancel=0, fire=1, pa=0x2024, spec=0, valid=U1(i == 1 and s2valid))
+    pipeline[i] = (pa=0, valid=0)
+  }
+  const f = cache.SpecMissPath<C=cfg.small>(
+    clock,
+    reset,
+    loads,
+    probe,
+    confirm,
+    install,
+    invalidate,
+    entries,
+    demand,
+    pipeline,
+    primaryReady=14,
+    ordinary,
+    valid=0,
+    ready=1,
+    first=1,
+    clear=0,
+    wfi=U1(cycle == 9),
+    storeOnly=0,
+    sourceBase,
+  )
+  reg fired:U1            = nil
+  reg msg:tl.A<cfg.small> = nil
+  grant   = f.grant[0].valid
+  sent    = fired
+  address = msg.address
+  perm    = msg.param
+  source  = msg.source
+  fired   = f.specFire
+  msg     = f.request
+}
+test path.confirm {
+  mut d = path
+  tick 12 {
+    d.cycle = clock
+    d.reset = clock == 0
+    step
+    if clock == 2 or clock == 5 or clock == 8 {
+      assert(d.grant == 1)
+    } elif clock != 0 {
+      assert(d.grant == 0)
+    }
+    if clock == 3 {
+      assert(d.sent == 1 and d.address == 0x2000 and d.perm == 1 and d.source == 17)
+    } elif clock != 0 {
+      assert(d.sent == 0)
+    }
+  }
+}

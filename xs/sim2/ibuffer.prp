@@ -1,0 +1,108 @@
+const cfg = import("../common/pyrope2/XSConfig")
+const vt  = import("../backend/pyrope2/VTypeGen")
+const ib  = import("../frontend/pyrope2/IBuffer")
+
+pub mod ibuffer(
+  clock:Clock,
+  reset:Reset,
+  cycle:U8,
+) -> (
+  a:U9@[],
+  b:U9@[],
+  c:U9@[],
+  empty:U1@[],
+  fault0:U3@[],
+  fault1:U3@[],
+  pc0:U12@[],
+  pc1:U12@[],
+  ready:U1@[],
+  valid:U2@[],
+) {
+  mut fetch:[cfg.small.fetchWidth]ib.Entry<cfg.small> = nil
+  for i in 0..<cfg.small.fetchWidth {
+    fetch[i]      = (endOffset=0, foldpc=0, ftq=0, inst=0, last=0, pc=0, predTaken=0, rvc=0, trigger=0)
+    fetch[i].pc   = cycle*16 + i
+    fetch[i].inst = if (cycle == 2 or cycle == 10) and i == 1 { 0x010070d7 } else { 0x13 }
+  }
+  const control:vt.Control = (commit=0, committed=0, fromVl=0, setVl=0, toArch=U1(cycle == 9), walk=0, walked=0)
+  const size               = if cycle == 1 { 1 }
+    elif cycle == 2 { 4 }
+    elif cycle == 7 or cycle == 10 or cycle == 13 { 8 }
+    elif cycle == 8 or cycle == 9 { 6 }
+    else { 0 }
+  const fault:ib.Fault     = (
+    backend=0,
+    crossPage=0,
+    kind=if cycle == 1 { 4 } elif cycle == 2 or cycle == 7 { 3 } elif cycle == 3 { 1 } else { 0 },
+    satpFlush=0,
+  )
+  const q                  = ib.IBuffer<cfg.small>(
+    clock,
+    reset,
+    control,
+    flush=U1(cycle == 9),
+    accept=U1(cycle != 2 and cycle != 3),
+    resuming=U1(cycle == 4),
+    fetch,
+    offset=1,
+    size,
+    prevInstrCount=if cycle == 7 { 6 } else { 0 },
+    fault,
+    faultMask=if cycle == 1 { 1 } elif cycle == 7 { 8 } else { 2 },
+  )
+  valid  = q.valid
+  ready  = q.ready
+  empty  = q.empty
+  pc0    = q.lanes[0].entry.pc#[0..+12]
+  pc1    = q.lanes[1].entry.pc#[0..+12]
+  fault0 = q.lanes[0].fault.kind
+  fault1 = q.lanes[1].fault.kind
+  a      = q.lanes[0].before
+  b      = q.lanes[1].before
+  c      = q.lanes[1].after
+}
+
+test ibuffer.buffer {
+  mut d = ibuffer
+  tick 20 {
+    d.cycle = clock
+    d.reset = clock == 0
+    step
+    if clock == 1 or clock == 2 {
+      assert(d.pc0 == 17 and d.fault0 == 4 and d.valid == 1)
+    }
+    if clock == 3 or clock == 4 {
+      assert(d.valid == 3 and d.pc0 == 17 and d.pc1 == 33 and d.b == 256 and d.c == 16)
+    }
+    if clock == 5 {
+      assert(d.valid == 3 and d.pc0 == 34 and d.pc1 == 35 and d.fault0 == 3 and d.fault1 == 0 and d.a == 16)
+    }
+    if clock == 6 {
+      assert(d.valid == 1 and d.pc0 == 36 and d.fault0 == 0)
+    }
+    if clock == 7 {
+      assert(d.pc0 == 113 and d.pc1 == 114 and d.ready == 0 and d.fault1 == 0)
+    }
+    if clock == 8 {
+      assert(d.pc0 == 115 and d.pc1 == 116 and d.ready == 1 and d.fault1 == 3)
+    }
+    if clock == 9 {
+      assert(d.valid == 0 and d.empty == 1 and d.ready == 1)
+    }
+    if clock == 10 {
+      assert(d.valid == 0 and d.empty == 0)
+    }
+    if clock == 11 {
+      assert(d.pc0 == 161 and d.a == 256 and d.b == 16)
+    }
+    if clock >= 11 and clock <= 14 {
+      assert(d.valid == 3 and d.pc1 == 162 + 2*(clock - 11))
+    }
+    if clock >= 15 and clock <= 18 {
+      assert(d.valid == 3 and d.pc0 == 209 + 2*(clock - 15) and d.pc1 == 210 + 2*(clock - 15))
+    }
+    if clock == 19 {
+      assert(d.empty == 1)
+    }
+  }
+}

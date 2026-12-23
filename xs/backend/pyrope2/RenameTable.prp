@@ -1,0 +1,121 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const snap = import("Snapshot")
+
+pub type Read<N>     = (addr:Unsigned(bits=if N == 1 { 1 } else { std.clog2(N) }), hold:U1)
+pub type Write<N, B> = (addr:Unsigned(bits=if N == 1 { 1 } else { std.clog2(N) }), data:Unsigned(bits=B), enable:U1)
+
+// Integer maps start at physical zero. FP, vector and VL maps start at
+// identity. Each bank selects its own logical count and source port count.
+pub mod RenameTable<C=cfg.standard, N=32, B=8, sources=2, identity=false>(
+  arch:[C.rabWidth]Write<N,B>,
+  clock:Clock,
+  control:snap.Control<C>,
+  reads:[sources*C.renameWidth]Read<N>,
+  redirect:U1,
+  reset:Reset,
+  spec:[C.rabWidth]Write<N,B>,
+) -> (
+  committed:Unsigned(bits=N*B)@[],
+  free:Unsigned(bits=C.rabWidth)@[],
+  old:[C.rabWidth]Unsigned(bits=B)@[],
+  result:[sources*C.renameWidth]Unsigned(bits=B)@[],
+  valid:Unsigned(bits=C.snapshots)@[],
+) {
+  cassert(N > 0 and N <= 1 << B and sources > 0)
+  comptime const addrBits = if N == 1 { 1 } else { std.clog2(N) }
+  reg rd:[sources*C.renameWidth]Unsigned(bits=addrBits)      = nil
+  reg pending:[C.rabWidth]Write<N,B>                         = nil
+  reg oldTags:[C.rabWidth]Unsigned(bits=B):[reset_pin=reset] = 0
+  reg canFree:Unsigned(bits=C.rabWidth):[reset_pin=reset]    = 0
+  reg d1:U1:[reset_pin=reset]                                = 0
+  reg d2:U1:[reset_pin=reset]                                = 0
+  reg s1ctrl:snap.Control<C>:[reset_pin=reset]               = (deq=0, enq=0, flush=0, select=0, useSaved=0)
+  reg s2ctrl:snap.Control<C>:[reset_pin=reset]               = (deq=0, enq=0, flush=0, select=0, useSaved=0)
+  mut mapping:Unsigned(bits=N*B)       = 0
+  mut architectural:Unsigned(bits=N*B) = 0
+  wire recovered:Unsigned(bits=N*B) = nil
+  // Each logical register has a single writer. The last matching port wins.
+  for i in 0..<N {
+    comptime const initialTag = if identity { i } else { 0 }
+    reg current:Unsigned(bits=B):[reset_pin=reset] = initialTag
+    reg retired:Unsigned(bits=B):[reset_pin=reset] = initialTag
+    mapping#[i*B..+B]       = current
+    architectural#[i*B..+B] = retired
+    mut next = current
+    for w in 0..<C.rabWidth {
+      if pending[w].enable != 0 and pending[w].addr == i {
+        next = pending[w].data
+      }
+    }
+    if d2 != 0 {
+      next = if s2ctrl.useSaved != 0 { recovered#[i*B..+B] } else { retired }
+    }
+    current = next
+    for w in 0..<C.rabWidth {
+      if arch[w].enable != 0 and arch[w].addr == i {
+        retired = arch[w].data
+      }
+    }
+  }
+  committed = architectural
+  const history = snap.Snapshot<C=C, T=Unsigned(bits=N*B)>(
+    clock,
+    reset,
+    redirect=d1,
+    control=s1ctrl,
+    data=mapping,
+    read=s2ctrl.select,
+  )
+  recovered = history.saved
+  valid     = history.valid
+  s2ctrl    = s1ctrl
+  s1ctrl    = control
+  d2        = d1
+  d1        = redirect
+
+  // A held address still sees a same-cycle bypass.
+  for i in 0..<(sources*C.renameWidth) {
+    const addr = rd[i]
+    result[i] = mapping#[(addr%N)*B..+B]
+    for w in 0..<C.rabWidth {
+      if pending[w].enable != 0 and pending[w].addr == addr {
+        result[i] = pending[w].data
+      }
+    }
+    if reads[i].hold == 0 {
+      rd[i] = reads[i].addr
+    }
+  }
+  free = canFree
+  for w in 0..<C.rabWidth {
+    const tag = oldTags[w]
+    old[w] = tag
+    mut unused = true
+    for i in 0..<N {
+      if architectural#[i*B..+B] == tag {
+        unused = false
+      }
+    }
+    for j in 0..<w {
+      if oldTags[j] == tag {
+        unused = false
+      }
+    }
+    canFree#[w] = U1(unused)
+  }
+  for w in 0..<C.rabWidth {
+    const write = arch[w]
+    mut prev = architectural#[(write.addr%N)*B..+B]
+    for j in 0..<w {
+      if arch[j].enable != 0 and arch[j].addr == write.addr {
+        prev = arch[j].data
+      }
+    }
+    oldTags[w] = if write.enable != 0 { prev } else { 0 }
+    mut update = spec[w]
+    if redirect != 0 {
+      update.enable = 0
+    }
+    pending[w] = update
+  }
+}

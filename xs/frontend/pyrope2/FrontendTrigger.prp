@@ -1,0 +1,55 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+
+pub const breakpoint = 0
+pub const debug      = 1
+pub const none       = 15
+pub type Match<C>   = (address:Unsigned(bits=C.vaBits), mode:U4, chain:U1, timing:U1, select:U1, action:U4)
+pub type Control<C> = (
+  update:U1,
+  index:Unsigned(bits=std.clog2(C.triggers)),
+  data:Match<C>,
+  enable:Unsigned(bits=C.triggers),
+  debugMode:U1,
+  canRaise:U1,
+)
+
+// The CSR unit restricts chains to two triggers. Only the terminal member
+// supplies an action, and entering debug takes priority over a breakpoint.
+pub mod FrontendTrigger<C=cfg.standard>(
+  clock:Clock,
+  csr:Control<C>,
+  pc:[C.fetchWidth]Unsigned(bits=C.vaBits),
+  reset:Reset,
+) -> (actions:[C.fetchWidth]U4@[]) {
+  reg enabled:Unsigned(bits=C.triggers):[reset_pin=reset] = 0
+  reg triggers:[C.triggers]Match<C>:[reset_pin=reset]     = 0
+  for i in 0..<C.fetchWidth {
+    mut enter  = false
+    mut stop   = false
+    mut permit = true
+    for j in 0..<C.triggers {
+      const t       = triggers[j]
+      const matches = if t.mode == 0 { pc[i] == t.address }
+        elif t.mode == 2 { pc[i] >= t.address }
+        elif t.mode == 3 { pc[i] < t.address }
+        else { false }
+      const hit     = matches and enabled#[j] != 0 and t.select == 0 and csr.debugMode == 0
+      if hit and permit and t.chain == 0 {
+        if t.action == debug {
+          enter = true
+        }
+        if t.action == breakpoint {
+          stop = true
+        }
+      }
+      if j + 1 < C.triggers {
+        permit = t.chain == 0 or (hit and t.timing == triggers[j + 1].timing)
+      }
+    }
+    actions[i] = if enter { debug } elif stop and csr.canRaise != 0 { breakpoint } else { none }
+  }
+  enabled = csr.enable
+  if csr.update != 0 {
+    triggers[csr.index%C.triggers] = csr.data
+  }
+}

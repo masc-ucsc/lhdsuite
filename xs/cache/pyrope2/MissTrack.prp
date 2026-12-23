@@ -1,0 +1,108 @@
+const cfg   = import("../../common/pyrope2/XSConfig")
+const cache = import("L1Cache")
+
+pub type Resident<C>   = (valid:U1, va:Unsigned(bits=C.vaBits), way:Unsigned(bits=C.ways))
+pub type Invalidate<C> = (index:Unsigned(bits=C.indexBits), way:Unsigned(bits=C.ways))
+pub type Query<C>      = (valid:U1, va:Unsigned(bits=C.vaBits), hit:Resident<C>)
+type Entry<C>          = (
+  line:Unsigned(bits=C.vaBits - C.offsetBits),
+  index:Unsigned(bits=C.indexBits),
+  way:Unsigned(bits=C.ways),
+)
+
+// An entry's identity is the physical cache slot. Its prediction key is the
+// entire virtual line. Two slots matching a key are deliberately ambiguous.
+pub mod MissTrack<C=cfg.standard>(
+  clear:U1,
+  clock:Clock,
+  install:Resident<C>,
+  invalidate:Invalidate<C>,
+  loads:[C.loads]Query<C>,
+  reset:Reset,
+) -> (spec:Unsigned(bits=C.loads)@[]) {
+  comptime const depth = C.history
+  comptime const ports = C.loads + 1
+  reg table:[depth]Entry<C>                                    = nil
+  reg present:Unsigned(bits=depth):[reset_pin=reset]           = 0
+  reg previous:Invalidate<C>:[reset_pin=reset]                 = (index=0, way=0)
+  reg cleared:U1:[reset_pin=reset]                             = 0
+  reg sampled:Unsigned(bits=C.loads):[reset_pin=reset]         = 0
+  reg victim:Unsigned(bits=std.clog2(depth)):[reset_pin=reset] = 0
+  reg last:Unsigned(bits=std.clog2(ports)):[reset_pin=reset]   = 0
+
+  spec = if clear != 0 { 0 } else { sampled }
+  for w in 0..<C.loads {
+    mut found = false
+    mut many  = false
+    for i in 0..<depth {
+      if present#[i] != 0 and table[i].line == loads[w].va#[C.offsetBits..<C.vaBits] {
+        many  = found
+        found = true
+      }
+    }
+    sampled#[w] = U1(C.tracking and loads[w].valid != 0 and (!found or many or clear != 0))
+  }
+
+  // A delayed installation can follow its own invalidation. A hit must
+  // survive both the observation cycle and the training cycle.
+  mut event:[ports]Entry<C>       = nil
+  mut active:Unsigned(bits=ports) = 0
+  for j in 0..<ports {
+    const r   = if j == 0 { install } else { loads[j - 1].hit }
+    const idx = cache.index<C>(va=r.va)
+    event[j] = (index=idx, line=r.va#[C.offsetBits..<C.vaBits], way=r.way)
+    const one   = r.way != 0 and (r.way & (r.way - 1)) == 0
+    const now   = idx == invalidate.index and (r.way & invalidate.way) != 0
+    const stale = idx == previous.index and (r.way & previous.way) != 0
+    active#[j] = U1(r.valid != 0 and one and !now and (j == 0 or (!stale and cleared == 0)))
+    for k in 0..<j {
+      if active#[k] != 0 and event[k].index == idx and event[k].way == r.way {
+        active#[j] = 0
+      }
+    }
+  }
+  previous = invalidate
+  cleared  = clear
+
+  // Refresh all existing slots in parallel. Only new slots arbitrate.
+  mut next   = table
+  mut live   = present
+  mut insert = active
+  for i in 0..<depth {
+    const e = table[i]
+    if e.index == invalidate.index and (e.way & invalidate.way) != 0 {
+      live#[i] = 0
+    }
+    for j in 0..<ports {
+      if present#[i] != 0 and active#[j] != 0 and e.index == event[j].index and e.way == event[j].way {
+        next[i]    = event[j]
+        insert#[j] = 0
+      }
+    }
+  }
+  mut slot = victim
+  for i in 0..<depth {
+    if live#[depth - 1 - i] == 0 {
+      slot = depth - 1 - i
+    }
+  }
+  // RRArbiter prefers the lowest requesting port strictly above last.
+  mut chosen = false
+  for pass in 0..<2 {
+    for j in 0..<ports {
+      if insert#[j] != 0 and !chosen and (pass == 1 or j > last) and clear == 0 {
+        next[slot%depth] = event[j]
+        live#[slot]      = 1
+        last             = j
+        chosen           = true
+        victim           = (slot + 1)%depth
+      }
+    }
+  }
+  if clear != 0 {
+    live   = 0
+    victim = 0
+  }
+  present = live
+  table   = next
+}

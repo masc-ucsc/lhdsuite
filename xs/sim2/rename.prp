@@ -1,0 +1,63 @@
+const cfg  = import("../common/pyrope2/XSConfig")
+const rat  = import("../backend/pyrope2/RenameTable")
+const snap = import("../backend/pyrope2/Snapshot")
+
+pub mod rename(
+  clock:Clock,
+  reset:Reset,
+  cycle:U8,
+) -> (free:U2@[], mapped:U4@[], old:U4@[], retired:U4@[], valid:U3@[]) {
+  const control:snap.Control<cfg.small> = (deq=0, enq=U1(cycle == 2), flush=0, select=0, useSaved=U1(cycle == 4))
+  mut reads:[2]rat.Read<4>   = nil
+  mut spec:[2]rat.Write<4,4> = nil
+  mut arch:[2]rat.Write<4,4> = nil
+  for i in 0..<2 {
+    reads[i] = (addr=if cycle == 1 { 1 } else { 3 }, hold=U1(cycle >= 2))
+    spec[i]  = (addr=1, data=if cycle == 1 { i + 4 } else { i + 6 }, enable=U1(cycle == 1 or cycle == 2 or cycle == 4))
+    arch[i]  = (addr=1, data=if cycle == 6 { i + 9 } else { i + 8 }, enable=U1(cycle == 2 or cycle == 6))
+  }
+  const r = rat.RenameTable<B=4, C=cfg.small, N=4, identity=true, sources=1>(
+    clock,
+    reset,
+    control,
+    reads,
+    spec,
+    arch,
+    redirect=U1(cycle == 4 or cycle == 7),
+  )
+  mapped  = r.result[0]
+  retired = r.committed#[4..+4]
+  old     = r.old[1]
+  free    = r.free
+  valid   = r.valid
+}
+
+test rename.recover {
+  mut d = rename
+  tick 11 {
+    d.reset = clock == 0
+    d.cycle = clock
+    step
+    if clock == 1 {
+      assert(d.mapped == 5 and d.retired == 1)
+    }
+    if clock == 2 {
+      assert(d.mapped == 7 and d.retired == 9 and d.old == 8)
+    }
+    if clock == 3 {
+      assert(d.free == 3 and d.valid == 1)
+    }
+    if clock >= 3 and clock <= 5 {
+      assert(d.mapped == 7)
+    }
+    if clock >= 6 and clock <= 8 {
+      assert(d.mapped == 5)
+    }
+    if clock == 7 {
+      assert(d.free == 1)
+    }
+    if clock >= 9 {
+      assert(d.mapped == 10)
+    }
+  }
+}

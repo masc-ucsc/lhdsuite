@@ -1,0 +1,90 @@
+const cfg    = import("../common/pyrope2/XSConfig")
+const bounds = import("../frontend/pyrope2/InstrBoundary.InstrBoundary")
+const pd     = import("../frontend/pyrope2/PreDecode")
+const branch = import("../backend/pyrope2/Branch")
+
+pub mod fetch(
+  firstHalf:U1,
+  maybeRvc:U8,
+  inst:U32,
+  a:U64,
+  b:U64,
+  predicted:U1,
+) -> (
+  cross:U1@[],
+  ends:U8@[],
+  kind:U2@[],
+  offset:U40@[],
+  partial:U1@[],
+  ras:U2@[],
+  redirect:U1@[],
+  taken:U1@[],
+  valid:U8@[],
+) {
+  mut index:[8]U5 = nil
+  for i in 0..<8 {
+    index[i] = i + 16
+  }
+  const f = bounds<C=cfg.small>(
+    blockSel=0xf0,
+    firstEnd=3,
+    firstSize=4,
+    firstHalf,
+    index,
+    maybeRvc,
+    secondValid=1,
+    taken=0,
+    totalEnd=7,
+  )
+  for i in 0..<8 {
+    valid#[i] = f.slots[i].valid
+  }
+  ends    = f.ends
+  partial = f.totalPartial
+  cross   = f.slots[3].cross
+  const info = pd.decode<cfg.small>(inst, valid=1, rvc=U1(inst#[0..+2] != 3))
+  offset = info.offset
+  kind   = info.kind
+  ras    = info.ras
+  const fn     = inst#[12..+3]
+  const func   = if fn >= 6 { fn + 2 } else { fn }
+  const result = branch.decide(a, b, func, predicted)
+  taken    = result.taken
+  redirect = result.mispredict
+}
+test fetch.boundary {
+  mut d = fetch
+  d.firstHalf = 0
+  d.maybeRvc  = 0x07
+  d.inst      = 0xfe20cee3
+  d.a         = 0xffffffffffffffff
+  d.b         = 0
+  d.predicted = 0
+  step
+  assert(d.valid == 0xaf and d.ends == 0x57 and d.partial == 1 and d.cross == 1)
+  assert(d.kind == 1 and d.offset == 0xfffffffffc and d.taken == 1 and d.redirect == 1)
+  d.firstHalf = 1
+  d.maybeRvc  = 0
+  d.inst      = 0x0020e263
+  step
+  assert(d.valid == 0xab and d.ends == 0x55 and d.partial == 1)
+  assert(d.kind == 1 and d.offset == 4 and d.taken == 0 and d.redirect == 0)
+  d.inst = 0x000002ef
+  step
+  assert(d.kind == 2 and d.ras == 2)
+  d.inst = 0x000280e7
+  step
+  assert(d.kind == 3 and d.ras == 3)
+  d.inst = 0x8082
+  step
+  assert(d.kind == 3 and d.ras == 1)
+  d.inst = 0x9002
+  step
+  assert(d.kind == 0 and d.ras == 0)
+  d.inst = 0xbffd
+  step
+  assert(d.kind == 2 and d.ras == 0 and d.offset == 0xfffffffffe)
+  d.inst = 0xdc7d
+  step
+  assert(d.kind == 1 and d.offset == 0xfffffffffe)
+}

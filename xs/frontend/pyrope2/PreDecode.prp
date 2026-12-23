@@ -1,0 +1,43 @@
+// BranchAttribute and the IFU's B/J immediate extraction. The decoder uses
+// raw instruction bits for RAS hints, and the supplied boundary bit for offsets.
+pub const conditional = 1
+pub const direct      = 2
+pub const indirect    = 3
+pub type Info<C> = (valid:U1, inst:U32, rvc:U1, kind:U2, ras:U2, offset:Unsigned(bits=C.vaBits + 1))
+
+pub comb decode<C>(inst:U32, rvc:U1, valid:U1) -> (pd:Info<C>) {
+  const compressed = inst#[0..+2] != 3
+  const op         = inst#[0..+7]
+  const short      = inst#[0..+16]
+  mut kind:U2 = 0
+  if op == 0x63 or (short & 0xc003) == 0xc001 {
+    kind = conditional
+  } elif op == 0x6f or (short & 0xe003) == 0xa001 {
+    kind = direct
+  } elif (inst & 0x707f) == 0x67 or ((short & 0xe07f) == 0x8002 and inst#[7..+5] != 0) {
+    kind = indirect
+  }
+  const rd   = if compressed { inst#[12] } else { inst#[7..+5] }
+  const rs   = if compressed { inst#[7..+5] } else { inst#[15..+5] }
+  const push = (rd == 1 or rd == 5) and (kind == indirect or (kind == direct and !compressed))
+  const pop  = kind == indirect and (rs == 1 or rs == 5) and rd != rs
+  const ras  = (U1(push) << 1) | U1(pop)
+
+  const b     = (inst#[31] << 12) | (inst#[7] << 11) | (inst#[25..+6] << 5) | (inst#[8..+4] << 1)
+  const j     = (inst#[31] << 20) | (inst#[12..+8] << 12) | (inst#[20] << 11) | (inst#[21..+10] << 1)
+  const cb    = (inst#[12] << 8) | (inst#[5..+2] << 6) | (inst#[2] << 5) | (inst#[10..+2] << 3) | (inst#[3..+2] << 1)
+  const cj    = (inst#[   12] << 11)
+              | (inst#[    8] << 10)
+              | (inst#[9..+2] <<  8)
+              | (inst#[    6] <<  7)
+              | (inst#[    7] <<  6)
+              | (inst#[    2] <<  5)
+              | (inst#[   11] <<  4)
+              | (inst#[3..+3] <<  1)
+  const delta = if kind == conditional {
+    if rvc != 0 { cb#sext[0..+9] } else { b#sext[0..+13] }
+  } else {
+    if rvc != 0 { cj#sext[0..+12] } else { j#sext[0..+21] }
+  }
+  pd = (valid=valid, inst=inst, rvc=rvc, kind=kind, ras=ras, offset=delta#[0..+(C.vaBits + 1)])
+}

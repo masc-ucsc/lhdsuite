@@ -1,0 +1,75 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const rob = import("RobPtr")
+
+// Enqueue and dequeue lanes are consecutive. Store only the first pointer
+// of each vector, with wrap independent of the size of the index encoding.
+pub mod RobPointers<C=cfg.standard>(
+  allow:U1,
+  blockCommit:U1,
+  blocked:U1,
+  clock:Clock,
+  committed:Unsigned(bits=C.commitWidth),
+  enqueue:Unsigned(bits=C.renameWidth),
+  exception:U1,
+  exceptionPtr:rob.Ptr<C>,
+  idle:U1,
+  interrupt:U1,
+  interruptSafe:U1,
+  noSpecExec:U1,
+  notCommit:U1,
+  onlyOne:U1,
+  ready:Unsigned(bits=C.commitWidth),
+  redirect:rob.Redirect<C>,
+  reset:Reset,
+  valid:Unsigned(bits=C.commitWidth),
+) -> (
+  deq:[C.commitWidth]rob.Ptr<C>@[],
+  enq:[C.renameWidth]rob.Ptr<C>@[],
+  nextDeq:[C.commitWidth]rob.Ptr<C>@[],
+  priority:Unsigned(bits=C.commitWidth + 1)@[],
+  trap:U1@[],
+) {
+  reg head:rob.Ptr<C>:[reset_pin=reset] = (flag=0, former=1, value=0)
+  reg tail:rob.Ptr<C>:[reset_pin=reset] = (flag=0, former=1, value=0)
+  mut count:Unsigned(bits=std.clog2(C.renameWidth + 1)) = 0
+  for i in 0..<C.renameWidth {
+    enq[i] = rob.advance<C>(p=tail, n=i)
+    if allow != 0 and blocked == 0 {
+      count += enqueue#[i]
+    }
+  }
+  if redirect.valid != 0 {
+    const reuse  = redirect.at.former != 0 and redirect.selfFlush != 0
+    const target = rob.advance<C>(p=redirect.at, n=U1(!reuse))
+    tail = (flag=target.flag, former=1, value=target.value)
+  } else {
+    tail = rob.advance<C>(p=tail, n=count)
+  }
+
+  // The exception comparison is entry-granular. Recovery above distinguishes
+  // former and latter instructions even when they occupy the same entry.
+  const pos           = head.value%C.commitWidth
+  const ex            = rob.order<C>(a=head, b=exceptionPtr)
+  const takeException = ready#[pos] & exception & notCommit & ex.sameEntry
+  const takeInterrupt = interrupt & interruptSafe & (noSpecExec ^ 1)
+  trap = idle & valid#[pos] & (takeException | takeInterrupt)
+  const can   = (ready & valid) | committed
+  const start = rob.lineHead<C>(p=head)
+  mut selected = head
+  mut chosen   = false
+  for i in 0..=C.commitWidth {
+    const normal = if i == C.commitWidth { true } else { can#[i] == 0 }
+    const single = i == pos + 1 and can#[pos] != 0
+    const hit    = if onlyOne != 0 { single } else { normal }
+    priority#[i] = U1(hit)
+    if hit and !chosen and idle != 0 and trap == 0 and blockCommit == 0 {
+      selected = rob.advance<C>(p=start, n=i)
+      chosen   = true
+    }
+  }
+  for i in 0..<C.commitWidth {
+    deq[i]     = rob.advance<C>(p=head, n=i)
+    nextDeq[i] = rob.advance<C>(p=selected, n=i)
+  }
+  head = selected
+}

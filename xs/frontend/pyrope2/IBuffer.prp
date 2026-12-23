@@ -1,0 +1,130 @@
+const cfg    = import("../../common/pyrope2/XSConfig")
+const vt     = import("../../backend/pyrope2/VTypeGen")
+const bounds = import("InstrBoundary")
+
+pub type Entry<C> = (
+  inst:U32,
+  pc:Unsigned(bits=C.vaBits),
+  foldpc:Unsigned(bits=std.clog2(C.waitTableSize)),
+  rvc:U1,
+  predTaken:U1,
+  ftq:Unsigned(bits=C.ftqBits),
+  endOffset:bounds.Position<C>,
+  trigger:U4,
+  last:U1,
+)
+pub type Fault    = (kind:U3, crossPage:U1, backend:U1, satpFlush:U1)
+pub type Lane<C>  = (entry:Entry<C>, fault:Fault, before:U9, after:U9)
+pub type Size<C>  = Unsigned(bits=std.clog2(C.halfwords + 1))
+
+// The IFU provides a contiguous group of size entries starting at offset.
+// Model the banked storage as one logical ring, separate from the held lanes.
+pub mod IBuffer<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  flush:U1,
+  accept:U1,
+  resuming:U1,
+  control:vt.Control,
+  fetch:[C.fetchWidth]Entry<C>,
+  offset:Unsigned(bits=std.clog2(C.fetchWidth - C.halfwords + 1)),
+  size:Size<C>,
+  prevInstrCount:Size<C>,
+  fault:Fault,
+  faultMask:Unsigned(bits=C.halfwords),
+) -> (empty:U1@[], lanes:[C.decodeWidth]Lane<C>@[], ready:U1@[], valid:Unsigned(bits=C.decodeWidth)@[]) {
+  comptime const n = C.ibufSize
+  comptime const w = C.decodeWidth
+  comptime const p = std.clog2(n)
+  comptime const b = std.clog2(w + 1)
+  cassert(w <= C.halfwords)
+  const clear:Fault = (backend=0, crossPage=0, kind=0, satpFlush=0)
+  reg rows:[n]Entry<C>                          = nil
+  reg head:Unsigned(bits=p):[reset_pin=reset]   = 0
+  reg count:Unsigned(bits=p):[reset_pin=reset]  = 0
+  reg allow:U1:[reset_pin=reset]                = 1
+  reg pending:U1:[reset_pin=reset]              = 0
+  reg location:Unsigned(bits=p)                 = nil
+  reg saved:Fault                               = nil
+  reg held:[w]Lane<C>                           = nil
+  reg filled:Unsigned(bits=b):[reset_pin=reset] = 0
+  ready = allow
+  empty = U1(count == 0 and filled == 0)
+  const added = if allow != 0 { size } else { 0 }
+  mut direct = count == 0 and accept != 0 and resuming == 0
+  for i in 0..<C.fetchWidth {
+    if i >= offset and i < offset + added and vt.isVSet(inst=fetch[i].inst) != 0 {
+      direct = false
+    }
+  }
+  const keep                  = if accept != 0 and resuming == 0 { 0 } else { filled }
+  const available             = if resuming != 0 { 0 } elif direct { added } else { count }
+  const take:Unsigned(bits=b) = if available + keep > w { (w - keep)#[0..<b] } else { available#[0..<b] }
+  const left                  = count + added - take
+  const tail                  = (head + count)%n
+  mut faultIndex:Size<C> = C.halfwords
+  for i in 0..<C.halfwords {
+    if faultMask#[i] != 0 and i < faultIndex {
+      faultIndex = i
+    }
+  }
+  const errorAt = (tail + faultIndex)%n
+
+  // Only newly occupied lanes advance speculative vector state. Instructions
+  // that bypass the ring cannot change VType.
+  mut fresh:Unsigned(bits=w) = 0
+  mut inst:[w]U32            = nil
+  mut incoming:[w]Entry<C>   = nil
+  mut faults:[w]Fault        = nil
+  mut consumed               = false
+  const first = (head + n - keep)%n
+  for i in 0..<w {
+    lanes[i]  = held[i]
+    valid#[i] = U1(i < filled)
+    const index  = (first + i)%n
+    const active = i >= keep and i < keep + take
+    incoming[i] = rows[index]
+    faults[i]   = clear
+    if direct {
+      incoming[i] = fetch[(offset + i)%C.fetchWidth]
+      if faultMask#[i] != 0 and fault.kind != 0 {
+        faults[i] = fault
+      }
+    } elif pending != 0 and index == location and active {
+      faults[i] = saved
+      consumed  = true
+    }
+    inst[i]   = incoming[i].inst
+    fresh#[i] = U1(active and !direct)
+  }
+  const types = vt.VTypeGen<C>(clock, reset, control, inst, valid=fresh, update=U1(resuming == 0 and keep < w))
+  for i in 0..<w {
+    if i >= keep and i < keep + take {
+      held[i] = (after=types.after[i], before=types.before[i], entry=incoming[i], fault=faults[i])
+    }
+  }
+  for i in 0..<C.fetchWidth {
+    if i >= offset and i < offset + added and (!direct or i >= offset + take) {
+      rows[(tail + i + n - offset)%n] = fetch[i]
+    }
+  }
+  if flush != 0 {
+    allow   = 1
+    count   = 0
+    head    = 0
+    pending = 0
+    filled  = 0
+  } else {
+    allow  = U1(prevInstrCount < n - left)
+    filled = (keep + take)#[0..<b]
+    count  = left#[0..<p]
+    head   = (head + take)%n
+    if consumed {
+      pending = 0
+    } elif pending == 0 and fault.kind != 0 and faultIndex < added and (!direct or faultIndex >= take) {
+      pending  = 1
+      location = errorAt
+      saved    = fault
+    }
+  }
+}

@@ -1,0 +1,85 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const snap = import("Snapshot")
+
+// BaseFreeList and StdFreeList. first=1 reserves integer zero. Identity
+// banks reserve their entire initial logical register file instead.
+pub mod StdFreeList<C=cfg.standard, physical=224, first=1, B=8>(
+  allocate:U1,
+  archAlloc:Unsigned(bits=C.rabWidth),
+  clock:Clock,
+  commit:U1,
+  control:snap.Control<C>,
+  redirect:U1,
+  release:Unsigned(bits=C.rabWidth),
+  request:Unsigned(bits=C.renameWidth),
+  reset:Reset,
+  tags:[C.rabWidth]Unsigned(bits=B),
+  walk:U1,
+  walkReq:Unsigned(bits=C.rabWidth),
+) -> (
+  canAllocate:U1@[],
+  candidate:[C.renameWidth]Unsigned(bits=B)@[],
+  available:Unsigned(bits=std.clog2(physical - first + 1))@[],
+) {
+  comptime const n     = physical - first
+  comptime const width = std.clog2(n + 1)
+  comptime const bits  = std.clog2(2*n)
+  cassert(first >= 0 and physical <= 1 << B and n >= C.renameWidth and n >= C.rabWidth)
+  reg head:Unsigned(bits=bits):[reset_pin=reset]     = 0
+  reg tail:Unsigned(bits=bits):[reset_pin=reset]     = n
+  reg archHead:Unsigned(bits=bits):[reset_pin=reset] = 0
+  reg count:Unsigned(bits=width):[reset_pin=reset]   = n
+  // An unwritten slot contains its reset sequence number. No RAM reset.
+  reg written:Unsigned(bits=n):[reset_pin=reset] = 0
+  reg pool:[n]Unsigned(bits=B)                   = nil
+  reg d1:U1:[reset_pin=reset]                    = 0
+  reg d2:U1:[reset_pin=reset]                    = 0
+  reg last:snap.Control<C>:[reset_pin=reset]     = (deq=0, enq=0, flush=0, select=0, useSaved=0)
+  reg restore:snap.Control<C>:[reset_pin=reset]  = (deq=0, enq=0, flush=0, select=0, useSaved=0)
+  const saved = snap.Snapshot<C=C, T=Unsigned(bits=bits)>(
+    clock,
+    reset,
+    redirect,
+    control,
+    data=head,
+    read=restore.select,
+  )
+  mut requested:Unsigned(bits=std.clog2(C.renameWidth + 1)) = 0
+  for i in 0..<C.renameWidth {
+    const slot = (head + requested)%n
+    candidate[i] = if written#[slot] != 0 { pool[slot] } else { slot + first }
+    requested    += request#[i]
+  }
+  available   = count
+  canAllocate = U1(count >= requested)
+  mut freed:Unsigned(bits=std.clog2(C.rabWidth + 1))     = 0
+  mut walked:Unsigned(bits=std.clog2(C.rabWidth + 1))    = 0
+  mut committed:Unsigned(bits=std.clog2(C.rabWidth + 1)) = 0
+  for w in 0..<C.rabWidth {
+    if release#[w] != 0 {
+      const slot = (tail + freed)%n
+      pool[slot]     = tags[w]
+      written#[slot] = 1
+      freed          += 1
+    }
+    walked    += walkReq#[w]
+    committed += archAlloc#[w]
+  }
+  const base    = if restore.useSaved != 0 { saved.saved } else { archHead }
+  const consume = if walk != 0 { walked } else { requested }
+  mut next = head
+  if redirect == 0 and allocate != 0 and (walk != 0 or canAllocate != 0) {
+    next = if d2 != 0 { (base + walked)%(2*n) } else { (head + consume)%(2*n) }
+  }
+  const endPtr = (tail + freed)%(2*n)
+  count = ((endPtr + 2*n - next)%(2*n))#[0..<width]
+  tail  = endPtr
+  head  = next
+  if commit != 0 {
+    archHead = (archHead + committed)%(2*n)
+  }
+  d2      = d1
+  d1      = redirect
+  restore = last
+  last    = control
+}

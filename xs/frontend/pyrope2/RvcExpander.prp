@@ -1,0 +1,107 @@
+const rocket = import("../../../chipyard/pyrope2/RVCExpander")
+const rv64   = (const useAddiForMv=true, const useCompressed=true, const xLen=64)
+
+// XiangShan's Rocket fork includes Zcb, Zcmop and the dynamic FS check.
+// rd/rs1/rs2/rs3 are the decoder's register hints, including unused fields.
+pub comb expand<C>(fsOff:U1, x:U32) -> (bits:U32, illegal:U1, rd:U5, rs1:U5, rs2:U5, rs3:U5) {
+  const base  = rocket.RVCExpander<C=rv64>(x)
+  const q     = x#[0..+2]
+  const f     = x#[13..+3]
+  const dest  = x#[7..+5]
+  const src   = x#[2..+5]
+  const rp    = 8 | x#[7..+3]
+  const sp    = 8 | x#[2..+3]
+  const fpOff = fsOff != 0 or C.fLen < 64
+  bits    = base.bits
+  rd      = dest
+  rs1     = x#[15..+5]
+  rs2     = x#[20..+5]
+  rs3     = x#[27..+5]
+  illegal = 0
+  if q == 0 {
+    rd      = sp
+    rs1     = if f == 0 { 2 } else { rp }
+    rs2     = sp
+    illegal = U1((f == 0 and x#[5..+8] == 0) or ((f == 1 or f == 5) and fpOff))
+    if f == 4 {
+      const fn     = x#[10..+2]
+      const offset = (x#[5] << 1) | (x#[6] & (x#[10] ^ 1))
+      const common = rp << 15
+      if fn < 2 {
+        const size = if fn == 0 { 4 } elif x#[6] != 0 { 1 } else { 5 }
+        bits = (offset << 20) | common | (size << 12) | (sp << 7) | 3
+      } else {
+        bits = (sp << 20) | common | (x#[10] << 12) | (offset << 7) | 0x23
+      }
+      illegal = U1(x#[12] != 0 or (fn == 3 and x#[6] != 0))
+    }
+  } elif q == 1 {
+    rs1 = dest
+    rs2 = sp
+    if f == 0 and dest == 0 {
+      bits = 0x13
+      rs2  = 0
+      rs3  = 0
+    } elif f == 1 {
+      illegal = U1(dest == 0)
+    } elif f == 2 {
+      rs1 = 0
+    } elif f == 3 {
+      const zero = x#[12] == 0 and src == 0
+      const mop  = x#[11] == 0 and x#[7] != 0
+      illegal = U1(zero and !mop)
+      if zero and mop {
+        bits = 0x13
+        rd   = 0
+        rs1  = 0
+        rs2  = 0
+        rs3  = 0
+      } elif dest == 0 {
+        const imm = (x#[12] << 5) | src
+        bits = (imm#sext[0..+6]#[0..+20] << 12) | (if zero { 0x3f } else { 0x37 })
+      }
+    } elif f == 4 {
+      rd  = rp
+      rs1 = rp
+      if x#[10..+3] == 7 and x#[6] != 0 {
+        const pair = (rp << 15) | (rp << 7)
+        if x#[5] == 0 {
+          bits = 0x02000033 | (sp << 20) | pair
+        } else {
+          const sub = x#[2..+3]
+          illegal = U1(sub >= 6)
+          if sub == 4 {
+            rs2 = 0
+          }
+          bits = match sub {
+            == 0 { pair | 0x0ff07013 }
+            == 1 { pair | 0x60401013 }
+            == 2 { pair | 0x0800403b }
+            == 3 { pair | 0x60501013 }
+            == 4 { pair | 0x0800003b }
+            == 5 { pair | 0xfff04013 }
+            else { 0 }
+          }
+        }
+      }
+    } elif f >= 5 {
+      rd  = if f == 6 { rp } else { 0 }
+      rs1 = rp
+      if f >= 6 {
+        rs2 = 0
+      }
+    }
+  } elif q == 2 {
+    rs1     = if f == 0 or f == 4 { dest } else { 2 }
+    rs2     = src
+    illegal = U1(((f == 1 or f == 5) and fpOff) or ((f == 2 or f == 3) and dest == 0) or (f == 4 and x#[2..+11] == 0))
+    if f == 4 {
+      if src == 0 {
+        rd = x#[12]
+      } elif x#[12] == 0 {
+        rs1 = src
+        rs2 = 0
+      }
+    }
+  }
+}

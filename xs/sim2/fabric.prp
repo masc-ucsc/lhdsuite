@@ -1,0 +1,100 @@
+const cfg    = import("../common/pyrope2/XSConfig")
+const tl     = import("../common/pyrope2/TileLink")
+const q      = import("../common/pyrope2/SpecMissABuffer")
+const fabric = import("../common/pyrope2/CustomL1L2Fabric.CustomL1L2Fabric")
+
+pub mod fabricTest(
+  clock:Clock,
+  reset:Reset,
+  cycle:U8,
+) -> (address:U48@[], payload:U32@[], sent:U1@[], source:U8@[], spec:U1@[], winner:U2@[]) {
+  const ordinary:tl.A<cfg.small> = (
+    address=0x1000,
+    alias=0,
+    corrupt=0,
+    data=0xff0055aa,
+    keyword=0,
+    mask=0xffffffff,
+    mm=0,
+    nc=0,
+    opcode=0,
+    param=0,
+    pc=0,
+    prefetch=0,
+    reqSource=0,
+    size=6,
+    source=3,
+    virtualLine=0,
+  )
+  mut candidate:[2]tl.Candidate<cfg.small> = nil
+  mut resolve:[2]q.Resolve<2>              = nil
+  for i in 0..<2 {
+    candidate[i] = (
+      alias=0,
+      channel=0,
+      grow=0,
+      id=i,
+      pa=(i + 2)*4096,
+      pc=0x204,
+      prefetch=1,
+      va=0x10000,
+      valid=U1(cycle <= 4),
+    )
+    resolve[i]   = (commit=U1(i == 0), id=i, valid=U1((i == 1 and cycle == 4) or (i == 0 and cycle == 5)))
+  }
+  const sourceBase:[1]U8 = [32]
+  const a                = fabric<C=cfg.small>(
+    clock,
+    reset,
+    candidate,
+    resolve,
+    ordinary,
+    valid=U1(cycle == 1),
+    first=U1(cycle != 2),
+    ready=1,
+    route=3,
+    sourceBase,
+  )
+  // Sample the actual handshake before dequeue changes the visible head.
+  reg tx:tl.A<cfg.small> = nil
+  reg fire:U1            = nil
+  reg speculative:U1     = nil
+  reg grant:U2           = nil
+  source      = tx.source
+  address     = tx.address
+  payload     = tx.data#[0..+32]
+  sent        = fire
+  spec        = speculative
+  winner      = grant
+  tx          = a.request
+  fire        = a.send
+  speculative = a.specFire
+  grant       = a.reserved
+}
+
+test fabricTest.putAndAcquire {
+  mut d = fabricTest
+  tick 8 {
+    d.cycle = clock
+    d.reset = clock == 0
+    step
+    if clock == 1 {
+      assert(d.winner == 0 and d.sent == 0)
+    }
+    if clock == 2 {
+      assert(d.winner == 0 and d.sent == 1 and d.source == 3 and d.payload == 0xff0055aa and d.spec == 0)
+    }
+    if clock == 3 {
+      assert(d.winner == 2 and d.sent == 0)
+    }
+    if clock == 4 {
+      assert(d.winner == 1 and d.sent == 0)
+    }
+    if clock == 5 {
+      assert(d.sent == 1 and d.spec == 1 and d.source == 32 and d.address == 0x2000)
+    }
+    if clock >= 6 {
+      assert(d.sent == 0)
+    }
+  }
+}

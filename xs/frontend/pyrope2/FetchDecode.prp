@@ -1,0 +1,113 @@
+const cfg    = import("../../common/pyrope2/XSConfig")
+const pc     = import("PredChecker")
+const ib     = import("IBuffer")
+const vt     = import("../../backend/pyrope2/VTypeGen")
+const expand = import("RvcExpander.expand")
+const trg    = import("FrontendTrigger")
+
+pub type Metadata<C> = (ftq:Unsigned(bits=C.ftqBits), exception:U3, backend:U1, satpFlush:U1, startsHalf:U1)
+
+// Cached path from the IFU's aligned S2 packet to decode. The alignment
+// offset and error lane refer to the full packet, including its leading holes.
+pub mod FetchDecode<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  valid:U1,
+  discard:U1,
+  flush:U1,
+  fsOff:U1,
+  group:[C.fetchWidth]pc.Parcel<C>,
+  csr:trg.Control<C>,
+  meta:[2]Metadata<C>,
+  offset:Unsigned(bits=std.clog2(C.fetchWidth - C.halfwords + 1)),
+  errorLane:Unsigned(bits=std.clog2(C.fetchWidth)),
+  prevInstrCount:ib.Size<C>,
+  accept:U1,
+  resuming:U1,
+  control:vt.Control,
+) -> (
+  empty:U1@[],
+  mask:Unsigned(bits=C.decodeWidth)@[],
+  out:[C.decodeWidth]ib.Lane<C>@[],
+  ready:U1@[],
+  redirect:pc.Redirect<C>@[],
+  send:U1@[],
+) {
+  mut addresses:[C.fetchWidth]Unsigned(bits=C.vaBits) = nil
+  for i in 0..<C.fetchWidth {
+    addresses[i] = group[i].pc#[0..<C.vaBits]
+  }
+  const matches = trg.FrontendTrigger<C>(clock, reset, csr, pc=addresses)
+  const check   = pc.PredChecker<C>(clock, reset, valid, group)
+  send     = check.send
+  redirect = check.redirect
+
+  comptime const b = std.clog2(C.waitTableSize)
+  mut entries:[C.fetchWidth]ib.Entry<C>   = nil
+  mut illegal:Unsigned(bits=C.fetchWidth) = 0
+  mut firstIllegal                        = false
+  mut count:ib.Size<C>                    = 0
+  for i in 0..<C.fetchWidth {
+    const x       = group[i]
+    const decoded = expand<C>(x=x.inst, fsOff)
+    const second  = x.second | x.cross
+    const enq     = check.fixed#[i]
+    mut last = enq
+    if i + 1 < C.fetchWidth {
+      const next = group[i + 1]
+      if second == (next.second | next.cross) and check.fixed#[i + 1] != 0 {
+        last = 0
+      }
+    }
+    mut folded:Unsigned(bits=b) = 0
+    for j in 1..<C.vaBits {
+      folded#[(j - 1)%b] = folded#[(j - 1)%b] ^ x.pc#[j]
+    }
+    entries[i]  = (
+      pc=x.pc#[0..<C.vaBits],
+      foldpc=folded,
+      rvc=x.rvc,
+      inst=if decoded.illegal != 0 { x.inst } else { decoded.bits },
+      predTaken=x.predicted,
+      ftq=meta[second].ftq,
+      endOffset=x.endOffset,
+      trigger=matches.actions[i],
+      last=last,
+    )
+    illegal#[i] = decoded.illegal & enq
+    if second == 0 and illegal#[i] != 0 {
+      firstIllegal = true
+    }
+    count += enq
+  }
+  const firstBlock     = meta[0]
+  const secondBlock    = meta[1]
+  const cacheFault     = firstBlock.exception != 0 or (!firstIllegal and secondBlock.exception != 0)
+  const kind           = if firstBlock.exception != 0 { firstBlock.exception }
+    elif firstIllegal { 4 }
+    elif secondBlock.exception != 0 { secondBlock.exception }
+    elif illegal != 0 { 4 }
+    else { 0 }
+  const cross          = if firstBlock.exception != 0 { firstBlock.startsHalf }
+    else { secondBlock.startsHalf & U1(secondBlock.exception != 0) }
+  const fault:ib.Fault = (kind=kind, crossPage=cross, backend=firstBlock.backend, satpFlush=firstBlock.satpFlush)
+  const errors         = if cacheFault { 1 << errorLane } else { illegal }
+  const q              = ib.IBuffer<C>(
+    clock,
+    reset,
+    accept,
+    control,
+    resuming,
+    flush,
+    offset,
+    prevInstrCount,
+    fetch=entries,
+    size=if valid != 0 and discard == 0 { count } else { 0 },
+    fault,
+    faultMask=(errors >> offset)#[0..<C.halfwords],
+  )
+  ready = q.ready
+  empty = q.empty
+  out   = q.lanes
+  mask  = q.valid
+}

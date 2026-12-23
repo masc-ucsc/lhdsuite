@@ -1,0 +1,89 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+
+// VType is packed as illegal, vma, vta, vsew, vlmul in descending order.
+pub type Control = (commit:U1, committed:U9, setVl:U1, fromVl:U9, walk:U1, walked:U9, toArch:U1)
+pub comb isVSet(inst:U32) -> (yes:U1) {
+  yes = U1((inst & 0x707f) == 0x7057 and (inst#[31] == 0 or inst#[30..+2] == 3 or inst#[25..+7] == 64))
+}
+
+pub comb maximum<C>(kind:U8) -> (vlmax:Unsigned(bits=std.clog2(C.vlen + 1))) {
+  const lmul     = kind#[0..+3]
+  const sew      = kind#[3..+3]
+  const fraction = if lmul >= 5 { 8 - lmul } else { 0 }
+  const shift    = sew + fraction
+  const scale    = if lmul <= 3 { lmul } else { 0 }
+  const legal    = lmul != 4 and (8 << shift) <= C.elen
+  const length   = ((C.vlen/8) << scale) >> shift
+  vlmax = if legal { length#[0..<std.clog2(C.vlen + 1)] } else { 0 }
+}
+
+// VSetFuncUnit. Form selects vsetvl, vsetvli or vsetivli. Each caller
+// supplies the corresponding type and AVL after operand selection.
+pub comb set<C>(
+  form:U2,
+  kind:U64,
+  old:U9,
+  checkOld:U1,
+  rdZero:U1,
+  rsZero:U1,
+  avl:U64,
+  vl:Unsigned(bits=std.clog2(C.vlen + 1)),
+  readVl:U1,
+  vill:U1,
+) -> (vtype:U9, vlmax:Unsigned(bits=std.clog2(C.vlen + 1)), length:Unsigned(bits=std.clog2(C.vlen + 1))) {
+  const limit  = maximum<C>(kind=kind#[0..+8])
+  const prior  = maximum<C>(kind=old#[0..+8])
+  const change = checkOld != 0 and (limit & prior) == 0
+  const bad    = vill != 0 or limit == 0 or (kind >> 8) != 0 or (rdZero != 0 and rsZero != 0 and change)
+  vtype  = if bad { 256 } else { kind#[0..+8] }
+  vlmax  = limit
+  length = if readVl != 0 { vl }
+    elif bad { 0 }
+    elif rsZero == 0 { if avl >= limit { limit } else { avl#[0..<std.clog2(C.vlen + 1)] } }
+    elif form == 2 { 0 }
+    elif rdZero != 0 { vl }
+    else { limit }
+}
+
+pub mod VTypeGen<C=cfg.standard>(
+  clock:Clock,
+  control:Control,
+  inst:[C.decodeWidth]U32,
+  reset:Reset,
+  update:U1,
+  valid:Unsigned(bits=C.decodeWidth),
+) -> (after:[C.decodeWidth]U9@[], before:[C.decodeWidth]U9@[]) {
+  reg speculative:U9:[reset_pin=reset] = 256
+  reg arch:U9:[reset_pin=reset]        = 256
+  mut running  = speculative
+  mut capacity = maximum<C>(kind=speculative#[0..+8])
+  for i in 0..<C.decodeWidth {
+    const x = inst[i]
+    before[i] = running
+    if valid#[i] != 0 and isVSet(inst=x) != 0 and (x#[31] == 0 or x#[30] == 1) {
+      const kind   = if x#[31] == 0 { x#[20..+11] } else { x#[20..+10] }
+      const limit  = maximum<C>(kind=kind#[0..+8])
+      const retain = x#[7..+5] == 0 and x#[15..+5] == 0
+      running = if limit == 0 or kind >= 256 { 256 } else { kind#[0..+8] }
+      if retain and (capacity & limit) == 0 {
+        running#[8] = 1
+      }
+      capacity = limit
+    }
+    after[i] = running
+  }
+  if control.setVl != 0 {
+    speculative = control.fromVl
+  } elif control.walk != 0 {
+    speculative = control.walked
+  } elif control.toArch != 0 {
+    speculative = arch
+  } elif update != 0 {
+    speculative = running
+  }
+  if control.setVl != 0 {
+    arch = control.fromVl
+  } elif control.commit != 0 {
+    arch = control.committed
+  }
+}

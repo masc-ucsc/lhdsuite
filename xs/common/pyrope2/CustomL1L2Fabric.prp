@@ -1,0 +1,81 @@
+const cfg = import("XSConfig")
+const q   = import("SpecMissABuffer")
+const tl  = import("TileLink")
+
+// One downstream A slice after the ordinary TileLink crossbar. Route and
+// sourceBase come from the crossbar's address sets and client ID ranges.
+pub mod CustomL1L2Fabric<C=cfg.standard>(
+  candidate:[C.loads]tl.Candidate<C>,
+  clock:Clock,
+  first:U1,
+  ordinary:tl.A<C>,
+  ready:U1,
+  reset:Reset,
+  resolve:[C.loads]q.Resolve<C.idBits>,
+  route:Unsigned(bits=C.loads),
+  sourceBase:[C.channels]Unsigned(bits=C.sourceBits),
+  valid:U1,
+) -> (accept:U1@[], request:tl.A<C>@[], reserved:Unsigned(bits=C.loads)@[], send:U1@[], specFire:U1@[]) {
+  // TLArbiter searches from the high bit down, wrapping below the last
+  // successful grant. Stalls and gaps inside a multibeat Put do not rotate it.
+  reg cursor:Unsigned(bits=std.clog2(C.loads + 1)):[reset_pin=reset] = C.loads
+  const idle = C.tracking and valid == 0 and first != 0
+  mut owner:Unsigned(bits=if C.loads == 1 { 1 } else { std.clog2(C.loads) }) = 0
+  mut any                                                                    = false
+  mut selected                                                               = candidate[0]
+  for pass in 0..<2 {
+    for w in 0..<C.loads {
+      const c = candidate[w]
+      if c.valid != 0 and route#[w] != 0 and (pass == 0 or w < cursor) {
+        any      = true
+        owner    = w
+        selected = c
+      }
+    }
+  }
+  const base                                        = sourceBase[selected.channel%C.channels]
+  const acquire:tl.A<C>                             = (
+    address=selected.pa,
+    alias=selected.alias,
+    corrupt=0,
+    data=0,
+    keyword=0,
+    mask=(1 << C.beatBytes) - 1,
+    mm=1,
+    nc=0,
+    opcode=6,
+    param=selected.grow,
+    pc=selected.pc,
+    prefetch=selected.prefetch,
+    reqSource=2,
+    size=C.offsetBits,
+    source=base | selected.id,
+    virtualLine=selected.va#[C.offsetBits..<C.vaBits],
+  )
+  const payload                                     = if valid != 0 { ordinary } else { acquire }
+  const pending:q.Pending<tl.A<C>,C.loads,C.idBits> = (
+    data=payload,
+    speculative=valid ^ 1,
+    committed=valid,
+    owner=owner,
+    id=selected.id,
+  )
+  const buffer                                      = q.SpecMissABuffer<T=tl.A<C>, depth=C.depth, idBits=C.idBits, owners=C.loads>(
+    clock,
+    reset,
+    ready,
+    resolve,
+    request=pending,
+    valid=U1(valid != 0 or (idle and any)),
+  )
+  accept   = buffer.accept
+  send     = buffer.send
+  request  = buffer.data
+  specFire = ready & buffer.send & buffer.speculative
+  for w in 0..<C.loads {
+    reserved#[w] = U1(idle and any and owner == w and buffer.accept != 0)
+  }
+  if reserved != 0 {
+    cursor = owner
+  }
+}

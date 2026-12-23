@@ -1,0 +1,59 @@
+// Rename table and free list use the same snapshot ring with different
+// payloads. A flush invalidates a suffix in dequeue order, even across wrap.
+pub type Control<C> = (
+  enq:U1,
+  deq:U1,
+  flush:Unsigned(bits=C.snapshots),
+  useSaved:U1,
+  select:Unsigned(bits=std.clog2(C.snapshots)),
+)
+pub mod Snapshot<C, T>(
+  clock:Clock,
+  reset:Reset,
+  redirect:U1,
+  control:Control<C>,
+  data:T,
+  read:Unsigned(bits=std.clog2(C.snapshots)),
+) -> (
+  saved:T@[],
+  valid:Unsigned(bits=C.snapshots)@[],
+  enqPtr:Unsigned(bits=std.clog2(C.snapshots) + 1)@[],
+  deqPtr:Unsigned(bits=std.clog2(C.snapshots) + 1)@[],
+) {
+  comptime const n    = C.snapshots
+  comptime const bits = std.clog2(n)
+  // Store two revolutions so equal slot indices still distinguish full and empty.
+  reg head:Unsigned(bits=bits + 1):[reset_pin=reset] = 0
+  reg tail:Unsigned(bits=bits + 1):[reset_pin=reset] = 0
+  reg live:Unsigned(bits=n):[reset_pin=reset]        = 0
+  reg rows:[n]T                                      = nil
+  valid  = live
+  saved  = rows[read%n]
+  enqPtr = (tail%n) | (U1(tail >= n) << bits)
+  deqPtr = (head%n) | (U1(head >= n) << bits)
+  const full = tail == (head + n)%(2*n)
+  mut next   = live
+  mut endPtr = tail
+  if redirect == 0 and control.enq != 0 and !full {
+    rows[tail%n]  = data
+    next#[tail%n] = 1
+    endPtr        = (tail + 1)%(2*n)
+  }
+  if redirect == 0 and control.deq != 0 {
+    assert(head != tail)
+    next#[head%n] = 0
+  }
+  if (live & control.flush) != 0 {
+    for i in 0..<n {
+      const p = (head + n - 1 - i)%(2*n)
+      if live#[p%n] == 0 or control.flush#[p%n] != 0 {
+        endPtr = p
+      }
+    }
+  }
+  tail = endPtr
+  live = next & (control.flush ^ ((1 << n) - 1))
+  if redirect == 0 and control.deq != 0 {
+    head = (head + 1)%(2*n)
+  }
+}

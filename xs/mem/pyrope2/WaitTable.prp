@@ -1,0 +1,38 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+
+// The caller provides folded decode PCs and the registered violation.
+// Two observations set the wait bit. A periodic clear beats a racing write.
+pub mod WaitTable<C=cfg.standard, entries=C.waitTableSize, twoHits=true, low=14, high=20>(
+  clock:Clock,
+  reset:Reset,
+  pc:[C.decodeWidth]Unsigned(bits=std.clog2(entries)),
+  update:U1,
+  address:Unsigned(bits=std.clog2(entries)),
+  noSpecLoad:U1,
+  disable:U1,
+  timeout:U3,
+) -> (waitMask:Unsigned(bits=C.decodeWidth)@[]) {
+  cassert(entries >= 2 and entries == 1 << std.clog2(entries))
+  cassert(low >= 0 and low < high and high - low <= 8)
+  reg seen:Unsigned(bits=entries):[reset_pin=reset]     = 0
+  reg repeated:Unsigned(bits=entries):[reset_pin=reset] = 0
+  reg age:Unsigned(bits=high):[reset_pin=reset]         = 0
+  reg delay:U3:[reset_pin=reset]                        = 0
+  const bits = if twoHits { repeated } else { seen }
+  for i in 0..<C.decodeWidth {
+    waitMask#[i] = U1(disable == 0 and (noSpecLoad != 0 or bits#[pc[i]] != 0))
+  }
+  const ticks:U8 = age#[low..<high]
+  if ticks#[delay] != 0 {
+    seen     = 0
+    repeated = 0
+    age      = 0
+  } else {
+    if update != 0 {
+      repeated#[address] = seen#[address]
+      seen#[address]     = 1
+    }
+    age = (age + 1)#[0..<high]
+  }
+  delay = timeout
+}

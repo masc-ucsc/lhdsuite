@@ -47,6 +47,7 @@ The tests in verif, should run with both `pyrope/` and `pyrope2/`
 | `matched_filter` | Configurable streaming matched filter, 64 taps by default. |
 | [`mixed_soc`](mixed_soc/README.md) | Shared SoC: 12 Rockets, four BOOMs and one full 16×16 Gemmini on a 6×3 mesh. Imported Pyrope designs with custom glue and matched Pyrope/Verilator concurrent-core simulation (36,000 cycles; other CPUs park with WFI); also a 388M-cell modeled floorplan. |
 | `xs_*` | XiangShan blocks sharing `xiangshan/Backend/`: ALU, ROB, rename table, divider, execution block, and backend. |
+| [`//xs:xs_test`](xs/README.md) | Configurable Pyrope port of selected XiangShan Kunminghu v3 frontend, backend, cache and memory units. |
 
 CVA6's local `verilog/` contains only a cache tag-comparator cone. Its
 benchmarks use the whole Pyrope core and omit Verilog and cross-language LEC

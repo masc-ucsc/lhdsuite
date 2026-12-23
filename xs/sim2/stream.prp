@@ -1,0 +1,125 @@
+const cfg = import("../common/pyrope2/XSConfig")
+const vt  = import("../backend/pyrope2/VTypeGen")
+const ib  = import("../frontend/pyrope2/IBuffer")
+
+// Tag each instruction with its serial number and check the whole decode
+// group against the independently retired prefix on every cycle.
+pub mod stream(
+  clock:Clock,
+  reset:Reset,
+  flush:U1,
+  accept:U1,
+  resume:U1,
+  offset:U3,
+  size:U6,
+  future:U6,
+  base:U32,
+  expect:U32,
+  vector:U1,
+) -> (empty:U1@[], ordered:U1@[], ready:U1@[], valid:U8@[]) {
+  const control:vt.Control = (commit=0, committed=0, fromVl=0, setVl=0, toArch=0, walk=0, walked=0)
+  const fault:ib.Fault     = (backend=0, crossPage=0, kind=0, satpFlush=0)
+  mut fetch:[cfg.standard.fetchWidth]ib.Entry<cfg.standard> = nil
+  for i in 0..<cfg.standard.fetchWidth {
+    fetch[i] = (
+      endOffset=0,
+      foldpc=0,
+      ftq=0,
+      inst=if vector != 0 and i == offset { 0x010070d7 } else { 0x13 },
+      last=0,
+      pc=(base + i - offset)#[0..+32],
+      predTaken=0,
+      rvc=0,
+      trigger=0,
+    )
+  }
+  const q = ib.IBuffer<cfg.standard>(
+    clock,
+    reset,
+    flush,
+    accept,
+    resuming=resume,
+    control,
+    fetch,
+    offset,
+    size,
+    prevInstrCount=future,
+    fault,
+    faultMask=0,
+  )
+  ready = q.ready
+  valid = q.valid
+  empty = q.empty
+  reg expected:U32 = 0
+  mut correct = true
+  for i in 0..<cfg.standard.decodeWidth {
+    if q.valid#[i] != 0 and q.lanes[i].entry.pc != expected + i {
+      correct = false
+    }
+  }
+  ordered  = U1(correct)
+  expected = expect
+}
+test stream.order {
+  mut d           = stream
+  mut packets:U32 = 0
+  mut stalled:U32 = 0
+  mut decoded:U32 = 0
+  mut rnd:U32     = 42
+  mut base:U32    = 0
+  mut prefix:U32  = 0
+  mut offer:U6    = 0
+  mut offset:U3   = 0
+  mut vector:U1   = 0
+  mut mask:U8     = 0
+  mut ready:U1    = 1
+  tick 2048 {
+    wrap rnd = rnd*1664525 + 1013904223
+    const clear  = clock == 0 or (clock < 2020 and rnd#[12..+6] == 0)
+    const accept = clock >= 2020 or rnd#[7..+2] != 0
+    const resume = clock < 2020 and rnd#[9..+3] == 7
+    d.reset  = clock == 0
+    d.flush  = U1(clear)
+    d.accept = U1(accept)
+    d.resume = U1(resume)
+    d.base   = base
+    d.size   = offer
+    d.offset = offset
+    d.vector = vector
+    if clear {
+      prefix = 0
+      base   = 0
+      offer  = 0
+    } else {
+      if accept and !resume {
+        for i in 0..<8 {
+          wrap prefix += mask#[i]
+        }
+      }
+      if ready != 0 {
+        wrap base += offer
+        offer  = if clock >= 2020 { 0 } else { rnd#[19..+6]%33 }
+        offset = rnd#[25..+2]
+        vector = rnd#[27]
+      }
+    }
+    d.expect = prefix
+    d.future = offer
+    step
+    mask = d.valid
+    if d.valid == 255 {
+      wrap decoded += 1
+    }
+    if d.ready == 0 {
+      wrap stalled += 1
+    }
+    if d.ready != 0 and offer != 0 {
+      wrap packets += 1
+    }
+    ready = d.ready
+    assert(d.ordered == 1)
+    assert((mask & (mask + 1)) == 0)
+  }
+  assert(d.empty == 1 and base == prefix)
+  assert(decoded > 100 and stalled > 100 and packets > 100)
+}

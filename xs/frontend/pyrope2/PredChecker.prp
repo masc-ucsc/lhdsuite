@@ -1,0 +1,102 @@
+const cfg    = import("../../common/pyrope2/XSConfig")
+const bounds = import("InstrBoundary")
+const pd     = import("PreDecode")
+
+pub type Parcel<C>   = (
+  inst:U32,
+  valid:U1,
+  rvc:U1,
+  pc:Unsigned(bits=C.vaBits + 1),
+  predicted:U1,
+  invalidTaken:U1,
+  second:U1,
+  cross:U1,
+  endOffset:bounds.Position<C>,
+)
+pub type Redirect<C> = (
+  index:Unsigned(bits=std.clog2(C.fetchWidth)),
+  pc:Unsigned(bits=C.vaBits),
+  target:Unsigned(bits=C.vaBits + 1),
+  kind:U2,
+  ras:U2,
+  taken:U1,
+  rvc:U1,
+  second:U1,
+  cross:U1,
+  endOffset:bounds.Position<C>,
+  invalidTaken:U1,
+  notCfiTaken:U1,
+)
+pub const jalFault     = 1
+pub const retFault     = 2
+pub const notCfiFault  = 4
+pub const invalidTaken = 5
+pub const jalrFault    = 6
+
+// PreDecode and PredChecker share the same lanes. The faulting instruction
+// survives the mask. Only the first fault reaches the FTQ in the next cycle.
+pub mod PredChecker<C=cfg.standard>(
+  clock:Clock,
+  group:[C.fetchWidth]Parcel<C>,
+  reset:Reset,
+  valid:U1,
+) -> (
+  fault:[2]U3@[],
+  fixed:Unsigned(bits=C.fetchWidth)@[0],
+  redirect:Redirect<C>@[],
+  send:U1@[],
+  taken:Unsigned(bits=C.fetchWidth)@[0],
+) {
+  reg saved:Redirect<C>         = nil
+  reg cause:U3                  = nil
+  reg fire:U1:[reset_pin=reset] = 0
+  send           = fire
+  redirect       = saved
+  redirect.taken = saved.taken & fire
+  for i in 0..<2 {
+    fault[i] = if saved.second == i { cause } else { 0 }
+  }
+  mut seen               = false
+  mut reason:U3          = 0
+  mut choice:Redirect<C> = nil
+  for i in 0..<C.fetchWidth {
+    const x        = group[i]
+    const d        = pd.decode<C>(inst=x.inst, rvc=x.rvc, valid=x.valid)
+    const jump     = d.kind == pd.direct or d.kind == pd.indirect
+    const missed   = x.valid != 0 and jump and x.predicted == 0
+    const spurious = x.valid != 0 and d.kind == 0 and x.predicted != 0
+    fixed#[i] = U1(!seen and x.valid != 0)
+    taken#[i] = U1(jump or (x.predicted != 0 and d.kind != 0))
+    if !seen and (missed or spurious or x.invalidTaken != 0) {
+      seen   = true
+      reason = if missed {
+        if d.kind == pd.direct { jalFault } elif d.ras#[0] != 0 { retFault } else { jalrFault }
+      } elif spurious {
+        notCfiFault
+      } else {
+        invalidTaken
+      }
+      const relative = x.valid != 0 and (d.kind == pd.direct or d.kind == pd.conditional)
+      const delta    = if relative { d.offset } elif x.rvc != 0 or x.invalidTaken != 0 { 2 } else { 4 }
+      choice = (
+        index=i,
+        pc=x.pc#[0..<C.vaBits],
+        target=(x.pc + delta)#[0..+(C.vaBits + 1)],
+        kind=if x.invalidTaken != 0 { 0 } else { d.kind },
+        ras=if x.invalidTaken != 0 { 0 } else { d.ras },
+        taken=taken#[i],
+        rvc=x.rvc,
+        second=x.second,
+        cross=x.cross,
+        endOffset=x.endOffset,
+        invalidTaken=x.invalidTaken,
+        notCfiTaken=U1(spurious),
+      )
+    }
+  }
+  fire = U1(seen and valid != 0)
+  if valid != 0 {
+    saved = choice
+    cause = reason
+  }
+}

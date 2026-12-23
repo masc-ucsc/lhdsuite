@@ -1,0 +1,72 @@
+const cfg = import("../common/pyrope2/XSConfig")
+const mq  = import("../cache/pyrope2/SpecMissQueue")
+
+pub mod reserve(
+  clock:Clock,
+  reset:Reset,
+  cycle:U8,
+) -> (commit:U1@[], full:U1@[], id0:U2@[], id1:U2@[], offered:U2@[], valid:U1@[]) {
+  mut entries:[4]mq.Block<cfg.small> = nil
+  for i in 0..<4 {
+    entries[i] = (pa=0x2080, valid=U1(i == 1))
+  }
+  mut pipeline:[3]mq.Block<cfg.small> = nil
+  mut demand:[3]mq.Demand<cfg.small>  = nil
+  for i in 0..<3 {
+    pipeline[i] = (pa=0x1080, valid=U1(i == 0 and cycle == 2))
+    demand[i]   = (
+      allocate=1,
+      cancel=0,
+      fire=1,
+      pa=0x8080,
+      spec=1,
+      valid=U1((i == 0 and cycle == 1) or (i == 1 and cycle == 4)),
+    )
+  }
+  mut query:[2]mq.Query<cfg.small> = nil
+  query[0] = (grow=0, pa=if cycle == 1 { 0x2081 } else { 0x10a0 }, pc=0, va=0, valid=1)
+  query[1] = (grow=1, pa=if cycle == 2 or cycle == 3 or cycle == 4 { 0x3000 } else { 0x1084 }, pc=0, va=0, valid=1)
+  const m = mq.SpecMissQueue<C=cfg.small>(
+    clock,
+    reset,
+    entries,
+    pipeline,
+    demand,
+    query,
+    storeOnly=0,
+    primaryReady=if cycle == 3 { 4 } else { 13 },
+    reserved=if cycle == 3 { 1 } else { 0 },
+    wfi=0,
+  )
+  offered = m.candidate[0].valid | (m.candidate[1].valid << 1)
+  id0     = m.candidate[0].id
+  id1     = m.candidate[1].id
+  reg committed:U1 = nil
+  commit    = committed
+  committed = m.resolve[0].commit & m.resolve[0].valid
+  valid     = m.resolve[0].valid
+  full      = m.full
+}
+test reserve.priority {
+  mut d = reserve
+  tick 6 {
+    d.reset = clock == 0
+    d.cycle = clock
+    step
+    if clock == 1 {
+      assert(d.offered == 2 and d.id1 == 3)
+    }
+    if clock == 2 {
+      assert(d.offered == 2 and d.id1 == 2)
+    }
+    if clock == 3 {
+      assert(d.valid == 1 and d.full == 1 and d.commit == 0)
+    }
+    if clock == 4 {
+      assert(d.valid == 0 and d.offered == 3 and d.commit == 1)
+    }
+    if clock == 5 {
+      assert(d.offered == 1 and d.id0 == 0)
+    }
+  }
+}

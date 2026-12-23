@@ -1,0 +1,114 @@
+const cfg   = import("../../common/pyrope2/XSConfig")
+const tl    = import("../../common/pyrope2/TileLink")
+const queue = import("../../common/pyrope2/SpecMissABuffer")
+const cache = import("L1Cache")
+
+pub type Block<C>  = (valid:U1, pa:Unsigned(bits=C.paBits))
+pub type Demand<C> = (valid:U1, pa:Unsigned(bits=C.paBits), cancel:U1, fire:U1, allocate:U1, spec:U1)
+pub type Query<C>  = (
+  valid:U1,
+  pa:Unsigned(bits=C.paBits),
+  va:Unsigned(bits=C.vaBits),
+  pc:Unsigned(bits=C.vaBits),
+  grow:U2,
+)
+pub type Grant<C>  = (valid:U1, id:Unsigned(bits=C.idBits))
+
+// Speculative side of MissQueue. Port zero is MainPipe. Load w uses
+// ordinary port w+1. Allocation and merge decisions stay on the demand path.
+pub mod SpecMissQueue<C=cfg.standard>(
+  clock:Clock,
+  demand:[C.ports]Demand<C>,
+  entries:[C.misses]Block<C>,
+  pipeline:[C.ports]Block<C>,
+  primaryReady:Unsigned(bits=C.misses),
+  query:[C.loads]Query<C>,
+  reserved:Unsigned(bits=C.loads),
+  reset:Reset,
+  storeOnly:U1,
+  wfi:U1,
+) -> (
+  candidate:[C.loads]tl.Candidate<C>@[],
+  full:U1@[],
+  grant:[C.loads]Grant<C>@[],
+  resolve:[C.loads]queue.Resolve<C.idBits>@[],
+) {
+  comptime const rankBits = std.clog2(C.misses + C.loads + C.ports + 1)
+  reg held:Unsigned(bits=C.loads):[reset_pin=reset]         = 0
+  reg ids:[C.loads]Unsigned(bits=C.idBits)                  = nil
+  reg lines:[C.loads]Unsigned(bits=C.paBits - C.offsetBits) = nil
+
+  mut free = primaryReady
+  for w in 0..<C.loads {
+    const id = ids[w]
+    const d  = demand[w + 1]
+    grant[w] = (valid=held#[w], id=id)
+    const commit = d.valid != 0 and d.spec != 0 and primaryReady#[id] != 0 and d.fire != 0 and d.allocate != 0 and wfi == 0
+    resolve[w] = (valid=held#[w], id=id, commit=U1(commit))
+    if held#[w] != 0 {
+      free#[id] = 0
+    }
+  }
+  full = U1(free == 0)
+
+  // Count every raw valid, even if canceled, duplicated or stalled.
+  // This conservatively reserves the low ranks for ordinary misses.
+  mut rank:Unsigned(bits=rankBits) = 0
+  for i in 0..<C.ports {
+    rank += demand[i].valid
+  }
+  mut chosen:[C.loads]Unsigned(bits=C.idBits) = nil
+  for w in 0..<C.loads {
+    const q     = query[w]
+    const block = q.pa#[C.offsetBits..<C.paBits]
+    mut busy                           = false
+    mut found                          = false
+    mut before:Unsigned(bits=rankBits) = 0
+    chosen[w] = 0
+    for e in 0..<C.misses {
+      if entries[e].valid != 0 and entries[e].pa#[C.offsetBits..<C.paBits] == block {
+        busy = true
+      }
+      if free#[e] != 0 {
+        if before == rank {
+          chosen[w] = e
+          found     = true
+        }
+        before += 1
+      }
+    }
+    for i in 0..<C.ports {
+      if pipeline[i].valid != 0 and pipeline[i].pa#[C.offsetBits..<C.paBits] == block {
+        busy = true
+      }
+      if demand[i].valid != 0 and demand[i].cancel == 0 and demand[i].pa#[C.offsetBits..<C.paBits] == block {
+        busy = true
+      }
+    }
+    for k in 0..<C.loads {
+      if held#[k] != 0 and lines[k] == block {
+        busy = true
+      }
+      if k < w and query[k].valid != 0 and query[k].pa#[C.offsetBits..<C.paBits] == block {
+        busy = true
+      }
+    }
+    candidate[w] = (
+      valid=U1(C.tracking and q.valid != 0 and found and !busy),
+      id=chosen[w],
+      pa=block << C.offsetBits,
+      va=q.va,
+      pc=q.pc,
+      grow=q.grow,
+      alias=cache.alias<C>(va=q.va),
+      prefetch=storeOnly ^ 1,
+      channel=if C.channels == 2 { block#[0] } else { 0 },
+    )
+    rank         += q.valid
+  }
+  held = reserved
+  for w in 0..<C.loads {
+    ids[w]   = chosen[w]
+    lines[w] = query[w].pa#[C.offsetBits..<C.paBits]
+  }
+}

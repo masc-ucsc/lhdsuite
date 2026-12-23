@@ -1,0 +1,106 @@
+const bru = import("Branch")
+
+// Opcodes are the seven bits of AluOpcodes in backend/decode/opcode/Opcode.scala.
+// Group by the source's high bits to share word extension and masked logic.
+comb word(a:U64, b:U64, lui:U64, op:U4) -> (result:U64) {
+  const x    = a#[0..+32]
+  const n    = b#[0..+5]
+  const back = (0 - n)#[0..+5]
+  const sum  = (x + b)#[0..+32]
+  const w    = match op {
+    == 0 { sum }
+    == 1 { (a#[0] + b)#[0..+32] }
+    == 2 { (a - b)#[0..+32] }
+    == 3 { lui#[0..+32] }
+    == 4 { sum#[0] }
+    == 5 { sum#[0..+8] }
+    == 6 { sum#[0..+16] }
+    == 7 { sum#sext[0..+16]#[0..+32] }
+    == 8 { (x << n)#[0..+32] }
+    == 9 { x >> n }
+    == 10 { (x#sext[0..+32] >> n)#[0..+32] }
+    == 12 { ((x << n) | (x >> back))#[0..+32] }
+    == 13 { ((x >> n) | (x << back))#[0..+32] }
+    else { 0 }
+  }
+  result = w#sext[0..+32]#[0..+64]
+}
+
+comb logic(a:U64, b:U64, op:U7) -> (result:U64) {
+  mut orcb:U64 = 0
+  mut rev8:U64 = 0
+  mut revb:U64 = 0
+  for i in 0..<8 {
+    const byte = a#[i*8..+8]
+    orcb#[i*8..+8]       = if byte == 0 { 0 } else { 255 }
+    rev8#[(7 - i)*8..+8] = byte
+    for j in 0..<8 {
+      revb#[i*8 + j] = byte#[7 - j]
+    }
+  }
+  const rhs  = if op#[5] == 0 and op#[0] != 0 { b ^ 0xffffffffffffffff } else { b }
+  const base = match op#[1..+2] {
+    == 0 { a & rhs }
+    == 1 { a | rhs }
+    == 2 { a ^ rhs }
+    else { orcb }
+  }
+  const half = (b#[0..+16] << 16) | a#[0..+16]
+  result = match op {
+    == 0x48 { a#sext[0..+8]#[0..+64] }
+    == 0x49 { (b#[0..+8] << 8) | a#[0..+8] }
+    == 0x4a { a#sext[0..+16]#[0..+64] }
+    == 0x4b { half#sext[0..+32]#[0..+64] }
+    == 0x50 { revb }
+    == 0x51 { rev8 }
+    == 0x52 { (b#[0..+32] << 32) | a#[0..+32] }
+    == 0x53 { (a & 0xffffffffffffff00) | b }
+    == 0x58 { a#[0..+32] << 1 }
+    == 0x59 { a#[0..+32] << 2 }
+    == 0x5a { a#[0..+32] << 3 }
+    == 0x5b { a#[8..+8] }
+    else { if op#[5] == 0 { base } elif op#[0] == 0 { base#[0] } else { base#[0..+16] } }
+  }
+}
+
+pub mod Alu(a:U64, b:U64, op:U7) -> (result:U64@[0]) {
+  const n          = b#[0..+6]
+  const back       = (0 - n)#[0..+6]
+  const bit        = 1 << n
+  const lui        = ((b & 0xfffffffffffff000) + b#sext[0..+12])#[0..+64]
+  const shifted    = if op#[0] == 0 { a#[0..+32] } else { a }
+  const signedLess = bru.less(a, b)
+  const value      = match op {
+    == 0 { a#[0..+32] << n }
+    == 1 { a << n }
+    == 2 { a & (bit ^ 0xffffffffffffffff) }
+    == 3 { a | bit }
+    == 4 { a ^ bit }
+    == 5 { a >> n }
+    == 6 { a#[n] }
+    == 7 { (a#sext[0..+64] >> n)#[0..+64] }
+    == 9 { (a << n) | (a >> back) }
+    == 11 { (a >> n) | (a << back) }
+    == 0x20 { a#[0..+32] + b }
+    == 0x21 { a#[0] + b }
+    == 0x22 { a + b }
+    == 0x23 { lui }
+    == 0x30 { (a - b)#[0..+64] }
+    == 0x31 { U1(a < b) }
+    == 0x32 { signedLess }
+    == 0x34 { if a < b { b } else { a } }
+    == 0x35 { if a < b { a } else { b } }
+    == 0x36 { if signedLess != 0 { b } else { a } }
+    == 0x37 { if signedLess != 0 { a } else { b } }
+    == 0x74 { if b == 0 { 0 } else { a } }
+    == 0x76 { if b != 0 { 0 } else { a } }
+    else {
+      if op#[4..+3] == 1 { word(a, b, lui, op=op#[0..+4]) }
+        elif op#[2..+5] == 9 { (a >> (29 + op#[0..+2])) + b }
+        elif op#[3..+4] == 5 { (shifted << (1 + op#[1..+2])) + b }
+        elif op >= 64 and op < 112 { logic(a, b, op) }
+        else { 0 }
+    }
+  }
+  result = value#[0..+64]
+}
