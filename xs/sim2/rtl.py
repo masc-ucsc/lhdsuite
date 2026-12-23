@@ -1,31 +1,53 @@
-"""Emit an independent SystemVerilog testbench for the standard XSSystem."""
+"""Emit an independent SystemVerilog testbench for either bare-metal system."""
+import argparse
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / 'programs'
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--wide', action='store_true', help='run the standard WideSystem')
+parser.add_argument('--trace', action='store_true', help='include one TRACE row per cycle')
+args = parser.parse_args()
+module = 'WideSystem' if args.wide else 'XSSystem'
+present = 'dut.occupancy!=0' if args.wide else "1'b1"
+trace = ''
+if args.trace:
+    count = 'dut.retired' if args.wide else 'dut.commit'
+    lane_pc = 'dut.pcs[lane*64+:64]' if args.wide else 'pc'
+    mask = 'dut.issued' if args.wide else 'dut.commit'
+    trace = f'''
+        if (^( {count} ) === 1'bx || trap===1'bx) $fatal(1,"unknown retirement status");
+        $write("TRACE,%s,%0d,%0d,",name,i,{count});
+        for (lane=0;lane<{count};lane=lane+1) begin
+          if (lane>0) $write("|");
+          $write("%h",{lane_pc});
+        end
+        $display(",%0h,%0d,%0h",{mask},trap,trap ? cause : 64'b0);'''
+
 print('''module Bench;
-  reg clock=0, reset=0, run=0, load=0, fetchEnable=0, dataEnable=0, injectFault=0;
+  reg clock=0, reset=1, run=0, load=0, fetchEnable=0, dataEnable=0, injectFault=0;
   reg [8:0] slot=0;
   reg [63:0] word=0;
   wire [63:0] pc, cause, tval, readback;
   wire [7:0] vstart;
   wire request, store, trap;
   reg served, finished;
-  integer i;
-  XSSystem dut(.clock, .reset, .run, .load, .fetchEnable, .dataEnable, .injectFault,
+  integer i, lane;
+  MODULE dut(.clock, .reset, .run, .load, .fetchEnable, .dataEnable, .injectFault,
                .slot, .word, .pc, .cause, .tval, .readback, .vstart, .request, .store, .trap);
   task step;
     begin #3 clock=1; #2 clock=0; #1; end
   endtask
-  task execute(input recover);
+  task execute(input string name, input recover);
     begin
       load=0; run=1; served=0; finished=0;
       for (i=0; i<2048 && !finished; i=i+1) begin
         fetchEnable=(i%4)!=0; dataEnable=(i%8)>=3;
         #1;
-        if (pc=='h80000100) served=1;
+        if (PRESENT && pc=='h80000100) served=1;
         injectFault=recover && !served && vstart==2 && request && !store;
         #1;
+TRACE
         if (trap) begin
           if (cause==3) finished=1;
           else if (!recover || (cause!=2 && cause!=5))
@@ -37,18 +59,20 @@ print('''module Bench;
       run=0; injectFault=0;
     end
   endtask
-  initial begin''')
+  initial begin'''.replace('MODULE', module).replace('PRESENT', present).replace('TRACE', trace))
 for path in sorted(ROOT.glob('*.hex')):
     name = path.stem
     if name == 'machineBase':
         continue
     print(f'    $display("Starting {name}");')
-    print('    reset=1; step; reset=0; load=1;')
+    print('    reset=1; step; reset=0; load=1; word=0;')
+    # Speculative fetch may read past the image. Clear the entire SRAM per boot.
+    print('    for (i=0;i<512;i=i+1) begin slot=i; step; end')
     data = bytes.fromhex(path.read_text())
     for i in range(0, len(data), 8):
         value = int.from_bytes(data[i:i+8], 'little')
         print(f"    slot={i//8}; word=64'h{value:x}; step;")
-    print(f"    execute({int(name == 'machine')});")
+    print(f"    execute(\"{name}\",{int(name == 'machine')});")
     for i, word in enumerate(path.with_suffix('.sig').read_text().split()):
         expected = 16 if word == 'VLENB' else int(word, 16)
         print(f"    slot={128+i}; #2; if (readback !== 64'h{expected:x})")

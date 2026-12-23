@@ -1,0 +1,188 @@
+const cfg        = import("../../common/pyrope2/XSConfig")
+const btb        = import("../../frontend/pyrope2/MicroBtb")
+const pd         = import("../../frontend/pyrope2/PreDecode")
+const ib         = import("../../frontend/pyrope2/IBuffer")
+const rvc        = import("../../frontend/pyrope2/RvcExpander")
+const vt         = import("../../backend/pyrope2/VTypeGen")
+const u          = import("../../backend/pyrope2/IntUop")
+const engine     = import("../../backend/pyrope2/IntBackend.IntBackend")
+const commitUnit = import("CommitUnit.CommitUnit")
+const lsu        = import("../../mem/pyrope2/ScalarAccess")
+
+// Fetch from a contiguous byte window starting at fetchPC. The window
+// supplies at most decodeWidth instructions, including mixed 16/32-bit code.
+// A redirect discards both held decode lanes and buffered instructions.
+pub mod WideCore<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  fetchReady:U1,
+  packet:Unsigned(bits=32*C.decodeWidth),
+  available:Unsigned(bits=std.clog2(C.decodeWidth*4 + 1)),
+  memData:U64,
+  memReady:U1,
+  memFault:U1,
+) -> (
+  fetchPC:U64@[],
+  pc:U64@[],
+  request:U1@[],
+  mem:lsu.Request@[],
+  arch:[C.commitWidth]u.Retire<C>@[],
+  retired:Unsigned(bits=std.clog2(C.commitWidth + 1))@[],
+  issued:Unsigned(bits=C.exus)@[],
+  occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
+  flush:U1@[],
+  trap:U1@[],
+  cause:U64@[],
+  tval:U64@[],
+  vl:Unsigned(bits=C.vlBits)@[],
+  vstart:Unsigned(bits=C.vlBits)@[],
+) {
+  comptime const w = C.decodeWidth
+  cassert(w == C.renameWidth and 2*w <= C.halfwords and C.halfwords <= 256 and C.ibufSize > w)
+  reg ip:U64:[reset_pin=reset] = C.resetVector
+  fetchPC = ip
+  wire lookup:U1             = nil
+  wire consume:U1            = nil
+  wire upcoming:U64          = nil
+  wire resolve:btb.Update<C> = nil
+  const idle:btb.Update<C> = (attr=0, position=0, start=0, taken=0, target=0, valid=0)
+  const guess              = btb.MicroBtb<C>(clock, reset, lookup, consume, start=upcoming, fast=idle, resolve)
+  mut taken                                   = false
+  mut fetch:[C.fetchWidth]ib.Entry<C>         = nil
+  mut bytes:Unsigned(bits=std.clog2(w*4 + 1)) = 0
+  mut faults:Unsigned(bits=C.halfwords)       = 0
+  mut size:ib.Size<C>                         = 0
+  for i in 0..<C.fetchWidth {
+    const addr    = (ip + bytes)#[0..+64]
+    const x       = (packet >> (bytes << 3))#[0..+32]
+    const short   = C.hasC and x#[0..+2] != 3
+    const end     = (bytes >> 1) + U1(!short)
+    const pos     = (ip%C.halfwords)/2 + end
+    const info    = pd.decode<C>(inst=x, rvc=U1(short), valid=1)
+    const predict = guess.hit != 0 and guess.position == pos and info.kind != 0
+    fetch[i] = (
+      endOffset=end%C.halfwords,
+      foldpc=0,
+      ftq=0,
+      inst=x,
+      last=U1(i == w - 1),
+      pc=addr#[0..<C.vaBits],
+      predTaken=U1(predict),
+      predTarget=guess.target,
+      rvc=U1(short),
+      trigger=0,
+    )
+    if i < w and faults == 0 and !taken {
+      taken = predict
+      const stride = if short { 2 } else { 4 }
+      faults#[i] = U1(bytes + stride > available)
+      bytes      = (bytes + stride)#[0..<std.clog2(w*4 + 1)]
+      size       += 1
+    }
+  }
+  wire accept:U1 = nil
+  wire clear:U1  = nil
+  const control:vt.Control = (commit=0, committed=0, fromVl=0, setVl=0, toArch=0, walk=0, walked=0)
+  const fault:ib.Fault     = (backend=0, crossPage=0, kind=if faults != 0 { 1 } else { 0 }, satpFlush=0)
+  const q                  = ib.IBuffer<C>(
+    clock,
+    reset,
+    accept,
+    control,
+    fetch,
+    fault,
+    flush=clear,
+    faultMask=faults,
+    offset=0,
+    resuming=0,
+    prevInstrCount=w,
+    size=if fetchReady != 0 { size } else { 0 },
+  )
+  mut inst:[w]u.Inst = nil
+  for i in 0..<w {
+    const e          = q.lanes[i].entry
+    const expanded   = rvc.expand<C>(x=e.inst, fsOff=1)
+    const x          = if e.rvc == 0 { e.inst } elif expanded.illegal == 0 { expanded.bits } else { e.inst#[0..+16] }
+    const lanePC     = e.pc#sext[0..<C.vaBits]#[0..+64]
+    const sequential = (lanePC + (if e.rvc != 0 { 2 } else { 4 }))#[0..+64]
+    inst[i] = (
+      pc=lanePC,
+      x=x,
+      rvc=e.rvc,
+      fault=U1(q.lanes[i].fault.kind != 0),
+      offset=e.endOffset,
+      predicted=if e.predTaken != 0 { e.predTarget } else { sequential },
+    )
+  }
+  wire serial:u.Result<C> = nil
+  const back = engine<C>(clock, reset, inst, serial, valid=q.valid)
+  accept = back.accept
+  clear  = back.flush
+  const op   = back.ordered.op
+  const unit = commitUnit<C=C, single=false>(
+    clock,
+    reset,
+    memData,
+    memReady,
+    memFault,
+    busy=back.ordered.valid,
+    current=back.headPC,
+    x=op.inst.x,
+    raw=op.inst.x,
+    short=op.inst.rvc != 0,
+    illegal=0,
+    fault=op.inst.fault,
+    a=back.a,
+    b=back.b,
+    committed=back.retired,
+    exception=back.trap,
+    code=back.cause,
+    badAddr=back.tval,
+  )
+  serial = (
+    cause=unit.cause,
+    dst=op.dst,
+    next=unit.next,
+    redirect=unit.restart,
+    slot=op.slot,
+    trap=unit.trap,
+    tval=unit.tval,
+    valid=unit.commit | unit.trap,
+    value=unit.result,
+  )
+  // Train on a retiring misprediction. The position names the last parcel
+  // relative to a half-block boundary, including 32-bit straddlers.
+  const branch = back.correction
+  const endPC  = (branch.pc + 2*U1(branch.rvc == 0))#[0..+64]
+  const start  = (endPC - 2*branch.offset)#[0..+64]
+  const where  = (start%C.halfwords)/2 + branch.offset
+  const kind   = pd.decode<C>(inst=branch.x, rvc=0, valid=1)
+  resolve = (
+    valid=U1(back.flush != 0 and back.trap == 0 and kind.kind != 0 and where < C.halfwords),
+    start=start,
+    target=back.next,
+    position=where#[0..<std.clog2(C.halfwords)],
+    attr=(kind.ras << 2) | kind.kind,
+    taken=U1(back.next != (endPC + 2)#[0..+64]),
+  )
+  consume = fetchReady & q.ready & (back.flush ^ 1)
+  lookup  = consume | back.flush
+  const following = if taken { guess.target } else { (ip + bytes)#[0..+64] }
+  upcoming = if back.trap != 0 { unit.handler } elif back.flush != 0 { back.next } else { following }
+  if lookup != 0 {
+    ip = upcoming
+  }
+  pc        = back.headPC
+  request   = unit.request
+  mem       = unit.mem
+  vl        = unit.vl
+  vstart    = unit.vstart
+  arch      = back.arch
+  retired   = back.retired
+  issued    = back.issued
+  occupancy = back.occupancy
+  flush     = back.flush
+  trap      = back.trap
+  cause     = back.cause
+  tval      = back.tval
+}

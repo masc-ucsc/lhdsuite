@@ -1,0 +1,70 @@
+const cmd = import("../../cache/pyrope2/MemoryOp")
+const amo = import("../../../chipyard/pyrope2/AMOALU.AMOALU")
+const cfg = import("../../common/pyrope2/XSConfig")
+const lsu = import("../../mem/pyrope2/ScalarAccess")
+// Shared host SRAM adapter. The fetch window can start at any halfword.
+// Only successful accepted data transfers may alter RAM or the reservation.
+pub mod ProgramMemory<C=cfg.standard, words=512, lanes=1>(
+  clock:Clock,
+  reset:Reset,
+  run:U1,
+  load:U1,
+  slot:Unsigned(bits=std.clog2(words)),
+  word:U64,
+  fetchPC:U64,
+  request:U1,
+  mem:lsu.Request,
+  dataEnable:U1,
+  injectFault:U1,
+) -> (
+  packet:Unsigned(bits=32*lanes)@[],
+  available:Unsigned(bits=std.clog2(4*lanes + 1))@[],
+  data:U64@[],
+  bad:U1@[],
+  readback:U64@[],
+) {
+  comptime const w = std.clog2(words)
+  cassert(words >= 2 and words == 1 << w and C.resetVector%8 == 0)
+  reg ram:[words]U64 = nil
+  const ip    = (fetchPC - C.resetVector)#[0..+64]
+  const first = ip#[3..+w]
+  comptime const lines = (lanes + 1)/2 + 1
+  mut window:Unsigned(bits=64*lines) = 0
+  for i in 0..<lines {
+    window#[64*i..+64] = ram[(first + i)%words]
+  }
+  packet    = (window >> (ip#[0..+3] << 3))#[0..+(32*lanes)]
+  available = if ip >= 8*words { 0 } elif ip + 4*lanes <= 8*words { 4*lanes } else { (8*words - ip)#[0..<std.clog2(4*lanes + 1)] }
+  const offset = (mem.address - C.resetVector)#[0..+64]
+  const row    = offset#[3..+w]
+  const pos    = offset#[0..+3]
+  const shift  = pos << 3
+  const bytes  = 1 << mem.size
+  const mask   = (((1 << (8*bytes)) - 1) << shift)#[0..+64]
+  const old    = ram[row]
+  reg reserved:U1:[reset_pin=reset] = 0
+  reg reservedAddr:U64              = nil
+  reg reservedSize:U2               = nil
+  const prior      = old >> shift
+  const sc         = mem.command == cmd.sc
+  const hit        = reserved != 0 and reservedAddr == mem.address and reservedSize == mem.size
+  const writeValue = amo<64>(io_cmd=mem.command, io_lhs=prior, io_rhs=mem.data, io_mask=if mem.size == 2 { 15 } else { 255 })
+  data     = if sc { U1(!hit) } else { prior }
+  bad      = U1(offset >= 8*words or pos + bytes > 8 or injectFault != 0)
+  readback = ram[slot]
+  if run == 0 and load != 0 {
+    ram[slot] = word
+    reserved  = 0
+  } elif run != 0 and request != 0 and dataEnable != 0 and bad == 0 {
+    if mem.command == cmd.lr {
+      reserved     = 1
+      reservedAddr = mem.address
+      reservedSize = mem.size
+    } elif mem.store != 0 {
+      reserved = 0
+      if !sc or hit {
+        ram[row] = (old & (mask ^ 0xffffffffffffffff)) | ((writeValue << shift) & mask)
+      }
+    }
+  }
+}

@@ -1,0 +1,101 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const rob = import("RobPtr")
+const u   = import("IntUop")
+
+// Uncompressed integer ROB. Completion is indexed by the allocated slot.
+// Retirement takes a ready prefix of one ROB line. Only the oldest entry
+// can take an exception or perform an externally visible transaction.
+pub mod IntRob<C=cfg.standard>(
+  clock:Clock,
+  fire:Unsigned(bits=C.renameWidth),
+  ops:[C.renameWidth]u.Op<C>,
+  reset:Reset,
+  serial:u.Result<C>,
+  wb:[C.exus]u.Result<C>,
+) -> (
+  tail:u.Index<C>@[],
+  space:U1@[],
+  ordered:u.Issue<C>@[],
+  arch:[C.commitWidth]u.Retire<C>@[],
+  count:Unsigned(bits=std.clog2(C.commitWidth + 1))@[],
+  flush:U1@[],
+  next:U64@[],
+  correction:u.Inst@[],
+  trap:U1@[],
+  cause:U64@[],
+  tval:U64@[],
+  headPC:U64@[],
+  occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
+) {
+  comptime const n = C.robSize
+  reg head:rob.Ptr<C>:[reset_pin=reset]                      = (flag=0, former=1, value=0)
+  reg endPtr:rob.Ptr<C>:[reset_pin=reset]                    = (flag=0, former=1, value=0)
+  reg entries:[n]u.Op<C>                                     = nil
+  reg results:[n]u.Result<C>                                 = nil
+  reg completed:Unsigned(bits=n):[reset_pin=reset]           = 0
+  reg used:Unsigned(bits=std.clog2(n + 1)):[reset_pin=reset] = 0
+  const first   = entries[head.value%n]
+  const special = used != 0 and first.unit == u.ordered
+  ordered   = (op=first, valid=U1(special))
+  headPC    = first.inst.pc
+  tail      = endPtr.value
+  space     = U1(used + C.renameWidth <= n)
+  occupancy = used
+  mut done:Unsigned(bits=std.clog2(C.commitWidth + 1)) = 0
+  mut stop:Bool                                        = false
+  mut redirect:Bool                                    = false
+  mut exception:Bool                                   = false
+  mut target:U64                                       = 0
+  correction = first.inst
+  const pos    = head.value%C.commitWidth
+  const oldest = if special { serial } else { results[head.value%n] }
+  cause = oldest.cause
+  tval  = oldest.tval
+  for i in 0..<C.commitWidth {
+    const slot      = (head.value + i)%n
+    const entry     = entries[slot]
+    const slow      = entry.unit == u.ordered
+    const status    = if i == 0 { oldest } else { results[slot] }
+    const ready     = if slow { i == 0 and serial.valid != 0 } else { completed#[slot] != 0 }
+    const available = !stop and i < used and pos + i < C.commitWidth and ready
+    const take      = available and status.trap == 0
+    arch[i] = (dst=entry.dst, pc=entry.inst.pc, rd=entry.rd, valid=U1(take), value=status.value, x=entry.inst.x)
+    if i == 0 and available and status.trap != 0 {
+      exception = true
+    }
+    if take and status.redirect != 0 {
+      redirect   = true
+      target     = status.next
+      correction = entry.inst
+    }
+    stop = !take or redirect or slow
+    done += U1(take)
+  }
+  trap  = U1(exception)
+  flush = U1(exception or redirect)
+  next  = target
+  count = done
+  mut readyBits = completed
+  for i in 0..<C.exus {
+    const r = wb[i]
+    if r.valid != 0 {
+      results[r.slot%n]    = r
+      readyBits#[r.slot%n] = 1
+    }
+  }
+  mut added:Unsigned(bits=std.clog2(C.renameWidth + 1)) = 0
+  for i in 0..<C.renameWidth {
+    const op = ops[i]
+    if fire#[i] != 0 {
+      entries[op.slot%n]    = op
+      readyBits#[op.slot%n] = 0
+      added                 += 1
+    }
+  }
+  const after   = rob.advance<C>(p=head, n=done)
+  const endNext = rob.advance<C>(p=endPtr, n=added)
+  head      = after
+  endPtr    = if flush != 0 { after } else { endNext }
+  completed = if flush != 0 { 0 } else { readyBits }
+  used      = if flush != 0 { 0 } else { (used + added - done)#[0..<std.clog2(n + 1)] }
+}

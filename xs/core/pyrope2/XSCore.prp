@@ -1,10 +1,7 @@
-const cfg    = import("../../common/pyrope2/XSConfig")
-const rvc    = import("../../frontend/pyrope2/RvcExpander")
-const scalar = import("../../backend/pyrope2/Scalar.Scalar")
-const divide = import("../../backend/pyrope2/Divide")
-const vector = import("../../backend/pyrope2/Vector.Vector")
-const mach   = import("../../backend/pyrope2/Machine")
-const lsu    = import("../../mem/pyrope2/ScalarAccess")
+const cfg  = import("../../common/pyrope2/XSConfig")
+const rvc  = import("../../frontend/pyrope2/RvcExpander")
+const unit = import("CommitUnit.CommitUnit")
+const lsu  = import("../../mem/pyrope2/ScalarAccess")
 
 // Single-issue architectural integration. Instruction and data ports are
 // independent. The issuer keeps a captured instruction until commit or trap.
@@ -31,130 +28,52 @@ pub mod XSCore<C=cfg.standard>(
   vl:Unsigned(bits=C.vlBits)@[],
   vstart:Unsigned(bits=C.vlBits)@[],
 ) {
-  reg current:U64:[reset_pin=reset]      = C.resetVector
-  reg busy:U1:[reset_pin=reset]          = 0
-  reg raw:U32                            = nil
-  reg fault:U1                           = nil
-  reg regs:[32]U64:[reset_pin=reset]     = 0
-  reg state:mach.State:[reset_pin=reset] = mach.initial
+  reg current:U64:[reset_pin=reset]  = C.resetVector
+  reg busy:U1:[reset_pin=reset]      = 0
+  reg raw:U32                        = nil
+  reg fault:U1                       = nil
+  reg regs:[32]U64:[reset_pin=reset] = 0
   pc    = current
   fetch = busy ^ 1
-  const active    = busy != 0 and fault == 0
-  const short     = C.hasC and raw#[0..+2] != 3
-  const expanded  = rvc.expand<C>(x=raw, fsOff=1)
-  const x         = if short { expanded.bits } else { raw }
-  const good      = active and (!short or expanded.illegal == 0)
-  const dst       = x#[7..+5]
-  const a         = regs[x#[15..+5]]
-  const b         = regs[x#[20..+5]]
-  const op        = x#[0..+7]
-  const vop       = op == 0x57 or op == 7 or op == 39
-  const vecEnable = good and vop and state.status#[9..+2] != 0 and C.hasVPU
-  const calc      = scalar<C>(x, pc=current, a, b, rvc=U1(short))
-  wire divReady:U1  = nil
-  wire divValue:U64 = nil
-  const access = lsu.access<C>(x, a, b, readData=memData)
-  wire setStart:U1    = nil
-  wire startValue:U64 = nil
-  const vec                   = vector<C>(
+  const short    = C.hasC and raw#[0..+2] != 3
+  const expanded = rvc.expand<C>(x=raw, fsOff=1)
+  const x        = if short { expanded.bits } else { raw }
+  const run      = unit<C>(
     clock,
     reset,
-    active=U1(vecEnable),
+    current,
+    busy,
     x,
-    a,
-    b,
-    memReady,
-    memFault,
+    raw,
+    fault,
+    short,
+    illegal=U1(short and expanded.illegal != 0),
+    a=regs[x#[15..+5]],
+    b=regs[x#[20..+5]],
     memData,
-    setStart,
-    startValue,
-    divReady,
-    divValue,
+    memFault,
+    memReady,
+    committed=0,
+    exception=0,
+    code=0,
+    badAddr=0,
   )
-  const intDiv:divide.Request = (
-    a=a,
-    b=b,
-    fn=x#[12..+2],
-    size=if x#[3] != 0 { 2 } else { 3 },
-    active=U1(good and calc.divide != 0),
-  )
-  const div                   = divide.Divide<C>(clock, reset, req=if vop { vec.div } else { intDiv })
-  divReady = div.done
-  divValue = div.value
-  vl       = vec.vl
-  vstart   = vec.vstart
-  const csr        = mach.access<C>(x, a, state, kind=vec.vtype, start=vec.vstart, vl=vec.vl)
-  const id         = x#[20..+12]
-  const ret        = x == 0x30200073
-  const breakpoint = x == 0x00100073
-  const ecall      = x == 0x73
-  const okay       = calc.legal != 0
-    or access.legal != 0
-    or csr.legal != 0
-    or ret
-    or breakpoint
-    or ecall
-    or (vecEnable and vec.legal != 0)
-  const unaligned  = access.legal != 0 and access.misaligned != 0
-  request = if vop { vec.request } else { U1(good and access.legal != 0 and !unaligned) }
-  mem     = access.req
-  if vop {
-    mem = (address=vec.address, command=vec.store, data=vec.data, size=vec.size, store=vec.store)
-  }
-  const badMem   = request != 0 and memReady != 0 and memFault != 0 and !(vop and vec.done != 0)
-  const badInst  = !good or !okay
-  const taken    = busy != 0 and (badInst or unaligned or badMem or calc.misaligned != 0 or ecall or breakpoint)
-  const complete = if vop { vec.done != 0 }
-    elif access.legal != 0 { memReady != 0 }
-    elif calc.divide != 0 { div.done != 0 }
-    else { true }
-  const retire   = busy != 0 and !taken and complete
-  commit = U1(retire)
-  trap   = U1(taken)
-  cause  = if fault != 0 { 1 }
-    elif badInst { 2 }
-    elif calc.misaligned != 0 { 0 }
-    elif ecall { 11 }
-    elif breakpoint { 3 }
-    elif mem.store != 0 { if unaligned { 6 } else { 7 } }
-    else { if unaligned { 4 } else { 5 } }
-  tval   = if fault != 0 { current }
-    elif badInst { if short { raw#[0..+16] } else { raw } }
-    elif calc.misaligned != 0 { calc.next }
-    elif breakpoint { current }
-    elif ecall { 0 }
-    else { mem.address }
-  result = if csr.legal != 0 { csr.value }
-    elif vop { vec.value }
-    elif access.legal != 0 { access.loaded }
-    elif calc.divide != 0 { div.value }
-    else { calc.value }
-  const writes = calc.write != 0 or op == 3 or op == 0x2f or (vop and vec.write != 0) or csr.legal != 0
-  rd = if retire and writes { dst } else { 0 }
+  rd      = run.rd
+  result  = run.result
+  request = run.request
+  mem     = run.mem
+  trap    = run.trap
+  tval    = run.tval
+  cause   = run.cause
+  commit  = run.commit
+  vl      = run.vl
+  vstart  = run.vstart
   if rd != 0 {
     regs[rd] = result
   }
 
-  setStart   = U1(retire and csr.write != 0 and id == mach.vstart)
-  startValue = csr.operand
-  const dirty  = (vecEnable and vec.legal != 0) or (retire and csr.write != 0 and id >= 8 and id <= 15)
-  const update = mach.update<C>(
-    prior=state,
-    commit,
-    write=csr.write,
-    id,
-    data=csr.operand,
-    trap,
-    cause,
-    tval,
-    pc=current,
-    ret=U1(ret),
-    dirty=U1(dirty),
-  )
-  const next   = if taken { state.vec } elif ret { state.epc } else { calc.next }
-  state = update
-  if retire or taken {
-    current = next
+  if commit != 0 or trap != 0 {
+    current = run.next
     busy    = 0
   } elif busy == 0 and fetchReady != 0 {
     busy  = 1

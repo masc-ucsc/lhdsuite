@@ -8,10 +8,10 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 | Directory | Chisel reference | Pyrope coverage |
 | --- | --- | --- |
-| [core](core/pyrope2/) | `XSCore.scala` and the architectural interfaces | Single-issue RV64 execution, trap and retirement path, bare-metal test system |
+| [core](core/pyrope2/) | `XSCore.scala` and the architectural interfaces | Wide and single-issue RV64 cores, shared commit unit and bare-metal test systems |
 | [common](common/pyrope2/) | `Parameters.scala`, tile fabric and speculative A buffer | Shared parameters, TileLink A payloads, per-slice arbitration, ordered commit and cancellation |
-| [frontend](frontend/pyrope2/) | `frontend/ifu`, `frontend/ibuffer` | Parcel boundaries, compaction, predecode, prediction correction, PC triggers, compressed expansion, cached S2 to decode |
-| [backend](backend/pyrope2/) | `backend/fu`, `backend/decode`, `backend/vector/Decoder`, rename and ROB logic | Scalar execution, iterative division, machine CSRs, integer vector execution, snapshots, rename table, standard free list and ROB pointers |
+| [frontend](frontend/pyrope2/) | `frontend/ifu`, `frontend/ibuffer` | Micro BTB, parcel boundaries, compaction, predecode, prediction correction, PC triggers, compressed expansion, cached S2 to decode |
+| [backend](backend/pyrope2/) | `backend/fu`, `backend/decode`, `backend/vector/Decoder`, rename and ROB logic | Scalar execution, iterative division, machine CSRs, integer vector execution, snapshots, rename table, standard free list, integer scheduling, physical register file and ROB |
 | [cache](cache/pyrope2/) | L1 helpers and DCache speculative miss logic | Address indexing, memory commands, miss tracking, reservation, validation and A-channel issue |
 | [mem](mem/pyrope2/) | `mem/mdp/WaitTable.scala` | Scalar memory and atomic requests, folded-PC wait predictor with configurable training and expiry |
 
@@ -22,6 +22,20 @@ Start with [XSConfig](common/pyrope2/XSConfig.prp). The `standard` profile uses 
 * [FetchDecode](frontend/pyrope2/FetchDecode.prp) accepts the aligned cached IFU S2 group. The caller supplies a contiguous run of valid instructions starting at `offset`, metadata for two fetch blocks, CSR trigger updates, and the next group's upper bound `prevInstrCount`. Retain the packet during backpressure. The checker reports the first prediction correction one cycle later. Compressed instructions use the [shared Rocket expander](../chipyard/pyrope2/RVCExpander.prp) with XiangShan-specific extensions. The buffer uses a logical circular queue and held decode lanes. It preserves the first buffered exception and disables direct bypass for vector configuration changes. Its storage does not reproduce the physical bank layout.
 * [SpecMissPath](cache/pyrope2/SpecMissPath.prp) connects miss tracking, arbitration, speculative reservation and the A buffer for one downstream slice. The caller supplies ordinary miss allocation decisions, tag and error results from the load pipeline, and the ordinary A-channel stream. The speculative buffer uses the pair of source owner and miss ID to resolve an entry.
 
+### Wide core
+
+[WideSystem](core/pyrope2/WideSystem.prp) connects [WideCore](core/pyrope2/WideCore.prp) to the same program SRAM as the single-issue reference. The wide path fetches a contiguous byte window, identifies mixed 16/32-bit instructions and sends them through the instruction buffer. [MicroBtb](frontend/pyrope2/MicroBtb.prp) implements the first prediction stage with registered associative lookup, partial targets, saturating usefulness counters and tree PLRU. The core trains on retired mispredictions. The later predictors and fast training input are unconnected.
+
+[IntBackend](backend/pyrope2/IntBackend.prp) renames each group with intra-group bypass, allocates physical destinations, and distributes operations to two-enqueue issue queues. Age matrices select ready ALU and branch operations. Writebacks wake dependent instructions for register read after the edge. Multiplication reserves the following writeback slot. Division blocks its ALU until completion. The ROB retires a ready prefix of the current line, restores the committed map on a redirect and discards younger operations. Memory, vector and system operations execute at the head.
+
+| Test profile | Decode / rename / commit | ROB | Integer registers | ALUs / branches / multipliers | Queue depth, branch / other | VLEN |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ooo | 8 | 160 | 224 | 6 / 3 / 2 | 18 / 20 | 128 |
+| ooo256 | 4 | 40 | 80 | 4 / 2 / 1 | 6 / 8 | 256 |
+| oooSmall | 2 | 12 | 48 | 2 / 1 / 1 | 4 / 5 | 128 |
+
+Use `cfg.params` with equal `decodeWidth`, `renameWidth`, `rabWidth` and `commitWidth`. Set `robSize` to a multiple of that power-of-two width. Configure `intPregs`, `alus`, `branches`, `muls`, `branchEntries` and `issueEntries` independently within the constraints in XSConfig. Branch units share the first queues and multipliers use the last queues. The divider uses ALU1, or ALU0 on a one-ALU build. The predictor defaults to 32 entries, 22-bit tags and targets, and two-bit counters. Set `ubtb=false` to disable it or `ubtbFix=true` for target carry and borrow.
+
 ### Running programs
 
 [XSCore](core/pyrope2/XSCore.prp) captures a 32-bit instruction window at the current byte PC when both `fetch` and `fetchReady` are high. The data port uses byte addresses, log2 byte sizes and right-justified data. Hold off `memReady` to stall a request. A faulting transaction must have no memory side effect. A vector operation can transfer many elements before a single instruction retires.
@@ -30,7 +44,7 @@ Start with [XSConfig](common/pyrope2/XSConfig.prp). The `standard` profile uses 
 
 * Select `hasA`, `hasC`, `hasM`, `hasDiv`, `hasVPU`, `vlen`, `elen` and `resetVector` with `XSConfig.params`. The disabled-extension profile checks that attempted operations trap. The vector tests use VLEN 128 and 256 and ELEN 64.
 * Scalar execution includes RV64 integer, multiply/divide, compressed integer expansion, LR/SC, AMOs and machine-mode synchronous traps with direct entry and `mret`. Vector execution includes configuration, integer arithmetic with a shared scalar/vector divider, reductions, masks, permutations, unit-stride, strided and indexed memory operations, mask and whole-register transfers, segmented accesses, fault-only-first loads and restart at `vstart`. Masked and tail lanes remain undisturbed. The V bit in `misa` remains clear pending complete support.
-* The running core issues one instruction at a time. The wider frontend, rename, ROB and speculative cache paths above are tested separately. Connecting them, adding prediction, issue queues, a full LSU and coherent cache hierarchy, virtual memory, interrupts, additional privilege levels, floating point and the remaining vector instructions are open work. The current system cannot boot an OS.
+* The wide core still needs the FTQ, later branch predictors, early redirect and ROB walk, ROB compression, register port arbitration and cache, speculative load/store queues, coherent caches, translation, interrupts, additional privilege levels, floating point and the remaining vector operations. The current system cannot boot an OS. The cache and cached-fetch components above have separate tests. Timing and IPC remain unvalidated against Chisel.
 
 ## Verification
 
@@ -48,15 +62,13 @@ The test also runs the committed program images under independent instruction an
 
 [kernel.c](programs/kernel.c) is compiled with Clang at `-O3`. The LLVM 19 image processes 19 integers using whole-register loads and stores, vector multiply-accumulate and a scalar tail. Compiler versions may generate different bytes. The assembler links each optional C file to its assembly harness by stem.
 
-For a separate check of the default profile using the exported RTL, run from `lhdsuite/xs` with Icarus Verilog, `lhd` on PATH and `LIVEHD` set to the LiveHD source directory.
+### Retirement timing
 
-```sh
-work=$(mktemp -d)
-lhd compile core/pyrope2/XSSystem.prp --workdir "$work/build" --emit "$work/XSSystem.v"
-python3 sim2/rtl.py > "$work/Bench.sv"
-iverilog -g2012 -I"$LIVEHD/tech/rtl" -s Bench -o "$work/dut" "$work/XSSystem.v" "$work/Bench.sv"
-vvp "$work/dut"
-```
+Run `sim2/check_rtl.sh` from this directory with Icarus Verilog and lhd on PATH and LIVEHD set to its source directory. Set WORK to keep the generated RTL, logs and traces in a chosen directory. The script checks signatures and compares ordered retired PCs and trap causes before printing one CSV row per program. Its reference is XSSystem. The throughput program spans multiple ROB revolutions and includes a wrong-path store. Its expected count is 426 retired instructions.
+
+A trace includes one `TRACE,program,cycle,count,pcs,issued,trap,cause` row per cycle and a `PASS program` marker after signature verification. Cycle zero starts with run enabled, after loading SRAM. The window includes the final breakpoint cycle. Traps do not count as retired instructions. PCs are hex in retirement order separated by `|`. The issue mask and trap cause are hex. The single-issue reference uses commit as a proxy for issue. Fetch stalls on cycle 0 modulo 4 and data stalls on cycles 0 through 2 modulo 8.
+
+For a matched configuration, run `python3 sim2/compare_trace.py reference.trace candidate.trace --exact` to check the retirement and trap cycle of every instruction. Use `--max-delta-pct P` for an explicit per-program IPC tolerance in percent. A timing comparison needs identical images, memory behavior, starting state and measurement boundaries. PC agreement and signatures alone cannot establish full ISA correctness.
 
 ## Attribution
 

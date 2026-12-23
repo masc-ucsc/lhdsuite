@@ -1,0 +1,59 @@
+const cfg    = import("../../common/pyrope2/XSConfig")
+const u      = import("IntUop")
+const scalar = import("Scalar.Scalar")
+const div    = import("Divide")
+
+// Register the issue grant before register read and execution. Reserve the
+// next writeback for a two-cycle multiply, allowing consecutive multiplies.
+pub mod IntExecute<C=cfg.standard, withMul=true, withDiv=false>(
+  a:U64,
+  b:U64,
+  clock:Clock,
+  flush:U1,
+  op:u.Op<C>,
+  reset:Reset,
+  valid:U1,
+) -> (block:U1@[], reserve:U1@[], wb:u.Result<C>@[]) {
+  reg pending:U1:[reset_pin=reset] = 0
+  reg delayed:u.Result<C>          = nil
+  const x      = op.inst.x
+  const pc     = op.inst.pc
+  const rvc    = op.inst.rvc
+  const calc   = scalar<C=C, withMul=withMul>(a, b, x, pc, rvc)
+  const multi  = withMul and valid != 0 and op.unit == u.multiply
+  const longOp = withDiv and valid != 0 and calc.divide != 0
+  mut data = calc.value
+  mut hold = false
+  if withDiv {
+    const req:div.Request = (active=U1(longOp and flush == 0), a=a, b=b, fn=x#[12..+2], size=if x#[3] != 0 { 2 } else { 3 })
+    const unit            = div.Divide<C>(clock, reset, req)
+    hold = longOp and unit.done == 0
+    if longOp {
+      data = unit.value
+    }
+  }
+  const result:u.Result<C> = (
+    valid=U1(valid != 0 and !hold),
+    slot=op.slot,
+    dst=op.dst,
+    value=data,
+    next=calc.next,
+    redirect=U1(calc.next != op.inst.predicted),
+    trap=U1(calc.legal == 0 or calc.misaligned != 0),
+    cause=if calc.legal == 0 { 2 } else { 0 },
+    tval=if calc.legal == 0 { x } else { calc.next },
+  )
+  block   = U1(hold)
+  reserve = U1(multi)
+  wb      = result
+  if multi or flush != 0 {
+    wb.valid = 0
+  }
+  if pending != 0 and flush == 0 {
+    wb = delayed
+  }
+  pending = U1(multi and flush == 0)
+  if multi {
+    delayed = result
+  }
+}

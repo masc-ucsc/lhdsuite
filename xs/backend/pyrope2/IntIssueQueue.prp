@@ -1,0 +1,63 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const u    = import("IntUop")
+const ages = import("AgeDetector.AgeDetector")
+
+// One integer issue block. The first branch-capable blocks have two
+// independent selects. A blocked divider never blocks the branch port.
+pub mod IntIssueQueue<C=cfg.standard, N=18>(
+  block:U1,
+  busy:Unsigned(bits=C.intPregs),
+  clock:Clock,
+  enq:[2]u.Issue<C>,
+  flush:U1,
+  reserve:U1,
+  reset:Reset,
+) -> (issue:[2]u.Issue<C>@[], capacity:U2@[], occupancy:Unsigned(bits=std.clog2(N + 1))@[]) {
+  reg entries:[N]u.Op<C>                       = nil
+  reg valid:Unsigned(bits=N):[reset_pin=reset] = 0
+  mut used:Unsigned(bits=std.clog2(N + 1)) = 0
+  mut exec:Unsigned(bits=N)                = 0
+  mut br:Unsigned(bits=N)                  = 0
+  for i in 0..<N {
+    const e     = entries[i]
+    const ready = valid#[i] != 0 and busy#[e.a] == 0 and busy#[e.b] == 0
+    used     += valid#[i]
+    exec#[i] = U1(ready and block == 0 and (reserve == 0 or e.unit == u.multiply) and e.unit != u.branch)
+    br#[i]   = U1(ready and e.unit == u.branch)
+  }
+  occupancy = used
+  capacity  = if used == N { 0 } elif used + 1 == N { 1 } else { 2 }
+  mut free                         = valid ^ ((1 << N) - 1)
+  mut place:[2]Unsigned(bits=N)    = nil
+  mut eligible:[2]Unsigned(bits=N) = nil
+  eligible[0] = exec
+  eligible[1] = br
+  for p in 0..<2 {
+    const first = free & (-free)#[0..<N]
+    place[p] = if enq[p].valid != 0 { first } else { 0 }
+    free     = free ^ place[p]
+  }
+  const picked = ages<N=N>(clock, reset, enq=place, eligible)
+  for p in 0..<2 {
+    mut idx:Unsigned(bits=std.clog2(N)) = 0
+    for i in 0..<N {
+      if picked.oldest[p]#[i] != 0 {
+        idx = i
+      }
+    }
+    issue[p] = (op=entries[idx], valid=U1(picked.oldest[p] != 0 and flush == 0))
+  }
+  for p in 0..<2 {
+    mut target:Unsigned(bits=std.clog2(N)) = 0
+    for i in 0..<N {
+      if place[p]#[i] != 0 {
+        target = i
+      }
+    }
+    if place[p] != 0 {
+      entries[target] = enq[p].op
+    }
+  }
+  const pop = picked.oldest[0] | picked.oldest[1]
+  valid = if flush != 0 { 0 } else { (valid ^ pop) | place[0] | place[1] }
+}

@@ -1,0 +1,78 @@
+const cfg     = import("../../common/pyrope2/XSConfig")
+const u       = import("IntUop")
+const execute = import("IntExecute.IntExecute")
+
+// Physical register file and integer busy table. A completion wakes
+// dependents for selection now. They read the updated file after the edge.
+// Allocation wins over writeback. Physical zero always reads as zero.
+pub mod IntDatapath<C=cfg.standard>(
+  clock:Clock,
+  fire:Unsigned(bits=C.renameWidth),
+  flush:U1,
+  issue:[C.exus]u.Issue<C>,
+  ops:[C.renameWidth]u.Op<C>,
+  ordered:u.Issue<C>,
+  reset:Reset,
+  serial:u.Result<C>,
+) -> (
+  block:Unsigned(bits=C.alus)@[],
+  busy:Unsigned(bits=C.intPregs)@[],
+  orderedA:U64@[],
+  orderedB:U64@[],
+  reserve:Unsigned(bits=C.alus)@[],
+  wb:[C.exus]u.Result<C>@[],
+) {
+  reg bank:[C.intPregs]U64                                = nil
+  reg waiting:Unsigned(bits=C.intPregs):[reset_pin=reset] = 0
+  comptime const divPort = if C.alus == 1 { 0 } else { 1 }
+  orderedA = if ordered.op.a == 0 { 0 } else { bank[ordered.op.a%C.intPregs] }
+  orderedB = if ordered.op.b == 0 { 0 } else { bank[ordered.op.b%C.intPregs] }
+  mut done:[C.wbPorts]u.Result<C> = nil
+  reg pipeOps:[C.exus]u.Op<C> = nil
+  mut capture:Unsigned(bits=C.exus) = 0
+  for i in 0..<C.exus {
+    comptime const multiply = i < C.alus and i + C.muls >= C.alus
+    comptime const divider  = i == divPort
+    reg valid:U1:[reset_pin=reset] = 0
+    const op = pipeOps[i]
+    const a  = if op.a == 0 { 0 } else { bank[op.a%C.intPregs] }
+    const b  = if op.b == 0 { 0 } else { bank[op.b%C.intPregs] }
+    const ex = execute<C=C, withDiv=divider, withMul=multiply>(clock, reset, flush, op=op, valid=valid, a=a, b=b)
+    if flush != 0 {
+      valid = 0
+    } elif ex.block == 0 {
+      valid       = issue[i].valid
+      capture#[i] = issue[i].valid
+    }
+    if i < C.alus {
+      block#[i]   = ex.block
+      reserve#[i] = ex.reserve
+    }
+    wb[i]   = ex.wb
+    done[i] = ex.wb
+  }
+  for i in 0..<C.exus {
+    if capture#[i] != 0 {
+      pipeOps[i] = issue[i].op
+    }
+  }
+  done[C.exus] = serial
+  mut wake:Unsigned(bits=C.intPregs)      = 0
+  mut allocated:Unsigned(bits=C.intPregs) = 0
+  for i in 0..<C.wbPorts {
+    const r = done[i]
+    if r.valid != 0 and r.trap == 0 and r.dst != 0 {
+      bank[r.dst%C.intPregs] = r.value
+      wake#[r.dst]           = 1
+    }
+  }
+  for i in 0..<C.renameWidth {
+    const dst = ops[i].dst
+    if fire#[i] != 0 and dst != 0 {
+      allocated#[dst] = 1
+    }
+  }
+  const remaining = waiting & (wake ^ ((1 << C.intPregs) - 1))
+  busy    = remaining
+  waiting = if flush != 0 { 0 } else { remaining | allocated }
+}

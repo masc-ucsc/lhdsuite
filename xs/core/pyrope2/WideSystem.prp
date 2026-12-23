@@ -1,0 +1,94 @@
+const cfg    = import("../../common/pyrope2/XSConfig")
+const memory = import("ProgramMemory.ProgramMemory")
+const core   = import("WideCore.WideCore")
+
+// Bare-metal host adapter. Program and data share a little-endian SRAM.
+// Load words before asserting run. Permit independent stalls on both ports.
+pub mod WideSystem<C=cfg.standard, words=512>(
+  clock:Clock,
+  reset:Reset,
+  run:U1,
+  load:U1,
+  slot:Unsigned(bits=std.clog2(words)),
+  word:U64,
+  fetchEnable:U1,
+  dataEnable:U1,
+  injectFault:U1,
+) -> (
+  retired:Unsigned(bits=std.clog2(C.commitWidth + 1))@[],
+  issued:Unsigned(bits=C.exus)@[],
+  occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
+  flush:U1@[],
+  pcs:Unsigned(bits=64*C.commitWidth)@[],
+  values:Unsigned(bits=64*C.commitWidth)@[],
+  dest:Unsigned(bits=5*C.commitWidth)@[],
+  address:U64@[],
+  cause:U64@[],
+  commit:U1@[],
+  pc:U64@[],
+  rd:U5@[],
+  readback:U64@[],
+  request:U1@[],
+  result:U64@[],
+  store:U1@[],
+  trap:U1@[],
+  tval:U64@[],
+  vl:Unsigned(bits=C.vlBits)@[],
+  vstart:Unsigned(bits=C.vlBits)@[],
+) {
+  comptime const lanes = C.decodeWidth
+  wire packet:Unsigned(bits=32*lanes)                  = nil
+  wire available:Unsigned(bits=std.clog2(4*lanes + 1)) = nil
+  wire data:U64                                        = nil
+  wire bad:U1                                          = nil
+  const cpu  = core<C>(
+    clock,
+    reset,
+    fetchReady=run & fetchEnable,
+    packet,
+    available,
+    memReady=run & dataEnable,
+    memData=data,
+    memFault=bad,
+  )
+  const sram = memory<C=C, lanes=lanes, words=words>(
+    clock,
+    reset,
+    run,
+    load,
+    slot,
+    word,
+    dataEnable,
+    injectFault,
+    request=cpu.request,
+    mem=cpu.mem,
+    fetchPC=cpu.fetchPC,
+  )
+  packet    = sram.packet
+  available = sram.available
+  data      = sram.data
+  bad       = sram.bad
+  readback  = sram.readback
+  pc        = cpu.pc
+  commit    = U1(cpu.retired != 0)
+  rd        = cpu.arch[0].rd
+  result    = cpu.arch[0].value
+  trap      = cpu.trap
+  cause     = cpu.cause
+  tval      = cpu.tval
+  vl        = cpu.vl
+  vstart    = cpu.vstart
+  request   = cpu.request
+  address   = cpu.mem.address
+  store     = cpu.mem.store
+
+  retired   = cpu.retired
+  issued    = cpu.issued
+  occupancy = cpu.occupancy
+  flush     = cpu.flush
+  for i in 0..<C.commitWidth {
+    pcs#[i*64..+64]    = cpu.arch[i].pc
+    values#[i*64..+64] = cpu.arch[i].value
+    dest#[i*5..+5]     = cpu.arch[i].rd
+  }
+}

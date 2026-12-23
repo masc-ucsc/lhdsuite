@@ -1,0 +1,121 @@
+const cfg    = import("../../common/pyrope2/XSConfig")
+const bounds = import("InstrBoundary")
+
+pub type Update<C> = (valid:U1, start:U64, target:U64, position:bounds.Position<C>, attr:U4, taken:U1)
+pub type Slot<C>   = (
+  tag:Unsigned(bits=C.ubtbTag),
+  position:bounds.Position<C>,
+  attr:U4,
+  target:Unsigned(bits=C.ubtbTarget),
+  carry:U2,
+)
+pub type Way<C>    = Unsigned(bits=std.clog2(C.ubtbEntries))
+pub type Tree<C>   = Unsigned(bits=C.ubtbEntries - 1)
+
+// Heap numbering. Each bit points away from the last touch in its subtree.
+pub comb touch<C>(tree:Tree<C>, valid:U1, way:Way<C>) -> (updated:Tree<C>) {
+  comptime const levels = std.clog2(C.ubtbEntries)
+  mut next = tree
+  for i in 0..<levels {
+    const node = (1 << i) - 1 + (way >> (levels - i))
+    if valid != 0 {
+      next#[node] = way#[levels - 1 - i] ^ 1
+    }
+  }
+  updated = next
+}
+
+// MicroBtb.scala. Register the S0 lookup result before reading the S1
+// payload. T1 trains the previous cycle's branch, preferring resolve to fast.
+pub mod MicroBtb<C=cfg.standard>(
+  clock:Clock,
+  consume:U1,
+  fast:Update<C>,
+  lookup:U1,
+  reset:Reset,
+  resolve:Update<C>,
+  start:U64,
+) -> (attr:U4@[], hit:U1@[], position:bounds.Position<C>@[], target:U64@[]) {
+  comptime const n      = C.ubtbEntries
+  comptime const levels = std.clog2(n)
+  comptime const w      = C.ubtbCounter
+  comptime const top    = C.ubtbTarget + 1
+  comptime const maxCnt = (1 << w) - 1
+  reg rows:[n]Slot<C>                             = nil
+  reg counts:Unsigned(bits=n*w):[reset_pin=reset] = 0
+  reg tree:Tree<C>:[reset_pin=reset]              = 0
+  reg matchWay:Way<C>:[reset_pin=reset]           = 0
+  reg present:U1:[reset_pin=reset]                = 0
+  reg base:U64                                    = nil
+  reg train:Update<C>                             = nil
+  reg active:U1:[reset_pin=reset]                 = 0
+
+  const data = rows[matchWay]
+  mut upper:Unsigned(bits=64 - top) = base >> top
+  if C.ubtbFix {
+    if data.carry == 1 {
+      wrap upper += 1
+    } elif data.carry == 2 {
+      wrap upper -= 1
+    }
+  }
+  hit      = present
+  target   = ((upper << top) | (data.target << 1))#[0..+64]
+  attr     = data.attr
+  position = data.position
+
+  mut victim:Way<C> = 0
+  for i in 0..<levels {
+    const node = (1 << i) - 1 + victim
+    victim = ((victim << 1) | tree#[node])#[0..<levels]
+  }
+  mut index:Way<C>    = 0
+  mut selected:Way<C> = 0
+  mut found           = false
+  mut updateHit       = false
+  for j in 0..<n {
+    comptime const i = n - 1 - j
+    if counts#[i*w..+w] == 0 {
+      victim = i
+    } else {
+      if rows[i].tag == start#[1..+C.ubtbTag] {
+        index = i
+        found = true
+      }
+      if rows[i].tag == train.start#[1..+C.ubtbTag] {
+        selected  = i
+        updateHit = true
+      }
+    }
+  }
+  const dest     = if updateHit { selected } else { victim }
+  const allocate = active != 0 and !updateHit and train.taken != 0
+  const prev     = rows[dest]
+  const low      = train.target#[1..+C.ubtbTarget]
+  const from     = train.start >> top
+  const to       = train.target >> top
+  const carry    = if !C.ubtbFix or from == to { 0 } elif to > from { 1 } else { 2 }
+  const same     = train.taken != 0 and prev.target == low and prev.attr == train.attr and prev.position == train.position
+  const old      = counts#[dest*w..+w]
+  mut next = counts
+  if allocate {
+    rows[dest]        = (tag=train.start#[1..+C.ubtbTag], position=train.position, attr=train.attr, target=low, carry=carry)
+    next#[dest*w..+w] = maxCnt
+  } elif active != 0 and updateHit {
+    if !same {
+      next#[dest*w..+w] = (old - 1)#[0..<w]
+    } elif old < maxCnt {
+      next#[dest*w..+w] = (old + 1)#[0..<w]
+    }
+  }
+  counts = next
+  const recent = touch<C>(tree, valid=consume & present, way=matchWay)
+  tree = touch<C>(tree=recent, valid=active, way=dest)
+  if lookup != 0 {
+    base     = start
+    matchWay = index
+    present  = U1(C.ubtb and found and !(allocate and index == dest))
+  }
+  active = U1(C.ubtb and (fast.valid != 0 or resolve.valid != 0))
+  train  = if resolve.valid != 0 { resolve } else { fast }
+}

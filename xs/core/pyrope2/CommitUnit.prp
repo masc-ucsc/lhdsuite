@@ -1,0 +1,152 @@
+const cfg    = import("../../common/pyrope2/XSConfig")
+const scalar = import("../../backend/pyrope2/Scalar.Scalar")
+const divide = import("../../backend/pyrope2/Divide")
+const vector = import("../../backend/pyrope2/Vector.Vector")
+const mach   = import("../../backend/pyrope2/Machine")
+const lsu    = import("../../mem/pyrope2/ScalarAccess")
+
+// Non-speculative execution at the ROB head. The single-issue harness
+// also routes its integer operations here, sharing the commit logic.
+pub mod CommitUnit<C=cfg.standard, single=true>(
+  clock:Clock,
+  reset:Reset,
+  busy:U1,
+  current:U64,
+  x:U32,
+  raw:U32,
+  fault:U1,
+  short:Bool,
+  illegal:U1,
+  a:U64,
+  b:U64,
+  memData:U64,
+  memFault:U1,
+  memReady:U1,
+  committed:Unsigned(bits=std.clog2(C.commitWidth + 1)),
+  exception:U1,
+  code:U64,
+  badAddr:U64,
+) -> (
+  cause:U64@[],
+  commit:U1@[],
+  handler:U64@[],
+  mem:lsu.Request@[],
+  next:U64@[],
+  rd:U5@[],
+  request:U1@[],
+  restart:U1@[],
+  result:U64@[],
+  trap:U1@[],
+  tval:U64@[],
+  vl:Unsigned(bits=C.vlBits)@[],
+  vstart:Unsigned(bits=C.vlBits)@[],
+) {
+  reg state:mach.State:[reset_pin=reset] = mach.initial
+  handler = state.vec
+  const good      = busy != 0 and fault == 0 and illegal == 0
+  const dst       = x#[7..+5]
+  const op        = x#[0..+7]
+  const vop       = op == 0x57 or op == 7 or op == 39
+  const vecEnable = good and vop and state.status#[9..+2] != 0 and C.hasVPU
+  const calc      = scalar<C=C, withMul=single>(x, pc=current, a, b, rvc=U1(short))
+  wire divReady:U1  = nil
+  wire divValue:U64 = nil
+  const access = lsu.access<C>(x, a, b, readData=memData)
+  wire setStart:U1    = nil
+  wire startValue:U64 = nil
+  const vec                   = vector<C>(
+    clock,
+    reset,
+    active=U1(vecEnable),
+    x,
+    a,
+    b,
+    memReady,
+    memFault,
+    memData,
+    setStart,
+    startValue,
+    divReady,
+    divValue,
+  )
+  const intDiv:divide.Request = (
+    a=a,
+    b=b,
+    fn=x#[12..+2],
+    size=if x#[3] != 0 { 2 } else { 3 },
+    active=U1(good and calc.divide != 0),
+  )
+  const div                   = divide.Divide<C>(clock, reset, req=if vop { vec.div } else { intDiv })
+  divReady = div.done
+  divValue = div.value
+  vl       = vec.vl
+  vstart   = vec.vstart
+  const csr        = mach.access<C>(x, a, state, kind=vec.vtype, start=vec.vstart, vl=vec.vl)
+  const id         = x#[20..+12]
+  const ret        = x == 0x30200073
+  const breakpoint = x == 0x00100073
+  const ecall      = x == 0x73
+  const okay       = calc.legal != 0
+    or access.legal != 0
+    or csr.legal != 0
+    or ret
+    or breakpoint
+    or ecall
+    or (vecEnable and vec.legal != 0)
+  const unaligned  = access.legal != 0 and access.misaligned != 0
+  request = if vop { vec.request } else { U1(good and access.legal != 0 and !unaligned) }
+  mem     = access.req
+  if vop {
+    mem = (address=vec.address, command=vec.store, data=vec.data, size=vec.size, store=vec.store)
+  }
+  const badMem   = request != 0 and memReady != 0 and memFault != 0 and !(vop and vec.done != 0)
+  const badInst  = !good or !okay
+  const taken    = busy != 0 and (badInst or unaligned or badMem or calc.misaligned != 0 or ecall or breakpoint)
+  const complete = if vop { vec.done != 0 }
+    elif access.legal != 0 { memReady != 0 }
+    elif calc.divide != 0 { div.done != 0 }
+    else { true }
+  const retire   = busy != 0 and !taken and complete
+  commit = U1(retire)
+  trap   = U1(taken)
+  cause  = if fault != 0 { 1 }
+    elif badInst { 2 }
+    elif calc.misaligned != 0 { 0 }
+    elif ecall { 11 }
+    elif breakpoint { 3 }
+    elif mem.store != 0 { if unaligned { 6 } else { 7 } }
+    else { if unaligned { 4 } else { 5 } }
+  tval   = if fault != 0 { current }
+    elif badInst { if short { raw#[0..+16] } else { raw } }
+    elif calc.misaligned != 0 { calc.next }
+    elif breakpoint { current }
+    elif ecall { 0 }
+    else { mem.address }
+  result = if csr.legal != 0 { csr.value }
+    elif vop { vec.value }
+    elif access.legal != 0 { access.loaded }
+    elif calc.divide != 0 { div.value }
+    else { calc.value }
+  const writes = calc.write != 0 or op == 3 or op == 0x2f or (vop and vec.write != 0) or csr.legal != 0
+  rd = if retire and writes { dst } else { 0 }
+
+  restart    = U1(ret or (op == 0x0f and x#[12..+3] == 1))
+  setStart   = U1(retire and csr.write != 0 and id == mach.vstart)
+  startValue = csr.operand
+  const dirty  = (vecEnable and vec.legal != 0) or (retire and csr.write != 0 and id >= 8 and id <= 15)
+  const update = mach.update<C>(
+    prior=state,
+    commit=if single { commit } else { committed },
+    write=csr.write & commit,
+    id,
+    data=csr.operand,
+    trap=if single { trap } else { exception },
+    cause=if single { cause } else { code },
+    tval=if single { tval } else { badAddr },
+    pc=current,
+    ret=U1(ret and retire),
+    dirty=U1(dirty),
+  )
+  next  = if taken { state.vec } elif ret { state.epc } else { calc.next }
+  state = update
+}

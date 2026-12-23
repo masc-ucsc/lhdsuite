@@ -1,0 +1,80 @@
+const cfg       = import("../../common/pyrope2/XSConfig")
+const u         = import("IntUop")
+const rename    = import("IntRename.IntRename")
+const scheduler = import("IntScheduler.IntScheduler")
+const execute   = import("IntDatapath.IntDatapath")
+const rob       = import("IntRob.IntRob")
+
+// The decode interface transfers an ordered prefix. The ROB owns side
+// effects. Ordered operations receive operands only at the retirement head.
+pub mod IntBackend<C=cfg.standard>(
+  clock:Clock,
+  inst:[C.renameWidth]u.Inst,
+  reset:Reset,
+  serial:u.Result<C>,
+  valid:Unsigned(bits=C.renameWidth),
+) -> (
+  accept:U1@[],
+  arch:[C.commitWidth]u.Retire<C>@[],
+  ordered:u.Issue<C>@[],
+  a:U64@[],
+  b:U64@[],
+  flush:U1@[],
+  next:U64@[],
+  correction:u.Inst@[],
+  trap:U1@[],
+  cause:U64@[],
+  tval:U64@[],
+  headPC:U64@[],
+  retired:Unsigned(bits=std.clog2(C.commitWidth + 1))@[],
+  issued:Unsigned(bits=C.exus)@[],
+  occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
+) {
+  wire ops:[C.renameWidth]u.Op<C>        = nil
+  wire fire:Unsigned(bits=C.renameWidth) = nil
+  wire wb:[C.exus]u.Result<C>            = nil
+  wire grant:[C.exus]u.Issue<C>          = nil
+  const ring   = rob<C>(clock, reset, ops, fire, wb, serial)
+  const dp     = execute<C>(clock, reset, ops, fire, issue=grant, ordered=ring.ordered, flush=ring.flush, serial)
+  const queues = scheduler<C>(
+    clock,
+    reset,
+    ops,
+    fire,
+    busy=dp.busy,
+    block=dp.block,
+    reserve=dp.reserve,
+    flush=ring.flush,
+  )
+  const rat    = rename<C>(
+    clock,
+    reset,
+    inst,
+    valid,
+    arch=ring.arch,
+    tail=ring.tail,
+    flush=ring.flush,
+    space=ring.space & queues.accept,
+  )
+  fire       = rat.fire
+  ops        = rat.ops
+  grant      = queues.issue
+  wb         = dp.wb
+  accept     = rat.accept
+  arch       = ring.arch
+  ordered    = ring.ordered
+  a          = dp.orderedA
+  b          = dp.orderedB
+  flush      = ring.flush
+  next       = ring.next
+  correction = ring.correction
+  cause      = ring.cause
+  trap       = ring.trap
+  tval       = ring.tval
+  headPC     = ring.headPC
+  retired    = ring.count
+  occupancy  = ring.occupancy
+  for i in 0..<C.exus {
+    issued#[i] = queues.issue[i].valid
+  }
+}

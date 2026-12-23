@@ -5,7 +5,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1] / 'programs'
 
 
-def emit(program, vlen):
+def emit(program, vlen, ooo):
     name = program.stem
     image = bytes.fromhex(program.read_text())
     if len(image) > 1024:
@@ -32,16 +32,20 @@ test Boot.{name} {{
     print('''  mut served=false
   mut finished=false
   mut count:U32=0
+  mut peak:U16=0
   tick 2048 {
     d.run=U1(!finished)
     d.fetchEnable=U1(clock%4!=0)
     d.dataEnable=U1(clock%8>=3)
     if recover {
-      if d.pc==0x80000100 {served=true}
+      if d.present!=0 and d.pc==0x80000100 {served=true}
       d.injectFault=U1(!served and d.vstart==2 and d.request!=0 and d.store==0)
     }
     step
-    if !finished and d.commit!=0 {wrap count+=1}
+    if !finished {
+      wrap count+=d.retired
+      if d.retired>peak {peak=d.retired}
+    }
     if !finished and d.trap!=0 {
       puts("trap at {d.pc} cause {d.cause} tval {d.tval} after {count} retired")
       if d.cause==3 {finished=true}
@@ -49,6 +53,10 @@ test Boot.{name} {{
     }
   }
   assert(finished and count!=0)''')
+    if name == 'throughput':
+        print('  assert(count==426)')
+        if ooo:
+            print('  assert(peak>=2)')
     words = program.with_suffix('.sig').read_text().split()
     for i, word in enumerate(words):
         if word == 'VLENB':
@@ -60,19 +68,31 @@ test Boot.{name} {{
 if __name__ == '__main__':
     profile = sys.argv[1]
     config = {
+        'ooo': 'cfg.standard',
+        'oooSmall': 'cfg.small',
+        'ooo256': ('cfg.params(vlen=256,decodeWidth=4,renameWidth=4,commitWidth=4,rabWidth=4,'
+                   'alus=4,branches=2,muls=1,intPregs=80,robSize=40,branchEntries=6,issueEntries=8)'),
+        'oooBase': 'cfg.params(ubtb=false,hasM=false,hasVPU=false,hasC=false,hasA=false)',
         'standard': 'cfg.standard',
         'wide': 'cfg.params(vlen=256)',
         'base': 'cfg.params(hasM=false,hasVPU=false,hasC=false,hasA=false)',
     }[profile]
-    print('''const cfg=import("../common/pyrope2/XSConfig")
-const system=import("../core/pyrope2/XSSystem.XSSystem")''')
+    ooo = profile.startswith('ooo')
+    module = 'WideSystem' if ooo else 'XSSystem'
+    print('const cfg=import("../common/pyrope2/XSConfig")')
+    print(f'const system=import("../core/pyrope2/{module}.{module}")')
     print('''
 pub mod Boot(clock:Clock,reset:Reset,run:U1,load:U1,slot:U9,word:U64,fetchEnable:U1,dataEnable:U1,injectFault:U1)
- -> (pc:U64@[],commit:U1@[],trap:U1@[],cause:U64@[],tval:U64@[],vstart:U17@[],request:U1@[],store:U1@[],readback:U64@[]) {
+ -> (present:U1@[],retired:U16@[],pc:U64@[],trap:U1@[],cause:U64@[],tval:U64@[],vstart:U17@[],request:U1@[],store:U1@[],readback:U64@[]) {
   const profile=CONFIG
   const cpu=system<C=profile>(clock,reset,run,load,slot,word,fetchEnable,dataEnable,injectFault)
+  present=PRESENT
+  // Sample the transfer at the edge. A new memory stall can change
+  // combinational retirement before the next step.
+  reg accepted:U16:[reset_pin=reset]=0
+  retired=accepted
+  accepted=RETIRED
   pc=cpu.pc
-  commit=cpu.commit
   trap=cpu.trap
   cause=cpu.cause
   tval=cpu.tval
@@ -80,8 +100,10 @@ pub mod Boot(clock:Clock,reset:Reset,run:U1,load:U1,slot:U9,word:U64,fetchEnable
   request=cpu.request
   store=cpu.store
   readback=cpu.readback
-}'''.replace('CONFIG', config))
+}'''.replace('CONFIG', config)
+       .replace('PRESENT', 'U1(cpu.occupancy!=0)' if ooo else '1')
+       .replace('RETIRED', 'cpu.retired' if ooo else 'cpu.commit'))
     for path in sorted(ROOT.glob('*.hex')):
-        if (path.stem == 'machineBase') != (profile == 'base'):
+        if (path.stem == 'machineBase') != (profile in ('base', 'oooBase')):
             continue
-        emit(path, 256 if profile == 'wide' else 128)
+        emit(path, 256 if profile in ('wide', 'ooo256') else 128, ooo)

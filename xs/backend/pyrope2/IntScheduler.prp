@@ -1,0 +1,91 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const u   = import("IntUop")
+const iq  = import("IntIssueQueue.IntIssueQueue")
+
+// Integer dispatch. Each block accepts two operations. Branch units share
+// the first queues, multipliers occupy the last queues and DIV uses ALU1.
+// Retain unrouted operations when a specialized queue is full.
+pub mod IntScheduler<C=cfg.standard>(
+  block:Unsigned(bits=C.alus),
+  busy:Unsigned(bits=C.intPregs),
+  clock:Clock,
+  fire:Unsigned(bits=C.renameWidth),
+  flush:U1,
+  ops:[C.renameWidth]u.Op<C>,
+  reserve:Unsigned(bits=C.alus),
+  reset:Reset,
+) -> (accept:U1@[], issue:[C.exus]u.Issue<C>@[]) {
+  comptime const w       = C.renameWidth
+  comptime const banks   = C.alus
+  comptime const divPort = if banks == 1 { 0 } else { 1 }
+  comptime const slots   = if C.issueEntries > C.branchEntries { C.issueEntries } else { C.branchEntries }
+  reg pending:Unsigned(bits=w):[reset_pin=reset] = 0
+  reg batch:[w]u.Op<C>                           = nil
+  wire ports:[2*banks]u.Issue<C> = nil
+  mut room:[banks]U2                                  = nil
+  mut load:[banks]Unsigned(bits=std.clog2(slots + 1)) = nil
+  for i in 0..<banks {
+    comptime const depth = if i < C.branches { C.branchEntries } else { C.issueEntries }
+    mut pair:[2]u.Issue<C> = nil
+    pair[0] = ports[2*i]
+    pair[1] = ports[2*i + 1]
+    const q = iq<C=C, N=depth>(clock, reset, flush, busy, block=block#[i], reserve=reserve#[i], enq=pair)
+    room[i]  = q.capacity
+    load[i]  = q.occupancy
+    issue[i] = q.issue[0]
+    if i < C.branches {
+      issue[banks + i] = q.issue[1]
+    }
+  }
+  mut count:[banks]U2                                   = 0
+  mut selected:[2*banks]Unsigned(bits=std.clog2(w + 1)) = 0
+  mut left                                              = pending
+  for j in 0..<w {
+    const unit = batch[j].unit
+    mut best:Unsigned(bits=std.clog2(slots + 1) + 1) = slots + 1
+    mut target:Unsigned(bits=std.clog2(banks + 1))   = banks
+    for i in 0..<banks {
+      const supports    = unit == u.alu
+        or (unit == u.branch and i < C.branches)
+        or (unit == u.multiply and i + C.muls >= banks)
+        or (unit == u.divide and i == divPort)
+      const utilization = load[i] + count[i]
+      if supports and count[i] < room[i] and utilization < best {
+        best   = utilization
+        target = i
+      }
+    }
+    if pending#[j] != 0 and target != banks {
+      left#[j] = 0
+      for i in 0..<banks {
+        if target == i {
+          if count[i] == 0 {
+            selected[2*i] = j + 1
+          } else {
+            selected[2*i + 1] = j + 1
+          }
+          count[i] = if count[i] == 0 { 1 } else { 2 }
+        }
+      }
+    }
+  }
+  mut routed:[2*banks]u.Issue<C> = nil
+  for i in 0..<(2*banks) {
+    const sel = selected[i]
+    routed[i] = (op=batch[(sel + w - 1)%w], valid=U1(sel != 0))
+  }
+  ports  = routed
+  accept = U1(left == 0)
+  mut next:Unsigned(bits=w) = 0
+  for j in 0..<w {
+    next#[j] = fire#[j] & U1(ops[j].unit != u.ordered)
+  }
+  if flush != 0 {
+    pending = 0
+  } elif left == 0 {
+    pending = next
+    batch   = ops
+  } else {
+    pending = left
+  }
+}
