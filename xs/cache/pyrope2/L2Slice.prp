@@ -1,13 +1,14 @@
 const cfg       = import("../../common/pyrope2/XSConfig")
 const line      = import("Line")
-const file      = import("MissFile.MissFile")
 const directory = import("Directory.Directory")
 
-// Inclusive private L2 slice. The backing array models the outer memory
-// behind the timed refill port. A dirty release writes a whole line.
-// Host reads observe the newest copy, including a dirty resident.
+// S1 schedules one local set. S3 resolves tags and starts the two-cycle
+// data access. S5 queues a hit. GrantBuffer sends one beat per cycle.
+// Each occupied slot remembers its original L1 clients through arbitration.
 pub mod L2Slice<C=cfg.standard, words=512>(
+  ack:U2,
   allow:U1,
+  clients:U2,
   clock:Clock,
   host:line.Key,
   load:U1,
@@ -18,63 +19,201 @@ pub mod L2Slice<C=cfg.standard, words=512>(
   store:line.Block,
   word:U64,
 ) -> (
+  accepted:U1@[],
+  bankBusy:U1@[],
   evict:line.Query@[],
   fill:U1@[],
+  hit:U1@[],
   miss:U1@[],
+  owners:U2@[],
   readback:U64@[],
   response:line.Block@[],
   snoop:line.Block@[],
   waiting:U1@[],
   writeback:U1@[],
 ) {
-  comptime const n = words/(C.l2Banks*8)
-  cassert(n >= 2 and n == 1 << std.clog2(n))
-  reg ram:[n]U512 = nil
+  comptime const n      = words/(C.l2Banks*8)
+  comptime const m      = C.l2Misses
+  comptime const b      = std.clog2(m)
+  comptime const beats  = 64/C.beatBytes
+  comptime const stages = C.l2Cycles - 3
+  cassert(n >= 2 and n == 1 << std.clog2(n) and C.l2Cycles >= 5 and m >= 2)
+  reg ram:[n]U512                                                = nil
+  reg busy:Unsigned(bits=m):[reset_pin=reset]                    = 0
+  reg ready:Unsigned(bits=m):[reset_pin=reset]                   = 0
+  reg keys:[m]line.Key                                           = nil
+  reg dest:[m]U2                                                 = nil
+  reg payload:[m]U512                                            = nil
+  reg s2:Unsigned(bits=b):[reset_pin=reset]                      = 0
+  reg s3:Unsigned(bits=b):[reset_pin=reset]                      = 0
+  reg lookup:U2:[reset_pin=reset]                                = 0
+  reg valid:Unsigned(bits=stages):[reset_pin=reset]              = 0
+  reg index:[stages]Unsigned(bits=b)                             = nil
+  reg prev:line.Query:[reset_pin=reset]                          = (key=0, valid=0)
+  reg returnSlot:Unsigned(bits=b):[reset_pin=reset]              = 0
+  reg beat:Unsigned(bits=std.clog2(beats + 1)):[reset_pin=reset] = 0
+  reg cursor:Unsigned(bits=b):[reset_pin=reset]                  = 0
+  mut next                      = busy
+  mut available                 = ready
+  mut duplicate                 = false
+  mut free:Unsigned(bits=b + 1) = m
+  mut outer:Unsigned(bits=b)    = 0
+  mut pending                   = false
+  mut selected:Unsigned(bits=b) = 0
+  mut rank:Unsigned(bits=b + 1) = m
+  for i in 0..<m {
+    if busy#[i] == 0 {
+      if free == m {
+        free = i
+      }
+    } elif keys[i] == request.key {
+      duplicate = true
+    }
+    const age = (i + m - cursor)%m
+    if ready#[i] != 0 and age < rank {
+      selected = i
+      rank     = age
+    }
+  }
+  const tagKey = keys[s3%m]
   wire put:line.Block = nil
   mut query:[2]line.Query = nil
-  query[0] = request
-  const debug = if probe.valid != 0 { probe.key } else { host }
-  query[1] = (key=debug, valid=1)
-  const tags     = directory<C=C, P=2, S=C.l2Sets, W=C.l2Ways, rrip=true>(
+  query[0] = (key=tagKey, valid=lookup#[1] & busy#[s3])
+  query[1] = (key=if probe.valid != 0 { probe.key } else { host }, valid=1)
+  const masks:[2]U64 = 0
+  const tags         = directory<C=C, P=2, S=C.l2Sets, W=C.l2Ways, rrip=true>(
     clock,
     reset,
     read=query,
+    masks,
     put,
     dirty=store.valid,
     drop=probe,
   )
-  const hit      = tags.result[0]
-  const resident = tags.result[1]
-  response    = hit
-  snoop       = resident
-  snoop.valid = resident.valid & probe.valid
-  const index = (host/C.l2Banks)%n
-  const prior = ram[index]
-  const data  = if resident.valid != 0 { resident.bits } else { prior }
-  readback = data#[offset*64..+64]
+  const resident     = tags.result[1]
+  const resolved     = tags.result[0]
+  hit   = resolved.valid
+  miss  = query[0].valid & (hit ^ 1)
+  snoop = (bits=resident.bits, key=resident.key, valid=resident.valid & probe.valid)
+  const hostRow = (host/C.l2Banks)%n
+  const prior   = ram[hostRow]
+  const view    = if resident.valid != 0 { resident.bits } else { prior }
+  readback = view#[offset*64..+64]
 
-  wire grant:line.Query = nil
-  mut misses:[1]line.Query = nil
-  misses[0] = (key=request.key, valid=request.valid & (hit.valid ^ 1))
-  const queue = file<N=C.l2Misses, P=1, delay=C.ramCycles, ports=1>(clock, reset, grant, hint=line.idle, miss=misses)
-  const reply = queue.issue[0]
-  waiting = reply.valid
-  miss    = queue.allocated
-  fill    = reply.valid & allow & (store.valid ^ 1) & (probe.valid ^ 1)
-  grant   = (key=reply.key, valid=fill)
-  const fetched:line.Block = (bits=ram[(reply.key/C.l2Banks)%n], key=reply.key, valid=fill)
+  // The outer memory service begins on a tag miss. Keep the request
+  // until the shared refill bus grants this bank.
+  for i in 0..<m {
+    reg delay:Unsigned(bits=std.clog2(C.ramCycles + 1)):[reset_pin=reset] = 0
+    if busy#[i] == 0 {
+      delay = 0
+    } elif miss != 0 and s3 == i {
+      delay = C.ramCycles
+    } elif delay > 1 {
+      wrap delay -= 1
+    } elif delay == 1 and !pending {
+      outer   = i
+      pending = true
+      if allow != 0 and store.valid == 0 and probe.valid == 0 {
+        delay = 0
+      }
+    }
+  }
+  waiting = U1(pending)
+  fill    = U1(pending and allow != 0 and store.valid == 0 and probe.valid == 0)
+  const refill             = keys[outer%m]
+  const fetched:line.Block = (bits=ram[(refill/C.l2Banks)%n], key=refill, valid=fill)
   put = if store.valid != 0 { store } else { fetched }
   const victim = tags.victim
   evict = (key=victim.key, valid=victim.valid)
-  // A probe exports the latest data and invalidates both clients. Write
-  // clean probes back too, matching the release-all mode.
   const release:line.Block = if probe.valid != 0 { resident } else { victim }
   writeback = release.valid & (probe.valid | tags.modified)
   if load != 0 {
     mut updated = prior
     updated#[offset*64..+64] = word
-    ram[index]               = updated
+    ram[hostRow]             = updated
   } elif writeback != 0 {
     ram[(release.key/C.l2Banks)%n] = release.bits
   }
+
+  // Invalidate snapshots still in the pipeline. An L1 keeps its MSHR
+  // until the last beat, so it will reissue a cancelled transaction.
+  reg stale:Unsigned(bits=m):[reset_pin=reset] = 0
+  mut invalid = stale
+  for i in 0..<m {
+    const key = keys[i]
+    if (probe.valid != 0 and probe.key == key)
+      or (store.valid != 0 and store.key == key)
+      or (victim.valid != 0 and victim.key == key) {
+      invalid#[i] = 1
+    }
+  }
+  const chosen  = if beat != 0 { returnSlot } else { selected }
+  const sending = beat != 0 or rank < m
+  const last    = beat == beats - 1
+  const at      = chosen%m
+  const done    = sending and last and invalid#[chosen] == 0
+  owners   = if done { dest[at] } else { 0 }
+  response = (bits=payload[at], key=keys[at], valid=U1(done))
+  if sending {
+    const left = dest[at] & (ack ^ 3)
+    if invalid#[chosen] != 0 or (last and left == 0) {
+      next#[chosen]      = 0
+      available#[chosen] = 0
+      beat               = 0
+      cursor             = (chosen + 1)%m
+    } else {
+      returnSlot = chosen
+      if last {
+        dest[at] = left
+      } else {
+        wrap beat += 1
+      }
+    }
+  }
+  if fill != 0 {
+    payload[outer%m]  = fetched.bits
+    available#[outer] = 1
+  }
+  // The SRAM data and the S3 slot take two edges to S5. Store them
+  // before the first beat is visible at the output of the grant queue.
+  if valid#[1] != 0 {
+    payload[index[1]%m] = resolved.bits
+  }
+  if valid#[stages - 1] != 0 {
+    available#[index[stages - 1]] = 1
+  }
+  valid = ((valid << 1) | hit)#[0..<stages]
+  for i in 0..<stages {
+    comptime const j = stages - i - 1
+    if j == 0 {
+      index[j] = s3
+    } else {
+      index[j] = index[j - 1]
+    }
+  }
+
+  // RequestArb enforces MCP2 at S1. Directory writes (including the
+  // S3 replacement state) block reads of their own local set bank.
+  const row       = request.key/C.l2Banks
+  const bank      = row%C.dirSetSplit
+  const hazard    = prev.valid != 0 and (prev.key/C.l2Banks)%C.dataSetSplit == row%C.dataSetSplit
+  const writeBusy = (put.valid != 0 and (put.key/C.l2Banks)%C.dirSetSplit == bank)
+    or (hit != 0 and (tagKey/C.l2Banks)%C.dirSetSplit == bank)
+  const want      = request.valid != 0 and !duplicate and free < m
+  bankBusy = U1(want and (hazard or writeBusy))
+  accepted = U1(want and !hazard and !writeBusy and probe.valid == 0)
+  prev     = (key=request.key, valid=accepted)
+  lookup   = ((lookup << 1) | accepted)#[0..+2]
+  s3       = s2
+  if accepted != 0 {
+    const idx = free#[0..<b]
+    s2            = idx
+    next#[idx]    = 1
+    invalid#[idx] = 0
+    keys[idx%m]   = request.key
+    dest[idx%m]   = clients
+  }
+  stale = invalid
+  busy  = next
+  ready = available
 }

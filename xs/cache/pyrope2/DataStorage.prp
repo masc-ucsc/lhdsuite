@@ -1,0 +1,65 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+
+// One payload SRAM. The two taps expose the old victim for eviction and
+// the debug/probe value to the host. Only the lookup port feeds execution.
+mod Ram<depth, width>(
+  clock:Clock,
+  addr:Unsigned(bits=std.clog2(depth)),
+  tap:Unsigned(bits=std.clog2(depth)),
+  wr:Unsigned(bits=std.clog2(depth)),
+  enable:U1,
+  data:Unsigned(bits=width),
+) -> (debug:Unsigned(bits=width)@[], old:Unsigned(bits=width)@[], read:Unsigned(bits=width)@[]) {
+  reg rows:[depth]Unsigned(bits=width) = nil
+  read  = rows[addr]
+  old   = rows[wr]
+  debug = rows[tap]
+  if enable != 0 {
+    rows[wr] = data
+  }
+}
+
+// XSCache DataStorage. Address is way above set. The low local set
+// bits select independent banks. S3 accepts a read, S5 returns its data.
+// The caller enforces the two-cycle initiation interval per bank.
+pub mod DataStorage<C=cfg.standard>(
+  clock:Clock,
+  addr:Unsigned(bits=std.clog2(C.l2Sets*C.l2Ways)),
+  tap:Unsigned(bits=std.clog2(C.l2Sets*C.l2Ways)),
+  wr:Unsigned(bits=std.clog2(C.l2Sets*C.l2Ways)),
+  enable:U1,
+  data:U512,
+) -> (debug:U512@[], old:U512@[], read:U512@[]) {
+  comptime const banks = C.dataSetSplit
+  comptime const depth = C.l2Sets*C.l2Ways/banks
+  comptime const width = 512/C.dataSRAMSplit
+  mut word:U512 = 0
+  old   = 0
+  debug = 0
+  for i in 0..<banks {
+    for k in 0..<C.dataSRAMSplit {
+      const part = Ram<depth=depth, width=width>(
+        addr=addr/banks,
+        clock,
+        data=data#[k*width..+width],
+        enable=U1(enable != 0 and wr%banks == i),
+        tap=tap/banks,
+        wr=wr/banks,
+      )
+      if addr%banks == i {
+        word#[k*width..+width] = part.read
+      }
+      if tap%banks == i {
+        debug#[k*width..+width] = part.debug
+      }
+      if wr%banks == i {
+        old#[k*width..+width] = part.old
+      }
+    }
+  }
+  reg s4:U512 = nil
+  reg s5:U512 = nil
+  read = s5
+  s5   = s4
+  s4   = word
+}

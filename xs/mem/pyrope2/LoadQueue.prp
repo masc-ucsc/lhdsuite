@@ -120,7 +120,13 @@ pub mod LoadQueue<C=cfg.standard>(
     const size                 = op.x#[12..+2]
     const misaligned           = (addr & ((1 << size) - 1)) != 0
     const entry:order.Match<C> = (slot=op.slot, word=addr#[3..+61], mask=order.bytes(address=addr, size=size))
-    reads[j] = (valid=U1(active and !misaligned), address=addr, size=size)
+    reads[j] = (
+      covered=(forward[j].mask >> addr#[0..+3])#[0..+8],
+      age=order.distance<C>(head, slot=op.slot),
+      valid=U1(active and !misaligned),
+      address=addr,
+      size=size,
+    )
     loads[j] = entry
     const f      = forward[j]
     const deps   = f.unknown != 0
@@ -142,7 +148,14 @@ pub mod LoadQueue<C=cfg.standard>(
       }
     }
     const result = scalar.extend(f=op.x#[12..+3], readData=(data >> (addr#[0..+3] << 3))#[0..+64])
-    wb[j]         = (
+    // LoadPipe returns the cache data at S2. NewLoadUnit drives the
+    // register file and ROB at S3. Suppress the response on recovery.
+    reg resultS3:u.Result<C>         = nil
+    reg validS3:U1:[reset_pin=reset] = 0
+    wb[j]         = resultS3
+    wb[j].valid   = validS3
+    validS3       = U1(finish and flush == 0)
+    resultS3      = (
       cause=if misaligned { 4 } else { 5 },
       dst=op.dst,
       next=0,

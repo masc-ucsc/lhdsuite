@@ -13,19 +13,22 @@ work=${WORK:-$(mktemp -d)}
 mkdir -p "$work"
 work=$(realpath "$work")
 echo "Component comparison in $work"
-# Place only the temporary test wrapper in the upstream test sources. Mill
+# Place only the temporary test wrappers in the upstream test sources. Mill
 # resolves Core, utility, Rocket, etc. from that checkout's native build.
 (
   cd "$NOOP_HOME"
   wrapper=$(mktemp --suffix=.scala src/test/scala/CompareXXXXXX)
-  trap 'unlink "$wrapper"' EXIT
+  bank_wrapper=$(mktemp --suffix=.scala src/test/scala/CompareBanksXXXXXX)
+  trap 'unlink "$wrapper"; unlink "$bank_wrapper"' EXIT
   cp "$root/sim2/reference/ComponentReference.scala" "$wrapper"
+  cp "$root/sim2/reference/BankReference.scala" "$bank_wrapper"
   mill -i -j "${JOBS:-6}" 'xiangshan[].test.runMain' EmitComponents "$work/Reference.sv"
+  mill -i -j "${JOBS:-6}" 'xiangshan[].test.runMain' EmitBanks "$work/Banks.sv"
 )
 # CIRCT appends separate verification-layer files using split markers.
 # Icarus cannot bind those modules. Keep the design and all its submodules.
 sed '/^\/\/ ----- 8< ----- FILE /,$d' "$work/Reference.sv" >"$work/design.sv"
-for src in backend/pyrope2/AgeDetector.prp frontend/pyrope2/MicroBtb.prp; do
+for src in backend/pyrope2/AgeDetector.prp frontend/pyrope2/MicroBtb.prp cache/pyrope2/DataStorage.prp; do
   top=$(basename "$src" .prp)
   "${LHD:-lhd}" compile "$src" --workdir "$work/build_$top" --emit "$work/$top.v" --diag-fmt pretty
 done
@@ -38,3 +41,15 @@ iverilog -g2012 -I"${LIVEHD:?Set LIVEHD to the LiveHD source directory}/tech/rtl
 vvp "$work/pair" | tee "$work/comparison.log"
 grep -q '^PASS ' "$work/comparison.log"
 if grep -Eq '^(FATAL|ERROR):' "$work/comparison.log"; then exit 1; fi
+
+# The bank test also needs the clock gate model before the verification files.
+sed -e '/^\/\/ ----- 8< ----- FILE "verification\//,$d' \
+    -e 's/\bDataStorage\b/ReferenceStorage/g' "$work/Banks.sv" >"$work/ref.sv"
+iverilog -g2012 -I"$LIVEHD/tech/rtl" -s BankPair -o "$work/banks" \
+  "$work/ref.sv" "$work/DataStorage.v" sim2/reference/BankPair.sv 2>"$work/banks.log" || {
+  tail -40 "$work/banks.log" >&2
+  exit 1
+}
+vvp "$work/banks" | tee "$work/bank-comparison.log"
+grep -q '^PASS ' "$work/bank-comparison.log"
+if grep -Eq '^(FATAL|ERROR):' "$work/bank-comparison.log"; then exit 1; fi

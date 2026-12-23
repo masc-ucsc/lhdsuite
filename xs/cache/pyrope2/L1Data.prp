@@ -1,0 +1,64 @@
+// One SRAM per bank and way group. L1D reads all ways of a set
+// together. L1I has separate way arrays. Writes replace one lane.
+mod Bank<S, W, width, extra>(
+  clock:Clock,
+  address:Unsigned(bits=std.clog2(S)),
+  other:Unsigned(bits=std.clog2(S)),
+  dst:Unsigned(bits=std.clog2(S)),
+  write:Unsigned(bits=W),
+  value:Unsigned(bits=width),
+) -> (next:Unsigned(bits=W*width)@[], q:Unsigned(bits=W*width)@[]) {
+  reg rows:[S]Unsigned(bits=W*width) = nil
+  q    = rows[address]
+  next = 0
+  if extra {
+    next = rows[other]
+  }
+  if write != 0 {
+    mut row = rows[dst]
+    for w in 0..<W {
+      if write#[w] != 0 {
+        row#[w*width..+width] = value
+      }
+    }
+    rows[dst] = row
+  }
+}
+
+pub mod L1Data<S, W, P, banks, packed, extra>(
+  clock:Clock,
+  rows:[P]Unsigned(bits=std.clog2(S)),
+  masks:[P]U64,
+  valid:Unsigned(bits=P),
+  dst:Unsigned(bits=std.clog2(S)),
+  write:Unsigned(bits=W),
+  data:U512,
+) -> (lines:Unsigned(bits=W*512)@[], second:Unsigned(bits=W*512)@[]) {
+  comptime const width = 512/banks
+  comptime const group = if packed { W } else { 1 }
+  lines  = 0
+  second = 0
+  for i in 0..<banks {
+    mut address:Unsigned(bits=std.clog2(S)) = rows[0]
+    for j in 1..<(P - 1) {
+      if !extra and valid#[j] != 0 and masks[j]#[i] != 0 {
+        address = rows[j]
+      }
+    }
+    for k in 0..<(W/group) {
+      const ram = Bank<S=S, W=group, extra=extra, width=width>(
+        address,
+        clock,
+        dst,
+        other=rows[1],
+        value=data#[i*width..+width],
+        write=write#[k*group..+group],
+      )
+      for w in 0..<group {
+        comptime const start = (k*group + w)*512 + i*width
+        lines#[start..+width]  = ram.q#[w*width..+width]
+        second#[start..+width] = ram.next#[w*width..+width]
+      }
+    }
+  }
+}

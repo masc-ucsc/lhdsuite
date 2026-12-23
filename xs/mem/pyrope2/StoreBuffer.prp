@@ -21,7 +21,9 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
   accept:line.Reply@[],
   drain:lsu.Request@[],
   empty:U1@[],
+  forwarded:U1@[],
   merged:U1@[],
+  request:[C.loads]line.Read@[],
   result:[C.loads]line.Reply@[],
   update:line.Update@[],
 ) {
@@ -47,18 +49,31 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
       hit = true
     }
   }
+  forwarded = 0
   for j in 0..<C.loads {
     const addr  = reads[j].address
     const shift = addr#[0..+6] << 3
-    mut value = reply[j].data
+    mut lookup = reads[j]
+    mut value  = reply[j].data
     for i in 0..<n {
       if live#[i] != 0 and keys[i] == addr#[6..+58] {
         const mask = (masks[i] >> shift)#[0..+64]
         const bits = (data[i] >> shift)#[0..+64]
-        value = value ^ ((value ^ bits) & mask)
+        for k in 0..<8 {
+          if mask#[8*k] != 0 {
+            lookup.covered#[k] = 1
+          }
+        }
+        forwarded |= U1(
+          reads[j].valid != 0 and reply[j].ready != 0 and reply[j].bad == 0 and (
+              mask & line.mask(size=reads[j].size)
+            ) != 0
+        )
+        value     = value ^ ((value ^ bits) & mask)
       }
     }
-    result[j] = (bad=reply[j].bad, data=value, ready=reply[j].ready)
+    request[j] = lookup
+    result[j]  = (bad=reply[j].bad, data=value, ready=reply[j].ready)
   }
   const bad  = fault != 0 or (mem.address - C.resetVector)#[0..+64] >= words*8
   const room = if hit { !(pos == first and pop) } else { live#[tail] == 0 }

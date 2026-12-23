@@ -12,6 +12,8 @@ pub mod SharedL2<C=cfg.standard, words=512>(
   slot:Unsigned(bits=std.clog2(words)),
   word:U64,
   fetch:line.Query,
+  iGrant:U1,
+  dGrant:U1,
   data:[C.channels]line.Query,
   store:line.Block,
   probe:line.Query,
@@ -34,11 +36,12 @@ pub mod SharedL2<C=cfg.standard, words=512>(
   reg occupied:Unsigned(bits=std.clog2(beats + 1)):[reset_pin=reset] = 0
   wire allow:Unsigned(bits=n) = nil
   mut pending:Unsigned(bits=n) = 0
-  mut ready:Unsigned(bits=n)   = 0
-  mut blocks:[n]line.Block     = nil
-  mut i:line.Block             = line.empty
-  mut d:line.Block             = line.empty
-  mut blockD                   = false
+  wire ack:Unsigned(bits=2*n) = nil
+  mut owners:[n]U2         = 0
+  mut blocks:[n]line.Block = nil
+  mut i:line.Block         = line.empty
+  mut d:line.Block         = line.empty
+
   const host:line.Key = ((C.resetVector >> 6) + (slot >> 3))#[0..+58]
   readback   = 0
   invalidate = probe
@@ -55,6 +58,7 @@ pub mod SharedL2<C=cfg.standard, words=512>(
         req = data[j]
       }
     }
+    const wantD = req.valid != 0
     const clash = wantI and req.valid != 0 and req.key != fetch.key
     conflict |= U1(clash)
     if wantI and (!clash or turn != 0) {
@@ -62,7 +66,7 @@ pub mod SharedL2<C=cfg.standard, words=512>(
     }
     const replace:line.Block = (bits=store.bits, key=store.key, valid=U1(store.valid != 0 and store.key%n == bank))
     const drop:line.Query    = (key=probe.key, valid=U1(probe.valid != 0 and probe.key%n == bank))
-    if drop.valid != 0 or replace.valid != 0 {
+    if drop.valid != 0 {
       req.valid = 0
     }
     const part = slice<C=C, words=words>(
@@ -72,6 +76,8 @@ pub mod SharedL2<C=cfg.standard, words=512>(
       word,
       allow=allow#[bank],
       request=req,
+      ack=ack#[bank*2..+2],
+      clients=(U1(wantI and fetch.key == req.key) << 1) | U1(wantD and (!clash or turn == 0)),
       offset=slot#[0..+3],
       load=U1(load != 0 and host%n == bank),
       probe=drop,
@@ -79,7 +85,8 @@ pub mod SharedL2<C=cfg.standard, words=512>(
     )
     blocks[bank]   = part.response
     pending#[bank] = part.waiting
-    ready#[bank]   = part.fill ^ 1
+    owners[bank]   = part.owners
+    conflict       |= part.bankBusy
     if part.evict.valid != 0 {
       invalidate = part.evict
     }
@@ -91,7 +98,7 @@ pub mod SharedL2<C=cfg.standard, words=512>(
     }
     writeback |= part.writeback
     miss      |= part.miss
-    hit       |= part.response.valid
+    hit       |= part.hit
   }
   mut choose:Unsigned(bits=n)      = 0
   mut rank:Unsigned(bits=bits + 1) = n
@@ -101,19 +108,22 @@ pub mod SharedL2<C=cfg.standard, words=512>(
       choose = 1 << bank
       rank   = order
     }
-    const row = blocks[bank]
-    if row.valid != 0 and ready#[bank] != 0 {
-      if fetch.valid != 0 and row.key == fetch.key {
-        i = row
-      }
-      for j in 0..<C.channels {
-        if data[j].valid != 0 and row.key == data[j].key and !blockD {
-          d      = row
-          blockD = true
-        }
-      }
+  }
+  // Route the final beat by saved client, even after the L1 selector
+  // rotates to another pending request. Backpressure holds the last beat.
+  mut consumed:Unsigned(bits=2*n) = 0
+  for k in 0..<n {
+    const bank = (cursor + k)%n
+    if owners[bank]#[1] != 0 and i.valid == 0 {
+      i                     = blocks[bank]
+      consumed#[bank*2 + 1] = iGrant
+    }
+    if owners[bank]#[0] != 0 and d.valid == 0 {
+      d                 = blocks[bank]
+      consumed#[bank*2] = dGrant
     }
   }
+  ack = consumed
   const take = occupied == 0 and probe.valid == 0 and store.valid == 0 and choose != 0
   allow = if take { choose } else { 0 }
   if take {

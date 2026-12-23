@@ -1,3 +1,4 @@
+const l1        = import("L1Cache")
 const cfg       = import("../../common/pyrope2/XSConfig")
 const line      = import("Line")
 const cmd       = import("MemoryOp")
@@ -8,7 +9,7 @@ const file      = import("MissFile.MissFile")
 
 // Physical load ports plus a commit port for stores, AMOs and vector
 // elements. Bank masks cover all rows touched by an access. Readers of
-// the same line can share a bank. A conflicting request retries.
+// the same set can share a bank. A conflicting request retries.
 pub mod DCache<C=cfg.standard, words=512>(
   clock:Clock,
   drop:line.Query,
@@ -36,41 +37,76 @@ pub mod DCache<C=cfg.standard, words=512>(
 ) {
   comptime const p       = C.loads + 1
   comptime const count   = p + 1
-  comptime const latency = C.l2Cycles + 64/C.beatBytes - 1
   comptime const reserve = if C.dPrefetch < C.misses { C.dPrefetch } else { C.misses - 1 }
   cassert(C.offsetBits == 6 and C.misses >= 2 and C.channels <= C.l2Banks)
   mut port:[p]line.Read = nil
-  port[0] = (address=mem.address, size=mem.size, valid=serial)
+  port[0] = (address=mem.address, age=0, covered=0, size=mem.size, valid=serial)
   for i in 0..<C.loads {
     port[i + 1] = reads[i]
   }
-  mut read:[count]line.Query         = nil
-  mut row:[p]Unsigned(bits=C.dBanks) = nil
-  mut bad:Unsigned(bits=p)           = 0
-  mut access:Unsigned(bits=p)        = 0
-  mut want:line.Query                = line.idle
-  conflict = 0
+  mut read:[count]line.Query                 = nil
+  mut row:[p]Unsigned(bits=C.dBanks)         = nil
+  mut bad:Unsigned(bits=p)                   = 0
+  mut access:Unsigned(bits=p)                = 0
+  mut want:line.Query                        = line.idle
+  mut setsRead:[p]Unsigned(bits=C.indexBits) = 0
+  mut masks:[count]U64                       = 0
+  mut full:Unsigned(bits=p)                  = 0
   for i in 0..<p {
-    const addr   = port[i].address
-    const key    = addr#[6..+58]
-    const offset = (addr - C.resetVector)#[0..+64]
-    const size   = port[i].size
-    row[i] = line.banks<N=C.dBanks>(offset=addr#[0..+6], size=size)
-    mut stall = false
-    for j in 0..<i {
-      if read[j].valid != 0 and read[j].key != key and (row[i] & row[j]) != 0 {
-        stall = true
-      }
-    }
+    const addr = port[i].address
+    const size = port[i].size
+    setsRead[i] = l1.index<C>(va=addr#[0..<C.vaBits])
+    row[i]      = line.banks<N=C.dBanks>(offset=addr#[0..+6], size=size)
     mut response = run & port[i].valid
     if i == 0 {
       const stageOut = line.Lookup<cycles=C.dCycles>(clock, reset, valid=response, address=addr)
       response = stageOut.ready
+      // A committed write updates a full coherence line.
+      if mem.store != 0 {
+        row[i] = (1 << C.dBanks) - 1
+      }
     }
-    conflict   |= U1(stall and response != 0)
-    bad#[i]    = U1(offset >= 8*words or addr#[0..+3] + (1 << size) > 8)
-    access#[i] = U1(response != 0 and !stall and probe == 0)
-    read[i]    = (key=key, valid=access#[i] & (bad#[i] ^ 1))
+    // NewLoadUnit needs no cache response when the SQ and buffer
+    // collectively supply every requested byte.
+    const need = ((1 << (1 << size)) - 1)#[0..+8]
+    full#[i] = U1((port[i].covered & need) == need)
+    if full#[i] != 0 {
+      row[i] = 0
+    }
+    bad#[i]    = U1((addr - C.resetVector)#[0..+64] >= 8*words or addr#[0..+3] + (1 << size) > 8)
+    access#[i] = U1(response != 0 and probe == 0)
+  }
+  // BankedDataArray selects the oldest conflicting load. ROB distance
+  // orders in-flight loads even when their circular queue indices wrap.
+  mut clash:Unsigned(bits=p)             = 0
+  mut oldest:Unsigned(bits=std.clog2(p)) = 0
+  mut age:U17                            = 65536
+  for i in 0..<p {
+    for j in 0..<p {
+      if access#[i] != 0
+        and access#[j] != 0
+        and bad#[i] == 0
+        and bad#[j] == 0
+        and setsRead[i] != setsRead[j]
+        and (row[i] & row[j]) != 0 {
+        clash#[i] = 1
+      }
+    }
+    if clash#[i] != 0 and port[i].age < age {
+      oldest = i
+      age    = port[i].age
+    }
+  }
+  conflict = U1(clash != 0)
+  for i in 0..<p {
+    const addr   = port[i].address
+    const key    = addr#[6..+58]
+    const offset = (addr - C.resetVector)#[0..+64]
+    if clash#[i] != 0 and oldest != i {
+      access#[i] = 0
+    }
+    read[i]  = (key=key, valid=access#[i] & (bad#[i] ^ 1) & (full#[i] ^ 1))
+    masks[i] = row[i]
     if C.prefetch and read[i].valid != 0 and offset + 64 < 8*words and want.valid == 0 {
       want = (valid=1, key=(key + 1)#[0..+58])
     }
@@ -78,12 +114,12 @@ pub mod DCache<C=cfg.standard, words=512>(
   read[p] = want
   wire put:line.Block = nil
   comptime const sets = 1 << C.indexBits
-  const tags = directory<C=C, P=count, S=sets, W=C.ways, hashed=true>(clock, reset, read, put, dirty=0, drop)
+  const tags = directory<C=C, P=count, S=sets, W=C.ways, hashed=true>(clock, reset, read, masks, put, dirty=0, drop)
   mut misses:[p]line.Query    = nil
   mut responses:[p]line.Reply = nil
   for i in 0..<p {
     const hit   = tags.result[i]
-    const ready = U1(access#[i] != 0 and enable != 0 and (bad#[i] != 0 or hit.valid != 0))
+    const ready = U1(access#[i] != 0 and enable != 0 and (full#[i] != 0 or bad#[i] != 0 or hit.valid != 0))
     const data  = (hit.bits >> (port[i].address#[0..+6] << 3))#[0..+64]
     responses[i] = (ready=ready, bad=bad#[i] | injectFault, data=data)
     misses[i]    = (key=read[i].key, valid=read[i].valid & (hit.valid ^ 1))
@@ -124,13 +160,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   put = if modify { write } else { fetched }
   const ack:line.Query  = (key=fill.key, valid=grant)
   const hint:line.Query = (key=want.key, valid=want.valid & (tags.result[p].valid ^ 1))
-  const mq              = file<N=C.misses, P=p, delay=latency, pf=reserve, ports=C.channels>(
-    clock,
-    reset,
-    grant=ack,
-    hint,
-    miss=misses,
-  )
+  const mq              = file<N=C.misses, P=p, delay=1, pf=reserve, ports=C.channels>(clock, reset, grant=ack, hint, miss=misses)
   request  = mq.issue
   miss     = mq.allocated & (mq.prefetched ^ 1)
   prefetch = mq.prefetched

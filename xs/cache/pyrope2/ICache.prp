@@ -32,7 +32,7 @@ pub mod ICache<C=cfg.standard, words=512>(
   const other = (key + 1)#[0..+58]
   const cross = pc#[0..+6] + width > 64 and other < limit
   // The two interleaved metadata ports look up consecutive lines at S0.
-  // A later decode window can consume either result at S2. A redirect
+  // A later decode window can consume either result at S1. A redirect
   // outside the pair pays the configured pipeline latency.
   reg pipeline:[C.iCycles]line.Key                      = nil
   reg active:Unsigned(bits=C.iCycles):[reset_pin=reset] = 0
@@ -56,7 +56,10 @@ pub mod ICache<C=cfg.standard, words=512>(
   const same = drop.valid != 0 and fill.key == drop.key
   grant = U1(fill.valid != 0 and !same)
   const put:line.Block = (bits=fill.bits, key=fill.key, valid=grant)
-  const tags           = directory<C=C, P=3, S=C.iSets, W=C.iWays>(clock, reset, read, put, drop, dirty=0)
+  mut masks:[3]U64 = 0
+  masks[0] = ((1 << C.iBanks) - 1) & (0xffffffffffffffff << (pc#[0..+6]/(64/C.iBanks)))
+  masks[1] = masks[0] ^ ((1 << C.iBanks) - 1)
+  const tags = directory<C=C, P=3, S=C.iSets, W=C.iWays>(clock, reset, read, masks, put, drop, dirty=0)
   mut misses:[2]line.Query = nil
   for i in 0..<2 {
     misses[i] = (key=read[i].key, valid=read[i].valid & (tags.result[i].valid ^ 1))
@@ -64,9 +67,8 @@ pub mod ICache<C=cfg.standard, words=512>(
   const ok              = misses[0].valid == 0 and misses[1].valid == 0
   const hint:line.Query = (key=next, valid=U1(lookup != 0 and ok and read[2].valid != 0 and tags.result[2].valid == 0))
   const ack:line.Query  = (key=fill.key, valid=grant)
-  comptime const depth   = C.iMisses + C.iPrefetch
-  comptime const latency = C.l2Cycles + 64/C.beatBytes - 1
-  const mq = file<N=depth, P=2, delay=latency, pf=C.iPrefetch, ports=1, separate=true>(
+  comptime const depth = C.iMisses + C.iPrefetch
+  const mq = file<N=depth, P=2, delay=1, pf=C.iPrefetch, ports=1, separate=true>(
     clock,
     reset,
     grant=ack,

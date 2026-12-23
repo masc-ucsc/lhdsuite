@@ -1,6 +1,8 @@
-const line = import("Line")
-const l1   = import("L1Cache")
-const cfg  = import("../../common/pyrope2/XSConfig")
+const l1data  = import("L1Data.L1Data")
+const storage = import("DataStorage.DataStorage")
+const line    = import("Line")
+const l1      = import("L1Cache")
+const cfg     = import("../../common/pyrope2/XSConfig")
 
 // L1D folds virtual alias bits. L2 selects its bank with the low bits
 // of the line address, leaving the rest of the index for the slice.
@@ -23,6 +25,7 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   clock:Clock,
   dirty:U1,
   drop:line.Query,
+  masks:[P]U64,
   put:line.Block,
   read:[P]line.Query,
   reset:Reset,
@@ -32,7 +35,7 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   cassert(W >= 2 and W == 1 << b and S == 1 << s)
   const dst        = index<C=C, S=S, hashed=hashed, sliced=rrip>(key=put.key)
   const invalidate = index<C=C, S=S, hashed=hashed, sliced=rrip>(key=drop.key)
-  mut rows:[P]Unsigned(bits=s) = nil
+  mut rows:[P]Unsigned(bits=s) = 0
   mut ways:[P]Unsigned(bits=b) = 0
   mut touched                  = false
   mut access:Unsigned(bits=s)  = 0
@@ -67,7 +70,6 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   mut live:Unsigned(bits=W)     = 0
   mut selected:Unsigned(bits=b) = 0
   reg tags:[S*W]line.Key                           = nil
-  reg data:[S*W]U512                               = nil
   reg valid:Unsigned(bits=S*W):[reset_pin=reset]   = 0
   reg changed:Unsigned(bits=S*W):[reset_pin=reset] = 0
   mut next = valid
@@ -97,7 +99,6 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
     }
   }
   for j in 0..<P {
-    result[j].bits = data[rows[j]*W + ways[j]]
     if !touched and result[j].valid != 0 and (!rrip or j == 0) {
       touched = true
       access  = rows[j]
@@ -106,12 +107,47 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   }
   const pick = if hit { selected } else { replace }
   const loc  = dst*W + pick
-  victim   = (key=tags[loc], bits=data[loc], valid=U1(put.valid != 0 and !hit and valid#[loc] != 0))
+  mut previous:U512 = 0
+  if rrip {
+    cassert(P == 2 and S == C.l2Sets and W == C.l2Ways)
+    const ds = storage<C>(
+      clock,
+      addr=ways[0]*S + rows[0],
+      tap=ways[1]*S + rows[1],
+      wr=pick*S + dst,
+      enable=put.valid,
+      data=put.bits,
+    )
+    previous       = ds.old
+    result[0].bits = ds.read
+    result[1].bits = ds.debug
+  } else {
+    comptime const banks = if hashed { C.dBanks } else { C.iBanks }
+    // Unusually wide instruction windows can need both ends of one bank.
+    comptime const extra = !hashed and 4*C.decodeWidth + 64/banks > 65
+    mut ports:Unsigned(bits=P) = 0
+    for j in 0..<P {
+      ports#[j] = read[j].valid
+    }
+    const ram = l1data<P=P, S=S, W=W, banks=banks, extra=extra, packed=hashed>(
+      clock,
+      rows,
+      masks,
+      valid=ports,
+      dst,
+      write=(put.valid << pick)#[0..<W],
+      data=put.bits,
+    )
+    for j in 0..<(P - 1) {
+      const data = if extra and j == 1 { ram.second } else { ram.lines }
+      result[j].bits = data#[ways[j]*512..+512]
+    }
+  }
+  victim   = (key=tags[loc], bits=previous, valid=U1(put.valid != 0 and !hit and valid#[loc] != 0))
   modified = changed#[loc]
   if put.valid != 0 {
     next#[loc]    = 1
     changed#[loc] = dirty
-    data[loc]     = put.bits
     tags[loc]     = put.key
     way           = pick
     access        = dst

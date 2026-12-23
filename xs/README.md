@@ -48,6 +48,8 @@ Use `cfg.params` with equal `decodeWidth`, `renameWidth`, `rabWidth` and `commit
 | D-cache MSHRs / prefetch limit | 16 / 6 | 4 / 1 |
 | L2 banks × sets per bank × ways × bytes | 4 × 1024 × 8 × 64 | 1 × 256 × 8 × 64 |
 | L2 MSHRs per bank / beat bytes | 16 / 32 | 4 / 32 |
+| L2 directory banks / data set banks / payload lanes | 2 / 2 / 4 | 2 / 2 / 4 |
+| Rows per L2 payload SRAM / payload bits | 4096 / 128 | 1024 / 128 |
 | Load / store pipelines | 3 / 2 | 2 / 2 |
 | Virtual load / physical store queue | 120 / 64 | 8 / 8 |
 | RAW / RAR / replay entries | 56 / 96 / 36 | 4 / 4 / 4 |
@@ -56,7 +58,23 @@ Use `cfg.params` with equal `decodeWidth`, `renameWidth`, `rabWidth` and `commit
 
 The standard geometry follows DefaultConfig in `top/Configs.scala`, core parameters in `xiangshan/Parameters.scala`, ICacheParameters and the [pinned XSCache sources](https://github.com/OpenXiangShan/XSCache/tree/823359466494eb56dce7d8ce1496d9f58c0c1da3/src/main/scala/coupledL2). The small configuration exercises narrower interfaces and queue wrap. The host SRAM defaults to 4 KiB per test. Increase `words` independently of the cache capacities.
 
-The hit pipelines use `iCycles` and `dCycles` (both 2 from S0 to S2). The two instruction lookup ports cover consecutive lines. Data requests to different lines sharing a bank retry. Miss service models `l2Cycles` (5) plus the remaining beats of a 64-byte line. The host refill model uses `ramCycles` (16 standard, 6 small). These are timing assumptions. Arbitration, queueing, bank conflicts, probe priority and external stalls add cycles. The RTL comparison checks the two Pyrope cores. Matching Chisel latencies and IPC still requires reference traces.
+### Cache timing
+
+Count rising edges from request acceptance. These are uncontended paths. The Pyrope tests sample grants at the edge that consumes them.
+
+| Stage | Default | XiangShan reference |
+| --- | --- | --- |
+| Fetch response | S0 to S1, `iCycles=1` | `ICacheMainPipe.scala` returns data before the S2 error check |
+| Scalar load data | S0 to S2, `dCycles=2` | `LoadPipe.scala` |
+| Scalar load writeback | S3, one more edge | `NewLoadUnit.scala` |
+| L2 slice hit | S1 request, S3 tag and SRAM read, S5 payload | XSCache `RequestArb.scala`, `Directory.scala` and `DataStorage.scala` |
+| L2 grant | S6 first beat, S7 last beat | Grant buffer model, `l2Cycles=5` to first beat plus `64/beatBytes - 1` additional beats |
+
+[L1Data](cache/pyrope2/L1Data.prp) banks the payload by byte offset. The standard I-cache uses eight 256 × 64-bit banks per way. D-cache banks each hold 256 rows with four 16-bit ways. Loads to the same set share a bank. When different sets need overlapping banks the oldest conflicting load wins. A committed write has priority. The store queue and committed store buffer can cover a request together, bypassing a cache miss.
+
+[L2Slice](cache/pyrope2/L2Slice.prp) interleaves local sets within each slice using `dirSetSplit` and `dataSetSplit`. Requests on consecutive cycles must use distinct data banks. A directory update blocks its bank. [DataStorage](cache/pyrope2/DataStorage.prp) splits each payload into `dataSRAMSplit` lanes. Only the lookup port has the two-cycle SRAM path. Combinational victim and debug reads and L1 read-modify-write ports add logical ports compared with physical macros. The model excludes ECC bits and SRAM test controls.
+
+The host refill delay `ramCycles` is 16 in the standard profile and 6 in the small profile. Miss service, arbitration, backpressure, probes and external stalls add cycles. [cacheTiming](sim2/cacheTiming.prp), [bankTiming](sim2/bankTiming.prp), [sliceTiming](sim2/sliceTiming.prp) and [memory](sim2/memory.prp) check pipeline stages, sharing, contention, grant stalls and reloads. The slice test also uses a seven-cycle setting with four 16-byte beats.
 
 [LoadQueue](mem/pyrope2/LoadQueue.prp) selects the oldest ready entry per pipe. A load merges matching bytes from the store buffer and then the youngest matching older stores. The RAW tracker watches unresolved stores. The RAR tracker remembers released lines until retirement. The ROB restarts at a violating load before it or its dependents can retire. [StoreSet](mem/pyrope2/StoreSet.prp) learns load and store PC pairs. It tracks the newest unresolved stores in each set, including stores renamed in the same group. Repeated violations within a set trigger strict waiting. Configure `waitTableSize`, `lfstSize`, `lfstWidth` and `strictPeriod`. Set `storeSets=false` to select the folded-PC wait table or `loadSpeculation=false` to prevent loads from completing past unresolved older stores. [replay.S](programs/replay.S) checks partial forwarding and recovery. The training variant repeats the same delayed store and load four times. It expects one replay with store sets, two with the two-hit wait table and zero with speculation disabled.
 
@@ -90,9 +108,9 @@ The test also runs the committed program images under independent instruction an
 
 ### Comparing individual blocks to XiangShan
 
-Run [sim2/reference/check.sh](sim2/reference/check.sh) with NOOP_HOME set to a disposable checkout of the pinned revision with its submodules, LIVEHD set to the compiler source tree and Mill 0.12.17, Java 17, lhd and Icarus Verilog on PATH. The script adds a temporary Scala wrapper during the Mill build and removes it on exit. It uses DefaultConfig, with performance logging disabled. Only the design portion of the emitted Chisel RTL enters Icarus because it lacks support for the separate verification layer bindings.
+Run [sim2/reference/check.sh](sim2/reference/check.sh) with NOOP_HOME set to a disposable checkout of the pinned revision with its submodules, LIVEHD set to the compiler source tree and Mill 0.12.17, Java 17, lhd and Icarus Verilog on PATH. The script adds temporary Scala wrappers during the Mill build and removes them on exit. It uses DefaultConfig, with performance logging disabled. Only the design portion of the emitted Chisel RTL enters Icarus because it lacks support for the separate verification layer bindings.
 
-The bench compares both 18-entry age-selector outputs and the micro BTB hit on each of 8,192 cycles. A hit also checks the target, position and branch attributes. The first cycle always requests a lookup because the Chisel predictor leaves the stage-one hit register uninitialized until then. The stimulus includes held lookups, two enqueue ports, simultaneous training and replacement pressure from 64 distinct PCs. This is a sampled comparison of two blocks.
+The bench compares both 18-entry age-selector outputs and the micro BTB hit on each of 8,192 cycles. A hit also checks the target, position and branch attributes. The first cycle always requests a lookup because the Chisel predictor leaves the stage-one hit register uninitialized until then. The stimulus includes held lookups, two enqueue ports, simultaneous training and replacement pressure from 64 distinct PCs. The separate [bank test](sim2/reference/BankPair.sv) writes all 8,192 rows of a standard slice and checks 8,448 two-cycle reads in both RTL implementations against the expected payload. It alternates banks and inserts bubbles for repeated reads of a single bank. This comparison covers the L2 payload path under legal scheduling. Whole-core IPC still needs an upstream retirement trace.
 
 ### Retirement timing
 
