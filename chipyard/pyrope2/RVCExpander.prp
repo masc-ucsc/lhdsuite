@@ -1,34 +1,46 @@
-const branchOffset = import("BranchDecode.compressedOffset")
-const defaultConfig = import("RocketConfig.selected")
+pub comb compressedOffset(half:U16) -> (imm:U13) {
+  const b = (half#[12] << 8) | (half#[5..<7] << 6) | (half#[2] << 5) | (half#[10..<12] << 3) | (half#[3..<5] << 1)
+  imm = b#sext[0..<9]#[0..<13]
+}
+
 // Expand the three RVC quadrants to the base ISA encoding before ID.
-pub comb RVCExpander<C=defaultConfig>(x:U32) -> (bits:U32, compressed:Bool) {
+pub comb RVCExpander<C=(const xLen=64, const useCompressed=true, const useAddiForMv=false)>(
+  x:U32
+) -> (bits:U32, compressed:Bool) {
   const quadrant = x#[0..<2]
-  const op = x#[13..<16]
-  const rd = x#[7..<12]
-  const rs2 = x#[2..<7]
-  const rp:U5 = 8 | x#[7..<10]
-  const sp:U5 = 8 | x#[2..<5]
-  const ci = (x#[12] << 5) | rs2
-  const imm = ci#sext[0..<6]#[0..<12]
-  const wide = C.xLen == 64
+  const op       = x#[13..<16]
+  const rd       = x#[7..<12]
+  const rs2      = x#[2..<7]
+  const rp:U5    = 8 | x#[7..<10]
+  const sp:U5    = 8 | x#[2..<5]
+  const ci       = (x#[12] << 5) | rs2
+  const imm      = ci#sext[0..<6]#[0..<12]
+  const wide     = C.xLen == 64
   comb iForm(dest:U5, f:U3, immediate:U12, opcode:U7, src:U5) -> (bits:U32) {
     bits = (immediate << 20) | (src << 15) | (f << 12) | (dest << 7) | opcode
   }
   comb sForm(base:U5, data:U5, f:U3, offset:U12, opcode:U7) -> (bits:U32) {
     bits = (offset#[5..<12] << 25) | (data << 20) | (base << 15) | (f << 12) | (offset#[0..<5] << 7) | opcode
   }
-  bits = x
+  bits       = x
   compressed = C.useCompressed and quadrant != 3
   if compressed {
     if quadrant == 0 or (quadrant == 2 and (op & 3) != 0) {
-      const stack = quadrant == 2
-      const base:U5 = if stack { 2 } else { rp }
-      const dest = if stack { rd } else { sp }
-      const data = if stack { rs2 } else { sp }
-      const size:U3 = if (op & 3) == 1 or ((op & 3) == 3 and wide) { 3 } else { 2 }
-      const fp = (op & 3) == 1 or ((op & 3) == 3 and !wide)
-      const write = op >= 4
-      const offset:U12 = if !stack { if size == 3 { (x#[5..<7] << 6) | (x#[10..<13] << 3) } else { (x#[5] << 6) | (x#[10..<13] << 3) | (x#[6] << 2) } } elif write { if size == 3 { (x#[7..<10] << 6) | (x#[10..<13] << 3) } else { (x#[7..<9] << 6) | (x#[9..<13] << 2) } } else { if size == 3 { (x#[2..<5] << 6) | (x#[12] << 5) | (x#[5..<7] << 3) } else { (x#[2..<4] << 6) | (x#[12] << 5) | (x#[4..<7] << 2) } }
+      const stack      = quadrant == 2
+      const base:U5    = if stack { 2 } else { rp }
+      const dest       = if stack { rd } else { sp }
+      const data       = if stack { rs2 } else { sp }
+      const size:U3    = if (op & 3) == 1 or ((op & 3) == 3 and wide) { 3 } else { 2 }
+      const fp         = (op & 3) == 1 or ((op & 3) == 3 and !wide)
+      const write      = op >= 4
+      const offset:U12 = if !stack {
+        if size == 3 { (x#[5..<7] << 6) | (x#[10..<13] << 3) } else { (x#[5] << 6) | (x#[10..<13] << 3) | (x#[6] << 2) }
+      } elif write {
+        if size == 3 { (x#[7..<10] << 6) | (x#[10..<13] << 3) } else { (x#[7..<9] << 6) | (x#[9..<13] << 2) }
+      } else {
+        if size == 3 { (x#[2..<5] << 6) | (x#[12] << 5) | (x#[5..<7] << 3) }
+          else { (x#[2..<4] << 6) | (x#[12] << 5) | (x#[4..<7] << 2) }
+      }
       if op == 0 {
         const nzuimm = (x#[7..<11] << 6) | (x#[11..<13] << 4) | (x#[5] << 3) | (x#[6] << 2)
         bits = iForm(dest=sp, f=0, immediate=nzuimm, opcode=if nzuimm == 0 { 0x1f } else { 0x13 }, src=2)
@@ -49,9 +61,21 @@ pub comb RVCExpander<C=defaultConfig>(x:U32) -> (bits:U32, compressed:Bool) {
           if op == 1 and wide {
             bits = iForm(dest=rd, f=0, immediate=imm, opcode=if rd != 0 { 0x1b } else { 0x1f }, src=rd)
           } else {
-            const j = (x#[12] << 11) | (x#[8] << 10) | (x#[9..<11] << 8) | (x#[6] << 7) | (x#[7] << 6) | (x#[2] << 5) | (x#[11] << 4) | (x#[3..<6] << 1)
+            const j    = (x#[    12] << 11)
+                       | (x#[     8] << 10)
+                       | (x#[9..<11] <<  8)
+                       | (x#[     6] <<  7)
+                       | (x#[     7] <<  6)
+                       | (x#[     2] <<  5)
+                       | (x#[    11] <<  4)
+                       | (x#[ 3..<6] <<  1)
             const disp = j#sext[0..<12]#[0..<21]
-            bits = (disp#[20] << 31) | (disp#[1..<11] << 21) | (disp#[11] << 20) | (disp#[12..<20] << 12) | (U1(op == 1) << 7) | 0x6f
+            bits = (disp#[20] << 31)
+              | (disp#[1..<11] << 21)
+              | (disp#[11] << 20)
+              | (disp#[12..<20] << 12)
+              | (U1(op == 1) << 7)
+              | 0x6f
           }
         }
         == 2 {
@@ -60,7 +84,13 @@ pub comb RVCExpander<C=defaultConfig>(x:U32) -> (bits:U32, compressed:Bool) {
         == 3 {
           if rd == 2 or rd == 0 {
             const addsp = (x#[12] << 9) | (x#[3..<5] << 7) | (x#[5] << 6) | (x#[2] << 5) | (x#[6] << 4)
-            bits = iForm(dest=rd, f=0, immediate=addsp#sext[0..<10]#[0..<12], opcode=if imm == 0 { 0x1f } else { 0x13 }, src=rd)
+            bits = iForm(
+              dest=rd,
+              f=0,
+              immediate=addsp#sext[0..<10]#[0..<12],
+              opcode=if imm == 0 { 0x1f } else { 0x13 },
+              src=rd,
+            )
           } else {
             bits = (ci#sext[0..<6]#[0..<20] << 12) | (rd << 7) | (if imm == 0 { 0x3f } else { 0x37 })
           }
@@ -69,23 +99,35 @@ pub comb RVCExpander<C=defaultConfig>(x:U32) -> (bits:U32, compressed:Bool) {
           const fn = x#[10..<12]
           if fn == 3 {
             const arith = x#[5..<7]
-            const f = match arith {
+            const f     = match arith {
               == 0 { 0 }
               == 1 { 4 }
               == 2 { 6 }
               else { 7 }
             }
-            const word = x#[12] != 0
-            const rfn = if word { if arith < 2 { 0 } else { arith } } else { f }
-            bits = iForm(dest=rp, f=rfn, immediate=(U1(arith == 0) << 10) | sp, opcode=if word { 0x3b } else { 0x33 }, src=rp)
+            const word  = x#[12] != 0
+            const rfn   = if word { if arith < 2 { 0 } else { arith } } else { f }
+            bits = iForm(
+              dest=rp,
+              f=rfn,
+              immediate=(U1(arith == 0) << 10) | sp,
+              opcode=if word { 0x3b } else { 0x33 },
+              src=rp,
+            )
           } else {
             const value = if fn == 2 { imm } else { (U1(fn == 1) << 10) | ci }
             bits = iForm(dest=rp, f=if fn == 2 { 7 } else { 5 }, immediate=value, opcode=0x13, src=rp)
           }
         }
         in (6, 7) {
-          const disp = branchOffset(half=x#[0..<16])
-          bits = (disp#[12] << 31) | (disp#[5..<11] << 25) | (rp << 15) | (U1(op == 7) << 12) | (disp#[1..<5] << 8) | (disp#[11] << 7) | 0x63
+          const disp = compressedOffset(half=x#[0..<16])
+          bits = (disp#[12] << 31)
+            | (disp#[5..<11] << 25)
+            | (rp << 15)
+            | (U1(op == 7) << 12)
+            | (disp#[1..<5] << 8)
+            | (disp#[11] << 7)
+            | 0x63
         }
       }
     } elif op == 0 {

@@ -12,7 +12,7 @@ filegroup(
 
 filegroup(
     name = "pyrope2",
-    srcs = glob(["pyrope2/*.prp", "*/pyrope2/*.prp"]) + ["//chipyard:pyrope/Fibonacci16.prp"],
+    srcs = glob(["pyrope2/*.prp", "*/pyrope2/*.prp"]) + ["//chipyard:pyrope2", "//chipyard:pyrope/Fibonacci16.prp"],
     visibility = ["//visibility:public"],
 )
 

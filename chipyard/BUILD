@@ -25,3 +25,9 @@ sh_test(
         "@livehd//lhd:lhd",
     ],
 )
+
+filegroup(
+    name = "pyrope2",
+    srcs = glob(["pyrope2/*.prp"]),
+    visibility = ["//visibility:public"],
+)

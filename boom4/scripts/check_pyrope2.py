@@ -32,6 +32,7 @@ def stage(work):
     root = work / 'boom4'
     for package in ROOT.rglob('pyrope2'):
         shutil.copytree(package, root / package.relative_to(ROOT))
+    shutil.copytree(ROOT.parent / 'chipyard/pyrope2', work / 'chipyard/pyrope2')
     shared = Path('chipyard/pyrope/Fibonacci16.prp')
     (work / shared).parent.mkdir(parents=True)
     shutil.copy(ROOT.parent / shared, work / shared)

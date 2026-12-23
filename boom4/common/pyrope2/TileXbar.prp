@@ -1,0 +1,102 @@
+const tl = import("CoherentLink")
+pub mod TileXbar<sourceBits=2>::[
+  timecheck=false
+](
+  clock:Clock,
+  dataForward:tl.Forward<sourceBits>,
+  instructionRequest:tl.InstructionRequest,
+  masterReverse:tl.Reverse<(sourceBits + 1)>,
+  reset:Reset,
+) -> (
+  dataReverse:tl.Reverse<sourceBits>@[],
+  instructionReply:tl.InstructionReply@[],
+  masterForward:tl.Forward<(sourceBits + 1)>@[],
+) {
+  // Alternate priority on accepted requests. A burst keeps the grant
+  // through stalls until its last beat has crossed the manager port.
+  reg beatsLeft:U9:[ordering="old", reset_pin=reset]           = 0
+  reg preferInstruction:Bool:[ordering="old", reset_pin=reset] = true
+  reg heldInstruction:Bool:[ordering="old", reset_pin=reset]   = false
+  const first      = beatsLeft == 0
+  const fetch      = instructionRequest.aValid != 0
+  const data       = dataForward.aValid != 0
+  const allowFetch = if first { preferInstruction or !data } else { heldInstruction }
+  const allowData  = if first { !preferInstruction or !fetch } else { !heldInstruction }
+  const takeFetch  = allowFetch and (fetch or !first)
+  const takeData   = allowData and (data or !first)
+  const valid      = (allowFetch and fetch) or (allowData and data)
+  const opcode     = if takeFetch { instructionRequest.aOpcode } elif takeData { dataForward.aOpcode } else { 0 }
+  const size       = if takeFetch { instructionRequest.aSize } elif takeData { dataForward.aSize } else { 0 }
+  if masterReverse.aReady != 0 and valid {
+    if first {
+      preferInstruction = takeData
+      heldInstruction   = takeFetch
+      beatsLeft         = if opcode#[2] == 0 { ((1 << size) - 1)#[3..+9] } else { 0 }
+    } else {
+      beatsLeft = (beatsLeft - 1)#[0..+9]
+    }
+  }
+
+  // Only the instruction client uses the extra source ID. It has no
+  // probe, release or grant-ack channel.
+  const fetchReply = masterReverse.dSource == (1 << sourceBits)
+  const dataReply  = masterReverse.dSource#[sourceBits] == 0
+  const probeData  = masterReverse.bSource#[sourceBits] == 0
+  instructionReply = (
+    aReady=masterReverse.aReady & U1(allowFetch),
+    dCorrupt=masterReverse.dCorrupt,
+    dData=masterReverse.dData,
+    dDenied=masterReverse.dDenied,
+    dOpcode=masterReverse.dOpcode,
+    dParam=masterReverse.dParam,
+    dSink=masterReverse.dSink,
+    dSize=masterReverse.dSize,
+    dValid=masterReverse.dValid & U1(fetchReply),
+  )
+  dataReverse      = (
+    aReady=masterReverse.aReady & U1(allowData),
+    bAddress=masterReverse.bAddress,
+    bCorrupt=masterReverse.bCorrupt,
+    bData=masterReverse.bData,
+    bMask=masterReverse.bMask,
+    bOpcode=masterReverse.bOpcode,
+    bParam=masterReverse.bParam,
+    bSize=masterReverse.bSize,
+    bSource=masterReverse.bSource#[0..+sourceBits],
+    bValid=masterReverse.bValid & U1(probeData),
+    cReady=masterReverse.cReady,
+    dCorrupt=masterReverse.dCorrupt,
+    dData=masterReverse.dData,
+    dDenied=masterReverse.dDenied,
+    dOpcode=masterReverse.dOpcode,
+    dParam=masterReverse.dParam,
+    dSink=masterReverse.dSink,
+    dSize=masterReverse.dSize,
+    dSource=masterReverse.dSource#[0..+sourceBits],
+    dValid=masterReverse.dValid & U1(dataReply),
+    eReady=masterReverse.eReady,
+  )
+  masterForward    = (
+    aAddress=if takeFetch { instructionRequest.aAddress } elif takeData { dataForward.aAddress } else { 0 },
+    aCorrupt=if takeFetch { instructionRequest.aCorrupt } elif takeData { dataForward.aCorrupt } else { 0 },
+    aData=if takeFetch { instructionRequest.aData } elif takeData { dataForward.aData } else { 0 },
+    aMask=if takeFetch { instructionRequest.aMask } elif takeData { dataForward.aMask } else { 0 },
+    aOpcode=opcode,
+    aParam=if takeFetch { instructionRequest.aParam } elif takeData { dataForward.aParam } else { 0 },
+    aSize=size,
+    aSource=if takeFetch { (1 << sourceBits) | instructionRequest.aSource } elif takeData { dataForward.aSource } else { 0 },
+    aValid=U1(valid),
+    bReady=U1(probeData) & dataForward.bReady,
+    cAddress=dataForward.cAddress,
+    cCorrupt=dataForward.cCorrupt,
+    cData=dataForward.cData,
+    cOpcode=dataForward.cOpcode,
+    cParam=dataForward.cParam,
+    cSize=dataForward.cSize,
+    cSource=dataForward.cSource,
+    cValid=dataForward.cValid,
+    dReady=(U1(dataReply) & dataForward.dReady) | (U1(fetchReply) & instructionRequest.dReady),
+    eSink=dataForward.eSink,
+    eValid=dataForward.eValid,
+  )
+}

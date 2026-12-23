@@ -1,0 +1,117 @@
+const presets  = import("../../common/pyrope2/BoomPresets")
+const frontend = import("../pyrope2/BoomFrontend.BoomFrontend")
+
+mod trial<cfg>(clock:Clock, reset:Reset) -> (done:Bool@[], error:Bool@[]) {
+  comptime const lanes   = cfg.coreWidth
+  comptime const ftqBits = std.clog2(cfg.ftqEntries)
+  reg beats:U4:[reset_pin=reset]                    = 0
+  reg count:U8:[ordering="old", reset_pin=reset]    = 0
+  reg commit:U1                                     = nil
+  reg retired:Unsigned(bits=ftqBits)                = nil
+  reg failed:Bool:[ordering="old", reset_pin=reset] = false
+  const f = frontend<C=cfg>(
+    clock,
+    reset,
+    fetchControl=(
+      arbFtqReqs=0,
+      arbFtqReqs1=0,
+      arbFtqReqs2=0,
+      brupdateB2Mispredict=0,
+      brupdateB2Taken=0,
+      brupdateB2UopFtqIdx=0,
+      brupdateB2UopPcLob=0,
+      commitBits=retired,
+      commitValid=commit,
+      enableBpd=1,
+      fetchpacketReady=1,
+      flushIcache=0,
+      redirectFlush=0,
+      redirectFtqIdx=0,
+      redirectGhistCurrentSawBranchNotTaken=0,
+      redirectGhistNewSawBranchNotTaken=0,
+      redirectGhistNewSawBranchTaken=0,
+      redirectGhistOldHistory=0,
+      redirectGhistRasIdx=0,
+      redirectPc=0,
+      redirectVal=0,
+      sfenceAddr=0,
+      sfenceRs1=0,
+      sfenceRs2=0,
+      sfenceValid=0,
+    ),
+    auto_icache_master_out_a_ready=U1(beats == 0),
+    auto_icache_master_out_d_valid=U1(beats != 0),
+    auto_icache_master_out_d_bits_opcode=1,
+    auto_icache_master_out_d_bits_size=6,
+    auto_icache_master_out_d_bits_data=0x0000001300000013,
+    io_ptw_status_prv=3,
+    io_ptw_req_ready=0,
+    io_ptw_resp_valid=0,
+    io_ptw_resp_bits_ae_ptw=0,
+    io_ptw_resp_bits_ae_final=0,
+    io_ptw_resp_bits_pf=0,
+    io_ptw_resp_bits_gf=0,
+    io_ptw_resp_bits_hr=0,
+    io_ptw_resp_bits_hw=0,
+    io_ptw_resp_bits_hx=0,
+    io_ptw_resp_bits_pte_ppn=0,
+    io_ptw_resp_bits_pte_d=0,
+    io_ptw_resp_bits_pte_a=0,
+    io_ptw_resp_bits_pte_g=0,
+    io_ptw_resp_bits_pte_u=0,
+    io_ptw_resp_bits_pte_x=0,
+    io_ptw_resp_bits_pte_w=0,
+    io_ptw_resp_bits_pte_r=0,
+    io_ptw_resp_bits_pte_v=0,
+    io_ptw_resp_bits_level=0,
+    io_ptw_resp_bits_homogeneous=0,
+    io_ptw_ptbr_mode=0,
+    io_ptw_status_debug=0,
+    pmpTable=0,
+  )
+  commit = 0
+  if not reset {
+    if beats != 0 {
+      wrap beats = beats - 1
+    } elif f.auto_icache_master_out_a_valid != 0 {
+      beats = 8
+    }
+    if f.fetchRow.valid != 0 and count < 32 {
+      for i in 0..<lanes {
+        if f.fetchRow.lanes#[i] != 0 {
+          if f.fetchRow.inst#[(32*i)..+32] != 0x13 or f.fetchRow.debugPc#[(40*i)..+40] != 0x10000 + 4*(count + i) {
+            failed = true
+          }
+        }
+      }
+      if f.fetchRow.lanes == (1 << lanes) - 1 {
+        wrap count = count + lanes
+        commit  = 1
+        retired = f.fetchRow.ftqIdx#[(ftqBits*(lanes - 1))..+ftqBits]
+      }
+    }
+  }
+  done  = count >= 32
+  error = failed
+}
+
+pub mod frontend_rows(clock:Clock, reset:Reset) -> (done:Bool@[], error:Bool@[]) {
+  const medium = trial<cfg=presets.medium>(clock, reset)
+  const large  = trial<cfg=presets.large>(clock, reset)
+  const mega   = trial<cfg=presets.mega>(clock, reset)
+  const giga   = trial<cfg=presets.giga>(clock, reset)
+  done  = medium.done and large.done and mega.done and giga.done
+  error = medium.error or large.error or mega.error or giga.error
+}
+
+test frontend_rows.sequential {
+  mut d = frontend_rows
+  tick 256 {
+    d.reset = clock < 3
+    step
+    assert(not d.error, "frontend skipped or repeated an instruction in a decode row")
+    if clock == 255 {
+      assert(d.done, "every frontend must deliver at least 32 instructions")
+    }
+  }
+}

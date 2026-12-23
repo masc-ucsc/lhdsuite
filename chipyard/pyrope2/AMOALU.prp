@@ -1,5 +1,10 @@
 // The mask selects the active word for AMO.W, or both words for AMO.D.
-pub comb AMOALU<W=32>(io_cmd:U5, io_lhs:Unsigned(bits=W), io_mask:Unsigned(bits=W/8), io_rhs:Unsigned(bits=W)) -> (io_out_unmasked:Unsigned(bits=W)) {
+pub comb AMOALU<W=32>(
+  io_cmd:U5,
+  io_lhs:Unsigned(bits=W),
+  io_mask:Unsigned(bits=W/8),
+  io_rhs:Unsigned(bits=W),
+) -> (io_out_unmasked:Unsigned(bits=W)) {
   cassert(W == 32 or W == 64)
   const unsignedCmp = io_cmd#[1] != 0
   mut less = if unsignedCmp { io_lhs < io_rhs } else { io_lhs#sext[0..<W] < io_rhs#sext[0..<W] }
@@ -7,9 +12,9 @@ pub comb AMOALU<W=32>(io_cmd:U5, io_lhs:Unsigned(bits=W), io_mask:Unsigned(bits=
   if W == 64 {
     // Keep the low word independent of uninitialized upper scratchpad lanes.
     // An upper-word AMO.W also cuts the carry from the inactive lower word.
-    const low:U33 = io_lhs#[0..<32] + io_rhs#[0..<32]
+    const low:U33   = io_lhs#[0..<32] + io_rhs#[0..<32]
     const upperWord = io_mask#[4] != 0 and io_mask#[3] == 0
-    const carry = low#[32] & U1(!upperWord)
+    const carry     = low#[32] & U1(!upperWord)
     sum = ((io_lhs#[32..<64] + io_rhs#[32..<64] + carry)#[0..<32] << 32) | low#[0..<32]
     if io_mask#[4] == 0 {
       less = if unsignedCmp { io_lhs#[0..<32] < io_rhs#[0..<32] } else { io_lhs#sext[0..<32] < io_rhs#sext[0..<32] }
@@ -27,5 +32,17 @@ pub comb AMOALU<W=32>(io_cmd:U5, io_lhs:Unsigned(bits=W), io_mask:Unsigned(bits=
     in (12, 14) { if less { io_lhs } else { io_rhs } }
     in (13, 15) { if less { io_rhs } else { io_lhs } }
     else { io_rhs }
+  }
+}
+
+// Rocket merges the write lanes in its cache. BOOM needs the merged word
+// for forwarding as well as for the write to the data array.
+pub comb masked(cmd:U5, io_lhs:U64, io_rhs:U64, lanes:U8) -> (io_out:U64) {
+  const result = AMOALU<64>(io_cmd=cmd, io_lhs, io_mask=lanes, io_rhs)
+  io_out = io_lhs
+  for lane in 0..<8 {
+    if lanes#[lane] != 0 {
+      io_out#[(8*lane)..+8] = result#[(8*lane)..+8]
+    }
   }
 }

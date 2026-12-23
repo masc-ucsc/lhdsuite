@@ -34,7 +34,7 @@ filegroup(
 # The hand-maintained, loop-cleaned tree (see //bench:rocket_sim_pyrope2). Same top.
 filegroup(
     name = "pyrope2",
-    srcs = glob(["pyrope2/*.prp"]),
+    srcs = glob(["pyrope2/*.prp"]) + ["//chipyard:pyrope2"],
     visibility = ["//visibility:public"],
 )
 

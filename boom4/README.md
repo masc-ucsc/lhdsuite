@@ -4,6 +4,7 @@ The hand-maintained tile starts at [pyrope2/BoomTile.prp](pyrope2/BoomTile.prp).
 It imports matching `pyrope2` packages in `common`, `exe`, `ifu`, `lsu` and `util`.
 The original [pyrope/BoomTile.prp](pyrope/BoomTile.prp) remains the simulation
 reference. Both trees use Chipyard’s shared `Fibonacci16` helper.
+The manual tree and Rocket share [Chipyard blocks](../chipyard/pyrope2/README.md).
 
 The Scala reference is `chipyard/generators/boom/src/main/scala/v4`.
 Here `exe` corresponds to `v4/exu`. `verilog/filelist.f` names the complete
@@ -18,6 +19,13 @@ filelist when read with `-F`.
   The integrated tile is RV64 with virtual memory, four or eight fetch slots
   and one or two LSU address ports. The configuration assertions describe
   additional constraints on combinations of settings.
+- [CoreLinks](common/pyrope2/CoreLinks.prp) defines the fetch, memory and
+  cache records passed through the tile. [CoherentLink](common/pyrope2/CoherentLink.prp)
+  groups TileLink signals by direction. [TileXbar](common/pyrope2/TileXbar.prp)
+  alternates the first grant and locks a burst until the last accepted beat.
+- [LSU](lsu/pyrope2/LSU.prp) stores mutable addresses, masks, destinations
+  and fault flags in per-entry records. The parallel search masks stay packed.
+  Translation selects one operation from an incoming load, store or retry.
 - [MicroOp](common/pyrope2/MicroOp.prp) defines the dispatch row shared by
   the core, the issue queues and the LSU. Each field contains all lanes.
   [IssuePayload](exe/pyrope2/IssuePayload.prp) defines the per-slot operation.
