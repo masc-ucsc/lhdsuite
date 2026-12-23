@@ -60,16 +60,16 @@ pub mod FPExeUnit<
   comptime const resultStages = latency - 3
   comptime const queueSize    = latency + 6
   reg exe_rs1_data:U65:[reset_pin=false]                                = 0b?
-  reg exe_rs2_data:U65:[ordering="old", reset_pin=false]                = 0b?
+  reg exe_rs2_data:U65:[reset_pin=false]                                = 0b?
   reg exe_rs3_data:U65:[reset_pin=false]                                = 0b?
   reg fpiu_ready_REG:U1:[reset_pin=false]                               = 0b?
   reg dgen_valid_REG:U1:[reset_pin=false]                               = 0b?
   reg dgen_bits_uop_REG_stq_idx:Unsigned(bits=stBits):[reset_pin=false] = 0b?
   reg dgen_bits_data_REG:U64:[reset_pin=false]                          = 0b?
   type Uop = format.Uop<ftqBits,pregBits,robBits,1,branches,ldBits,stBits,immBits,addrBits>
-  reg arb:Uop:[ordering="old"] = nil // issued, reading the register file
-  reg rrd:Uop:[ordering="old"] = nil // operands arriving
-  reg exe:Uop:[ordering="old"] = nil // in the functional units
+  reg arb:Uop = nil // issued, reading the register file
+  reg rrd:Uop = nil // operands arriving
+  reg exe:Uop = nil // in the functional units
   const arbValid                               = U1(arb.[valid])
   const rrdValid                               = U1(rrd.[valid])
   const exeValid                               = U1(exe.[valid])
@@ -209,62 +209,7 @@ pub mod FPExeUnit<
     mispredict=io_brupdate_b1_mispredict_mask,
     flush=io_kill,
   )
-  // Issue -> register read -> execute: each stage is an empty register holding
-  // the whole uop, and its valid is the stage's live bit. A uop dies when a
-  // branch it depends on mispredicts or on io_kill (the payload is left alone),
-  // and every stage clears resolved branches from the mask it carries.
-  mut issued = incoming
-  issued.br_mask = incoming.br_mask & ~io_brupdate_b1_resolve_mask
-  const issueKilled = (io_brupdate_b1_mispredict_mask & incoming.br_mask) != 0 or io_kill != 0
-  const arbKilled   = _will_replay_T__w1 != 0 or io_kill != 0
-  const rrdKilled   = (io_brupdate_b1_mispredict_mask & rrd.br_mask) != 0 or io_kill != 0
-  if squashIssue != 0 {
-    // a register-file read port was busy: arb holds its uop and asks again
-    arb.br_mask           = arb.br_mask & ~io_brupdate_b1_resolve_mask
-    arb.iw_p1_bypass_hint = 0
-    arb.iw_p2_bypass_hint = 0
-    arb.iw_p3_bypass_hint = 0
-    if arbKilled {
-      arb = nil
-    }
-    rrd = nil
-  } else {
-    arb = if io_iss_uop_valid != 0 and not issueKilled { issued } else { nil }
-    if arb.[valid] and not arbKilled {
-      rrd         = arb
-      rrd.br_mask = arb.br_mask & ~io_brupdate_b1_resolve_mask
-    } else {
-      rrd = nil
-    }
-  }
-  if rrd.[valid] and not rrdKilled {
-    exe         = rrd
-    exe.br_mask = rrd.br_mask & ~io_brupdate_b1_resolve_mask
-  } else {
-    exe = nil
-  }
-  exe_rs1_data = operand<bits=pregBits, dataBits=65, ports=ports>(
-    source=rrd.prs1,
-    file=io_rrd_frf_resps_0,
-    valid=io_rrd_frf_bypasses_0_valid,
-    destinations=io_rrd_frf_bypasses_0_bits_uop_pdst,
-    data=io_rrd_frf_bypasses_0_bits_data,
-  )
-  exe_rs2_data = operand<bits=pregBits, dataBits=65, ports=ports>(
-    source=rrd.prs2,
-    file=io_rrd_frf_resps_1,
-    valid=io_rrd_frf_bypasses_0_valid,
-    destinations=io_rrd_frf_bypasses_0_bits_uop_pdst,
-    data=io_rrd_frf_bypasses_0_bits_data,
-  )
-  exe_rs3_data = operand<bits=pregBits, dataBits=65, ports=ports>(
-    source=rrd.prs3,
-    file=io_rrd_frf_resps_2,
-    valid=io_rrd_frf_bypasses_0_valid,
-    destinations=io_rrd_frf_bypasses_0_bits_uop_pdst,
-    data=io_rrd_frf_bypasses_0_bits_data,
-  )
-  const waking = exeValid & exe.functions#[6]
+  const waking            = exeValid & exe.functions#[6]
   if latency == 3 {
     io_wakeup_valid              = waking
     io_wakeup_bits_uop_pdst      = exe.pdst
@@ -337,4 +282,60 @@ pub mod FPExeUnit<
   shared.io_dgen_valid = io_dgen_valid__w1
   shared.io_dgen_bits_uop_stq_idx = io_dgen_bits_uop_stq_idx__w1
   shared.io_dgen_bits_data = io_dgen_bits_data__w1
+
+  // Issue -> register read -> execute: each stage is an empty register holding
+  // the whole uop, and its valid is the stage's live bit. A uop dies when a
+  // branch it depends on mispredicts or on io_kill (the payload is left alone),
+  // and every stage clears resolved branches from the mask it carries.
+  mut issued = incoming
+  issued.br_mask = incoming.br_mask & ~io_brupdate_b1_resolve_mask
+  const issueKilled = (io_brupdate_b1_mispredict_mask & incoming.br_mask) != 0 or io_kill != 0
+  const arbKilled   = _will_replay_T__w1 != 0 or io_kill != 0
+  const rrdKilled   = (io_brupdate_b1_mispredict_mask & rrd.br_mask) != 0 or io_kill != 0
+  exe_rs1_data = operand<bits=pregBits, dataBits=65, ports=ports>(
+    source=rrd.prs1,
+    file=io_rrd_frf_resps_0,
+    valid=io_rrd_frf_bypasses_0_valid,
+    destinations=io_rrd_frf_bypasses_0_bits_uop_pdst,
+    data=io_rrd_frf_bypasses_0_bits_data,
+  )
+  exe_rs2_data = operand<bits=pregBits, dataBits=65, ports=ports>(
+    source=rrd.prs2,
+    file=io_rrd_frf_resps_1,
+    valid=io_rrd_frf_bypasses_0_valid,
+    destinations=io_rrd_frf_bypasses_0_bits_uop_pdst,
+    data=io_rrd_frf_bypasses_0_bits_data,
+  )
+  exe_rs3_data = operand<bits=pregBits, dataBits=65, ports=ports>(
+    source=rrd.prs3,
+    file=io_rrd_frf_resps_2,
+    valid=io_rrd_frf_bypasses_0_valid,
+    destinations=io_rrd_frf_bypasses_0_bits_uop_pdst,
+    data=io_rrd_frf_bypasses_0_bits_data,
+  )
+  if rrd.[valid] and not rrdKilled {
+    exe         = rrd
+    exe.br_mask = rrd.br_mask & ~io_brupdate_b1_resolve_mask
+  } else {
+    exe = nil
+  }
+  if squashIssue != 0 {
+    // a register-file read port was busy: arb holds its uop and asks again
+    arb.br_mask           = arb.br_mask & ~io_brupdate_b1_resolve_mask
+    arb.iw_p1_bypass_hint = 0
+    arb.iw_p2_bypass_hint = 0
+    arb.iw_p3_bypass_hint = 0
+    if arbKilled {
+      arb = nil
+    }
+    rrd = nil
+  } else {
+    if arb.[valid] and not arbKilled {
+      rrd         = arb
+      rrd.br_mask = arb.br_mask & ~io_brupdate_b1_resolve_mask
+    } else {
+      rrd = nil
+    }
+    arb = if io_iss_uop_valid != 0 and not issueKilled { issued } else { nil }
+  }
 }

@@ -21,7 +21,6 @@ pub mod IssueBank<
   floatingPoint,
   alu,
   sni,
-  uopBits,
 >::[
   timecheck=false
 ](
@@ -32,7 +31,7 @@ pub mod IssueBank<
   fuMask:Unsigned(bits=Q.issueWidth*10),
   kept:Unsigned(bits=Q.dispatchWidth),
   mispredict:Unsigned(bits=branches),
-  payloads:Unsigned(bits=Q.dispatchWidth*uopBits),
+  payloads:[Q.dispatchWidth]format.Uop<ftqBits,pregBits,robBits,alus,branches,ldBits,stBits,immBits,addrBits>,
   predTag:Unsigned(bits=ftqBits),
   predValid:U1,
   reset:Reset,
@@ -43,14 +42,17 @@ pub mod IssueBank<
 ) -> (
   disReady:Unsigned(bits=Q.dispatchWidth)@[],
   issValid:Unsigned(bits=Q.issueWidth)@[],
-  selected:Unsigned(bits=Q.issueWidth*uopBits)@[],
+  selected:[Q.issueWidth]format.Uop<ftqBits,pregBits,robBits,alus,branches,ldBits,stBits,immBits,addrBits>@[],
 ) {
   comptime const ports     = Q.issueWidth
   comptime const n         = Q.numEntries
   comptime const functions = if floatingPoint { 0x2c0 } elif alu { 1 } else { 0x138 }
   comptime const w         = Q.dispatchWidth
-  mut candidates:Unsigned(bits=w*uopBits) = payloads
-  mut survives:Unsigned(bits=n + w)       = kept << n
+  mut window:[n + w]format.Uop<ftqBits,pregBits,robBits,alus,branches,ldBits,stBits,immBits,addrBits> = nil
+  for lane in 0..<w {
+    window[n + lane] = payloads[lane]
+  }
+  mut survives:Unsigned(bits=n + w) = kept << n
   wire live:Unsigned(bits=n)           = nil
   wire requests:Unsigned(bits=n*ports) = nil
   mut liveOut:Unsigned(bits=n)          = 0
@@ -59,8 +61,7 @@ pub mod IssueBank<
 
   wire remaining:Unsigned(bits=n)  = nil
   wire vacantNext:Unsigned(bits=n) = nil
-  const incomingPayloads = candidates
-  const plan             = control.schedule<Q>(
+  const plan = control.schedule<Q>(
     clock,
     reset,
     live,
@@ -72,31 +73,28 @@ pub mod IssueBank<
   )
   disReady = plan.ready
   issValid = if squash != 0 { 0 } else { plan.valid }
-  selected = 0
+  mut empty:format.Uop<ftqBits,pregBits,robBits,alus,branches,ldBits,stBits,immBits,addrBits> = nil
+  for key in empty.keys() {
+    empty[key] = 0
+  }
+  mut winners:[ports]format.Uop<ftqBits,pregBits,robBits,alus,branches,ldBits,stBits,immBits,addrBits> = nil
+  for port in 0..<ports {
+    winners[port] = empty
+  }
   // Walk youngest to oldest so the next window contains all possible replacements.
   for j in 0..<n {
-    const i        = n - 1 - j
-    const move     = control.incoming<Q=Q, bits=uopBits, slot=i>(
-      lanes=plan.allocations,
-      distance=plan.distance,
-      surviving=survives,
-      moving=candidates,
-      dispatch=incomingPayloads,
-    )
-    const shift    = move.shift
-    const fill     = move.fill
-    const incoming = format.unpack<
-      addrBits=addrBits,
-      alus=alus,
-      branches=branches,
-      ftqBits=ftqBits,
-      immBits=immBits,
-      ldBits=ldBits,
-      pregBits=pregBits,
-      robBits=robBits,
-      stBits=stBits,
-    >(value=move.payload)
-    const granted  = plan.grants#[(i*ports)..+ports]
+    const i     = n - 1 - j
+    const move  = control.incoming<Q=Q, slot=i>(lanes=plan.allocations, distance=plan.distance, surviving=survives)
+    const shift = move.shift
+    const fill  = move.fill
+    mut incoming = window[n]
+    for lane in 0..<w {
+      const src = if Q.useMatrixIssue { n + lane } else { i + lane + 1 }
+      if move.take#[lane] != 0 {
+        incoming = window[src]
+      }
+    }
+    const granted = plan.grants#[(i*ports)..+ports]
 
     const slot = entry<
       addrBits=addrBits,
@@ -143,34 +141,16 @@ pub mod IssueBank<
       requestOut#[(i*ports) + port] = allowed & slot.request & U1((uop.functions & supported) != 0)
       // Never let an empty slot invalidate the other issue lanes.
       if granted#[port] != 0 {
-        selected#[(port*uopBits)..+uopBits] = format.pack<
-          addrBits=addrBits,
-          alus=alus,
-          branches=branches,
-          ftqBits=ftqBits,
-          immBits=immBits,
-          ldBits=ldBits,
-          pregBits=pregBits,
-          robBits=robBits,
-          stBits=stBits,
-        >(uop)
+        winners[port] = uop
       }
     }
     liveOut#[i]  = slot.live
     freeNext#[i] = U1((slot.survives == 0 or shift) and not fill)
     survives#[i] = slot.survives
-    wrap candidates = (candidates << uopBits)
-      | format.pack<
-        addrBits=addrBits,
-        alus=alus,
-        branches=branches,
-        ftqBits=ftqBits,
-        immBits=immBits,
-        ldBits=ldBits,
-        pregBits=pregBits,
-        robBits=robBits,
-        stBits=stBits,
-      >(uop=slot.moving)
+    window[i]    = slot.moving
+  }
+  for port in 0..<ports {
+    selected[port] = winners[port]
   }
   requests   = requestOut
   remaining  = survives#[0..+n]

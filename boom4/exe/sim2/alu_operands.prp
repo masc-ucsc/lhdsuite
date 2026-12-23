@@ -1,0 +1,92 @@
+const execute = import("../pyrope2/ALUUnit.ALUUnit")
+const issue   = import("../pyrope2/IssuePayload")
+
+// Exercise the operand and branch selectors with a full issued operation.
+pub mod alu_operands(mode:U3) -> (data:U64@[], miss:U1@[], suppressed:U1@[], taken:U1@[], target:U40@[]) {
+  type Op = issue.Uop<4,6,5,1,8,4,4,5,40>
+  mut op:Op = nil
+  for key in op.keys() {
+    op[key] = 0
+  }
+  op.fcn_dw = 1
+  const left:U64 = if mode == 0 or mode == 3 or mode == 4 { 0x8000000000000003 } else { 0x1000 }
+  match mode {
+    == 0 {
+      op.op1_sel = 3
+      op.pimm    = 4
+      op.fcn_dw  = 0
+    }
+    == 1 {
+      op.op1_sel   = 2
+      op.op2_sel   = 3
+      op.edge_inst = 1
+      op.is_rvc    = 1
+    }
+    == 2 {
+      op.op2_sel = 5
+    }
+    == 3 {
+      op.br_type = 5
+    }
+    == 4 {
+      op.br_type = 6
+    }
+    == 5 {
+      op.is_sfb      = 1
+      op.ldst_is_rs1 = 1
+    }
+    else {
+      op.br_type = 8
+    }
+  }
+  const r = execute<Op>(
+    op,
+    enable=1,
+    left,
+    right=5,
+    immediate=3,
+    predicate=1,
+    pc=0x2040,
+    startBank=0,
+    cfiValid=1,
+    cfiIndex=0,
+    nextValid=U1(mode == 6),
+    nextPc=0x1002,
+  )
+  data       = r.data
+  miss       = r.mispredict
+  target     = r.jalrTarget
+  taken      = r.taken
+  suppressed = r.predicated
+}
+
+test alu_operands.select {
+  mut d = alu_operands
+  tick 8 {
+    d.mode = clock
+    step
+    match clock {
+      == 0 {
+        assert(d.data == 17, "shift the low word before adding")
+      }
+      == 1 {
+        assert(d.data == 0x2040, "edge correction and compressed instruction length")
+      }
+      == 2 {
+        assert(d.data == 0x1020, "one-hot operand from rs2")
+      }
+      == 3 {
+        assert(d.taken == 1 and d.miss == 1, "signed less than")
+      }
+      == 4 {
+        assert(d.taken == 0 and d.miss == 0, "unsigned less than")
+      }
+      == 5 {
+        assert(d.suppressed == 1 and d.data == 0x1000, "predicated write preserves rs1")
+      }
+      else {
+        assert(d.target == 0x1002 and d.miss == U1(clock == 7), "JALR requires a predicted target")
+      }
+    }
+  }
+}

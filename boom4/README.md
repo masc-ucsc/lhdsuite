@@ -26,11 +26,15 @@ filelist when read with `-F`.
 - [LSU](lsu/pyrope2/LSU.prp) stores mutable addresses, masks, destinations
   and fault flags in per-entry records. The parallel search masks stay packed.
   Translation selects one operation from an incoming load, store or retry.
-- [MicroOp](common/pyrope2/MicroOp.prp) defines the dispatch row shared by
-  the core, the issue queues and the LSU. Each field contains all lanes.
-  [IssuePayload](exe/pyrope2/IssuePayload.prp) defines the per-slot operation.
-  Its codec packs lanes for arbitration and selects a port at register read.
-  Update both codec directions when changing the slot layout.
+- [MicroOp](common/pyrope2/MicroOp.prp) defines the row that decode,
+  rename, dispatch and the LSU exchange. Each field contains all lanes.
+  Rename and dispatch copy the row and change only the fields they own.
+  [IssuePayload](exe/pyrope2/IssuePayload.prp) defines one issued operation.
+  Banks arbitrate arrays of these records. The selected port feeds the
+  execution unit directly, so adding a field requires no bit offsets.
+- [BoomCore](exe/pyrope2/BoomCore.prp) shares the registered ROB flush
+  across all stages. Keep register updates after the last read of the
+  current value. In a pipeline, advance the downstream stage first.
 - [IssueQueue](exe/pyrope2/IssueQueue.prp) prepares FP, unique and ALU
   operations. Each [IssueBank](exe/pyrope2/IssueBank.prp) owns the age
   matrix or collapsing window for one column. [IssueSlot](exe/pyrope2/IssueSlot.prp)
@@ -39,6 +43,8 @@ filelist when read with `-F`.
 - [MemoryIssueQueue](exe/pyrope2/MemoryIssueQueue.prp) shares scheduling
   and wakeup logic with the other queues. [MemoryIssueSlot](exe/pyrope2/MemoryIssueSlot.prp)
   tracks partial store grants so the address and data can issue separately.
+  Its selected operation travels through the queue to the memory port.
+  The integer and memory queues use the same wakeup record.
   [MemExeUnit](exe/pyrope2/MemExeUnit.prp) shares operand forwarding,
   replay and branch recovery across data ports. `hasAgen` selects address
   generation and `agenStage` adds its extra stage.

@@ -1,0 +1,123 @@
+const ops     = import("../../common/pyrope2/MicroOp")
+const wake    = import("../pyrope2/IssueWakeup")
+const queue   = import("../pyrope2/MemoryIssueQueue.MemoryIssueQueue")
+const configs = import("../../common/pyrope2/BoomConfig")
+
+mod trial<Q>(clk:Clock, drain:U1, enable:U1, pattern:U5, rst:Reset) -> (ok:Bool@[]) {
+  comptime const ports = Q.issueWidth
+  comptime const w     = Q.dispatchWidth
+  reg sent:U16:[reset_pin=rst]         = 0
+  reg retired:U16:[reset_pin=rst]      = 0
+  reg sawAllPorts:Bool:[reset_pin=rst] = false
+  reg sawFull:Bool:[reset_pin=rst]     = false
+  reg sawGroup:Bool:[reset_pin=rst]    = false
+  wire ready:Unsigned(bits=w) = nil
+  const submit = ready & pattern#[0..+w]
+  mut physical:Unsigned(bits=w*8) = 0
+  mut labels:Unsigned(bits=w*5)   = 0
+  mut masks:Unsigned(bits=w*20)   = 0
+  mut next                        = sent
+  for lane in 0..<w {
+    masks#[(lane*20)..+20]  = 1 << (next%20)
+    physical#[(lane*8)..+8] = (next + 128)#[0..+8]
+    labels#[(lane*5)..+5]   = next#[0..+5]
+    if submit#[lane] != 0 {
+      wrap next = next + 1
+    }
+  }
+  // Wake the row one cycle after dispatch through the high-numbered ALU buses.
+  reg lastTags:U40 = nil
+  reg lastValid:U5 = nil
+  mut portMask:Unsigned(bits=ports*10) = 0
+  for port in 0..<ports {
+    // Disable port zero for part of the run; younger ports can still issue.
+    if enable != 0 and (port != 0 or sent#[2] == 0 or pattern == 0) {
+      portMask#[(port*10)..+10] = 2
+    }
+  }
+  mut row:ops.Dispatch<w,4,8,5,20,4,4,5,40> = nil
+  for key in row.keys() {
+    row[key] = 0
+  }
+  mut bus:wake.Bus<5,8,1> = nil
+  for key in bus.keys() {
+    bus[key] = 0
+  }
+  row.fu_code_1 = (1 << w) - 1
+  row.br_mask   = masks
+  row.pimm      = labels
+  row.pdst      = physical
+  row.prs1      = physical
+  row.prs1_busy = submit
+  bus.aluValid  = lastValid
+  bus.aluTags   = lastTags
+  const q = queue<Q, CoreWidth=w, branches=20, alus=5, pregBits=8>(
+    clock=clk,
+    reset=rst,
+    disValid=submit,
+    row,
+    bus,
+    fuMask=portMask,
+    resolve=0,
+    mispredict=0,
+    flush=0,
+    squash=0,
+  )
+  lastTags  = physical << ((5 - w)*8)
+  lastValid = submit << (5 - w)
+  ready     = q.disReady
+  ok        = true
+  mut nextRetired = retired
+  for port in 0..<ports {
+    if q.issValid#[port] != 0 {
+      ok = ok and portMask#[(port*10)..+10] != 0 and nextRetired < sent and q.issued[port].pimm == nextRetired#[0..+5]
+      ok = ok and q.issued[port].mask == (1 << (nextRetired%20))
+      const expected = (nextRetired + 128)#[0..+8]
+      ok = ok and q.issued[port].dst == expected and q.issued[port].src == expected
+      wrap nextRetired = nextRetired + 1
+    }
+  }
+  if drain != 0 {
+    ok = ok and retired == sent and sawFull and sawGroup and sawAllPorts and sent > 40
+  }
+  retired = nextRetired
+  if q.issValid == (1 << ports) - 1 {
+    sawAllPorts = true
+  }
+  if ready == 0 and sent >= w {
+    sawFull = true
+  }
+  if submit == (1 << w) - 1 {
+    sawGroup = true
+  }
+  sent = next
+}
+
+pub mod wide_mem_queue(clk:Clock, rst:Reset, pattern:U5, enable:U1, drain:U1) -> (ok:Bool@[]) {
+  mut good = true
+  for width in 2..=5 {
+    comptime const q = configs.queue(
+      issueWidth=if width < 4 { 2 } else { 3 },
+      numEntries=width*6,
+      numSlowEntries=width*2,
+      dispatchWidth=width,
+    )
+    const testQueue = trial<Q=q>(clk, drain, enable, pattern, rst)
+    good = good and testQueue.ok
+  }
+  ok = good
+}
+
+test wide_mem_queue.order {
+  mut dut = wide_mem_queue
+  tick 250 {
+    dut.rst     = clock < 3
+    dut.pattern = if clock < 5 or clock >= 180 { 0 } elif clock < 30 { 31 } else { (clock*13)#[0..+5] }
+    dut.enable  = U1(clock >= 35 and (clock%17 < 11 or clock >= 180))
+    dut.drain   = U1(clock == 247)
+    step
+    if clock >= 4 {
+      assert(dut.ok, "memory queue lost, duplicated, or reordered a dispatched uop")
+    }
+  }
+}

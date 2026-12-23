@@ -40,8 +40,7 @@ def stage(work):
         target = root / driver.relative_to(ROOT)
         target.parent.mkdir(parents=True, exist_ok=True)
         source = driver.read_text().replace('/pyrope/', '/pyrope2/')
-        # The generated memory queue has a numeric suffix in the shared drivers.
-        target.write_text(source.replace('IssueUnitCollapsing_1.IssueUnitCollapsing_1', 'MemoryIssueQueue.MemoryIssueQueue'))
+        target.write_text(source)
     # Native record drivers can replace a flat driver or add coverage.
     for driver in ROOT.glob('*/sim2/*.prp'):
         target = root / driver.parent.parent.name / 'sim' / driver.name

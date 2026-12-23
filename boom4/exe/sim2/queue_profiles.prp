@@ -1,0 +1,73 @@
+const ops     = import("../../common/pyrope2/MicroOp")
+const wake    = import("../pyrope2/IssueWakeup")
+const queue   = import("../pyrope2/MemoryIssueQueue.MemoryIssueQueue")
+const configs = import("../../common/pyrope2/BoomConfig")
+comptime const fast      = configs.memory
+comptime const mixed     = configs.halfSlowMemory
+comptime const twelve    = configs.queue(issueWidth=2, numEntries=12)
+comptime const thirtyTwo = configs.queue(issueWidth=2, numEntries=32, useFullIssueSel=false)
+mod trial<Q>(clk:Clock, enable:U1, rst:Reset, submit:U1) -> (ready:U1@[0]) {
+  mut row:ops.Dispatch<1,4,6,5,8,4,4,5,40> = nil
+  for key in row.keys() {
+    row[key] = 0
+  }
+  mut bus:wake.Bus<1,6,1> = nil
+  for key in bus.keys() {
+    bus[key] = 0
+  }
+  row.fu_code_1 = 1
+  const q = queue<Q>(
+    clock=clk,
+    reset=rst,
+    disValid=submit,
+    row,
+    bus,
+    fuMask=4 | (4 << 10) | (enable << 11),
+    resolve=0,
+    mispredict=0,
+    flush=0,
+    squash=0,
+  )
+  ready = q.disReady
+}
+pub mod queue_profiles(
+  clk:Clock,
+  rst:Reset,
+  submit:U1,
+  enable:U1,
+) -> (allFast:U1@[0], halfFast:U1@[0], largeReady:U1@[0], mediumReady:U1@[0]) {
+  allFast     = trial<fast>(clk, enable, rst, submit)
+  mediumReady = trial<twelve>(clk, enable, rst, submit)
+  largeReady  = trial<thirtyTwo>(clk, enable, rst, submit)
+  halfFast    = trial<mixed>(clk, enable, rst, submit)
+}
+test queue_profiles.ready {
+  mut d = queue_profiles
+  tick 20 {
+    d.rst    = clock < 2
+    d.submit = U1(clock >= 4 and clock <= 7)
+    d.enable = U1(clock >= 10)
+    step
+    if clock > 1 {
+      assert(d.allFast == 1, "the eight fast slots absorb the burst")
+      assert(d.halfFast == U1(clock < 7 or clock > 8), "four fast slots backpressure until the tail compacts")
+    }
+  }
+}
+
+test queue_profiles.depth {
+  mut d              = queue_profiles
+  mut accepted12:U16 = 0
+  mut accepted32:U16 = 0
+  tick 64 {
+    d.rst    = clock < 2
+    d.submit = U1(clock >= 4)
+    d.enable = 0
+    if clock >= 4 {
+      wrap accepted12 = accepted12 + d.mediumReady
+      wrap accepted32 = accepted32 + d.largeReady
+    }
+    step
+  }
+  assert(accepted12 == 12 and accepted32 == 32, "a stalled issue port fills exactly the configured capacity")
+}

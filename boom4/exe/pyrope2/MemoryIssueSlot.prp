@@ -1,9 +1,28 @@
-const wake = import("IssueWakeup.source")
+const wake = import("IssueWakeup")
+
+pub type Op<pregBits, branches, ldBits, stBits, immBits> = (
+  hint:U1,
+  agen:U1,
+  dgen:U1,
+  mask:Unsigned(bits=branches),
+  imm:U3,
+  pimm:Unsigned(bits=immBits),
+  ldq:Unsigned(bits=ldBits),
+  stq:Unsigned(bits=stBits),
+  dst:Unsigned(bits=pregBits),
+  src:Unsigned(bits=pregBits),
+  load:U1,
+  store:U1,
+  kind:U2,
+  srcType:U2,
+  fp:U1,
+)
 
 // One issue-queue entry. The fields written on dispatch plus the scheduling
 // state (issued/partial, wakeup hints, busy bits, branch mask) that the slot
 // updates in place every cycle.
-pub type Entry<alus, pregBits, branches, ldBits, stBits, immBits> = (
+pub type Entry<alus, pregBits, branches, ldBits, stBits, immBits, robBits> = (
+  rob:Unsigned(bits=robBits),
   fu_code_1:U1,
   fu_code_2:U1,
   iw_issued:U1,
@@ -34,82 +53,44 @@ pub type Entry<alus, pregBits, branches, ldBits, stBits, immBits> = (
 
 // The payload outputs and the moving entry carry the slot's valid across
 // the port; the consumer checks it where it commits them.
-pub mod MemoryIssueSlot<alus=1, pregBits=6, branches=8, ldBits=4, stBits=4, immBits=5>::[
+pub mod MemoryIssueSlot<alus=1, pregBits=6, branches=8, ldBits=4, stBits=4, immBits=5, robBits=5>::[
   timecheck=false
 ](
+  bus:wake.Bus<alus,pregBits,1>,
+  clear:U1,
   clock:Clock,
-  incoming:Entry<alus,pregBits,branches,ldBits,stBits,immBits>,
-  io_brupdate_b1_mispredict_mask:Unsigned(bits=branches),
-  io_brupdate_b1_resolve_mask:Unsigned(bits=branches),
-  io_child_rebusys:Unsigned(bits=alus),
-  io_clear:U1,
-  io_grant:U1,
-  io_in_uop_valid:U1,
-  io_kill:U1,
-  io_squash_grant:U1,
-  io_wakeup_ports_0_bits_bypassable:U1,
-  io_wakeup_ports_0_bits_rebusy:U1,
-  io_wakeup_ports_0_bits_uop_pdst:Unsigned(bits=pregBits),
-  io_wakeup_ports_0_valid:U1,
-  io_wakeup_ports_1_bits_uop_pdst:Unsigned(bits=2*pregBits),
-  io_wakeup_ports_1_valid:U2,
-  io_wakeup_ports_2_bits_uop_pdst:Unsigned(bits=alus*pregBits),
-  io_wakeup_ports_2_valid:Unsigned(bits=alus),
+  flush:U1,
+  grantedToSlot:U1,
+  incoming:Entry<alus,pregBits,branches,ldBits,stBits,immBits,robBits>,
+  insert:U1,
+  mispredict:Unsigned(bits=branches),
   reset:Reset,
+  resolve:Unsigned(bits=branches),
+  squash:U1,
 ) -> (
-  io_iss_uop_br_mask:Unsigned(bits=branches)@[],
-  io_iss_uop_dst_rtype:U2@[],
-  io_iss_uop_fp_val:U1@[],
-  io_iss_uop_fu_code_1:U1@[],
-  io_iss_uop_fu_code_2:U1@[],
-  io_iss_uop_imm_sel:U3@[],
-  io_iss_uop_iw_p1_bypass_hint:U1@[],
-  io_iss_uop_ldq_idx:Unsigned(bits=ldBits)@[],
-  io_iss_uop_lrs1_rtype:U2@[],
-  io_iss_uop_pdst:Unsigned(bits=pregBits)@[],
-  io_iss_uop_pimm:Unsigned(bits=immBits)@[],
-  io_iss_uop_prs1:Unsigned(bits=pregBits)@[],
-  io_iss_uop_stq_idx:Unsigned(bits=stBits)@[],
-  io_iss_uop_uses_ldq:U1@[],
-  io_iss_uop_uses_stq:U1@[],
-  io_request:U1@[],
-  io_valid:U1@[],
-  io_will_be_valid:U1@[],
-  moving:Entry<alus,pregBits,branches,ldBits,stBits,immBits>@[],
+  moving:Entry<alus,pregBits,branches,ldBits,stBits,immBits,robBits>@[],
+  occupied:U1@[],
+  request:U1@[],
+  selected:Op<pregBits,branches,ldBits,stBits,immBits>@[],
+  survivesNext:U1@[],
 ) {
-  reg slot:Entry<alus,pregBits,branches,ldBits,stBits,immBits>:[ordering="old"] = nil
+  reg slot:Entry<alus,pregBits,branches,ldBits,stBits,immBits,robBits> = nil
   const live       = slot.[valid]
-  const nextBrMask = slot.br_mask & ~io_brupdate_b1_resolve_mask
-  const killed     = io_kill != 0 or (io_brupdate_b1_mispredict_mask & slot.br_mask) != 0
-  const src1       = wake<alus=alus, bits=pregBits>(
+  const nextBrMask = slot.br_mask & ~resolve
+  const killed     = flush != 0 or (mispredict & slot.br_mask) != 0
+  const src1       = wake.operand<alus=alus, bits=pregBits, floatingPoint=false, fpPorts=1>(
+    bus,
     tag=slot.prs1,
     wasBusy=slot.prs1_busy,
     integer=U1(slot.lrs1_rtype == 0),
-    loadTag=io_wakeup_ports_0_bits_uop_pdst,
-    loadValid=io_wakeup_ports_0_valid,
-    loadBypass=io_wakeup_ports_0_bits_bypassable,
-    loadRebusy=io_wakeup_ports_0_bits_rebusy,
-    longTag=io_wakeup_ports_1_bits_uop_pdst,
-    longValid=io_wakeup_ports_1_valid,
-    aluTags=io_wakeup_ports_2_bits_uop_pdst,
-    aluValid=io_wakeup_ports_2_valid,
     parents=slot.iw_p1_speculative_child,
-    failed=io_child_rebusys,
   )
-  const src2       = wake<alus=alus, bits=pregBits>(
+  const src2       = wake.operand<alus=alus, bits=pregBits, floatingPoint=false, fpPorts=1>(
+    bus,
     tag=slot.prs2,
     wasBusy=slot.prs2_busy,
     integer=U1(slot.lrs2_rtype == 0),
-    loadTag=io_wakeup_ports_0_bits_uop_pdst,
-    loadValid=io_wakeup_ports_0_valid,
-    loadBypass=io_wakeup_ports_0_bits_bypassable,
-    loadRebusy=io_wakeup_ports_0_bits_rebusy,
-    longTag=io_wakeup_ports_1_bits_uop_pdst,
-    longValid=io_wakeup_ports_1_valid,
-    aluTags=io_wakeup_ports_2_bits_uop_pdst,
-    aluValid=io_wakeup_ports_2_valid,
     parents=slot.iw_p2_speculative_child,
-    failed=io_child_rebusys,
   )
   // Stores can issue address and data separately. Address wins when both
   // operands are available. A retracted wakeup restores the missing half.
@@ -121,7 +102,7 @@ pub mod MemoryIssueSlot<alus=1, pregBits=6, branches=8, ldBits=4, stBits=4, immB
   const issued       = live and slot.iw_issued != 0
   const partial      = slot.iw_issued_partial_agen != 0 or slot.iw_issued_partial_dgen != 0
   const stays        = live and (!issued or partial or src1.rebusy != 0 or src2.rebusy != 0)
-  const grant        = io_grant != 0 and io_squash_grant == 0
+  const grant        = grantedToSlot != 0 and squash == 0
 
   mut updated = slot
   if issued {
@@ -146,26 +127,26 @@ pub mod MemoryIssueSlot<alus=1, pregBits=6, branches=8, ldBits=4, stBits=4, immB
   updated.prs2_busy               = src2.busy
   moving                          = updated
 
-  slot                         = if io_kill != 0 { nil }
-    elif io_in_uop_valid != 0 { incoming }
-    elif io_clear != 0 or killed or !stays { nil }
-    else { updated }
-  io_valid                     = U1(live)
-  io_will_be_valid             = U1(stays and !killed)
-  io_request                   = U1(live and slot.iw_issued == 0 and (bothReady or addressReady or dataReady))
-  io_iss_uop_fu_code_1         = U1(!sendData and slot.fu_code_1 != 0)
-  io_iss_uop_fu_code_2         = U1(sendData)
-  io_iss_uop_iw_p1_bypass_hint = if sendData { slot.iw_p2_bypass_hint } else { slot.iw_p1_bypass_hint }
-  io_iss_uop_br_mask           = slot.br_mask
-  io_iss_uop_imm_sel           = if sendData { 6 } else { slot.imm_sel }
-  io_iss_uop_pimm              = slot.pimm
-  io_iss_uop_ldq_idx           = slot.ldq_idx
-  io_iss_uop_stq_idx           = slot.stq_idx
-  io_iss_uop_pdst              = slot.pdst
-  io_iss_uop_prs1              = if sendData { slot.prs2 } else { slot.prs1 }
-  io_iss_uop_uses_ldq          = slot.uses_ldq
-  io_iss_uop_uses_stq          = slot.uses_stq
-  io_iss_uop_dst_rtype         = slot.dst_rtype
-  io_iss_uop_lrs1_rtype        = if sendData { slot.lrs2_rtype } else { slot.lrs1_rtype }
-  io_iss_uop_fp_val            = slot.fp_val
+  occupied     = U1(live)
+  survivesNext = U1(stays and !killed)
+  request      = U1(live and slot.iw_issued == 0 and (bothReady or addressReady or dataReady))
+  selected     = (
+    agen=U1(!sendData and slot.fu_code_1 != 0),
+    dgen=U1(sendData),
+    dst=slot.pdst,
+    fp=slot.fp_val,
+    hint=if sendData { slot.iw_p2_bypass_hint } else { slot.iw_p1_bypass_hint },
+    imm=if sendData { 6 } else { slot.imm_sel },
+    kind=slot.dst_rtype,
+    ldq=slot.ldq_idx,
+    load=slot.uses_ldq,
+    mask=slot.br_mask,
+    pimm=slot.pimm,
+    src=if sendData { slot.prs2 } else { slot.prs1 },
+    srcType=if sendData { slot.lrs2_rtype } else { slot.lrs1_rtype },
+    store=slot.uses_stq,
+    stq=slot.stq_idx,
+  )
+
+  slot = if flush != 0 { nil } elif insert != 0 { incoming } elif clear != 0 or killed or !stays { nil } else { updated }
 }
