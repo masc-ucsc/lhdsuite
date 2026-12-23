@@ -1,0 +1,71 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const alu = import("Alu.Alu")
+const bru = import("Branch")
+
+// Decode RiscvInst fields into XiangShan's ALU and BRU operation numbers.
+// Register and immediate forms share the same execution path.
+comb decode(alternate:Bool, f:U3, word:Bool) -> (fn:U7) {
+  fn = match f {
+    == 0 { if word { if alternate { 18 } else { 16 } } elif alternate { 0x30 } else { 0x22 } }
+    == 1 { if word { 24 } else { 1 } }
+    == 2 { 0x32 }
+    == 3 { 0x31 }
+    == 4 { 0x44 }
+    == 5 { if word { if alternate { 26 } else { 25 } } elif alternate { 7 } else { 5 } }
+    == 6 { 0x42 }
+    else { 0x40 }
+  }
+}
+
+pub mod Scalar<C=cfg.standard>(
+  a:U64,
+  b:U64,
+  pc:U64,
+  rvc:U1,
+  x:U32,
+) -> (divide:U1@[0], legal:U1@[0], misaligned:U1@[0], next:U64@[0], value:U64@[0], write:U1@[0]) {
+  const op        = x#[0..+7]
+  const f         = x#[12..+3]
+  const high      = x#[25..+7]
+  const imm       = x#sext[20..+12]#[0..+64]
+  const upper     = (x#sext[12..+20] << 12)#[0..+64]
+  const bOff      = (x#[31] << 12) | (x#[7] << 11) | (x#[25..+6] << 5) | (x#[8..+4] << 1)
+  const jOff      = (x#[31] << 20) | (x#[12..+8] << 12) | (x#[20..+1] << 11) | (x#[21..+10] << 1)
+  const regOp     = op == 0x33 or op == 0x3b
+  const immOp     = op == 0x13 or op == 0x1b
+  const word      = x#[3] != 0
+  const alternate = x#[30] != 0 and (regOp or f == 5)
+  const fn        = decode(alternate, f, word)
+  const calc      = alu(a, b=if regOp { b } else { imm }, op=fn)
+  const funct     = if f < 2 { 0 } elif f < 6 { 4 } else { 8 }
+  const branch    = bru.decide(a, b, func=funct | f#[0], predicted=0)
+  const jump      = op == 0x6f or (op == 0x67 and f == 0)
+  const br        = op == 0x63 and f != 2 and f != 3
+  const advance   = (pc + (if rvc != 0 { 2 } else { 4 }))#[0..+64]
+  const target    = if op == 0x67 { (a + imm) & 0xfffffffffffffffe }
+    elif op == 0x6f { (pc + jOff#sext[0..+21])#[0..+64] }
+    else { (pc + bOff#sext[0..+13])#[0..+64] }
+  const redirect  = jump or (br and branch.taken != 0)
+  next       = if redirect { target } else { advance }
+  misaligned = U1(redirect and !C.hasC and target#[1] != 0)
+
+  const base         = !word or f == 0 or f == 1 or f == 5
+  const shift        = if word { high } else { high & 0x7e }
+  const iOk          = immOp and base and (if f == 1 { shift == 0 } elif f == 5 { shift == 0 or shift == 32 } else { true })
+  const rOk          = regOp and base and (high == 0 or (high == 32 and (f == 0 or f == 5)))
+  const m            = regOp and high == 1 and C.hasM
+  const mul          = m and f < 4 and (!word or f == 0)
+  const sx           = a#sext[0..+64]
+  const sy           = b#sext[0..+64]
+  const product      = a*b
+  const upperProduct = if f == 1 { (sx*sy)#[64..+64] } elif f == 2 { (sx*b)#[64..+64] } else { product#[64..+64] }
+  divide = U1(m and f >= 4 and C.hasDiv)
+  const fence = op == 0x0f and (f == 0 or f == 1)
+  write = U1(iOk or rOk or mul or divide != 0 or jump or op == 0x37 or op == 0x17)
+  legal = U1(write != 0 or br or fence)
+  value = if jump { advance }
+    elif op == 0x37 { upper }
+    elif op == 0x17 { (pc + upper)#[0..+64] }
+    elif mul { if word { product#sext[0..+32]#[0..+64] } elif f == 0 { product#[0..+64] } else { upperProduct } }
+    else { calc.result }
+}

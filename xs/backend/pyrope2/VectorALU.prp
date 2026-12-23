@@ -1,0 +1,95 @@
+// Element operations from the OPIVV, OPIVX, OPIVI, OPMVV and OPMVX
+// tables. The low SEW bits are kept at writeback. Mask results use bit 0.
+pub comb mask(size:U2) -> (bits:U64) {
+  bits = match size {
+    == 0 { 255 }
+    == 1 { 65535 }
+    == 2 { 0xffffffff }
+    else { 0xffffffffffffffff }
+  }
+}
+pub comb extend(size:U2, x:U64) -> (value:U64) {
+  value = match size {
+    == 0 { x#sext[0..+8]#[0..+64] }
+    == 1 { x#sext[0..+16]#[0..+64] }
+    == 2 { x#sext[0..+32]#[0..+64] }
+    else { x }
+  }
+}
+
+// a is vs2, b is vs1, a scalar, or an immediate. d is the old destination.
+pub comb element(a:U64, b:U64, d:U64, fn:U6, form:U3, select:U1, size:U2) -> (legal:U1, result:U64) {
+  const full      = mask(size)
+  const x         = a & full
+  const y         = b & full
+  const sx        = extend(size, x=a)#sext[0..+64]
+  const sy        = extend(size, x=b)#sext[0..+64]
+  const amount    = b#[0..+6] & ((8 << size) - 1)
+  const imm       = form == 3
+  const vv        = form == 0
+  const iv        = vv or imm or form == 4
+  const mv        = form == 2 or form == 6
+  const cmp       = fn >= 24 and fn <= 31
+  const logic     = fn >= 9 and fn <= 11
+  const minMax    = fn >= 4 and fn <= 7
+  const shift     = fn == 37 or fn == 40 or fn == 41
+  const addSub    = fn == 0 or (fn == 2 and !imm) or (fn == 3 and !vv)
+  const compare   = cmp and !((fn == 26 or fn == 27) and imm) and !(fn >= 30 and vv)
+  const multiply  = (fn >= 36 and fn <= 39) or (fn >= 41 and fn <= 47 and fn#[0] != 0)
+  const reduce    = form == 2 and fn < 8
+  const maskLogic = form == 2 and cmp
+  legal = U1(
+    (
+      iv and (addSub or logic or (minMax and !imm) or shift or compare or fn == 23)
+    ) or (mv and multiply) or reduce or maskLogic
+  )
+  const less     = if fn#[0] != 0 { sx < sy } else { x < y }
+  const extreme  = if less != (fn#[1] != 0) { x } else { y }
+  const pred     = match fn#[0..+3] {
+    == 0 { x == y }
+    == 1 { x != y }
+    == 2 { less }
+    == 3 { less }
+    == 4 { less or x == y }
+    == 5 { less or x == y }
+    else { !less and x != y }
+  }
+  const logical  = match fn#[0..+3] {
+    == 0 { x & (y ^ full) }
+    == 1 { x & y }
+    == 2 { x | y }
+    == 3 { x ^ y }
+    == 4 { x | (y ^ full) }
+    == 5 { (x & y) ^ full }
+    == 6 { (x | y) ^ full }
+    else { (x ^ y) ^ full }
+  }
+  const width    = 8 << size
+  const product  = if fn == 38 { sx*y } elif fn == 39 { sx*sy } else { x*y }
+  const mac      = if fn#[2] == 0 { x } else { d }
+  const term     = if fn#[2] == 0 { d*y } else { product }
+  const selected = if maskLogic or (reduce and fn >= 1 and fn <= 3) or (iv and logic) {
+    logical
+  } elif mv and multiply {
+    if fn == 37 { product } elif fn <= 39 { product >> width } elif fn#[1] == 0 { mac + term } else { mac - term }
+  } elif cmp {
+    U1(pred)
+  } elif minMax {
+    extreme
+  } elif fn == 23 {
+    if select != 0 { y } else { x }
+  } elif fn == 2 {
+    x - y
+  } elif fn == 3 {
+    y - x
+  } elif fn == 37 {
+    x << amount
+  } elif fn == 40 {
+    x >> amount
+  } elif fn == 41 {
+    sx >> amount
+  } else {
+    x + y
+  }
+  result = selected#[0..+64] & full
+}

@@ -1,0 +1,130 @@
+const csr = import("../../../chipyard/pyrope2/CSRMap.address")
+
+pub type State = (status:U64, vec:U64, scratch:U64, epc:U64, cause:U64, tval:U64, cycles:U64, retired:U64, vc:U3)
+pub const initial:State = (cause=0, cycles=0, epc=0, retired=0, scratch=0, status=0x1800, tval=0, vc=0, vec=0)
+pub const vstart        = 0x008
+pub const vxsat         = 0x009
+pub const vxrm          = 0x00a
+pub const vcsr          = 0x00f
+
+// Machine-only execution with direct synchronous trap entry. All CSR
+// transactions read the pre-instruction value, including CSRRW rd==rs1.
+pub comb access<C>(
+  a:U64,
+  kind:U9,
+  start:Unsigned(bits=C.vlBits),
+  state:State,
+  vl:Unsigned(bits=C.vlBits),
+  x:U32,
+) -> (legal:U1, operand:U64, value:U64, write:U1) {
+  const id         = x#[20..+12]
+  const rs         = x#[15..+5]
+  const mode       = x#[12..+2]
+  const src        = if x#[14] != 0 { rs } else { a }
+  const wr         = mode == 1 or rs != 0
+  const vector     = (id >= vstart and id <= vxrm) or id == vcsr or (id >= csr.vl and id <= csr.vlenb)
+  const enabled    = C.hasVPU and state.status#[9..+2] != 0
+  const extensions = 0x8000000000000100 | U1(C.hasA) | (U1(C.hasM and C.hasDiv) << 12) | (U1(C.hasC) << 2)
+  mut supported = true
+  mut old:U64   = 0
+  if id == csr.mstatus {
+    old = state.status
+  } elif id == csr.misa {
+    old = extensions
+  } elif id == csr.mtvec {
+    old = state.vec
+  } elif id == csr.mscratch {
+    old = state.scratch
+  } elif id == csr.mepc {
+    old = state.epc
+  } elif id == csr.mcause {
+    old = state.cause
+  } elif id == csr.mtval {
+    old = state.tval
+  } elif id == csr.cycle or id == csr.mcycle {
+    old = state.cycles
+  } elif id == csr.instret or id == csr.minstret {
+    old = state.retired
+  } elif id == csr.vl {
+    old = vl
+  } elif id == csr.vtype {
+    old = (kind#[8] << 63) | kind#[0..+8]
+  } elif id == csr.vlenb {
+    old = C.vlen/8
+  } elif id == vstart {
+    old = start
+  } elif id == vcsr {
+    old = state.vc
+  } elif id == vxrm {
+    old = state.vc#[1..+2]
+  } elif id == vxsat {
+    old = state.vc#[0]
+  } else {
+    supported = id == csr.mhartid or id == csr.mvendorid or id == csr.marchid or id == csr.mimpid
+  }
+  legal   = U1(x#[0..+7] == 0x73 and mode != 0 and supported and (!vector or enabled) and !(wr and id#[10..+2] == 3))
+  write   = U1(legal != 0 and wr)
+  value   = old
+  operand = if mode == 1 { src } elif mode == 2 { old | src } else { old & (src ^ 0xffffffffffffffff) }
+}
+
+pub comb update<C>(
+  cause:U64,
+  commit:U1,
+  data:U64,
+  dirty:U1,
+  id:U12,
+  pc:U64,
+  prior:State,
+  ret:U1,
+  trap:U1,
+  tval:U64,
+  write:U1,
+) -> (state:State) {
+  mut next:State = prior
+  wrap next.cycles += 1
+  if commit != 0 {
+    wrap next.retired += 1
+    if write != 0 {
+      if id == csr.mtvec {
+        next.vec = data & 0xfffffffffffffffc
+      } elif id == csr.mscratch {
+        next.scratch = data
+      } elif id == csr.mepc {
+        next.epc = data & (if C.hasC { 0xfffffffffffffffe } else { 0xfffffffffffffffc })
+      } elif id == csr.mcause {
+        next.cause = data
+      } elif id == csr.mtval {
+        next.tval = data
+      } elif id == csr.mcycle {
+        next.cycles = data
+      } elif id == csr.minstret {
+        next.retired = data
+      } elif id == csr.mstatus {
+        next.status = (data & (if C.hasVPU { 0x688 } else { 0x88 })) | 0x1800
+      } elif id == vcsr {
+        next.vc = data#[0..+3]
+      } elif id == vxrm {
+        next.vc#[1..+2] = data#[0..+2]
+      } elif id == vxsat {
+        next.vc#[0] = data#[0]
+      }
+    }
+    if ret != 0 {
+      next.status#[3] = prior.status#[7]
+      next.status#[7] = 1
+    }
+  }
+  if dirty != 0 {
+    next.status#[9..+2] = 3
+  }
+  next.status#[63] = U1(next.status#[9..+2] == 3)
+  if trap != 0 {
+    next.epc        = pc
+    next.cause      = cause
+    next.tval       = tval
+    next.status#[7] = prior.status#[3]
+    next.status#[3] = 0
+  }
+  state = next
+}

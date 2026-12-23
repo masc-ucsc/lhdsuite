@@ -1,0 +1,8 @@
+ffeeffecffeaffe8
+fff6fff4fff2fff0
+fffefffcfffafff8
+0006000400020000
+000e000c000a0008
+fff4fff0ffecffe8
+ffeeffecffeaffe8
+fff6fff4fff2fff0
