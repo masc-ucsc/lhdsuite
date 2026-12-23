@@ -1,0 +1,78 @@
+const cfg   = import("../common/pyrope2/XSConfig")
+const u     = import("../backend/pyrope2/IntUop")
+const order = import("../mem/pyrope2/Order")
+const sets  = import("../mem/pyrope2/StoreSet.StoreSet")
+
+pub mod storeSets(
+  clock:Clock,
+  reset:Reset,
+  flush:U1,
+  dispatch:U2,
+  update:U1,
+  tail:U3,
+  unknown:U8,
+  alias:U1,
+) -> (strict:U1@[], target:U3@[], wait:U1@[]) {
+  mut ops:[2]u.Op<cfg.small> = nil
+  for i in 0..<2 {
+    const x  = if i == 0 { 0x23 } else { 3 }
+    const pc = if i == 0 { 0x80000004 } elif alias != 0 { 0x80000010 } else { 0x80000008 }
+    ops[i] = (
+      a=0,
+      b=0,
+      dst=0,
+      inst=(pc=pc, x=x, rvc=0, fault=0, offset=0, predicted=0),
+      rd=0,
+      slot=i + 2,
+      unit=if i == 0 { u.ordered } else { u.load },
+    )
+  }
+  const pair:order.Train<cfg.small> = (ld=3, st=2, valid=update)
+  const p                           = sets<C=cfg.small>(
+    clock,
+    reset,
+    flush,
+    tail,
+    ops,
+    fire=dispatch,
+    unresolved=unknown,
+    train=pair,
+    pc=0,
+    retry=0,
+  )
+  wait   = p.prediction[1].wait
+  strict = p.prediction[1].strict
+  target = p.prediction[1].store
+}
+
+test storeSets.training {
+  mut d = storeSets
+  tick 16 {
+    d.reset    = clock == 0
+    d.dispatch = if clock == 1 { 3 } elif clock == 5 or clock == 7 or clock == 13 { 1 } else { 0 }
+    d.update   = U1(clock == 2 or clock == 10)
+    d.tail     = if clock == 7 { 0 } else { 7 }
+    d.flush    = U1(clock == 4 or clock == 9 or clock == 12)
+    d.unknown  = if clock == 7 { 129 } else { 128 }
+    d.alias    = U1(clock == 14)
+    step
+    if clock == 1 or clock == 4 or clock == 9 or clock == 14 {
+      assert(d.wait == 0)
+    }
+    if clock == 5 or clock == 6 {
+      assert(d.wait == 1 and d.target == 7)
+    }
+    if clock == 6 {
+      assert(d.strict == 0)
+    }
+    if clock == 7 {
+      assert(d.wait == 1 and d.target == 0 and d.strict == 1)
+    }
+    if clock == 8 {
+      assert(d.wait == 1 and d.target == 7 and d.strict == 0)
+    }
+    if clock == 13 {
+      assert(d.strict == 1 and d.wait == 1)
+    }
+  }
+}

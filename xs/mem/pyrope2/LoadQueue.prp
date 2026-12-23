@@ -1,12 +1,20 @@
-const cfg       = import("../../common/pyrope2/XSConfig")
-const line      = import("../../cache/pyrope2/Line")
-const u         = import("../../backend/pyrope2/IntUop")
-const order     = import("Order")
-const scalar    = import("ScalarAccess")
-const replay    = import("LoadQueueReplay.LoadQueueReplay")
-const waitTable = import("WaitTable.WaitTable")
+const cfg     = import("../../common/pyrope2/XSConfig")
+const line    = import("../../cache/pyrope2/Line")
+const u       = import("../../backend/pyrope2/IntUop")
+const order   = import("Order")
+const scalar  = import("ScalarAccess")
+const replay  = import("LoadQueueReplay.LoadQueueReplay")
+const predict = import("StoreSet.StoreSet")
 
-type Entry<C> = (slot:u.Index<C>, base:u.Tag<C>, dst:u.Tag<C>, x:U32, barrier:U1, wait:U1)
+type Entry<C> = (
+  slot:u.Index<C>,
+  base:u.Tag<C>,
+  dst:u.Tag<C>,
+  x:U32,
+  barrier:U1,
+  strict:U1,
+  store:Unsigned(bits=std.clog2(C.storeQueue)),
+)
 
 // The virtual LQ retains loads through retirement. Each pipe selects its
 // oldest ready load. A response consumes the original slot at S2, even
@@ -27,6 +35,9 @@ pub mod LoadQueue<C=cfg.standard>(
   reset:Reset,
   resolving:Unsigned(bits=C.storeQueue),
   retry:U1,
+  train:order.Train<C>,
+  unresolved:Unsigned(bits=C.storeQueue),
+  storeTail:Unsigned(bits=std.clog2(C.storeQueue)),
   room:Unsigned(bits=C.loads),
   values:[C.loads]U64,
 ) -> (
@@ -50,29 +61,18 @@ pub mod LoadQueue<C=cfg.standard>(
   cassert(n >= C.renameWidth and n >= p and n >= 2 and C.decodeWidth == C.renameWidth)
   reg queue:[n]Entry<C>                                       = nil
   reg ready:Unsigned(bits=n):[reset_pin=reset]                = 0
+  reg waiting:Unsigned(bits=n):[reset_pin=reset]              = 0
   reg first:Unsigned(bits=b):[reset_pin=reset]                = 0
   reg tail:Unsigned(bits=b):[reset_pin=reset]                 = 0
   reg used:Unsigned(bits=b + 1):[reset_pin=reset]             = 0
   reg barriers:Unsigned(bits=C.robBits + 1):[reset_pin=reset] = 0
   space = U1(used + C.renameWidth <= n)
-  mut folded:[C.decodeWidth]Unsigned(bits=std.clog2(C.waitTableSize)) = nil
-  for i in 0..<C.renameWidth {
-    folded[i] = order.folded<C>(pc=ops[i].inst.pc)
-  }
-  const pred = waitTable<C>(
-    clock,
-    reset,
-    pc=folded,
-    update=retry,
-    address=order.folded<C>(pc=pc),
-    disable=0,
-    noSpecLoad=U1(!C.loadSpeculation),
-    timeout=0,
-  )
+  const pred = predict<C>(clock, reset, fire, flush, ops, pc, retry, train, tail=storeTail, unresolved)
   wire retryMask:Unsigned(bits=p) = nil
   wire miss:Unsigned(bits=p)      = nil
   wire indices:Unsigned(bits=p*b) = nil
   const replayQ = replay<C>(clock, reset, flush, again=retryMask, miss, index=indices)
+  mut waitingNext                          = waiting
   mut best:[p]Unsigned(bits=C.robBits + 1) = nil
   mut pick:[p]Unsigned(bits=b)             = 0
   for j in 0..<p {
@@ -80,10 +80,16 @@ pub mod LoadQueue<C=cfg.standard>(
   }
   for i in 0..<n {
     comptime const j = i%p
-    const op   = queue[i]
-    const rank = order.distance<C>(head, slot=op.slot)
-    if ready#[i] != 0 and replayQ.defer#[i] == 0 and busy#[op.base] == 0 and (op.barrier == 0 or rank == 0) and rank
-        < best[j] {
+    const op        = queue[i]
+    const rank      = order.distance<C>(head, slot=op.slot)
+    const dependent = waiting#[i] != 0 and unresolved#[op.store] != 0
+    waitingNext#[i] = U1(dependent)
+    if !dependent
+      and ready#[i] != 0
+      and replayQ.defer#[i] == 0
+      and busy#[op.base] == 0
+      and (op.barrier == 0 or rank == 0)
+      and rank < best[j] {
       best[j] = rank
       pick[j] = i
     }
@@ -120,7 +126,7 @@ pub mod LoadQueue<C=cfg.standard>(
     const deps   = f.unknown != 0
     const hold   = (rarSpace#[j] == 0 and op.slot != head)
       or f.blocked != 0
-      or (deps and (op.wait != 0 or room#[j] == 0 or (f.unknown & resolving) != 0))
+      or (deps and (op.strict != 0 or room#[j] == 0 or (f.unknown & resolving) != 0))
     const finish = active and (misaligned or (!hold and reply[j].ready != 0))
     const bad    = misaligned or reply[j].bad != 0
     const track  = finish and !bad and deps
@@ -183,22 +189,25 @@ pub mod LoadQueue<C=cfg.standard>(
     const op = ops[i]
     if fire#[i] != 0 {
       if op.unit == u.load {
-        queue[end%n] = (
+        queue[end%n]      = (
           barrier=U1(ordered != 0),
           base=op.a,
           dst=op.dst,
           slot=op.slot,
-          wait=pred.waitMask#[i],
+          store=pred.prediction[i].store,
+          strict=pred.prediction[i].strict,
           x=op.inst.x,
         )
-        next#[end]   = 1
-        end          = (end + 1)%n
+        next#[end]        = 1
+        waitingNext#[end] = pred.prediction[i].wait
+        end               = (end + 1)%n
         wrap count += 1
       } elif op.unit == u.ordered and op.inst.x#[0..+7] != 0x23 {
         wrap ordered += 1
       }
     }
   }
+  waiting  = if flush != 0 { 0 } else { waitingNext }
   ready    = if flush != 0 { 0 } else { next }
   tail     = if flush != 0 { 0 } else { end }
   first    = if flush != 0 { 0 } else { begin }

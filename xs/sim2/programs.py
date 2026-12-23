@@ -79,7 +79,7 @@ if __name__ == '__main__':
     config = {
         'ooo': 'cfg.standard',
         'oooSmall': 'cfg.small',
-        'ooo256': ('cfg.params(vlen=256,loadSpeculation=false,decodeWidth=4,renameWidth=4,commitWidth=4,rabWidth=4,'
+        'ooo256': ('cfg.params(vlen=256,loadSpeculation=false,storeSets=false,decodeWidth=4,renameWidth=4,commitWidth=4,rabWidth=4,'
                    'alus=4,branches=2,muls=1,intPregs=80,robSize=40,branchEntries=6,issueEntries=8)'),
         'oooBase': 'cfg.params(ubtb=false,hasM=false,hasVPU=false,hasC=false,hasA=false)',
         'standard': 'cfg.standard',
