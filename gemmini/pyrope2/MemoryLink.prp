@@ -1,0 +1,142 @@
+// TileLink-UL A/D subset. Address and mask name the same byte lanes.
+// The walker returns a checked mapping for one virtual page and direction.
+pub type Request<C>  = (
+  valid:U1,
+  opcode:U3,
+  size:U4,
+  address:U64,
+  mask:Unsigned(bits=C.beatBytes),
+  data:Unsigned(bits=C.dmaBusWidth),
+  source:Unsigned(bits=if C.maxInFlightMemReqs == 1 { 1 } else { std.clog2(C.maxInFlightMemReqs) }),
+  ready:U1,
+)
+pub type Response<C> = (
+  source:Unsigned(bits=if C.maxInFlightMemReqs == 1 { 1 } else { std.clog2(C.maxInFlightMemReqs) }),
+  ready:U1,
+  valid:U1,
+  data:Unsigned(bits=C.dmaBusWidth),
+  denied:U1,
+)
+pub type Translation = (valid:U1, vpn:U52, write:U1)
+pub type Refill      = (valid:U1, ppn:U52, fault:U1)
+
+mod FrontendTLB<C>(
+  clock:Clock,
+  flush:U1,
+  refill:Refill,
+  reset:Reset,
+  valid:U1,
+  virt:U1,
+  vpn:U52,
+  write:U1,
+) -> (fault:U1@[], hit:U1@[], ppn:U52@[], walk:Translation@[]) {
+  comptime const entries = if C.useSharedTLB { C.tlbSize } else { 2*C.tlbSize }
+  reg tags:[entries]U53                                = nil
+  reg pages:[entries]U52                               = nil
+  reg present:Unsigned(bits=entries):[reset_pin=reset] = 0
+  reg recent:U53                                       = nil
+  reg last:U52                                         = nil
+  reg fresh:U1:[reset_pin=reset]                       = 0
+  const tag      = vpn | (write << 52)
+  const index    = (vpn%C.tlbSize) + (if C.useSharedTLB { 0 } else { write*C.tlbSize })
+  const bypass   = virt == 0
+  const filtered = C.useTLBRegisterFilter and fresh != 0 and tag == recent
+  const found    = present#[index] != 0 and tags[index] == tag
+  const miss     = valid != 0 and !bypass and !found and !filtered and flush == 0
+  walk  = (valid=U1(miss), vpn=vpn, write=write)
+  fault = U1(miss and refill.valid != 0 and refill.fault != 0)
+  ppn   = if bypass { vpn } elif filtered { last } else { pages[index] }
+  hit   = U1(bypass or filtered or found)
+  if flush != 0 {
+    fresh   = 0
+    present = 0
+  } elif miss and refill.valid != 0 and refill.fault == 0 {
+    tags[index]     = tag
+    pages[index]    = refill.ppn
+    present#[index] = 1
+    recent          = tag
+    last            = refill.ppn
+    fresh           = 1
+  }
+}
+
+// A single outstanding element permits arbitrary response stalls. Misaligned
+// elements are split into byte requests, translating again at page crossings.
+pub mod Transfer<C>(
+  address:U64,
+  bus:Response<C>,
+  bytes:U8,
+  clock:Clock,
+  data:Unsigned(bits=C.accBits),
+  discard:U1,
+  flush:U1,
+  refill:Refill,
+  reset:Reset,
+  valid:U1,
+  virt:U1,
+  write:U1,
+) -> (done:U1@[], interrupt:U1@[], request:Request<C>@[], value:Unsigned(bits=C.accBits)@[], walk:Translation@[]) {
+  reg waiting:U1:[reset_pin=reset]     = 0
+  reg failed:U1:[reset_pin=reset]      = 0
+  reg offset:U8:[reset_pin=reset]      = 0
+  reg partial:Unsigned(bits=C.accBits) = nil
+  const current     = (address + offset)#[0..+64]
+  const active      = valid != 0 and waiting == 0 and failed == 0 and flush == 0
+  const translation = FrontendTLB<C=C>(
+    clock,
+    flush,
+    refill,
+    reset,
+    valid=U1(active),
+    virt,
+    vpn=current#[12..+52],
+    write,
+  )
+  walk      = translation.walk
+  interrupt = failed
+  const physical = (translation.ppn << 12) | current#[0..+12]
+  const lane     = current#[0..<std.clog2(C.beatBytes)]
+  mut size:U4 = 0
+  for n in 1..=std.clog2(C.beatBytes) {
+    if bytes == 1 << n and address#[0..+n] == 0 {
+      size = n
+    }
+  }
+  const count = (1 << size)#[0..+8]
+  const shift = offset#[0..<std.clog2(C.accBits)]*8
+  const mask  = (((1 << count#[0..<std.clog2(C.beatBytes + 1)]) - 1) << lane)#[0..<C.beatBytes]
+  const send  = active and translation.hit != 0
+  request = (
+    valid=U1(send),
+    opcode=if write != 0 { 0 } else { 4 },
+    size=size,
+    address=physical,
+    mask=mask,
+    data=if write != 0 { ((data >> shift) << (lane*8))#[0..<C.dmaBusWidth] } else { 0 },
+    source=0,
+    ready=waiting,
+  )
+  const response  = waiting != 0 and bus.valid != 0
+  const success   = response and bus.denied == 0
+  const skip      = flush != 0 and discard != 0 and failed != 0
+  const chunk     = bus.data >> (lane*8)
+  const assembled = if offset == 0 { chunk#[0..<C.accBits] } else { (partial | (chunk#[0..+8] << shift))#[0..<C.accBits] }
+  value = if skip { 0 } elif count == 1 and offset == 0 { assembled#[0..+8] } else { assembled }
+  done  = U1(skip or (success and offset + count >= bytes))
+  if flush != 0 {
+    failed = 0
+  } elif translation.fault != 0 or (response and bus.denied != 0) {
+    failed = 1
+  }
+  if send and bus.ready != 0 {
+    waiting = 1
+  } elif response {
+    waiting = 0
+  }
+  if done != 0 {
+    offset = 0
+  } elif success {
+    partial = value
+    offset  = (offset + count)#[0..+8]
+  }
+}

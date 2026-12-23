@@ -1,0 +1,208 @@
+const isa = import("GemminiISA")
+
+// A tile contains batches x output rows x output columns x output channels.
+// Walk the receptive field in place, issuing zero loads for padded pixels.
+// Each scalar pixel multiplies a contiguous output-channel vector.
+pub mod LoopConv<C>(
+  accept:U1,
+  clock:Clock,
+  request:isa.Issue,
+  reset:Reset,
+) -> (issue:isa.Issue@[], last:U1@[], skip:U1@[]) {
+  reg shape:U128                  = nil
+  reg pool:U128                   = nil
+  reg kernel:U128                 = nil
+  reg output:U128                 = nil
+  reg weights:U128                = nil
+  reg input:U128                  = nil
+  reg batch:U16:[reset_pin=reset] = 0
+  reg och:U16:[reset_pin=reset]   = 0
+  reg y:U16:[reset_pin=reset]     = 0
+  reg x:U16:[reset_pin=reset]     = 0
+  reg ky:U16:[reset_pin=reset]    = 0
+  reg kx:U16:[reset_pin=reset]    = 0
+  reg ch:U16:[reset_pin=reset]    = 0
+  reg phase:U4:[reset_pin=reset]  = 0
+  reg half:U1:[reset_pin=reset]   = 0
+  const flags        = request.rs1
+  const mode         = request.rs2
+  const dw           = C.hasDwConvs and flags#[6] != 0
+  const rotate       = C.hasTrainingConvs and flags#[1] != 0
+  const outT         = C.hasTrainingConvs and flags#[2] != 0
+  const w1203        = C.hasTrainingConvs and flags#[3] != 0
+  const w0132        = C.hasTrainingConvs and flags#[4] != 0
+  const inT          = C.hasTrainingConvs and flags#[5] != 0
+  const dilated      = C.hasTrainingConvs and mode#[2] != 0
+  const pooling      = C.hasMaxPool and mode#[0] == 0
+  const batchSize    = shape#[0..+16]
+  const inRows       = shape#[16..+16]
+  const inChannels   = shape#[32..+16]
+  const outChannels  = shape#[48..+16]
+  const outRows      = shape#[64..+16]
+  const outCols      = shape#[96..+16]
+  const stride       = shape#[112..+8]
+  const batches      = pool#[112..+16]
+  const channels     = pool#[64..+16]
+  const side         = pool#[48..+16]
+  const kRows        = kernel#[48..+16]
+  const kCols        = kernel#[32..+16]
+  const kChannels    = if dw { 1 } else { kernel#[16..+16] }
+  const inCols       = kernel#[64..+16]
+  const rows         = output#[48..+16]
+  const cols         = output#[64..+16]
+  const dilation     = output#[0..+10]
+  const inStride     = output#[112..+16]
+  const wStride      = output#[96..+16]
+  const outStride    = output#[80..+16]
+  const groupSize    = if dw or w0132 { 1 } else { C.dim }
+  const lanes        = (if och + groupSize > channels { channels - och } else { groupSize })#[0..+16]
+  const py           = y*stride + ky*dilation
+  const px           = x*stride + kx*dilation
+  const iy           = (py - kernel#[96..+16])#[0..+32]
+  const ix           = (px - kernel#[0..+16])#[0..+32]
+  const sy           = if dilated { iy >> 1 } else { iy }
+  const sx           = if dilated { ix >> 1 } else { ix }
+  const padded       = sy >= inRows
+    or sx >= inCols
+    or (dilated and (iy#[0] != 0 or ix#[0] != 0))
+    or py + kernel#[88..+8] >= (rows - 1)*stride + (kRows - 1)*dilation + 1
+    or px + kernel#[112..+16] >= (cols - 1)*stride + (kCols - 1)*dilation + 1
+  const ic           = if dw { och } else { ch }
+  const inputOffset  = if inT { ((ic*inRows + sy)*inCols + sx)*batchSize + batch }
+    else { ((batch*inRows + sy)*inCols + sx)*inStride + ic }
+  const ry           = if rotate { kRows - ky - 1 } else { ky }
+  const rx           = if rotate { kCols - kx - 1 } else { kx }
+  const pos          = ry*side + rx
+  const weightOffset = if dw { pos }
+    elif w1203 { (ch*side*side + pos)*outChannels + och }
+    elif w0132 { (pos*outChannels + och)*inChannels + ch }
+    else { (pos*inChannels + ch)*wStride + och }
+  const outOffset    = if pooling { batch*shape#[80..+16]*pool#[32..+16]*outStride + och }
+    elif outT { ((y*outCols + x)*batchSize + batch)*outChannels + och }
+    else { ((batch*outRows + y)*outCols + x)*outStride + och }
+  const a            = if flags#[18..+2] == 2 { C.spRows/2 } else { 0 }
+  const b            = (if flags#[16..+2] == 1 { C.spRows/2 } else { C.spRows }) - C.dim
+  const base         = (isa.accumulator + half*(C.accRows/2) + ((och/groupSize)*batches + batch)*rows*cols)#[0..+32]
+  const dst          = (base + y*cols + x)#[0..+32]
+  const pixel        = isa.operand(address=a, cols=1, rows=1)
+  const filter       = isa.operand(address=b, cols=lanes, rows=1)
+  const finalPixel   = x + 1 >= cols and y + 1 >= rows
+  const finalTerm    = ch + 1 >= kChannels and kx + 1 >= kCols and ky + 1 >= kRows
+  const firstTerm    = ch == 0 and kx == 0 and ky == 0
+  const storeConfig  = 2
+    | (mode#[3..+2] << 2)
+    | (
+      if pooling {
+        (pool#[8..+2] << 4)
+          | (pool#[16..+2] << 6)
+          | (output#[21..+2] << 8)
+          | (kernel#[80..+2] << 10)
+          | (pool#[32..+8] << 24)
+          | (pool#[96..+8] << 32)
+          | (pool#[80..+8] << 40)
+          | (rows#[0..+8] << 48)
+          | (cols#[0..+8] << 56)
+      } else {
+        0
+      }
+    )
+  skip = 0
+  if phase == 0 {
+    issue = (funct=isa.config, rs1=1 | (1 << 8) | (C.dim << 16) | (isa.identity << 32), rs2=0)
+    skip  = U1(!(firstTerm and x == 0 and y == 0))
+  } elif phase == 1 {
+    issue = (funct=isa.config, rs1=9 | (1 << 8) | (C.dim << 16) | (isa.identity << 32), rs2=0)
+    skip  = U1(!(firstTerm and x == 0 and y == 0))
+  } elif phase == 2 {
+    issue = (funct=isa.config, rs1=17 | (1 << 8) | (C.dim << 16) | (isa.identity << 32), rs2=0)
+    skip  = U1(!(firstTerm and x == 0 and y == 0))
+  } elif phase == 3 {
+    issue = (
+      funct=isa.load3,
+      rs1=if flags#[0] != 0 { 0 } else { (input#[0..+64] + och*(C.accBits/8))#[0..+64] },
+      rs2=isa.operand(address=dst, cols=lanes, rows=1),
+    )
+    skip  = U1(!firstTerm or (input#[0..+64] == 0 and flags#[0] == 0))
+  } elif phase == 4 {
+    issue = (funct=isa.load, rs1=if padded { 0 } else { (input#[64..+64] + inputOffset*(C.inputBits/8))#[0..+64] }, rs2=pixel)
+  } elif phase == 5 {
+    issue = (funct=isa.load2, rs1=(weights#[0..+64] + weightOffset*(C.weightBits/8))#[0..+64], rs2=filter)
+  } elif phase == 6 {
+    issue = (funct=isa.preload, rs1=filter, rs2=isa.operand(address=dst | isa.accumulate, cols=lanes, rows=1))
+  } elif phase == 7 {
+    issue = (funct=isa.flip, rs1=pixel, rs2=isa.garbage)
+  } elif phase == 8 {
+    issue = (funct=isa.config, rs1=storeConfig, rs2=0xffffffff00000000 | (outStride*(C.inputBits/8)))
+    skip  = U1(!finalTerm or (pooling and !finalPixel))
+  } else {
+    issue = (
+      funct=isa.store,
+      rs1=(weights#[64..+64] + outOffset*(C.inputBits/8))#[0..+64],
+      rs2=isa.operand(address=if pooling { base } else { dst }, cols=lanes, rows=if pooling { 0 } else { 1 }),
+    )
+    skip  = U1(!finalTerm or (pooling and !finalPixel) or weights#[64..+64] == 0)
+  }
+  last = U1(phase == 9 and finalPixel and finalTerm and och + groupSize >= channels and batch + 1 >= batches)
+  const pair = request.rs1 | (request.rs2 << 64)
+  if accept != 0 {
+    if request.funct == 16 {
+      shape = pair
+    }
+    if request.funct == 17 {
+      pool = pair
+    }
+    if request.funct == 18 {
+      kernel = pair
+    }
+    if request.funct == 19 {
+      output = pair
+    }
+    if request.funct == 20 {
+      weights = pair
+    }
+    if request.funct == 21 {
+      input = pair
+    }
+    if request.funct == isa.conv {
+      if phase == 9 {
+        phase = 0
+        if last != 0 and weights#[64..+64] != 0 {
+          half = half ^ 1
+        }
+        if ch + 1 >= kChannels {
+          ch = 0
+          if kx + 1 >= kCols {
+            kx = 0
+            if ky + 1 >= kRows {
+              ky = 0
+              if x + 1 >= cols {
+                x = 0
+                if y + 1 >= rows {
+                  y = 0
+                  if och + groupSize >= channels {
+                    och   = 0
+                    batch = if batch + 1 >= batches { 0 } else { (batch + 1)#[0..+16] }
+                  } else {
+                    och = (och + groupSize)#[0..+16]
+                  }
+                } else {
+                  y = (y + 1)#[0..+16]
+                }
+              } else {
+                x = (x + 1)#[0..+16]
+              }
+            } else {
+              ky = (ky + 1)#[0..+16]
+            }
+          } else {
+            kx = (kx + 1)#[0..+16]
+          }
+        } else {
+          ch = (ch + 1)#[0..+16]
+        }
+      } else {
+        phase = (phase + 1)#[0..+4]
+      }
+    }
+  }
+}

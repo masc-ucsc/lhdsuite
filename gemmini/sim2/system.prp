@@ -1,0 +1,385 @@
+const dut  = import("../pyrope2/Gemmini.Gemmini")
+const link = import("../pyrope2/MemoryLink")
+const isa  = import("../pyrope2/GemminiISA")
+const cfg  = import("../pyrope2/GemminiConfig")
+
+// Independent byte-addressed memory. Addresses 128 and 132 hold the two
+// operands [1 2; 3 4] and [5 6; 7 8]. Alternate A-channel stalls.
+pub mod system(
+  clock:Clock,
+  reset:Reset,
+  cycle:U16,
+  funct:U7,
+  rs1:U64,
+  rs2:U64,
+  valid:U1,
+) -> (busy:U1@[], reads:U16@[], ready:U1@[], reply:U1@[], response:U32@[], result:U64@[], writes:U16@[]) {
+  const cmd:isa.Command = (funct=funct, rs1=rs1, rs2=rs2, rd=3)
+  reg pending:U1:[reset_pin=reset]     = 0
+  reg readCount:U16:[reset_pin=reset]  = 0
+  reg writeCount:U16:[reset_pin=reset] = 0
+  reg output:U64:[reset_pin=reset]     = 0
+  const bus:link.Response<cfg.tiny> = (data=0x0807060504030201, denied=0, ready=cycle#[0], source=0, valid=pending)
+  const refill:link.Refill          = (fault=0, ppn=0, valid=0)
+  const g                           = dut<C=cfg.tiny>(clock, reset, valid, cmd, responseReady=1, virt=0, bus, refill, external=0)
+  ready    = g.ready
+  busy     = g.busy
+  reads    = readCount
+  writes   = writeCount
+  result   = output
+  reply    = g.responseValid
+  response = g.result
+  const a = g.request
+  if pending != 0 and a.ready != 0 {
+    pending = 0
+  }
+  if a.valid != 0 and bus.ready != 0 {
+    pending = 1
+    if a.opcode == 4 {
+      readCount = (readCount + 1)#[0..+16]
+    } else {
+      for i in 0..<8 {
+        if a.mask#[i] != 0 {
+          output#[(i*8)..+8] = a.data#[(i*8)..+8]
+        }
+      }
+      writeCount = (writeCount + 1)#[0..+16]
+    }
+  }
+}
+
+test system.matmul {
+  mut d = system
+  tick 160 {
+    d.reset = clock == 0
+    d.cycle = clock
+    d.valid = U1(clock > 0 and clock <= 10)
+    d.funct = if clock <= 4 { 0 } elif clock < 10 { clock + 4 } else { 8 }
+    d.rs1   = if clock == 1 { 0x3f80000000010004 }
+      elif clock == 2 { 0x3f80000000020101 }
+      elif clock == 3 { 0x3f80000000020109 }
+      elif clock == 4 or clock == 8 { 2 }
+      elif clock == 6 { 128 }
+      else { 0 }
+    d.rs2   = if clock == 1 { 1 << 48 }
+      elif clock == 4 { 0x3f80000000000002 }
+      elif clock == 5 { 0x100010001 }
+      elif clock == 6 { 132 }
+      elif clock == 7 { 256 }
+      elif clock == 10 { 0 }
+      else { 2 }
+    step
+    if clock == 159 {
+      assert(d.busy == 0)
+      assert(d.reads == 8)
+      assert(d.writes == 4)
+      assert(d.result == 0x322b1613)
+    }
+  }
+}
+
+test system.outputStationary {
+  mut d = system
+  tick 200 {
+    d.reset = clock == 0
+    d.cycle = clock
+    d.valid = U1(clock > 0 and clock <= 8)
+    d.funct = if clock == 1 { 0 }
+      elif clock == 2 { 0 }
+      elif clock == 3 { 0 }
+      elif clock == 4 { 2 }
+      elif clock == 5 { 2 }
+      elif clock == 6 { 6 }
+      elif clock == 7 { 4 }
+      elif clock == 8 { 3 }
+      else { 0 }
+    d.rs1   = if clock == 1 { 0x3f80000000010000 }
+      elif clock == 2 { 0x3f80000000020101 }
+      elif clock == 3 { 2 }
+      elif clock == 4 { 128 }
+      elif clock == 5 { 132 }
+      elif clock == 6 { 0xffffffff }
+      elif clock == 7 { 0x2000200000000 }
+      elif clock == 8 { 256 }
+      else { 0 }
+    d.rs2   = if clock == 1 { 1 << 48 }
+      elif clock == 2 { 2 }
+      elif clock == 3 { 0x3f80000000000002 }
+      elif clock == 4 { 0x2000200000000 }
+      elif clock == 5 { 0x2000200000002 }
+      elif clock == 6 { 0x2000280000000 }
+      elif clock == 7 { 0x2000200000002 }
+      elif clock == 8 { 0x2000280000000 }
+      else { 0 }
+    step
+    if clock == 199 {
+      assert(d.busy == 0)
+      assert(d.reads == 8)
+      assert(d.writes == 4)
+      assert(d.result == 0x322b1613)
+    }
+  }
+}
+
+test system.convolution {
+  mut d = system
+  tick 260 {
+    d.reset = clock == 0
+    d.cycle = clock
+    d.valid = U1(clock > 0 and clock <= 9)
+    d.funct = if clock == 1 { 0 }
+      elif clock == 2 { 0 }
+      elif clock == 3 { 16 }
+      elif clock == 4 { 17 }
+      elif clock == 5 { 18 }
+      elif clock == 6 { 19 }
+      elif clock == 7 { 20 }
+      elif clock == 8 { 21 }
+      elif clock == 9 { 15 }
+      else { 0 }
+    d.rs1   = if clock == 1 { 0x3f80000000010004 }
+      elif clock == 2 { 2 }
+      elif clock == 3 { 0x2000200010001 }
+      elif clock == 4 { 0x1000100010100 }
+      elif clock == 5 { 0x1000100020000 }
+      elif clock == 6 { 0x1000000000001 }
+      elif clock == 7 { 132 }
+      elif clock == 8 { 0 }
+      elif clock == 9 { 1 }
+      else { 0 }
+    d.rs2   = if clock == 1 { 1 << 48 }
+      elif clock == 2 { 0x3f80000000000002 }
+      elif clock == 3 { 0x1000100010001 }
+      elif clock == 4 { 0x1000100010002 }
+      elif clock == 5 { 1 }
+      elif clock == 6 { 0x2000200020001 }
+      elif clock == 7 { 256 }
+      elif clock == 8 { 128 }
+      elif clock == 9 { 1 }
+      else { 0 }
+    step
+    if clock == 259 {
+      assert(d.busy == 0)
+      assert(d.reads == 6)
+      assert(d.writes == 2)
+      assert(d.result == 0x1613)
+    }
+  }
+}
+
+test system.pooling {
+  mut d = system
+  tick 120 {
+    d.reset = clock == 0
+    d.cycle = clock
+    d.valid = U1(clock > 0 and clock <= 4)
+    d.funct = if clock == 1 { 0 } elif clock == 2 { 0 } elif clock == 3 { 2 } elif clock == 4 { 3 } else { 0 }
+    d.rs1   = if clock == 1 { 0x3f80000000020101 }
+      elif clock == 2 { 0x0202010101000092 }
+      elif clock == 3 { 128 }
+      elif clock == 4 { 256 }
+      else { 0 }
+    d.rs2   = if clock == 1 { 2 }
+      elif clock == 2 { 0x3f80000000000001 }
+      elif clock == 3 { 0x4000100000000 }
+      elif clock == 4 { 0x100000000 }
+      else { 0 }
+    step
+    if clock == 119 {
+      assert(d.busy == 0)
+      assert(d.reads == 4)
+      assert(d.writes == 1)
+      assert(d.result == 7)
+    }
+  }
+}
+
+test system.accumulate {
+  mut d = system
+  tick 120 {
+    d.reset = clock == 0
+    d.cycle = clock
+    d.valid = U1(clock > 0 and clock <= 5)
+    d.funct = if clock == 1 { 0 } elif clock == 2 { 0 } elif clock == 3 { 2 } elif clock == 4 { 2 } elif clock == 5 { 3 } else { 0 }
+    d.rs1   = if clock == 1 { 0x3f80000000020105 }
+      elif clock == 2 { 2 }
+      elif clock == 3 { 128 }
+      elif clock == 4 { 132 }
+      elif clock == 5 { 256 }
+      else { 0 }
+    d.rs2   = if clock == 1 { 2 }
+      elif clock == 2 { 0x3f80000000000002 }
+      elif clock == 3 { 0x2000280000000 }
+      elif clock == 4 { 0x20002c0000000 }
+      elif clock == 5 { 0x2000280000000 }
+      else { 0 }
+    step
+    if clock == 119 {
+      assert(d.busy == 0)
+      assert(d.reads == 8)
+      assert(d.writes == 4)
+      assert(d.result == 0xc0a0806)
+    }
+  }
+}
+
+test system.zeroAndRepeat {
+  mut d = system
+  tick 90 {
+    d.reset = clock == 0
+    d.cycle = clock
+    d.valid = U1(clock > 0 and clock <= 5)
+    d.funct = if clock == 1 { 0 } elif clock == 2 { 0 } elif clock == 3 { 2 } elif clock == 4 { 2 } elif clock == 5 { 3 } else { 0 }
+    d.rs1   = if clock == 1 { 0x3f80000000020101 }
+      elif clock == 2 { 2 }
+      elif clock == 3 { 128 }
+      elif clock == 4 { 0 }
+      elif clock == 5 { 256 }
+      else { 0 }
+    d.rs2   = if clock == 1 { 0 }
+      elif clock == 2 { 0x3f80000000000002 }
+      elif clock == 3 { 0x2000200000000 }
+      elif clock == 4 { 0x2000100000000 }
+      elif clock == 5 { 0x2000200000000 }
+      else { 0 }
+    step
+    if clock == 89 {
+      assert(d.busy == 0)
+      assert(d.reads == 4)
+      assert(d.writes == 4)
+      assert(d.result == 0x02000200)
+    }
+  }
+}
+
+test system.storeLocal {
+  mut d = system
+  tick 100 {
+    d.reset = clock == 0
+    d.cycle = clock
+    d.valid = U1(clock > 0 and clock <= 5)
+    d.funct = if clock == 1 { 0 }
+      elif clock == 2 { 0 }
+      elif clock == 3 { 2 }
+      elif clock == 4 { 23 }
+      elif clock == 5 { 3 }
+      else { 0 }
+    d.rs1   = if clock == 1 { 0x3f80000000020101 }
+      elif clock == 2 { 2 }
+      elif clock == 3 { 128 }
+      elif clock == 4 { 0x100000002 }
+      elif clock == 5 { 256 }
+      else { 0 }
+    d.rs2   = if clock == 1 { 2 }
+      elif clock == 2 { 0x3f80000000000002 }
+      elif clock == 3 { 0x2000200000000 }
+      elif clock == 4 { 0x2000200000000 }
+      elif clock == 5 { 0x2000200000002 }
+      else { 0 }
+    step
+    if clock == 99 {
+      assert(d.busy == 0)
+      assert(d.reads == 4)
+      assert(d.writes == 4)
+      assert(d.result == 0x04030201)
+    }
+  }
+}
+
+test system.paddedTranspose {
+  mut d = system
+  tick 150 {
+    d.reset = clock == 0
+    d.cycle = clock
+    d.valid = U1(clock > 0 and clock <= 10)
+    d.funct = if clock == 1 { 0 }
+      elif clock == 2 { 0 }
+      elif clock == 3 { 0 }
+      elif clock == 4 { 0 }
+      elif clock == 5 { 9 }
+      elif clock == 6 { 10 }
+      elif clock == 7 { 11 }
+      elif clock == 8 { 12 }
+      elif clock == 9 { 13 }
+      elif clock == 10 { 8 }
+      else { 0 }
+    d.rs1   = if clock == 1 { 0x3f80000000010004 }
+      elif clock == 2 { 0x3f80000000020101 }
+      elif clock == 3 { 0x3f80000000020109 }
+      elif clock == 4 { 2 }
+      elif clock == 5 { 0x10000 }
+      elif clock == 6 { 128 }
+      elif clock == 7 { 0 }
+      elif clock == 8 { 2 }
+      elif clock == 9 { 0 }
+      elif clock == 10 { 0 }
+      else { 0 }
+    d.rs2   = if clock == 1 { 1 << 48 }
+      elif clock == 2 { 2 }
+      elif clock == 3 { 2 }
+      elif clock == 4 { 0x3f80000000000002 }
+      elif clock == 5 { 0x100010001 }
+      elif clock == 6 { 132 }
+      elif clock == 7 { 256 }
+      elif clock == 8 { 2 }
+      elif clock == 9 { 2 }
+      elif clock == 10 { 3 }
+      else { 0 }
+    step
+    if clock == 149 {
+      assert(d.busy == 0)
+      assert(d.reads == 6)
+      assert(d.writes == 2)
+      assert(d.result == 0x220017)
+    }
+  }
+}
+
+test system.partialSums {
+  mut d = system
+  tick 240 {
+    d.reset = clock == 0
+    d.cycle = clock
+    d.valid = U1(clock > 0 and clock <= 10)
+    d.funct = if clock == 1 { 0 }
+      elif clock == 2 { 0 }
+      elif clock == 3 { 0 }
+      elif clock == 4 { 0 }
+      elif clock == 5 { 9 }
+      elif clock == 6 { 10 }
+      elif clock == 7 { 11 }
+      elif clock == 8 { 12 }
+      elif clock == 9 { 13 }
+      elif clock == 10 { 8 }
+      else { 0 }
+    d.rs1   = if clock == 1 { 0x3f80000000010004 }
+      elif clock == 2 { 0x3f80000000020101 }
+      elif clock == 3 { 0x3f80000000020109 }
+      elif clock == 4 { 2 }
+      elif clock == 5 { 0 }
+      elif clock == 6 { 128 }
+      elif clock == 7 { 0 }
+      elif clock == 8 { 4 }
+      elif clock == 9 { 0 }
+      elif clock == 10 { 0 }
+      else { 0 }
+    d.rs2   = if clock == 1 { 1 << 48 }
+      elif clock == 2 { 4 }
+      elif clock == 3 { 2 }
+      elif clock == 4 { 0x3f80000000000002 }
+      elif clock == 5 { 0x200010001 }
+      elif clock == 6 { 128 }
+      elif clock == 7 { 256 }
+      elif clock == 8 { 2 }
+      elif clock == 9 { 2 }
+      elif clock == 10 { 0 }
+      else { 0 }
+    step
+    if clock == 239 {
+      assert(d.busy == 0)
+      assert(d.reads == 16)
+      assert(d.writes == 4)
+      assert(d.result == 0x7f723c32)
+    }
+  }
+}

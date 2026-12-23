@@ -1,0 +1,196 @@
+const ahead     = import("ReadAhead.ReadAhead")
+const floating  = import("FloatingPoint")
+const isa       = import("GemminiISA")
+const link      = import("MemoryLink")
+const math      = import("Arithmetic")
+const normalize = import("Normalizer.Normalizer")
+
+// Row/column counters are held through translation and bus backpressure.
+// A zero input pointer writes zeros. A zero stride broadcasts a DRAM row.
+pub mod DMA<C>::[
+  timecheck=false
+](
+  active:U1,
+  bus:link.Response<C>,
+  clock:Clock,
+  cmd:isa.Issue,
+  config:isa.Issue,
+  discard:U1,
+  flush:U1,
+  ld:isa.Load,
+  normConfig:U1,
+  read:Unsigned(bits=C.accWidth),
+  refill:link.Refill,
+  reset:Reset,
+  st:isa.Store,
+  virt:U1,
+) -> (
+  address:U32@[],
+  data:Unsigned(bits=C.accWidth)@[],
+  done:U1@[],
+  interrupt:U1@[],
+  mask:Unsigned(bits=C.dim)@[],
+  request:link.Request<C>@[],
+  walk:link.Translation@[],
+  write:U1@[],
+) {
+  type Element = Unsigned(bits=C.accBits)
+  type Lane    = Unsigned(bits=std.clog2(C.dim))
+  reg row:U16:[reset_pin=reset]        = 0
+  reg col:U16:[reset_pin=reset]        = 0
+  reg repeatIndex:U8:[reset_pin=reset] = 0
+  reg poolCol:U8:[reset_pin=reset]     = 0
+  reg wy:U2:[reset_pin=reset]          = 0
+  reg wx:U2:[reset_pin=reset]          = 0
+  reg largest:Element                  = nil
+  reg copyPending:U1:[reset_pin=reset] = 0
+  reg copied:Element                   = nil
+  const local = cmd.rs2#[0..+32]
+  const cols = cmd.rs2#[32..+16]
+  const rows = cmd.rs2#[48..+16]
+  const copy = cmd.funct == isa.storeSpad
+  const store = cmd.funct == isa.store or copy
+  const acc = local#[31] != 0
+  const wide = acc and (if store { (local#[29] != 0 and C.accReadFullWidth) or !C.accReadSmallWidth } else { ld.narrow == 0 })
+  const bytes:U8 = if wide { C.accBits/8 } else { C.inputBits/8 }
+  const zero = !store and cmd.rs1 == 0
+  const pool = C.hasMaxPool and store and !copy and st.poolStride != 0
+  const flat = C.hasMaxPool and store and !copy and st.poolStride == 0 and st.poolSize != 0
+  const py = (row*st.poolStride + wy - st.top)#[0..+16]
+  const px = (poolCol*st.poolStride + wx - st.left)#[0..+16]
+  const padding = pool and (py >= st.rows or px >= st.cols)
+  const lastSample = !pool or (wy + 1 >= st.poolSize and wx + 1 >= st.poolSize)
+  const srcRow = if pool { py*st.cols + px } else { row }
+  const blockStride = if store { C.dim } else { ld.blockStride }
+  const base = (local + srcRow + (col/C.dim)*blockStride)#[0..+32]
+  const repeats = if C.hasFirstLayerOptimizations and !store and !acc and ld.pixels > 1 { ld.pixels } else { 1 }
+  const repeated = repeatIndex*cols + col
+  const lane:Lane = col#[0..<std.clog2(C.dim)]
+  const dstLane:Lane = repeated#[0..<std.clog2(C.dim)]
+  const copyAddress = (cmd.rs1#[0..+32] + row*cmd.rs1#[32..+32] + (col/C.dim)*C.dim)#[0..+32]
+  address = if copyPending != 0 { copyAddress } else { (base - repeatIndex)#[0..+32] }
+  const withinHalf     = base%(C.spRows/2) >= repeatIndex
+  const selected       = read#[(lane*C.accBits)..+C.accBits]
+  const norm           = if C.hasNormalizations and store and acc { local#[26..+3] } else { 0 }
+  const lastCol        = col + 1 >= cols
+  const endRow         = if pool { row + 1 >= st.poolRows and poolCol + 1 >= st.poolCols }
+    elif flat { row + 1 >= st.rows*st.cols }
+    else { row + 1 >= rows }
+  const reduced        = normalize<C=C>(
+    clock,
+    reset,
+    enable=U1(active != 0 and norm != 0),
+    op=norm,
+    last=U1(lastCol),
+    value=selected,
+    activation=st.activation,
+    configure=normConfig,
+    config,
+  )
+  const small          = math.down<C=C>(x=reduced.result, factor=st.scale)
+  const sample:Element = if padding { 0 }
+    elif wide or !acc { selected }
+    elif reduced.direct != 0 { reduced.result }
+    else { small#sext[0..<C.inputBits]#[0..<C.accBits] }
+  const maximum        = if (wx == 0 and wy == 0) or sample#sext[0..<C.accBits] > largest#sext[0..<C.accBits] { sample }
+    else { largest }
+  const stride         = if store { st.stride } else { ld.stride }
+  const dramRow        = if pool { row*st.poolDim + poolCol } else { row }
+  const vaddr          = (cmd.rs1 + dramRow*stride + col*bytes)#[0..+64]
+  const rowBase        = (cmd.rs1 + dramRow*stride)#[0..+64]
+  const length         = (cols*bytes)#[0..+32]
+  const streamed       = active != 0
+    and !store
+    and !zero
+    and virt == 0
+    and repeats == 1
+    and length != 0
+    and length%C.beatBytes == 0
+    and rowBase%C.beatBytes == 0
+  const stream         = ahead<C=C>(
+    clock,
+    reset,
+    active=U1(streamed),
+    base=rowBase,
+    length,
+    position=(col*bytes)#[0..+32],
+    bytes,
+    bus,
+    flush,
+    discard,
+  )
+  const transfer       = link.Transfer<C=C>(
+    clock,
+    reset,
+    valid=U1(active != 0 and !streamed and !zero and !copy and lastSample and norm == 0),
+    address=vaddr,
+    write=U1(store),
+    bytes,
+    data=maximum,
+    virt,
+    flush,
+    discard,
+    refill,
+    bus,
+  )
+  request   = if streamed { stream.request } else { transfer.request }
+  walk      = transfer.walk
+  interrupt = transfer.interrupt | stream.interrupt
+  const raw             = if streamed { stream.value } else { transfer.value }
+  const narrow          = raw#[0..<C.inputBits]
+  const scaled          = if C.mvinScale and C.floatExp != 0 {
+    floating.narrow<C=C>(value=floating.scale(x=floating.widen<C=C>(value=narrow), factor=ld.scale))
+  } elif C.mvinScale {
+    math.scale<bits=C.inputBits, to=C.inputBits>(x=narrow, factor=ld.scale)
+  } else {
+    narrow
+  }
+  const scaledAcc       = if C.mvinScaleAcc and C.floatExp != 0 {
+    floating.scale(x=raw, factor=ld.scale)
+  } elif C.mvinScaleAcc or C.mvinScaleShared {
+    math.scale<bits=C.accBits, to=C.accBits>(x=raw, factor=ld.scale)
+  } else {
+    raw
+  }
+  const accInput        = if C.floatExp != 0 { floating.widen<C=C>(value=scaled) }
+    else { scaled#sext[0..<C.inputBits]#[0..<C.accBits] }
+  const element:Element = if copy { copied }
+    elif zero { 0 }
+    elif wide { scaledAcc }
+    elif acc { accInput }
+    else { scaled#sext[0..<C.inputBits]#[0..<C.accBits] }
+  const finished        = active != 0 and (zero or stream.valid != 0 or transfer.done != 0 or copyPending != 0 or norm != 0)
+  write = U1(finished and (!store or copy) and (repeatIndex == 0 or (withinHalf and repeated < C.dim)))
+  data  = (element << (dstLane*C.accBits))#[0..<C.accWidth]
+  mask  = (1 << dstLane)#[0..<C.dim]
+  const advance = finished and repeatIndex + 1 >= repeats
+  done = U1(advance and lastCol and endRow)
+  if active != 0 and copy {
+    copied      = sample
+    copyPending = copyPending ^ 1
+  }
+  if active != 0 and !lastSample {
+    largest = maximum
+    if wx + 1 >= st.poolSize {
+      wx = 0
+      wy = (wy + 1)#[0..+2]
+    } else {
+      wx = (wx + 1)#[0..+2]
+    }
+  } elif finished {
+    wx          = 0
+    wy          = 0
+    repeatIndex = if advance { 0 } else { (repeatIndex + 1)#[0..+8] }
+  }
+  if advance {
+    col = if lastCol { 0 } else { (col + 1)#[0..+16] }
+    if lastCol {
+      if pool and poolCol + 1 < st.poolCols {
+        poolCol = (poolCol + 1)#[0..+8]
+      } else {
+        poolCol = 0
+        row     = if endRow { 0 } else { (row + 1)#[0..+16] }
+      }
+    }
+  }
+}

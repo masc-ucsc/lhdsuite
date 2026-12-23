@@ -1,0 +1,99 @@
+const isa  = import("GemminiISA")
+const mesh = import("SpatialArray.SpatialArray")
+const math = import("Arithmetic")
+
+// The preload command names the stationary operand and result. A stay
+// reuses the resident weights. A garbage operand supplies zeros.
+pub mod ExecuteController<C>::[
+  timecheck=false
+](
+  active:U1,
+  clock:Clock,
+  cmd:isa.Issue,
+  ex:isa.Execute,
+  preload:isa.Issue,
+  read:Unsigned(bits=C.accWidth),
+  reset:Reset,
+) -> (
+  address:U32@[],
+  data:Unsigned(bits=C.accWidth)@[],
+  done:U1@[],
+  mask:Unsigned(bits=C.dim)@[],
+  operation:U3@[],
+  write:U1@[],
+) {
+  type Row  = Unsigned(bits=std.clog2(C.dim))
+  type Wide = Unsigned(bits=C.accWidth)
+  reg phase:U3:[reset_pin=reset]  = 0
+  reg row:Row:[reset_pin=reset]   = 0
+  reg delay:U16:[reset_pin=reset] = 0
+  const ws      = ex.ws != 0
+  const b       = if ws { preload.rs1 } else { cmd.rs2 }
+  const d       = if ws { cmd.rs2 } else { preload.rs1 }
+  const operand = if phase == 0 { cmd.rs1 } elif phase == 1 { b } elif phase == 2 { d } else { preload.rs2 }
+  const base    = operand#[0..+32]
+  const cols    = operand#[32..+16]
+  const rows    = operand#[48..+16]
+  const stride  = if phase == 0 { ex.strideA } elif phase == 4 { ex.strideC } else { 1 }
+  address   = (base + row*stride)#[0..+32]
+  operation = phase
+  const acc         = base#[31] != 0
+  const readable    = if acc { C.exReadFromAcc } else { C.exReadFromSpad }
+  const writable    = if acc { C.exWriteToAcc } else { C.exWriteToSpad }
+  const valid       = base != isa.garbage and row < rows
+  const keepWeights = ws and (cmd.funct == isa.stay or b#[0..+32] == isa.garbage)
+  const advance     = active != 0 and delay == 0
+  mut inputRow:Wide = 0
+  mask = 0
+  for i in 0..<C.dim {
+    if valid and i < cols {
+      mask#[i] = 1
+      if readable and !(phase == 2 and C.hardcodeDToGarbageAddr) {
+        const raw    = read#[(i*C.accBits)..+C.accBits]
+        const scaled = math.down<C=C>(x=raw, factor=ex.scale)
+        const value  = if (C.accScale or C.floatExp != 0) and acc and phase != 2 {
+          scaled#sext[0..<C.inputBits]#[0..<C.accBits]
+        } else {
+          raw
+        }
+        inputRow#[(i*C.accBits)..+C.accBits] = value
+      }
+    }
+  }
+  const array = mesh<C=C>(
+    clock,
+    row,
+    data=inputRow,
+    writeA=U1(advance and phase == 0),
+    writeB=U1(advance and phase == 1 and !keepWeights),
+    writeD=U1(advance and phase == 2),
+    clear=0,
+    advance=U1(advance and phase == 3),
+    transA=ex.transA,
+    transB=ex.transB,
+    ws=ex.ws,
+    shift=ex.shift#[0..+8],
+  )
+  data = 0
+  for i in 0..<C.dim {
+    const raw   = array.out#[(i*C.accBits)..+C.accBits]
+    const small = math.down<C=C>(x=raw, factor=isa.identity)
+    const relu  = C.hasNonlinearActivations and ex.activation == 1 and small#[C.inputBits - 1] != 0
+    data#[(i*C.accBits)..+C.accBits] = if acc { raw } elif relu { 0 } else { small }
+  }
+  write = U1(advance and phase == 4 and valid and writable)
+  const increment = if phase == 3 { C.reductionLanes } else { 1 }
+  const last      = row + increment >= C.dim
+  done = U1(advance and phase == 4 and last)
+  if advance {
+    row = (row + increment)#[0..<std.clog2(C.dim)]
+    if last {
+      delay = if phase < 3 { if acc { C.accLatency } else { C.spadReadDelay } } elif phase == 3 { C.meshOutputDelay } else { 0 }
+      phase = if phase == 4 { 0 } else { (phase + 1)#[0..+3] }
+    } elif phase == 3 {
+      delay = C.tileLatency
+    }
+  } elif delay != 0 {
+    delay = (delay - 1)#[0..+16]
+  }
+}

@@ -1,4 +1,92 @@
-# gemmini
+# Gemmini
+
+The configurable RoCC accelerator starts at [Gemmini.prp](pyrope2/Gemmini.prp).
+It targets Chipyard's Gemmini revision `b82d49cca798a59f010488a6f6de7243f0616536`.
+The previous [standalone TPU](#standalone-tpu) remains a separate benchmark.
+Its Verilog, generated Pyrope, hand translation, test vectors and equivalence
+results cover the standalone design only.
+
+## Build and configure
+
+From the suite root, run `bazel test //gemmini:accelerator_test`. With a local
+LiveHD build, run the same checks and build a custom instance as follows.
+
+```sh
+cd gemmini
+export LHD=/path/to/livehd/bazel-bin/lhd/lhd
+LHD="$LHD" sim2/check.sh
+./configure.py tiny --lhd "$LHD" --out /tmp/gemmini4 \
+  --set meshRows=4 --set meshColumns=4 --set spMatrices=32 --set accMatrices=16
+```
+
+The last command builds a standalone source tree with its two floating-point
+imports and writes `gemmini_params.h` in the output directory. Use `--header`
+to name the header and `--opcode` for the host's custom opcode index. The
+header exposes geometry, features and scaling macros. Host code must supply
+the RoCC instruction glue. The low-precision floating-point element type is
+a 16-bit encoding. Software must convert it before host-side arithmetic.
+
+[GemminiConfig.params](pyrope2/GemminiConfig.prp) is the source of the
+defaults and named profiles. Pass a constant configuration to the top with
+`Gemmini<C=cfg.lean>`. The default is a 16×16 signed integer array.
+The other profiles are tiny, tiled, lean, chip, largeChip, shared, normalized,
+fp16, bf16, bf16x8 and fp32. `PROFILES="tiny lean"` limits the compile sweep.
+
+| Option group | Meaning |
+|---|---|
+| tileRows, tileColumns, meshRows, meshColumns | The products on the two axes must give the same power-of-two dimension. Weight-stationary integer tiles can reduce tileRows products per step. |
+| dataflow | 0 selects output stationary, 1 weight stationary, 2 selects at run time. The two hardware loop instructions use WS. |
+| inputBits, weightBits, outputBits, accBits, floatExp | Equal input and weight widths. Zero exponent bits select signed arithmetic. Floating-point profiles reuse Rocket's IEEE helpers. |
+| spBanks, accBanks, accSubBanks, spCapacityKB, accCapacityKB | Explicit spMatrices and accMatrices override KiB sizes. Each bank holds complete tiles. |
+| dmaBusWidth, dmaMaxBytes, maxInFlightMemReqs | Width in bits, read-ahead window in bytes and available source IDs. Aligned physical rows use a reorder buffer. Other transfers use natural subwords or individual bytes. |
+| tlbSize, useSharedTLB, useTLBRegisterFilter | Direct-mapped entries, shared or per direction, with an optional last-translation register. |
+| ldQueueLength, stQueueLength, exQueueLength, reservationLd, reservationSt, reservationEx | The queue and reservation counts together bound the buffered commands per class. |
+| hasLoopConv, hasTrainingConvs, hasDwConvs, hasFirstLayerOptimizations, hasMaxPool | Convolution expansion, training layouts, depthwise operations, pixel repetition and pooling. |
+| mvinScale, mvinScaleAcc, mvinScaleShared, accScale, hasNonlinearActivations, hasNormalizations | Input and accumulator scaling, ReLU, integer polynomial activation and two statistics contexts. |
+
+## Host and memory contract
+
+* Supply a decoded command with the 7-bit function, two 64-bit operands
+  and destination register. Hold it until ready. Counter results stay
+  valid until responseReady. Issue a gate command while idle to resume
+  a gated accelerator. FLUSH bypasses queued commands for fault recovery.
+* [GemminiISA](pyrope2/GemminiISA.prp) defines the primitive commands.
+  Local addresses use the upper bits for accumulator selection, addition,
+  full-width reads and normalization. The column count starts at bit 32
+  and the row count at bit 48. Configure the execution, load and store
+  strides and scale factors before the first transfer.
+* [MemoryLink](pyrope2/MemoryLink.prp) carries TileLink-UL Get and
+  PutFullData requests. Echo the source ID on the return channel. Assert
+  valid independently of ready and keep response data stable until accepted.
+  With virt enabled, hold the address context until idle. Supply a
+  permission-checked page number or a fault in response to walk.valid.
+  Flush before changing the address space. FLUSH bit 0 skips the fault
+  when set and retries it when clear.
+* In shared mode the integrator supplies a combinational row read and
+  commits masked writes on the clock edge, including extAccumulate.
+  useTLExtMem exposes byte addresses relative to tlExtMemBase. The dedicated
+  port flag selects the intended host routing. The host provides the actual
+  interconnect adapter. simulationEvents exposes the event vector for tracing.
+
+## Coverage
+
+The drivers exercise both dataflows, split and transposed products,
+convolution, max pooling, accumulation, zero and repeated rows, local copies,
+out-of-order read responses, counter snapshots, a page fault and retry,
+integer rounding, layer normalization and floating-point MACs. The
+integration test uses a byte-addressed memory model with backpressure.
+
+This implementation issues commands in order and buffers the matrix operands.
+It does not reproduce the overlapping Chisel issue policy, systolic cycle
+schedule, precise event timing, Rocket PTW or Diplomacy network. Queue
+partitioning, scale pipelines, SRAM port timing and convolution optimizations
+differ. Integer scaling uses a widened product and one rounding step.
+The statistics paths use integer division. HardFloat rounding at intermediate
+steps, nonlinear functions, exceptions and all combinations of training
+layouts remain unverified against Chipyard. Only the original standalone
+benchmark has RTL equivalence results.
+
+## Standalone TPU
 
 ucb-bar Gemmini (Chisel DNN accelerator generator) as a standalone TPU-like
 core: a 4x4 systolic mesh of PEs (8-bit inputs, 32-bit accumulators,

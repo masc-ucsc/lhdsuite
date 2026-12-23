@@ -1,0 +1,86 @@
+const link = import("MemoryLink")
+
+// Issue independent Gets for aligned physical rows. Each TileLink source
+// owns one reorder slot until the last lane of its beat reaches the SRAM.
+pub mod ReadAhead<C>(
+  active:U1,
+  base:U64,
+  bus:link.Response<C>,
+  bytes:U8,
+  clock:Clock,
+  discard:U1,
+  flush:U1,
+  length:U32,
+  position:U32,
+  reset:Reset,
+) -> (interrupt:U1@[], request:link.Request<C>@[], valid:U1@[], value:Unsigned(bits=C.accBits)@[]) {
+  comptime const slots = C.maxInFlightMemReqs
+  comptime const bits  = if slots == 1 { 1 } else { std.clog2(slots) }
+  comptime const shift = std.clog2(C.beatBytes)
+  type Tag = Unsigned(bits=bits)
+  type Map = Unsigned(bits=slots)
+  reg head:Tag:[reset_pin=reset]               = 0
+  reg tail:Tag:[reset_pin=reset]               = 0
+  reg issued:U32:[reset_pin=reset]             = 0
+  reg pending:Map:[reset_pin=reset]            = 0
+  reg full:Map:[reset_pin=reset]               = 0
+  reg failed:Map:[reset_pin=reset]             = 0
+  reg replay:U1:[reset_pin=reset]              = 0
+  reg data:[slots]Unsigned(bits=C.dmaBusWidth) = nil
+  const lane    = position#[0..<shift]
+  const source  = if replay != 0 { head } else { tail }
+  const offset  = if replay != 0 { (position >> shift) << shift } else { issued }
+  const free    = (pending | full | failed)#[tail] == 0
+  const send    = active != 0 and (replay != 0 or (free and issued < length and issued - position < C.dmaMaxBytes))
+  const receive = active != 0 and flush == 0 and pending#[bus.source] != 0
+  request = (
+    valid=U1(send),
+    opcode=4,
+    size=shift,
+    address=(base + offset)#[0..+64],
+    mask=(1 << C.beatBytes) - 1,
+    data=0,
+    source=source,
+    ready=U1(receive),
+  )
+  const failure = active != 0 and failed#[head] != 0
+  interrupt = U1(failure)
+  const skip = failure and flush != 0 and discard != 0
+  valid = U1(active != 0 and full#[head] != 0)
+  value = (data[head%slots] >> (lane*8))#[0..<C.accBits]
+  const retire      = valid != 0 and lane + bytes >= C.beatBytes
+  const endRow      = retire and position + bytes >= length
+  const enqueue     = send and bus.ready != 0
+  const response    = receive and bus.valid != 0
+  const tagMask:Map = (1 << bus.source)#[0..<slots]
+  const first:Map   = (1 << head)#[0..<slots]
+  const sending:Map = (1 << source)#[0..<slots]
+  if response {
+    data[bus.source%slots] = bus.data
+  } elif skip {
+    data[head%slots] = 0
+  }
+  pending = (pending | (if enqueue { sending } else { 0 })) & (if response { ~tagMask } else { (1 << slots) - 1 })
+  failed  = (failed | (if response and bus.denied != 0 { tagMask } else { 0 }))
+    & (if failure and flush != 0 { ~first } else { (1 << slots) - 1 })
+  full    = (full | (if response and bus.denied == 0 { tagMask } else { 0 }) | (if skip { first } else { 0 }))
+    & (if retire { ~first } else { (1 << slots) - 1 })
+  if endRow {
+    issued = 0
+    head   = 0
+    tail   = 0
+  } else {
+    if retire {
+      head = if head + 1 == slots { 0 } else { (head + 1)#[0..<bits] }
+    }
+    if enqueue and replay == 0 {
+      tail   = if tail + 1 == slots { 0 } else { (tail + 1)#[0..<bits] }
+      issued = (issued + C.beatBytes)#[0..+32]
+    }
+  }
+  if failure and flush != 0 and discard == 0 {
+    replay = 1
+  } elif enqueue {
+    replay = 0
+  }
+}

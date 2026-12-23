@@ -1,0 +1,85 @@
+const math = import("Arithmetic")
+
+// A group of outer products per step. Each tile owns the same rectangle of the
+// output matrix for the entire reduction. The row buffers also transpose
+// operands, so the SRAM layout is independent of the selected dataflow.
+pub mod SpatialArray<C>(
+  clock:Clock,
+  row:Unsigned(bits=std.clog2(C.dim)),
+  data:Unsigned(bits=C.accWidth),
+  writeA:U1,
+  writeB:U1,
+  writeD:U1,
+  clear:U1,
+  advance:U1,
+  transA:U1,
+  transB:U1,
+  ws:U1,
+  shift:U8,
+) -> (out:Unsigned(bits=C.accWidth)@[]) {
+  type Narrow = Unsigned(bits=C.spWidth)
+  type Wide   = Unsigned(bits=C.accWidth)
+  reg left:[C.dim]Narrow  = nil
+  reg right:[C.dim]Narrow = nil
+  reg sums:[C.dim]Wide    = nil
+  mut packed:Narrow = 0
+  for j in 0..<C.dim {
+    packed#[(j*C.inputBits)..+C.inputBits] = data#[(j*C.accBits)..+C.inputBits]
+  }
+  const selected = sums[row]
+  out = 0
+  for bank in 0..<C.shifterBanks {
+    for lane in 0..<(C.dim/C.shifterBanks) {
+      comptime const j = lane*C.shifterBanks + bank
+      const value   = selected#[(j*C.accBits)..+C.accBits]
+      const shifted = math.roundShift<bits=C.accBits>(x=value, amount=shift)
+      out#[(j*C.accBits)..+C.accBits] = if ws != 0 or C.floatExp != 0 { value } else { shifted }
+    }
+  }
+
+  for tileY in 0..<C.meshRows {
+    for y in 0..<C.tileRows {
+      comptime const i = tileY*C.tileRows + y
+      mut next:Wide = 0
+      for tileX in 0..<C.meshColumns {
+        for x in 0..<C.tileColumns {
+          comptime const j = tileX*C.tileColumns + x
+          mut products:[C.reductionLanes]Unsigned(bits=C.accBits) = nil
+          for lane in 0..<C.reductionLanes {
+            const k     = (row + lane)#[0..<std.clog2(C.dim)]
+            const a     = if transA != 0 { left[k]#[(i*C.inputBits)..+C.inputBits] }
+              else { left[i]#[(k*C.inputBits)..+C.inputBits] }
+            const b     = if transB != 0 { right[j]#[(k*C.weightBits)..+C.weightBits] }
+              else { right[k]#[(j*C.weightBits)..+C.weightBits] }
+            const prior = sums[i]#[(j*C.accBits)..+C.accBits]
+            products[lane] = math.mac<C=C>(a, b, addend=if lane == 0 { prior } else { 0 })
+          }
+          for level in 0..<std.clog2(C.reductionLanes) {
+            for lane in 0..<(C.reductionLanes >> (level + 1)) {
+              products[lane] = (products[2*lane] + products[2*lane + 1])#[0..<C.accBits]
+            }
+          }
+          const value = products[0]
+          next#[(j*C.accBits)..+C.accBits] = if C.floatExp == 0 and ws != 0 and C.outputBits < C.accBits {
+            value#sext[0..<C.outputBits]#[0..<C.accBits]
+          } else {
+            value
+          }
+        }
+      }
+      if clear != 0 {
+        sums[i] = 0
+      } elif writeD != 0 and row == i {
+        sums[i] = data
+      } elif advance != 0 {
+        sums[i] = next
+      }
+    }
+  }
+  if writeA != 0 {
+    left[row] = packed
+  }
+  if writeB != 0 {
+    right[row] = packed
+  }
+}

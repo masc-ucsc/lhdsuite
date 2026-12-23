@@ -1,0 +1,82 @@
+const floating = import("FloatingPoint")
+// A local address selects a complete row. DMA writes enable individual
+// lanes. Accumulation wraps in the accumulator format independently per lane.
+pub comb merge<C>(
+  add:U1,
+  data:Unsigned(bits=C.accWidth),
+  mask:Unsigned(bits=C.dim),
+  old:Unsigned(bits=C.accWidth),
+) -> (result:Unsigned(bits=C.accWidth)) {
+  result = 0
+  for i in 0..<C.dim {
+    const a = old#[(i*C.accBits)..+C.accBits]
+    const b = data#[(i*C.accBits)..+C.accBits]
+    result#[(i*C.accBits)..+C.accBits] = if mask#[i] == 0 { a }
+      elif add != 0 and C.floatExp != 0 { floating.add(a, b) }
+      elif add != 0 { (a + b)#[0..<C.accBits] }
+      else { b }
+  }
+}
+
+pub mod Scratchpad<C>(
+  address:U32,
+  clock:Clock,
+  data:Unsigned(bits=C.accWidth),
+  external:Unsigned(bits=C.accWidth),
+  mask:Unsigned(bits=C.dim),
+  write:U1,
+) -> (read:Unsigned(bits=C.accWidth)@[]) {
+  const index = address#[0..+26]
+  read = 0
+  if C.useSharedExtMem {
+    read = external
+  } else {
+    comptime const spDepth  = C.spRows/C.spBanks
+    comptime const accDepth = C.accRows/C.accBanks
+    comptime const splits   = if C.accSinglePorted { C.accSubBanks } else { 1 }
+    cassert(accDepth%splits == 0)
+    for bank in 0..<C.spBanks {
+      const offset   = index%spDepth
+      const selected = address#[31] == 0 and (index/spDepth)%C.spBanks == bank
+      if C.spSinglePorted {
+        // Byte enables use independent lanes. A partial write never
+        // consumes a read port on a single-ported bank.
+        for i in 0..<C.dim {
+          reg lanes:[spDepth]Unsigned(bits=C.inputBits) = nil
+          if selected and write == 0 {
+            read#[(i*C.accBits)..+C.accBits] = lanes[offset]#sext[0..<C.inputBits]#[0..<C.accBits]
+          } elif selected and mask#[i] != 0 {
+            lanes[offset] = data#[(i*C.accBits)..+C.inputBits]
+          }
+        }
+      } else {
+        reg rows:[spDepth]Unsigned(bits=C.spWidth) = nil
+        const word = rows[offset]
+        mut next:Unsigned(bits=C.spWidth) = 0
+        for i in 0..<C.dim {
+          const lane = word#[(i*C.inputBits)..+C.inputBits]
+          next#[(i*C.inputBits)..+C.inputBits] = if mask#[i] != 0 { data#[(i*C.accBits)..+C.inputBits] } else { lane }
+          if selected {
+            read#[(i*C.accBits)..+C.accBits] = lane#sext[0..<C.inputBits]#[0..<C.accBits]
+          }
+        }
+        if selected and write != 0 {
+          rows[offset] = next
+        }
+      }
+    }
+    for bank in 0..<C.accBanks {
+      for part in 0..<splits {
+        reg accum:[accDepth/splits]Unsigned(bits=C.accWidth) = nil
+        const offset = (index%accDepth)/splits
+        const word   = accum[offset]
+        if address#[31] != 0 and (index/accDepth)%C.accBanks == bank and index%splits == part {
+          read = word
+          if write != 0 {
+            accum[offset] = merge<C=C>(add=address#[30], data, mask, old=word)
+          }
+        }
+      }
+    }
+  }
+}

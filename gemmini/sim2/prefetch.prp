@@ -1,0 +1,56 @@
+const prefetch = import("../pyrope2/ReadAhead.ReadAhead")
+const link     = import("../pyrope2/MemoryLink")
+const cfg      = import("../pyrope2/GemminiConfig")
+
+pub mod prefetch_test(
+  clock:Clock,
+  reset:Reset,
+  cycle:U8,
+) -> (address:U64@[], send:U1@[], tag:U4@[], valid:U1@[], value:U8@[]) {
+  const bus:link.Response<cfg.tiny> = (
+    data=if cycle == 3 { 0x100f0e0d0c0b0a09 } else { 0x0807060504030201 },
+    denied=0,
+    ready=1,
+    source=if cycle == 3 { 1 } else { 0 },
+    valid=U1(cycle == 3 or cycle == 5),
+  )
+  reg position:U32:[reset_pin=reset] = 0
+  const t = prefetch<C=cfg.tiny>(
+    clock,
+    reset,
+    active=U1(cycle != 0),
+    base=128,
+    length=16,
+    position,
+    bytes=1,
+    bus,
+    flush=0,
+    discard=0,
+  )
+  value   = t.value#[0..+8]
+  valid   = t.valid
+  address = t.request.address
+  tag     = t.request.source
+  send    = t.request.valid
+  if t.valid != 0 {
+    position = (position + 1)#[0..+32]
+  }
+}
+
+test prefetch_test.reorder {
+  mut d = prefetch_test
+  tick 21 {
+    d.cycle = clock
+    d.reset = clock == 0
+    step
+    if clock == 1 {
+      assert(d.send == 1 and d.address == 136 and d.tag == 1)
+    }
+    if clock >= 2 and clock < 5 {
+      assert(d.send == 0 and d.valid == 0)
+    }
+    if clock >= 5 {
+      assert(d.valid == 1 and d.value == clock - 4)
+    }
+  }
+}

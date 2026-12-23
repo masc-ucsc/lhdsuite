@@ -1,0 +1,51 @@
+const floating = import("FloatingPoint")
+// Bit vectors at the storage boundary, signed mathematics in the datapath.
+pub comb roundShift<bits>(amount:U8, x:Unsigned(bits=bits)) -> (result:Unsigned(bits=bits)) {
+  const distance  = amount#[0..<std.clog2(bits)]
+  const shifted   = x#sext[0..<bits] >> distance
+  const halfway   = (1 << distance) >> 1
+  const tail      = x & ((1 << distance) - 1)
+  const increment = distance != 0 and (tail > halfway or (tail == halfway and shifted#[0] != 0))
+  result = if amount >= bits { 0 } else { (shifted + U1(increment))#[0..<bits] }
+}
+
+pub comb clip<bits, to>(x:Unsigned(bits=bits)) -> (result:Unsigned(bits=to)) {
+  const limit       = 1 << (to - 1)
+  const signedValue = x#sext[0..<bits]
+  result = if signedValue < -limit { limit } elif signedValue >= limit { limit - 1 } else { signedValue#[0..<to] }
+}
+
+// Decode the binary32 factor once. An exponent of 150 gives a unit
+// mantissa LSB. Integer products smaller than half an LSB round to zero.
+pub comb scale<bits, to>(factor:U32, x:Unsigned(bits=bits)) -> (result:Unsigned(bits=to)) {
+  const exp      = factor#[23..+8]
+  const mantissa = (1 << 23) | factor#[0..+23]
+  const sign     = factor#[31] ^ x#[bits - 1]
+  const product  = x#sext[0..<bits]*mantissa
+  comptime const wide = bits + 26
+  const signedProduct = if factor#[31] != 0 { -product } else { product }
+  const rounded       = roundShift<bits=wide>(amount=(150 - exp)#[0..+8], x=signedProduct#[0..<wide])
+  result = clip<bits=wide, to=to>(x=rounded)
+  if exp > 150 {
+    result = if x == 0 { 0 } elif sign != 0 { 1 << (to - 1) } else { (1 << (to - 1)) - 1 }
+  }
+}
+
+pub comb mac<C>(
+  a:Unsigned(bits=C.inputBits),
+  addend:Unsigned(bits=C.accBits),
+  b:Unsigned(bits=C.weightBits),
+) -> (result:Unsigned(bits=C.accBits)) {
+  const product = a#sext[0..<C.inputBits]*b#sext[0..<C.weightBits]
+  result = if C.floatExp != 0 { floating.mac<C=C>(a, b, addend) } else { (product + addend)#[0..<C.accBits] }
+}
+
+pub comb down<C>(factor:U32, x:Unsigned(bits=C.accBits)) -> (value:Unsigned(bits=C.inputBits)) {
+  if C.floatExp != 0 {
+    const product = if C.accScale { floating.scale(x, factor) } else { x }
+    value = floating.narrow<C=C>(value=product)
+  } else {
+    value = if C.accScale { scale<bits=C.accBits, to=C.inputBits>(x, factor) }
+      else { clip<bits=C.accBits, to=C.inputBits>(x) }
+  }
+}

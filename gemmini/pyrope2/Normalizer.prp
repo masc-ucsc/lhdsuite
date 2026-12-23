@@ -1,0 +1,104 @@
+const isa  = import("GemminiISA")
+const math = import("Arithmetic")
+
+comb root(x:U64) -> (value:U32) {
+  mut r:U32 = 0
+  for bit in 0..<32 {
+    const trial = r | (1 << (31 - bit))
+    if trial*trial <= x {
+      r = trial
+    }
+  }
+  value = r
+}
+
+// Two independently selectable statistics contexts. A reduction may span
+// several move-outs. Only the terminating command commits its statistic.
+pub mod Normalizer<C>(
+  activation:U3,
+  clock:Clock,
+  config:isa.Issue,
+  configure:U1,
+  enable:U1,
+  last:U1,
+  op:U3,
+  reset:Reset,
+  value:Unsigned(bits=C.accBits),
+) -> (direct:U1@[], result:Unsigned(bits=C.accBits)@[]) {
+  const negative = value#[C.accBits - 1] != 0
+  result = if C.hasNonlinearActivations and activation == 1 and negative { 0 } else { value }
+  direct = 0
+  if C.hasNormalizations {
+    reg which:U1:[reset_pin=reset]   = 0
+    reg qb:U32                       = nil
+    reg qc:U32                       = nil
+    reg ln2:U32                      = nil
+    reg inverse:U32                  = nil
+    reg sum:[2]U64                   = nil
+    reg count:[2]U32                 = nil
+    reg valid:U2:[reset_pin=reset]   = 0
+    reg maxPass:U2:[reset_pin=reset] = 0
+    reg mean:[2]U32                  = nil
+    reg maximum:[2]U32               = nil
+    reg divisor:[2]U64               = nil
+    const v           = value#sext[0..<C.accBits]
+    const centered    = v - mean[which]#sext[0..+32]
+    const diff        = v - maximum[which]#sext[0..+32]
+    const z           = ((-diff*inverse#sext[0..+32]) >> 16)#[0..+32]
+    const arg         = diff + z*ln2#sext[0..+32] + qb#sext[0..+32]
+    const exp         = if z >= 32 { 0 } else { (arg*arg + qc)#[0..+32] >> z#[0..+5] }
+    const abs         = if negative { -v } else { v }
+    const b           = qb#sext[0..+32]
+    const shifted     = if abs > -b { 0 } else { abs + b }
+    const poly        = shifted*shifted + qc
+    const gelu        = v*(qc + (if negative { -poly } else { poly }))
+    const term        = if op == 3 or op == 4 { centered*centered } elif op >= 6 { exp } else { v }
+    const first       = valid#[which] == 0 or (op == 5) != (maxPass#[which] != 0)
+    const total       = ((if first { 0 } else { sum[which] }) + term)#[0..+64]
+    const n           = ((if first { 0 } else { count[which] }) + 1)#[0..+32]
+    const average     = total#sext[0..+64]/(if n == 0 { 1 } else { n })
+    const denominator = if divisor[which] == 0 { 1 } else { divisor[which] }
+    if C.hasNonlinearActivations {
+      if activation == 3 {
+        result = gelu#[0..<C.accBits]
+      } elif activation == 2 or activation == 4 {
+        const numerator  = if activation == 2 { centered } else { exp*((1 << (C.inputBits - 1)) - 1) }
+        const normalized = math.clip<bits=64, to=C.inputBits>(x=(numerator/denominator)#[0..+64])
+        result = normalized#sext[0..<C.inputBits]#[0..<C.accBits]
+        direct = 1
+      }
+    }
+    if enable != 0 {
+      maxPass#[which] = U1(op == 5)
+      sum[which]      = total
+      count[which]    = n
+      valid#[which]   = U1(last == 0 or op == 1 or op == 3 or op == 6 or op == 5)
+      if op == 5 and (first or diff > 0) {
+        maximum[which] = v#[0..+32]
+      }
+      if last != 0 {
+        if op == 2 {
+          mean[which] = average#[0..+32]
+        }
+        if op == 4 {
+          divisor[which] = root(x=average#[0..+64])
+        }
+        if op == 7 {
+          divisor[which] = total
+        }
+      }
+    }
+    if configure != 0 {
+      which = config.rs1#[8]
+      if config.rs1#[17] == 0 {
+        qb = config.rs2#[0..+32]
+        qc = config.rs2#[32..+32]
+        if config.rs1#[18] == 0 {
+          ln2 = config.rs1#[32..+32]
+        } else {
+          inverse = config.rs1#[32..+32]
+        }
+      }
+    }
+  }
+}

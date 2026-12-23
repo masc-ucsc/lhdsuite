@@ -1,0 +1,243 @@
+const cfg         = import("GemminiConfig")
+const isa         = import("GemminiISA")
+const link        = import("MemoryLink")
+const station     = import("ReservationStation.ReservationStation")
+const matmul      = import("LoopMatmul.LoopMatmul")
+const convolution = import("LoopConv.LoopConv")
+const execute     = import("ExecuteController.ExecuteController")
+const move        = import("DMA.DMA")
+const memory      = import("Scratchpad.Scratchpad")
+const counters    = import("CounterFile.CounterFile")
+
+// RoCC accelerator. The host supplies the selected custom opcode, XLEN
+// operands and address context. A faulting transfer remains live until
+// FLUSH, which can bypass a full command queue.
+pub mod Gemmini<C=cfg.standard>::[
+  timecheck=false
+](
+  bus:link.Response<C>,
+  clock:Clock,
+  cmd:isa.Command,
+  external:Unsigned(bits=C.accWidth),
+  refill:link.Refill,
+  reset:Reset,
+  responseReady:U1,
+  valid:U1,
+  virt:U1,
+) -> (
+  busy:U1@[],
+  dedicated:U1@[],
+  enabled:U1@[],
+  extAccumulate:U1@[],
+  extAddress:U64@[],
+  extData:Unsigned(bits=C.accWidth)@[],
+  extMask:Unsigned(bits=C.dim)@[],
+  extRead:U1@[],
+  extWrite:U1@[],
+  interrupt:U1@[],
+  rd:U5@[],
+  ready:U1@[],
+  request:link.Request<C>@[],
+  responseValid:U1@[],
+  result:U32@[],
+  simulationEvents:U64@[],
+  walk:link.Translation@[],
+) {
+  reg running:U1:[reset_pin=reset]    = 1
+  reg moving:U1:[reset_pin=reset]     = 0
+  reg computing:U1:[reset_pin=reset]  = 0
+  reg current:isa.Issue               = nil
+  reg preload:isa.Issue               = nil
+  reg ex:isa.Execute                  = nil
+  reg execution:isa.Execute           = nil
+  reg ld0:isa.Load                    = nil
+  reg ld1:isa.Load                    = nil
+  reg ld2:isa.Load                    = nil
+  reg st:isa.Store                    = nil
+  reg responding:U1:[reset_pin=reset] = 0
+  reg destination:U5                  = nil
+  reg answer:U32                      = nil
+  wire pop:U1 = nil
+  const gate  = cmd.funct == isa.gate
+  const flush = cmd.funct == isa.flush
+  const queue = station<C=C>(clock, reset, cmd, valid=U1(valid != 0 and running != 0 and !gate and !flush), pop)
+  const idle  = moving == 0 and computing == 0
+  const empty = idle and queue.pending == 0 and responding == 0
+  enabled = running
+  ready   = U1(flush or (gate and empty) or (!gate and running != 0 and queue.ready != 0))
+  busy    = U1(!empty)
+  const fire = valid != 0 and ready != 0
+  if C.clockGate and fire and gate {
+    running = cmd.rs1#[0]
+  }
+  const head                = queue.head
+  const requestOp:isa.Issue = (funct=head.funct, rs1=head.rs1, rs2=head.rs2)
+  const accept              = U1(idle and queue.pending != 0 and responding == 0)
+  const mm                  = matmul<C=C>(clock, reset, request=requestOp, accept)
+  const isMat               = head.funct == isa.matmul
+  const isConv              = C.hasLoopConv and head.funct == isa.conv
+  mut chosen:isa.Issue = if isMat { mm.issue } else { requestOp }
+  mut last             = if isMat { mm.last } else { 1 }
+  mut skip             = if isMat { mm.skip } else { 0 }
+  if C.hasLoopConv {
+    const cv = convolution<C=C>(clock, reset, request=requestOp, accept)
+    if isConv {
+      chosen = cv.issue
+      last   = cv.last
+      skip   = cv.skip
+    }
+  }
+  pop = accept & last
+  const issue  = accept != 0 and skip == 0
+  const op     = chosen.funct
+  const config = issue and op == isa.config
+  const kind   = chosen.rs1#[0..+2]
+  const load   = op == isa.load or op == isa.load2 or op == isa.load3
+  const store  = op == isa.store or op == isa.storeSpad
+  const count  = issue and op == isa.counter
+  const ld     = if current.funct == isa.load3 { ld2 } elif current.funct == isa.load2 { ld1 } else { ld0 }
+
+  wire read:Unsigned(bits=C.accWidth) = nil
+  const dma     = move<C=C>(
+    clock,
+    reset,
+    active=moving,
+    cmd=current,
+    ld,
+    st,
+    read,
+    virt,
+    flush=U1(fire and flush),
+    discard=cmd.rs1#[0],
+    refill,
+    bus,
+    normConfig=U1(config and kind == 3),
+    config=chosen,
+  )
+  const array   = execute<C=C>(clock, reset, active=computing, cmd=current, preload, ex=execution, read)
+  const address = if moving != 0 { dma.address } else { array.address }
+  const mask    = if moving != 0 { dma.mask } else { array.mask }
+  const data    = if moving != 0 { dma.data } else { array.data }
+  const write   = dma.write | array.write
+  const local   = memory<C=C>(clock, address, write, data, mask, external)
+  read = local.read
+  const externalOffset = if address#[31] != 0 {
+    C.spRows*(C.spWidth/8) + (address#[0..+26]%C.accRows)*(C.accWidth/8)
+  } else {
+    (address#[0..+26]%C.spRows)*(C.spWidth/8)
+  }
+  extAddress    = if C.useTLExtMem { (C.tlExtMemBase + externalOffset)#[0..+64] } else { address }
+  extRead       = U1(C.useSharedExtMem and !idle and write == 0)
+  extAccumulate = U1(C.useSharedExtMem and address#[31] != 0 and address#[30] != 0)
+  extWrite      = U1(C.useSharedExtMem and write != 0)
+  extMask       = mask
+  extData       = data
+  request       = dma.request
+  walk          = dma.walk
+  interrupt     = dma.interrupt
+
+  const storing   = current.funct == isa.store or current.funct == isa.storeSpad
+  const reading   = moving != 0 and !storing
+  const writing   = moving != 0 and storing
+  const stalled   = dma.request.valid != 0 and bus.ready == 0
+  const miss      = dma.walk.valid != 0
+  const transfer  = dma.request.valid != 0 and bus.ready != 0
+  const bytes:U16 = if transfer { (1 << dma.request.size)#[0..+16] } else { 0 }
+  mut events:U64 = 0
+  for i in (1, 9, 18) {
+    events#[i] = U1(reading)
+  }
+  for i in (2, 12, 21) {
+    events#[i] = U1(writing)
+  }
+  for i in (3, 24) {
+    events#[i] = computing
+  }
+  for i in (8, 20) {
+    events#[i] = U1(reading and stalled)
+  }
+  for i in (11, 23) {
+    events#[i] = U1(writing and stalled)
+  }
+  events#[13]      = U1(writing and st.poolStride != 0)
+  events#[15]      = U1(miss)
+  events#[16]      = U1(transfer)
+  events#[17]      = U1(transfer or miss)
+  events#[19]      = U1(miss and reading)
+  events#[22]      = U1(miss and writing)
+  events#[39]      = U1(isConv and queue.pending != 0)
+  events#[41]      = U1(queue.ready == 0)
+  events#[42]      = queue.pending
+  events#[43]      = U1(isMat and queue.pending != 0)
+  dedicated        = U1(C.useDedicatedTLPort)
+  simulationEvents = if C.useFiresimSimulationCounters { events } else { 0 }
+  const perf = counters<C=C>(
+    clock,
+    reset,
+    select=head.rs1,
+    fire=U1(count),
+    events,
+    loads=queue.loads,
+    stores=queue.stores,
+    executes=queue.executes,
+    readBytes=if reading { bytes } else { 0 },
+    writeBytes=if writing { bytes } else { 0 },
+  )
+  responseValid = responding
+  rd            = destination
+  result        = answer
+  if count {
+    responding  = 1
+    destination = head.rd
+    answer      = perf.result
+  } elif responseReady != 0 {
+    responding = 0
+  }
+
+  if dma.done != 0 {
+    moving = 0
+  }
+  if array.done != 0 {
+    computing = 0
+  }
+  if issue {
+    current = chosen
+    if load or store {
+      moving = 1
+    }
+    if op == isa.preload {
+      preload = chosen
+    }
+    if op == isa.flip or op == isa.stay {
+      computing = 1
+      mut settings:isa.Execute = ex
+      if isMat or isConv {
+        settings.ws      = 1
+        settings.transA  = if isMat { head.rs2#[0] } else { 0 }
+        settings.transB  = if isMat { head.rs2#[1] } else { 0 }
+        settings.strideA = 1
+        settings.strideC = 1
+      }
+      execution = settings
+    }
+    if config {
+      if kind == 0 {
+        ex = isa.decodeExecute<C=C>(cmd=chosen, previous=ex)
+      } elif kind == 1 {
+        const decoded = isa.decodeLoad(cmd=chosen)
+        const id      = chosen.rs1#[3..+2]
+        if id == 0 {
+          ld0 = decoded
+        } elif id == 1 {
+          ld1 = decoded
+        } else {
+          ld2 = decoded
+        }
+      } elif kind == 2 {
+        st = isa.decodeStore(cmd=chosen, previous=st)
+      } elif chosen.rs1#[17] == 0 {
+        st.activation#[2] = chosen.rs1#[16]
+      }
+    }
+  }
+}

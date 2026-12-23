@@ -1,0 +1,50 @@
+const isa = import("GemminiISA")
+
+comb kind(funct:U7) -> (queue:U2) {
+  queue = if funct == isa.load or funct == isa.load2 or funct == isa.load3 { 0 }
+    elif funct == isa.store or funct == isa.storeSpad { 1 }
+    else { 2 }
+}
+
+// Conservative issue preserves RAW, WAR and WAW order across the three
+// instruction classes, including commands expanded over several cycles.
+pub mod ReservationStation<C>(
+  clock:Clock,
+  cmd:isa.Command,
+  pop:U1,
+  reset:Reset,
+  valid:U1,
+) -> (executes:U16@[], head:isa.Command@[], loads:U16@[], pending:U1@[], ready:U1@[], stores:U16@[]) {
+  comptime const ld    = C.reservationLd + C.ldQueueLength
+  comptime const st    = C.reservationSt + C.stQueueLength
+  comptime const ex    = C.reservationEx + C.exQueueLength
+  comptime const depth = ld + st + ex
+  type Index = Unsigned(bits=std.clog2(depth))
+  reg entries:[depth]U140           = nil
+  reg first:Index:[reset_pin=reset] = 0
+  reg tail:Index:[reset_pin=reset]  = 0
+  reg countLd:U16:[reset_pin=reset] = 0
+  reg countSt:U16:[reset_pin=reset] = 0
+  reg countEx:U16:[reset_pin=reset] = 0
+  const word = entries[first%depth]
+  head = (funct=word#[0..+7], rd=word#[135..+5], rs1=word#[7..+64], rs2=word#[71..+64])
+  const incoming = kind(funct=cmd.funct)
+  const outgoing = kind(funct=word#[0..+7])
+  loads    = countLd
+  stores   = countSt
+  executes = countEx
+  pending  = U1(countLd + countSt + countEx != 0)
+  ready    = U1(if incoming == 0 { countLd < ld } elif incoming == 1 { countSt < st } else { countEx < ex })
+  const enqueue = valid != 0 and ready != 0
+  const dequeue = pop != 0 and pending != 0
+  if enqueue {
+    entries[tail%depth] = cmd.funct | (cmd.rs1 << 7) | (cmd.rs2 << 71) | (cmd.rd << 135)
+    tail                = if tail + 1 == depth { 0 } else { (tail + 1)#[0..<std.clog2(depth)] }
+  }
+  if dequeue {
+    first = if first + 1 == depth { 0 } else { (first + 1)#[0..<std.clog2(depth)] }
+  }
+  countLd = (countLd + U1(enqueue and incoming == 0) - U1(dequeue and outgoing == 0))#[0..+16]
+  countSt = (countSt + U1(enqueue and incoming == 1) - U1(dequeue and outgoing == 1))#[0..+16]
+  countEx = (countEx + U1(enqueue and incoming == 2) - U1(dequeue and outgoing == 2))#[0..+16]
+}

@@ -1,0 +1,88 @@
+// The RoCC opcode is decoded by the host. Preserve both XLEN operands across stalls.
+pub type Command = (funct:U7, rs1:U64, rs2:U64, rd:U5)
+pub type Issue   = (funct:U7, rs1:U64, rs2:U64)
+pub type Load    = (stride:U64, blockStride:U16, pixels:U8, narrow:U1, scale:U32)
+pub type Store   = (
+  stride:U32,
+  scale:U32,
+  activation:U3,
+  poolStride:U2,
+  poolSize:U2,
+  top:U2,
+  left:U2,
+  poolDim:U8,
+  poolRows:U8,
+  poolCols:U8,
+  rows:U8,
+  cols:U8,
+)
+pub type Execute = (ws:U1, transA:U1, transB:U1, strideA:U16, strideC:U16, shift:U32, scale:U32, activation:U2)
+
+pub const config      = 0
+pub const load2       = 1
+pub const load        = 2
+pub const store       = 3
+pub const flip        = 4
+pub const stay        = 5
+pub const preload     = 6
+pub const flush       = 7
+pub const matmul      = 8
+pub const load3       = 14
+pub const conv        = 15
+pub const gate        = 22
+pub const storeSpad   = 23
+pub const counter     = 126
+pub const garbage     = 0xffffffff
+pub const accumulator = 0x80000000
+pub const accumulate  = 0x40000000
+pub const full        = 0x20000000
+pub const identity    = 0x3f800000
+
+pub comb operand(address:U32, cols:U16, rows:U16) -> (packed:U64) {
+  packed = address | (cols << 32) | (rows << 48)
+}
+
+pub comb decodeLoad(cmd:Issue) -> (value:Load) {
+  value = (
+    blockStride=cmd.rs1#[16..+16],
+    narrow=cmd.rs1#[2],
+    pixels=cmd.rs1#[8..+8],
+    scale=cmd.rs1#[32..+32],
+    stride=cmd.rs2,
+  )
+}
+
+pub comb decodeStore(cmd:Issue, previous:Store) -> (value:Store) {
+  const a = cmd.rs1
+  const b = cmd.rs2
+  value = (
+    activation=(previous.activation & 4) | a#[2..+2],
+    cols=a#[56..+8],
+    left=a#[10..+2],
+    poolCols=a#[40..+8],
+    poolDim=a#[24..+8],
+    poolRows=a#[32..+8],
+    poolSize=a#[6..+2],
+    poolStride=a#[4..+2],
+    rows=a#[48..+8],
+    scale=if b#[32..+32] == 0xffffffff { previous.scale } else { b#[32..+32] },
+    stride=b#[0..+32],
+    top=a#[8..+2],
+  )
+}
+
+pub comb decodeExecute<C>(cmd:Issue, previous:Execute) -> (value:Execute) {
+  const a = cmd.rs1
+  mut next:Execute = previous
+  next.strideA = a#[16..+16]
+  next.strideC = cmd.rs2#[48..+16]
+  if a#[7] == 0 {
+    next.ws         = if C.dataflow == 2 { a#[2] } else { C.dataflow }
+    next.transA     = a#[8]
+    next.transB     = a#[9]
+    next.activation = a#[3..+2]
+    next.scale      = a#[32..+32]
+    next.shift      = cmd.rs2#[0..+32]
+  }
+  value = next
+}

@@ -1,0 +1,197 @@
+const isa = import("GemminiISA")
+
+comb extent<dim>(count:U16, index:U16, pad:U16) -> (size:U16) {
+  size = if index + 1 == count { (dim - pad)#[0..+16] } else { dim }
+}
+
+comb dram<dim>(base:U64, bytes:U8, col:U16, row:U16, stride:U64) -> (address:U64) {
+  address = (base + (row*stride + col)*dim*bytes)#[0..+64]
+}
+
+// Loop commands remain at the head of the issue queue until the final
+// micro-op is consumed. Advance K first to keep the partial result local.
+pub mod LoopMatmul<C>(
+  accept:U1,
+  clock:Clock,
+  request:isa.Issue,
+  reset:Reset,
+) -> (issue:isa.Issue@[], last:U1@[], skip:U1@[]) {
+  reg bounds:U128                    = nil
+  reg ab:U128                        = nil
+  reg dc:U128                        = nil
+  reg strideAB:U128                  = nil
+  reg strideDC:U128                  = nil
+  reg localAB:U128                   = nil
+  reg i:U16:[reset_pin=reset]        = 0
+  reg j:U16:[reset_pin=reset]        = 0
+  reg k:U16:[reset_pin=reset]        = 0
+  reg phase:U3:[reset_pin=reset]     = 0
+  reg reduction:U2:[reset_pin=reset] = 0
+  reg line:U16:[reset_pin=reset]     = 0
+  reg half:U1:[reset_pin=reset]      = 0
+  const flags     = request.rs1
+  const options   = request.rs2
+  const resadd    = options#[2] != 0
+  const spad      = options#[9] != 0
+  const transA    = options#[0] != 0
+  const transB    = options#[1] != 0
+  const ni        = bounds#[64..+16]
+  const nj        = bounds#[80..+16]
+  const nk        = if resadd { 1 } else { bounds#[96..+16] }
+  const rows      = extent<dim=C.dim>(count=ni, index=i, pad=bounds#[0..+16])
+  const cols      = extent<dim=C.dim>(count=nj, index=j, pad=bounds#[16..+16])
+  const depth     = extent<dim=C.dim>(count=nk, index=k, pad=bounds#[32..+16])
+  const ar        = if transA { k } else { i }
+  const ac        = if transA { i } else { k }
+  const br        = if transB { j } else { k }
+  const bc        = if transB { k } else { j }
+  const idA       = flags#[18..+2]
+  const idB       = flags#[16..+2]
+  const start     = if spad { localAB#[0..+32] } elif idA == 2 { C.spRows/2 } else { 0 }
+  const endB      = if spad { localAB#[64..+32] } elif idB == 1 { C.spRows/2 } else { C.spRows }
+  const a         = (start + (ar*(if transA { ni } else { nk }) + ac)*C.dim)#[0..+32]
+  const b         = (endB + (br*(if transB { nk } else { nj }) + bc - nk*nj)*C.dim)#[0..+32]
+  const offset    = (i*nj + j)*C.dim
+  const dst       = (isa.accumulator + half*(C.accRows/2) + offset)#[0..+32]
+  const hasD      = dc#[0..+64] != 0 and options#[5] == 0
+  const add       = flags#[0] != 0 or k != 0 or hasD
+  const c         = dst | (U1(add) << 30)
+  const aTile     = isa.operand(
+    address=if resadd { dst } else { a },
+    cols=if resadd { cols } elif transA { rows } else { depth },
+    rows=if resadd or !transA { rows } else { depth },
+  )
+  const bTile     = isa.operand(
+    address=if resadd { dst | isa.accumulate } else { b },
+    cols=if resadd or !transB { cols } else { depth },
+    rows=if resadd { rows } elif transB { cols } else { depth },
+  )
+  const outTile   = isa.operand(address=c, cols, rows)
+  const aAddr     = dram<dim=C.dim>(
+    base=ab#[0..+64],
+    bytes=C.inputBits/8,
+    col=if resadd { j } else { ac },
+    row=if resadd { i } else { ar },
+    stride=strideAB#[0..+64],
+  )
+  const bAddr     = dram<dim=C.dim>(
+    base=ab#[64..+64],
+    bytes=C.inputBits/8,
+    col=if resadd { j } else { bc },
+    row=if resadd { i } else { br },
+    stride=strideAB#[64..+64],
+  )
+  const dAddr     = dram<dim=C.dim>(
+    base=dc#[0..+64],
+    bytes=if flags#[2] != 0 { C.inputBits/8 } else { C.accBits/8 },
+    col=j,
+    row=i,
+    stride=strideDC#[0..+64],
+  )
+  const cAddr     = dram<dim=C.dim>(
+    base=dc#[64..+64],
+    bytes=if flags#[1] != 0 { C.accBits/8 } else { C.inputBits/8 },
+    col=j,
+    row=i,
+    stride=strideDC#[64..+64],
+  )
+  const act       = flags#[8..+3]
+  const normalize = C.hasNormalizations and (act == 2 or act == 4) and !spad and options#[7] == 0 and dc#[64..+64] != 0
+  const endJ      = j + 1 >= nj
+  const lastLine  = line + 1 >= rows
+  const finalK    = k + 1 >= nk
+  skip = 0
+  if phase == 6 {
+    // Accumulate all column blocks before normalizing a row. The next
+    // pass sees the mean (or maximum) of that entire row.
+    const first  = if act == 2 { if endJ { 2 } else { 1 } } else { 5 }
+    const second = if act == 2 { if endJ { 4 } else { 3 } } else { if endJ { 7 } else { 6 } }
+    const norm   = if reduction == 0 { first } elif reduction == 1 { second } else { 0 }
+    const target = (cAddr + line*strideDC#[64..+64]*(C.inputBits/8))#[0..+64]
+    issue = (funct=isa.store, rs1=target, rs2=isa.operand(address=((dst + line) | (norm << 26))#[0..+32], cols, rows=1))
+  } elif phase == 0 {
+    issue = (funct=isa.load, rs1=aAddr, rs2=aTile)
+    skip  = U1(options#[3] != 0 or ab#[0..+64] == 0)
+  } elif phase == 1 {
+    issue = (funct=isa.load2, rs1=bAddr, rs2=bTile)
+    skip  = U1(options#[4] != 0 or ab#[64..+64] == 0)
+  } elif phase == 2 {
+    issue = (funct=isa.load3, rs1=dAddr, rs2=isa.operand(address=dst, cols, rows))
+    skip  = U1(!hasD or k != 0 or resadd)
+  } elif phase == 3 {
+    issue = (funct=isa.preload, rs1=bTile, rs2=outTile)
+    skip  = U1(resadd or options#[6] != 0)
+  } elif phase == 4 {
+    issue = (funct=isa.flip, rs1=aTile, rs2=isa.garbage)
+    skip  = U1(resadd or options#[6] != 0)
+  } else {
+    const target = if spad { (options#[32..+32] + offset)#[0..+32] | (C.dim << 32) } else { cAddr }
+    issue = (
+      funct=if spad { isa.storeSpad } else { isa.store },
+      rs1=target,
+      rs2=isa.operand(address=dst | (flags#[1] << 29), cols, rows),
+    )
+    skip  = U1(normalize or !finalK or options#[7] != 0 or (!spad and dc#[64..+64] == 0))
+  }
+  const finishPass = reduction == 2
+  const complete   = if normalize { phase == 6 and reduction == 2 and lastLine } else { phase == 5 and finalK }
+  last = U1(complete and endJ and i + 1 >= ni)
+  const pair = request.rs1 | (request.rs2 << 64)
+  if accept != 0 {
+    if request.funct == 9 {
+      bounds = pair
+    }
+    if request.funct == 10 {
+      ab = pair
+    }
+    if request.funct == 11 {
+      dc = pair
+    }
+    if request.funct == 12 {
+      strideAB = pair
+    }
+    if request.funct == 13 {
+      strideDC = pair
+    }
+    if request.funct == 24 {
+      localAB = pair
+    }
+    if request.funct == isa.matmul {
+      if phase == 6 {
+        j = if endJ { 0 } else { (j + 1)#[0..+16] }
+        if endJ {
+          reduction = if reduction == 2 { 0 } else { (reduction + 1)#[0..+2] }
+          if finishPass {
+            line = if lastLine { 0 } else { (line + 1)#[0..+16] }
+            if lastLine {
+              phase = 0
+              i     = if i + 1 >= ni { 0 } else { (i + 1)#[0..+16] }
+            }
+          }
+        }
+      } elif phase == 5 {
+        phase = 0
+        if finalK {
+          k = 0
+          if j + 1 >= nj {
+            j = 0
+            if normalize {
+              phase = 6
+            } else {
+              i = if i + 1 >= ni { 0 } else { (i + 1)#[0..+16] }
+            }
+          } else {
+            j = (j + 1)#[0..+16]
+          }
+        } else {
+          k = (k + 1)#[0..+16]
+        }
+      } else {
+        phase = (phase + 1)#[0..+3]
+      }
+      if last != 0 and ((spad and options#[8] != 0) or (!spad and dc#[64..+64] != 0)) {
+        half = half ^ 1
+      }
+    }
+  }
+}

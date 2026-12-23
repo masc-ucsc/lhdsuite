@@ -1,0 +1,48 @@
+const isa = import("../pyrope2/GemminiISA")
+const cfg = import("../pyrope2/GemminiConfig")
+const mm  = import("../pyrope2/LoopMatmul.LoopMatmul")
+const cv  = import("../pyrope2/LoopConv.LoopConv")
+
+pub mod loops(
+  clock:Clock,
+  reset:Reset,
+  funct:U7,
+  rs1:U64,
+  rs2:U64,
+  accept:U1,
+) -> (a:U64@[], b:U64@[], last:U1@[], op:U7@[], skip:U1@[]) {
+  const request:isa.Issue = (funct, rs1, rs2)
+  const m                 = mm<C=cfg.tiny>(clock, reset, request, accept)
+  const c                 = cv<C=cfg.tiny>(clock, reset, request, accept)
+  const selected          = if funct == 15 { c.issue } else { m.issue }
+  op   = selected.funct
+  a    = selected.rs1
+  b    = selected.rs2
+  last = if funct == 15 { c.last } else { m.last }
+  skip = if funct == 15 { c.skip } else { m.skip }
+}
+
+test loops.tail {
+  mut d = loops
+  tick 31 {
+    d.reset  = clock == 0
+    d.funct  = if clock < 6 { clock + 8 } else { 8 }
+    d.rs1    = if clock == 1 { 1 } elif clock == 2 { 128 } elif clock == 4 { 2 } else { 0 }
+    d.rs2    = if clock == 1 { 0x100010002 }
+      elif clock == 2 { 256 }
+      elif clock == 3 { 512 }
+      elif clock == 4 or clock == 5 { 2 }
+      else { 0 }
+    d.accept = U1(clock < 6 or clock%2 != 0)
+    step
+    if clock == 6 {
+      assert(d.op == 2 and d.a == 128 and d.b == 0x2000200000000)
+    }
+    if clock == 17 or clock == 18 {
+      assert(d.op == 2 and d.a == 132 and d.b == 0x1000200000002)
+    }
+    if clock == 27 or clock == 28 {
+      assert(d.last == 1 and d.op == 3 and d.a == 516)
+    }
+  }
+}

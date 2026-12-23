@@ -1,0 +1,289 @@
+// Gemmini. Dataflow selects output stationary (0), weight stationary (1), or both (2).
+// An explicit matrix count takes precedence over the corresponding KiB budget.
+pub comb params(
+  accBanks=2,
+  accBits=32,
+  accCapacityKB=64,
+  accLatency=2,
+  accMatrices=0,
+  accReadFullWidth=true,
+  accReadSmallWidth=true,
+  accScale=true,
+  accSinglePorted=false,
+  accSubBanks=1,
+  alignedTo=1,
+  clockGate=false,
+  dataflow=2,
+  dmaBusWidth=128,
+  dmaMaxBytes=64,
+  exQueueLength=8,
+  exReadFromAcc=true,
+  exReadFromSpad=true,
+  exWriteToAcc=true,
+  exWriteToSpad=true,
+  floatExp=0,
+  hardcodeDToGarbageAddr=false,
+  hasDwConvs=true,
+  hasFirstLayerOptimizations=true,
+  hasLoopConv=true,
+  hasMaxPool=true,
+  hasNonlinearActivations=true,
+  hasNormalizations=false,
+  hasTrainingConvs=true,
+  inputBits=8,
+  ldQueueLength=8,
+  maxInFlightMemReqs=16,
+  meshColumns=16,
+  meshOutputDelay=1,
+  meshRows=16,
+  mvinScale=true,
+  mvinScaleAcc=false,
+  mvinScaleShared=false,
+  numCounter=8,
+  outputBits=20,
+  reservationEx=16,
+  reservationLd=8,
+  reservationSt=4,
+  shifterBanks=1,
+  spBanks=4,
+  spCapacityKB=256,
+  spMatrices=0,
+  spSinglePorted=true,
+  spadReadDelay=4,
+  stQueueLength=2,
+  tileColumns=1,
+  tileLatency=0,
+  tileRows=1,
+  tlExtMemBase=0,
+  tlbSize=4,
+  useDedicatedTLPort=true,
+  useFiresimSimulationCounters=false,
+  useSharedExtMem=false,
+  useSharedTLB=true,
+  useTLBRegisterFilter=true,
+  useTLExtMem=false,
+  useTreeReductionIfPossible=true,
+  weightBits=8,
+) -> (cfg) {
+  const dim = tileRows*meshRows
+  cassert(dim >= 2 and dim == tileColumns*meshColumns and dim == 1 << std.clog2(dim))
+  cassert(dataflow >= 0 and dataflow <= 2)
+  cassert(inputBits == weightBits and inputBits >= 8 and inputBits%8 == 0)
+  cassert(
+    floatExp == 0 or (
+        accBits == 32 and (
+            (inputBits == 16 and (floatExp == 5 or floatExp == 8)) or (inputBits == 32 and floatExp == 8)
+          )
+      )
+  )
+  cassert(accBits >= inputBits and accBits%8 == 0 and outputBits >= inputBits)
+  cassert(spBanks > 0 and accBanks > 0 and shifterBanks > 0 and dim%shifterBanks == 0)
+  cassert(accSubBanks == 1 or accSubBanks == 2 or accSubBanks == 4)
+  const spWidth  = dim*inputBits
+  const accWidth = dim*accBits
+  const spRows   = if spMatrices > 0 { spMatrices*dim } else { spCapacityKB*8192/spWidth }
+  const accRows  = if accMatrices > 0 { accMatrices*dim } else { accCapacityKB*8192/accWidth }
+  cassert(spRows%(dim*spBanks) == 0 and accRows%(dim*accBanks) == 0)
+  cassert(spRows/spBanks == 1 << std.clog2(spRows/spBanks))
+  cassert(spRows >= 2*dim and accRows >= dim and spRows <= 1 << 26 and accRows <= 1 << 26)
+  const beatBytes = dmaBusWidth/8
+  cassert(dmaBusWidth >= accBits and dmaBusWidth == 1 << std.clog2(dmaBusWidth))
+  cassert(dmaMaxBytes >= beatBytes and alignedTo >= 1 and beatBytes%alignedTo == 0)
+  cassert(tlbSize > 0 and maxInFlightMemReqs > 0 and numCounter >= 0 and numCounter < 256)
+  cassert(!mvinScaleShared or (mvinScale and !mvinScaleAcc))
+  cassert(!useTLExtMem or useSharedExtMem)
+  for depth in (ldQueueLength, stQueueLength, exQueueLength, reservationLd, reservationSt, reservationEx) {
+    cassert(depth > 0)
+  }
+
+  cassert(tileRows > 0 and tileColumns > 0)
+  cassert(accRows/accBanks == 1 << std.clog2(accRows/accBanks))
+  cassert(inputBits == 1 << std.clog2(inputBits) and accBits == 1 << std.clog2(accBits))
+  const reduce = useTreeReductionIfPossible and dataflow == 1 and tileRows > 1 and floatExp == 0
+  cfg = (
+    const reductionLanes=if reduce { tileRows } else { 1 },
+    const useFiresimSimulationCounters=useFiresimSimulationCounters,
+    const tileRows=tileRows,
+    const tileColumns=tileColumns,
+    const meshRows=meshRows,
+    const meshColumns=meshColumns,
+    const dataflow=dataflow,
+    const inputBits=inputBits,
+    const floatExp=floatExp,
+    const fracBits=inputBits - floatExp - 1,
+    const weightBits=weightBits,
+    const accBits=accBits,
+    const outputBits=outputBits,
+    const ldQueueLength=ldQueueLength,
+    const stQueueLength=stQueueLength,
+    const exQueueLength=exQueueLength,
+    const reservationLd=reservationLd,
+    const reservationSt=reservationSt,
+    const reservationEx=reservationEx,
+    const spBanks=spBanks,
+    const spSinglePorted=spSinglePorted,
+    const spCapacityKB=spCapacityKB,
+    const spMatrices=spMatrices,
+    const spadReadDelay=spadReadDelay,
+    const accBanks=accBanks,
+    const accSinglePorted=accSinglePorted,
+    const accSubBanks=accSubBanks,
+    const accCapacityKB=accCapacityKB,
+    const accMatrices=accMatrices,
+    const accLatency=accLatency,
+    const dmaMaxBytes=dmaMaxBytes,
+    const dmaBusWidth=dmaBusWidth,
+    const shifterBanks=shifterBanks,
+    const alignedTo=alignedTo,
+    const maxInFlightMemReqs=maxInFlightMemReqs,
+    const mvinScale=mvinScale,
+    const mvinScaleAcc=mvinScaleAcc,
+    const mvinScaleShared=mvinScaleShared,
+    const accScale=accScale,
+    const accReadFullWidth=accReadFullWidth,
+    const accReadSmallWidth=accReadSmallWidth,
+    const useDedicatedTLPort=useDedicatedTLPort,
+    const tlbSize=tlbSize,
+    const useTLBRegisterFilter=useTLBRegisterFilter,
+    const useSharedTLB=useSharedTLB,
+    const exReadFromSpad=exReadFromSpad,
+    const exReadFromAcc=exReadFromAcc,
+    const exWriteToSpad=exWriteToSpad,
+    const exWriteToAcc=exWriteToAcc,
+    const hardcodeDToGarbageAddr=hardcodeDToGarbageAddr,
+    const tileLatency=tileLatency,
+    const meshOutputDelay=meshOutputDelay,
+    const useTreeReductionIfPossible=useTreeReductionIfPossible,
+    const numCounter=numCounter,
+    const hasTrainingConvs=hasTrainingConvs,
+    const hasMaxPool=hasMaxPool,
+    const hasNonlinearActivations=hasNonlinearActivations,
+    const hasDwConvs=hasDwConvs,
+    const hasNormalizations=hasNormalizations,
+    const hasFirstLayerOptimizations=hasFirstLayerOptimizations,
+    const hasLoopConv=hasLoopConv,
+    const useSharedExtMem=useSharedExtMem,
+    const useTLExtMem=useTLExtMem,
+    const tlExtMemBase=tlExtMemBase,
+    const clockGate=clockGate,
+    const dim=dim,
+    const spWidth=spWidth,
+    const accWidth=accWidth,
+    const spRows=spRows,
+    const accRows=accRows,
+    const beatBytes=beatBytes,
+  )
+}
+
+pub const standard   = params()
+pub const lean       = params(
+  accReadFullWidth=false,
+  dataflow=1,
+  exReadFromAcc=false,
+  exWriteToSpad=false,
+  hardcodeDToGarbageAddr=true,
+  maxInFlightMemReqs=64,
+)
+pub const tiny       = params(accMatrices=8, dmaBusWidth=64, meshColumns=2, meshRows=2, spBanks=2, spMatrices=16)
+pub const chip       = params(
+  accCapacityKB=32,
+  accSinglePorted=true,
+  accSubBanks=2,
+  dataflow=1,
+  exReadFromAcc=false,
+  exWriteToSpad=false,
+  hardcodeDToGarbageAddr=true,
+  meshOutputDelay=2,
+  spCapacityKB=64,
+)
+pub const largeChip  = params(
+  accCapacityKB=64,
+  accSinglePorted=true,
+  accSubBanks=2,
+  dataflow=1,
+  exReadFromAcc=false,
+  exWriteToSpad=false,
+  hardcodeDToGarbageAddr=true,
+  meshColumns=32,
+  meshOutputDelay=2,
+  meshRows=32,
+  spCapacityKB=128,
+)
+pub const fp16       = params(
+  accBanks=1,
+  floatExp=5,
+  hasTrainingConvs=false,
+  inputBits=16,
+  meshColumns=4,
+  meshRows=4,
+  mvinScaleAcc=true,
+  outputBits=16,
+  spadReadDelay=1,
+  tileLatency=2,
+  useDedicatedTLPort=false,
+  weightBits=16,
+)
+pub const bf16       = params(
+  accBanks=1,
+  floatExp=8,
+  hasTrainingConvs=false,
+  inputBits=16,
+  meshColumns=4,
+  meshRows=4,
+  mvinScaleAcc=true,
+  outputBits=16,
+  spadReadDelay=1,
+  tileLatency=2,
+  useDedicatedTLPort=false,
+  weightBits=16,
+)
+pub const fp32       = params(
+  accBanks=1,
+  floatExp=8,
+  hasTrainingConvs=false,
+  inputBits=32,
+  meshColumns=4,
+  meshRows=4,
+  mvinScaleAcc=true,
+  outputBits=32,
+  spadReadDelay=1,
+  tileLatency=2,
+  useDedicatedTLPort=false,
+  weightBits=32,
+)
+pub const bf16x8     = params(
+  accBanks=1,
+  floatExp=8,
+  hasTrainingConvs=false,
+  inputBits=16,
+  meshColumns=8,
+  meshRows=8,
+  mvinScaleAcc=true,
+  outputBits=16,
+  spadReadDelay=1,
+  tileLatency=2,
+  useDedicatedTLPort=false,
+  weightBits=16,
+)
+pub const normalized = params(hasNormalizations=true)
+
+pub const tiled  = params(
+  accMatrices=8,
+  clockGate=true,
+  dataflow=1,
+  dmaBusWidth=64,
+  hasLoopConv=false,
+  meshColumns=1,
+  meshRows=1,
+  numCounter=0,
+  shifterBanks=2,
+  spBanks=2,
+  spMatrices=16,
+  spSinglePorted=false,
+  tileColumns=2,
+  tileRows=2,
+  useFiresimSimulationCounters=true,
+  useSharedTLB=false,
+  useTLBRegisterFilter=false,
+)
+pub const shared = params(meshColumns=8, meshRows=8, tlExtMemBase=0x80000000, useSharedExtMem=true, useTLExtMem=true)

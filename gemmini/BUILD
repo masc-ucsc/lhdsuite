@@ -1,3 +1,24 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+ACCELERATOR = [
+    "pyrope2/Arithmetic.prp",
+    "pyrope2/CounterFile.prp",
+    "pyrope2/DMA.prp",
+    "pyrope2/ExecuteController.prp",
+    "pyrope2/FloatingPoint.prp",
+    "pyrope2/Gemmini.prp",
+    "pyrope2/GemminiConfig.prp",
+    "pyrope2/GemminiISA.prp",
+    "pyrope2/LoopConv.prp",
+    "pyrope2/LoopMatmul.prp",
+    "pyrope2/MemoryLink.prp",
+    "pyrope2/Normalizer.prp",
+    "pyrope2/ReadAhead.prp",
+    "pyrope2/ReservationStation.prp",
+    "pyrope2/Scratchpad.prp",
+    "pyrope2/SpatialArray.prp",
+]
+
 # Gemmini (ucb-bar DNN accelerator generator), standalone TPU-like core: a 4x4
 # systolic mesh (8-bit inputs, 32-bit accumulators) + AccumulatorMem, without
 # the RoCC/rocket-chip front end. Verilog = GemminiTPU.sv from the Chisel 6.2.0
@@ -31,7 +52,7 @@ filegroup(
 # The hand-maintained, loop-cleaned tree. Same top.
 filegroup(
     name = "pyrope2",
-    srcs = glob(["pyrope2/*.prp"]),
+    srcs = glob(["pyrope2/*.prp"], exclude = ACCELERATOR),
     visibility = ["//visibility:public"],
 )
 
@@ -61,3 +82,27 @@ filegroup(
 
 # The timing constraints of the synthesis benchmarks (bench/defs.bzl `sdc`).
 exports_files(glob(["synth/*.sdc"]), visibility = ["//visibility:public"])
+
+filegroup(
+    name = "accelerator",
+    srcs = ACCELERATOR + [
+        "//chipyard:pyrope2",
+        "//rocket:pyrope2",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+sh_test(
+    name = "accelerator_test",
+    size = "large",
+    srcs = ["sim2/check.sh"],
+    args = [
+        "$(rlocationpath @livehd//lhd:lhd)",
+        "$(rlocationpath @livehd//lhd:lhd_simrt)",
+    ],
+    data = glob(["sim2/*.prp"]) + [
+        ":accelerator",
+        "@livehd//lhd:lhd",
+        "@livehd//lhd:lhd_simrt",
+    ],
+)
