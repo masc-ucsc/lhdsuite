@@ -1,0 +1,59 @@
+const retry  = import("../cache/pyrope2/Refill.Retry")
+const choose = import("../cache/pyrope2/Refill.choose")
+
+pub mod retryTiming(
+  clock:Clock,
+  reset:Reset,
+  alloc:U1,
+  pending:U1,
+  rejected:U1,
+  mask:U8,
+  preferred:U3,
+) -> (ready:U1@[], way:U3@[]) {
+  const r = retry(clock, reset, alloc, pending, retry=rejected)
+  reg fired:U1  = nil
+  reg picked:U3 = nil
+  ready  = fired
+  way    = picked
+  fired  = r.ready
+  picked = choose<W=8>(occupied=mask, preferred)
+}
+
+test retryTiming.backoff {
+  mut d = retryTiming
+  tick 44 {
+    d.reset     = clock == 0
+    d.alloc     = U1(clock == 1 or clock == 39)
+    d.rejected  = U1(clock == 4 or clock == 7 or clock == 10 or clock == 35)
+    d.pending   = U1(
+      clock == 2 or clock == 5 or clock == 8 or (
+          clock >= 11 and clock <= 33 and clock != 15 and clock != 19
+        ) or (clock >= 36 and clock != 39)
+    )
+    d.mask      = 0
+    d.preferred = 0
+    step
+    assert(d.ready == U1(clock == 2 or clock == 5 or clock == 8 or clock == 33 or clock >= 40))
+  }
+}
+
+test retryTiming.fallback {
+  mut d = retryTiming
+  tick 2048 {
+    d.reset     = clock == 0
+    d.alloc     = 0
+    d.pending   = 0
+    d.rejected  = 0
+    d.mask      = clock#[0..+8]
+    d.preferred = clock#[8..+3]
+    step
+    if clock%256 != 255 {
+      assert(d.mask#[d.way] == 0)
+      if d.mask#[d.preferred] == 0 {
+        assert(d.way == d.preferred)
+      } else {
+        assert((d.mask & ((1 << d.way) - 1)) == (1 << d.way) - 1)
+      }
+    }
+  }
+}
