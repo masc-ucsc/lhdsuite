@@ -1,3 +1,4 @@
+const ports            = import("ExecutionPorts")
 const issue            = import("IssuePayload")
 const forwardedOperand = import("ExecutionPorts.operand")
 const ALUUnit          = import("ALUUnit.ALUUnit")
@@ -46,51 +47,10 @@ pub mod ALUExeUnit<
   nextValid:U1,
   nextPc:Unsigned(bits=13 + 9*pgLevels),
 ) -> (
-  readRs1:U1@[],
-  rs1Tag:Unsigned(bits=pregBits)@[],
-  readRs2:U1@[],
-  rs2Tag:Unsigned(bits=pregBits)@[],
-  predicateTag:Unsigned(bits=std.clog2(ftqEntries))@[],
-  immediateTag:Unsigned(bits=immBits)@[],
-  immediateValid:U1@[],
-  immediateWakeTag:Unsigned(bits=immBits)@[],
-  branchTag:Unsigned(bits=std.clog2(branches))@[],
-  readFetch:U1@[],
-  fetchTag:Unsigned(bits=std.clog2(ftqEntries))@[],
-  readNext:U1@[],
-  nextTag:Unsigned(bits=std.clog2(ftqEntries))@[],
-  fastValid:U1@[],
-  fastTag:Unsigned(bits=pregBits)@[],
-  fastType:U2@[],
-  predValid:U1@[],
-  predTag:Unsigned(bits=pregBits)@[],
-  squash:U1@[],
-  childRebusy:U1@[],
-  aluValid:U1@[],
-  aluBrMask:Unsigned(bits=branches)@[],
-  aluBrType:U4@[],
-  aluIsSfb:U1@[],
-  aluRobIdx:Unsigned(bits=robBits)@[],
-  aluPdst:Unsigned(bits=pregBits)@[],
-  aluDstRtype:U2@[],
-  aluData:U64@[],
-  aluPredicated:U1@[],
-  branchValid:U1@[],
-  branchIsRvc:U1@[],
-  branchBrMask:Unsigned(bits=branches)@[],
-  branchBrTag:Unsigned(bits=std.clog2(branches))@[],
-  branchFtqIdx:Unsigned(bits=std.clog2(ftqEntries))@[],
-  branchEdgeInst:U1@[],
-  branchPcLob:U6@[],
-  branchRobIdx:Unsigned(bits=robBits)@[],
-  branchLdqIdx:Unsigned(bits=ldBits)@[],
-  branchStqIdx:Unsigned(bits=stBits)@[],
-  branchMispredict:U1@[],
-  branchTaken:U1@[],
-  branchCfiType:U3@[],
-  branchPcSel:U2@[],
-  branchJalrTarget:Unsigned(bits=13 + 9*pgLevels)@[],
-  branchTargetOffset:U21@[],
+  branch:ports.BranchResult<C>@[],
+  reads:ports.ReadRequests<C>@[],
+  wake:ports.Wakeup<C>@[],
+  wb:ports.Writeback<C>@[],
 ) {
   // Each stage reads the previous cycle's operation before accepting its successor.
   type Op = issue.Issued<C,C.alu.issueWidth>
@@ -118,11 +78,11 @@ pub mod ALUExeUnit<
   const _exe_imm_data_T__w1    = U1(readOp.imm_sel == 5)
   const needsFetch             = arbValid & (U1(arb.op1_sel == 2) | (U1(arb.br_type != 0) & arb.is_sfb & 1)) & 1
   const needsNext              = arbValid & (U1(arb.br_type == 8) | (U1(arb.br_type != 0) & arb.is_sfb & 1)) & 1
-  readRs1 = arbValid & U1(integer1) & ~arb.iw_p1_bypass_hint
-  rs1Tag  = arb.prs1
-  readRs2 = arbValid & U1(integer2) & ~arb.iw_p2_bypass_hint
-  rs2Tag  = arb.prs2
-  const blockedRegisterRead = (readRs1 & ~irfReady#[0]) | (readRs2 & ~irfReady#[1])
+  reads.readRs1 = arbValid & U1(integer1) & ~arb.iw_p1_bypass_hint
+  reads.rs1Tag  = arb.prs1
+  reads.readRs2 = arbValid & U1(integer2) & ~arb.iw_p2_bypass_hint
+  reads.rs2Tag  = arb.prs2
+  const blockedRegisterRead = (reads.readRs1 & ~irfReady#[0]) | (reads.readRs2 & ~irfReady#[1])
   const blockedFetchRead    = (needsFetch & ~fetchReady) | (needsNext & ~nextReady)
   const squashIssue         = blockedRegisterRead | blockedFetchRead
   mut exe_imm_data_ip:U20 = if _exe_imm_data_ip_T__w1 != 0 { 0 } else { immediate#[0..<20] }
@@ -166,8 +126,8 @@ pub mod ALUExeUnit<
       | ((U1(readOp.imm_sel == 1) | U1(readOp.imm_sel == 0)) & 1 & exe_imm_data_ip#[8..<9] & 1)
   }
   comptime const ftqBits = std.clog2(ftqEntries)
-  aluValid = executeValid & execute.functions#[0] & 1
-  const alu = ALUUnit<Op, pgLevels=pgLevels, fetchWidth=fetchWidth>(
+  const aluValid = executeValid & execute.functions#[0] & 1
+  const alu      = ALUUnit<Op, pgLevels=pgLevels, fetchWidth=fetchWidth>(
     op=execute,
     enable=aluValid,
     left=exe_rs1_data,
@@ -181,46 +141,52 @@ pub mod ALUExeUnit<
     nextValid=exe_ftq_data_1_valid,
     nextPc=exe_ftq_data_1_pc,
   )
-  predicateTag       = arb.ppred
-  immediateTag       = arb.pimm
-  immediateValid     = readValid & (~((_exe_imm_data_ip_T__w1 | _exe_imm_data_T__w1) & 1)#[0]) & 1
-  immediateWakeTag   = readOp.pimm
-  branchTag          = arb.br_tag
-  readFetch          = needsFetch
-  fetchTag           = arb.ftq_idx
-  readNext           = needsNext
-  nextTag            = (arb.ftq_idx + 1)%ftqEntries
-  fastValid          = issueValid & U1(incoming.dst_rtype == 0) & 1
-  fastTag            = incoming.pdst
-  fastType           = incoming.dst_rtype
-  predValid          = readValid & U1(readOp.br_type != 0) & 1 & readOp.is_sfb & 1
-  predTag            = readOp.pdst
-  squash             = squashIssue
-  childRebusy        = U1(retry) & arbValid & 1
-  aluBrMask          = execute.br_mask
-  aluBrType          = execute.br_type
-  aluIsSfb           = execute.is_sfb
-  aluRobIdx          = execute.rob_idx
-  aluPdst            = execute.pdst
-  aluDstRtype        = execute.dst_rtype
-  aluData            = alu.data
-  aluPredicated      = alu.predicated
-  branchValid        = alu.branchValid
-  branchIsRvc        = execute.is_rvc
-  branchBrMask       = execute.br_mask
-  branchBrTag        = execute.br_tag
-  branchFtqIdx       = execute.ftq_idx
-  branchEdgeInst     = execute.edge_inst
-  branchPcLob        = execute.pc_lob
-  branchRobIdx       = execute.rob_idx
-  branchLdqIdx       = execute.ldq_idx
-  branchStqIdx       = execute.stq_idx
-  branchMispredict   = alu.mispredict
-  branchTaken        = alu.taken
-  branchCfiType      = alu.cfiType
-  branchPcSel        = alu.pcSel
-  branchJalrTarget   = alu.jalrTarget
-  branchTargetOffset = alu.targetOffset
+  reads.predicateTag     = arb.ppred
+  reads.immediateTag     = arb.pimm
+  reads.immediateValid   = readValid & (~((_exe_imm_data_ip_T__w1 | _exe_imm_data_T__w1) & 1)#[0]) & 1
+  reads.immediateWakeTag = readOp.pimm
+  reads.branchTag        = arb.br_tag
+  reads.readFetch        = needsFetch
+  reads.fetchTag         = arb.ftq_idx
+  reads.readNext         = needsNext
+  reads.nextTag          = (arb.ftq_idx + 1)%ftqEntries
+  wake                   = (
+    childRebusy=U1(retry) & arbValid & 1,
+    fastTag=incoming.pdst,
+    fastValid=issueValid & U1(incoming.dst_rtype == 0) & 1,
+    predTag=readOp.pdst,
+    predValid=readValid & U1(readOp.br_type != 0) & 1 & readOp.is_sfb & 1,
+    squash=squashIssue,
+  )
+  wb                     = (
+    brType=execute.br_type,
+    data=alu.data,
+    dst=execute.pdst,
+    isSfb=execute.is_sfb,
+    kind=execute.dst_rtype,
+    mask=execute.br_mask,
+    predicated=alu.predicated,
+    rob=execute.rob_idx,
+    valid=aluValid,
+  )
+  branch                 = (
+    cfiType=alu.cfiType,
+    edge=execute.edge_inst,
+    ftq=execute.ftq_idx,
+    isRvc=execute.is_rvc,
+    load=execute.ldq_idx,
+    mask=execute.br_mask,
+    miss=alu.mispredict,
+    offset=alu.targetOffset,
+    pcLow=execute.pc_lob,
+    pcSelect=alu.pcSel,
+    rob=execute.rob_idx,
+    store=execute.stq_idx,
+    tag=execute.br_tag,
+    taken=alu.taken,
+    target=alu.jalrTarget,
+    valid=alu.branchValid,
+  )
 
   exe_rs1_data                       = _mux_27
   exe_rs2_data                       = _mux_31
