@@ -1,6 +1,7 @@
-const cfg       = import("../../common/pyrope2/XSConfig")
-const line      = import("Line")
-const directory = import("Directory.Directory")
+const replacement = import("Refill")
+const cfg         = import("../../common/pyrope2/XSConfig")
+const line        = import("Line")
+const directory   = import("Directory.Directory")
 
 // S1 schedules one local set. S3 resolves tags and starts the two-cycle
 // data access. S5 queues a hit. GrantBuffer sends one beat per cycle.
@@ -79,40 +80,33 @@ pub mod L2Slice<C=cfg.standard, words=512>(
     }
   }
   const tagKey = keys[s3%m]
-  wire refillHint:U1  = nil
-  wire put:line.Block = nil
-  mut query:[2]line.Query = nil
-  query[0] = (key=tagKey, valid=lookup#[1] & busy#[s3])
-  query[1] = (key=if probe.valid != 0 { probe.key } else { host }, valid=1)
-  const masks:[2]U64 = 0
-  const tags         = directory<C=C, P=2, S=C.l2Sets, W=C.l2Ways, rrip=true>(
-    clock,
-    reset,
-    read=query,
-    masks,
-    put,
-    dirty=store.valid,
-    hint=hints[s3%m],
-    refillHint,
-    drop=probe,
-  )
-  const resident     = tags.result[1]
-  const resolved     = tags.result[0]
-  hit   = resolved.valid
-  miss  = query[0].valid & (hit ^ 1)
-  snoop = (bits=resident.bits, corrupt=resident.corrupt, key=resident.key, valid=resident.valid & probe.valid)
-  const hostRow = (host/C.l2Banks)%n
-  const prior   = ram[hostRow]
-  const view    = if resident.valid != 0 { resident.bits } else { prior }
-  readback = view#[offset*64..+64]
-
-  // The outer memory service begins on a tag miss. Keep the request
-  // until the shared refill bus grants this bank.
+  comptime const w = C.l2Ways
+  comptime const r = std.clog2(C.l2Sets)
+  reg way:[m]Unsigned(bits=std.clog2(w))          = nil
+  reg stale:Unsigned(bits=m):[reset_pin=reset]    = 0
+  reg held:Unsigned(bits=m):[reset_pin=reset]     = 0
+  reg release1:Unsigned(bits=m):[reset_pin=reset] = 0
+  reg release2:Unsigned(bits=m):[reset_pin=reset] = 0
+  reg buffered:Unsigned(bits=m):[reset_pin=reset] = 0
+  reg f2:Unsigned(bits=b):[reset_pin=reset]       = 0
+  reg f3:Unsigned(bits=b):[reset_pin=reset]       = 0
+  mut rows:[m]Unsigned(bits=r) = nil
+  mut todo                     = buffered
+  mut locked                   = held
+  mut first:Unsigned(bits=b)   = 0
+  mut issue                    = false
+  wire missed:U1                   = nil
+  wire retry:U1                    = nil
+  wire allocated:U1                = nil
+  wire concurrent:Unsigned(bits=w) = nil
+  // A returned line can make multiple attempts without reacquiring the
+  // outer bus. Keep its data private to the MSHR until S3 succeeds.
   for i in 0..<m {
+    rows[i] = (keys[i]/C.l2Banks)%C.l2Sets
     reg delay:Unsigned(bits=std.clog2(C.ramCycles + 1)):[reset_pin=reset] = 0
     if busy#[i] == 0 {
       delay = 0
-    } elif miss != 0 and s3 == i {
+    } elif missed != 0 and s3 == i {
       delay = C.ramCycles
     } elif delay > 1 {
       wrap delay -= 1
@@ -123,13 +117,97 @@ pub mod L2Slice<C=cfg.standard, words=512>(
         delay = 0
       }
     }
+    const candidate = replacement.Retry(
+      clock,
+      reset,
+      alloc=U1(allocated != 0 and free == i),
+      pending=buffered#[i],
+      retry=U1(retry != 0 and f3 == i),
+    )
+    if candidate.ready != 0 and !issue {
+      first = i
+      issue = true
+    }
   }
-  refillHint = hints[outer%m]
-  waiting    = U1(pending)
-  fill       = U1(pending and allow != 0 and store.valid == 0 and probe.valid == 0)
-  const refill             = keys[outer%m]
-  const fetched:line.Block = (bits=ram[(refill/C.l2Banks)%n], corrupt=0, key=refill, valid=fill)
-  put = if store.valid != 0 { store } else { fetched }
+  waiting = U1(pending)
+  const received = U1(pending and allow != 0 and store.valid == 0 and probe.valid == 0)
+  if received != 0 {
+    payload[outer%m] = ram[(keys[outer%m]/C.l2Banks)%n]
+    todo#[outer]     = 1
+  }
+  const start    = U1(issue and probe.valid == 0 and store.valid == 0)
+  const decision = replacement.Refill<C>(
+    clock,
+    reset,
+    fire=start,
+    row=rows[first%m],
+    rows,
+    ways=way,
+    valid=busy,
+    dirHit=held,
+    blockRefill=release1 | release2,
+    concurrent,
+  )
+  if start != 0 {
+    todo#[first] = 0
+  }
+  retry = decision.retry
+  const preempt = store.valid != 0 or probe.valid != 0
+  // A younger store or invalidation can retire while we are waiting
+  // for a way. Discard that snapshot before it can overwrite newer data.
+  fill = U1(decision.response != 0 and stale#[f3] == 0 and retry == 0 and !preempt)
+  if decision.response != 0 and stale#[f3] != 0 {
+    next#[f3] = 0
+  } elif decision.response != 0 and fill == 0 {
+    todo#[f3] = 1
+  }
+  const refill             = keys[f3%m]
+  const fetched:line.Block = (bits=payload[f3%m], corrupt=0, key=refill, valid=fill)
+  const put                = if store.valid != 0 { store } else { fetched }
+  const refillHint         = hints[f3%m]
+  const occupied           = if fill != 0 { decision.occupied } else { 0 }
+  mut query:[2]line.Query = nil
+  query[0] = (key=tagKey, valid=lookup#[1] & busy#[s3])
+  query[1] = (key=if probe.valid != 0 { probe.key } else { host }, valid=1)
+  const masks:[2]U64 = 0
+  const tags         = directory<C=C, P=2, S=C.l2Sets, W=C.l2Ways, rrip=true>(
+    clock,
+    reset,
+    read=query,
+    masks,
+    put,
+    occupied,
+    dirty=store.valid,
+    hint=hints[s3%m],
+    refillHint,
+    drop=probe,
+  )
+  const resident     = tags.result[1]
+  const resolved     = tags.result[0]
+  hit    = resolved.valid
+  miss   = query[0].valid & (hit ^ 1)
+  missed = miss
+  snoop  = (bits=resident.bits, corrupt=resident.corrupt, key=resident.key, valid=resident.valid & probe.valid)
+  const hostRow = (host/C.l2Banks)%n
+  const prior   = ram[hostRow]
+  const view    = if resident.valid != 0 { resident.bits } else { prior }
+  readback = view#[offset*64..+64]
+
+  // Alias hits hold their way through the last acknowledged grant.
+  // A release in this slice is serviced at the eviction edge. Keep its
+  // reservation for the following two stages of the main pipe.
+  mut releasing:Unsigned(bits=m) = 0
+  concurrent = if fill != 0 { (1 << tags.writeWay)#[0..<w] } elif hit != 0 { (1 << tags.hitWay)#[0..<w] } else { 0 }
+  if hit != 0 {
+    way[s3%m]   = tags.hitWay
+    locked#[s3] = 1
+  }
+  if fill != 0 {
+    way[f3%m]      = tags.writeWay
+    releasing#[f3] = tags.victim.valid
+  }
+  release2 = release1
+  release1 = releasing
   const victim = tags.victim
   evict = (key=victim.key, valid=victim.valid)
   const release:line.Block = if probe.valid != 0 { resident } else { victim }
@@ -144,13 +222,12 @@ pub mod L2Slice<C=cfg.standard, words=512>(
 
   // Invalidate snapshots still in the pipeline. An L1 keeps its MSHR
   // until the last beat, so it will reissue a cancelled transaction.
-  reg stale:Unsigned(bits=m):[reset_pin=reset] = 0
   mut invalid = stale
   for i in 0..<m {
     const key = keys[i]
-    if (probe.valid != 0 and probe.key == key)
-      or (store.valid != 0 and store.key == key)
-      or (victim.valid != 0 and victim.key == key) {
+    if (probe.valid != 0 and probe.key == key) or (store.valid != 0 and store.key == key) or (
+        victim.valid != 0 and victim.key == key
+      ) {
       invalid#[i] = 1
     }
   }
@@ -178,9 +255,8 @@ pub mod L2Slice<C=cfg.standard, words=512>(
     }
   }
   if fill != 0 {
-    payload[outer%m]  = fetched.bits
-    poison[outer%m]   = fetched.corrupt
-    available#[outer] = 1
+    poison[f3%m]   = fetched.corrupt
+    available#[f3] = 1
   }
   // The SRAM data and the S3 slot take two edges to S5. Store them
   // before the first beat is visible at the output of the grant queue.
@@ -209,11 +285,12 @@ pub mod L2Slice<C=cfg.standard, words=512>(
   const writeBusy = (put.valid != 0 and (put.key/C.l2Banks)%C.dirSetSplit == bank)
     or (hit != 0 and (tagKey/C.l2Banks)%C.dirSetSplit == bank)
   const want      = request.valid != 0 and !duplicate and free < m
-  bankBusy = U1(want and (hazard or writeBusy))
-  accepted = U1(want and !hazard and !writeBusy and probe.valid == 0)
-  prev     = (key=request.key, valid=accepted)
-  lookup   = ((lookup << 1) | accepted)#[0..+2]
-  s3       = s2
+  bankBusy  = U1(want and (hazard or writeBusy))
+  accepted  = U1(want and !hazard and !writeBusy and probe.valid == 0 and start == 0)
+  allocated = accepted
+  prev      = (key=request.key, valid=accepted)
+  lookup    = ((lookup << 1) | accepted)#[0..+2]
+  s3        = s2
   if accepted != 0 {
     const idx = free#[0..<b]
     s2            = idx
@@ -223,7 +300,13 @@ pub mod L2Slice<C=cfg.standard, words=512>(
     hints[idx%m]  = hint
     dest[idx%m]   = clients
   }
-  stale = invalid
-  busy  = next
-  ready = available
+  f3 = f2
+  if start != 0 {
+    f2 = first
+  }
+  held     = locked & next
+  buffered = todo
+  stale    = invalid
+  busy     = next
+  ready    = available
 }

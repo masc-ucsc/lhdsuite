@@ -1,0 +1,76 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+
+// Directory.scala uses the first free way only if its usual choice is
+// reserved. The caller cancels the write when all ways are occupied.
+pub comb choose<W>(preferred:Unsigned(bits=std.clog2(W)), occupied:Unsigned(bits=W)) -> (way:Unsigned(bits=std.clog2(W))) {
+  way = preferred
+  if occupied#[preferred] != 0 {
+    way = 0
+    for k in 0..<W {
+      if occupied#[W - 1 - k] == 0 {
+        way = W - 1 - k
+      }
+    }
+  }
+}
+
+// MSHR.scala replay state. Pending is held until issue, and reasserted
+// on a negative replacement response. Each MSHR owns its own timer.
+pub mod Retry(alloc:U1, clock:Clock, pending:U1, reset:Reset, retry:U1) -> (ready:U1@[]) {
+  reg attempts:U2:[reset_pin=reset] = 0
+  reg timer:U5:[reset_pin=reset]    = 0
+  ready = U1(pending != 0 and (attempts < 3 or timer == 20))
+  if alloc != 0 {
+    attempts = 0
+    timer    = 0
+  } elif retry != 0 {
+    if attempts < 3 {
+      wrap attempts += 1
+    }
+    timer = 0
+  } elif pending != 0 and attempts == 3 and timer < 20 {
+    wrap timer += 1
+  }
+}
+
+// Directory.scala. Only the MSHR comparisons are set-qualified.
+// The concurrent S3 decision also reserves its way in the S1 snapshot.
+pub mod Refill<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  fire:U1,
+  row:Unsigned(bits=std.clog2(C.l2Sets)),
+  rows:[C.l2Misses]Unsigned(bits=std.clog2(C.l2Sets)),
+  ways:[C.l2Misses]Unsigned(bits=std.clog2(C.l2Ways)),
+  valid:Unsigned(bits=C.l2Misses),
+  dirHit:Unsigned(bits=C.l2Misses),
+  blockRefill:Unsigned(bits=C.l2Misses),
+  concurrent:Unsigned(bits=C.l2Ways),
+) -> (fast:U1@[], occupied:Unsigned(bits=C.l2Ways)@[], response:U1@[], retry:U1@[]) {
+  comptime const w = C.l2Ways
+  reg live:U2:[reset_pin=reset] = 0
+  reg s2:Unsigned(bits=w)       = nil
+  reg s3:Unsigned(bits=w)       = nil
+  mut mask = concurrent
+  for i in 0..<C.l2Misses {
+    if valid#[i] != 0 and rows[i] == row and (dirHit#[i] != 0 or blockRefill#[i] != 0) {
+      mask#[ways[i]] = 1
+    }
+  }
+  fast     = U1(live#[0] != 0 and s2 == (1 << w) - 1)
+  response = live#[1]
+  retry    = U1(live#[1] != 0 and s3 == (1 << w) - 1)
+  // Directory converts an empty selection through OHToUInt and back.
+  // A retried S3 miss consequently reserves way zero for a concurrent S1.
+  if retry != 0 {
+    mask#[0] = 1
+  }
+  occupied = s3
+  if live#[0] != 0 {
+    s3 = s2
+  }
+  if fire != 0 {
+    s2 = mask
+  }
+  live = ((live << 1) | fire)#[0..+2]
+}
