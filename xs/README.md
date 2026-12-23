@@ -12,8 +12,8 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 | [common](common/pyrope2/) | `Parameters.scala`, tile fabric and speculative A buffer | Shared parameters, TileLink A payloads, per-slice arbitration, ordered commit and cancellation |
 | [frontend](frontend/pyrope2/) | `frontend/ifu`, `frontend/ibuffer` | Micro BTB, parcel boundaries, compaction, predecode, prediction correction, PC triggers, compressed expansion, cached S2 to decode |
 | [backend](backend/pyrope2/) | `backend/fu`, `backend/decode`, `backend/vector/Decoder`, rename and ROB logic | Scalar execution, iterative division, machine CSRs, integer vector execution, snapshots, rename table, standard free list, integer scheduling, physical register file and ROB |
-| [cache](cache/pyrope2/) | L1 helpers and DCache speculative miss logic | Address indexing, memory commands, miss tracking, reservation, validation and A-channel issue |
-| [mem](mem/pyrope2/) | `mem/mdp/WaitTable.scala` | Scalar memory and atomic requests, folded-PC wait predictor with configurable training and expiry |
+| [cache](cache/pyrope2/) | L1I, L1D and XSCache coupledL2 | Banked caches, replacement, coalesced misses, refill, invalidation, dirty eviction and probes |
+| [mem](mem/pyrope2/) | `mem/lsqueue`, store buffer, `mem/mdp` | Speculative scalar loads, forwarding, dependency prediction, ordering checks, replay and atomic requests |
 
 Start with [XSConfig](common/pyrope2/XSConfig.prp). The `standard` profile uses eight-wide decode, rename and commit, a 160-entry ROB, a 48-entry instruction buffer, three load pipelines and 16 miss entries. `small` exercises narrower lanes, Sv39, and non-power-of-two queues. Use `params(...)` to vary the supported dimensions. Register class, mapping width, source count and initial mappings are parameters on the rename structures. Integer execution and compressed expansion target RV64.
 
@@ -24,9 +24,9 @@ Start with [XSConfig](common/pyrope2/XSConfig.prp). The `standard` profile uses 
 
 ### Wide core
 
-[WideSystem](core/pyrope2/WideSystem.prp) connects [WideCore](core/pyrope2/WideCore.prp) to the same program SRAM as the single-issue reference. The wide path fetches a contiguous byte window, identifies mixed 16/32-bit instructions and sends them through the instruction buffer. [MicroBtb](frontend/pyrope2/MicroBtb.prp) implements the first prediction stage with registered associative lookup, partial targets, saturating usefulness counters and tree PLRU. The core trains on retired mispredictions. The later predictors and fast training input are unconnected.
+[WideSystem](core/pyrope2/WideSystem.prp) connects [WideCore](core/pyrope2/WideCore.prp) to the program SRAM through split L1s and a banked inclusive L2. The wide path fetches a contiguous byte window, identifies mixed 16/32-bit instructions and sends them through the instruction buffer. [MicroBtb](frontend/pyrope2/MicroBtb.prp) implements the first prediction stage with registered associative lookup, partial targets, saturating usefulness counters and tree PLRU. The core trains on retired mispredictions. The later predictors and fast training input are unconnected.
 
-[IntBackend](backend/pyrope2/IntBackend.prp) renames each group with intra-group bypass, allocates physical destinations, and distributes operations to two-enqueue issue queues. Age matrices select ready ALU and branch operations. Writebacks wake dependent instructions for register read after the edge. Multiplication reserves the following writeback slot. Division blocks its ALU until completion. The ROB retires a ready prefix of the current line, restores the committed map on a redirect and discards younger operations. Memory, vector and system operations execute at the head.
+[IntBackend](backend/pyrope2/IntBackend.prp) renames each group with intra-group bypass, allocates physical destinations, and distributes operations to two-enqueue issue queues. Age matrices select ready ALU and branch operations. Writebacks wake dependent instructions for register read after the edge. Multiplication reserves the following writeback slot. Division blocks its ALU until completion. The ROB retires a ready prefix of the current line, restores the committed map on a redirect and discards younger operations. Scalar loads issue out of order. Stores resolve address and data independently and enter the store buffer at retirement. Atomics, vector and system operations wait for the ROB head and the store buffer to drain.
 
 | Test profile | Decode / rename / commit | ROB | Integer registers | ALUs / branches / multipliers | Queue depth, branch / other | VLEN |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -36,6 +36,31 @@ Start with [XSConfig](common/pyrope2/XSConfig.prp). The `standard` profile uses 
 
 Use `cfg.params` with equal `decodeWidth`, `renameWidth`, `rabWidth` and `commitWidth`. Set `robSize` to a multiple of that power-of-two width. Configure `intPregs`, `alus`, `branches`, `muls`, `branchEntries` and `issueEntries` independently within the constraints in XSConfig. Branch units share the first queues and multipliers use the last queues. The divider uses ALU1, or ALU0 on a one-ALU build. The predictor defaults to 32 entries, 22-bit tags and targets, and two-bit counters. Set `ubtb=false` to disable it or `ubtbFix=true` for target carry and borrow.
 
+### Memory subsystem
+
+| Resource | Standard | Small |
+| --- | --- | --- |
+| L1I sets × ways, bytes per line | 256 × 4 × 64 | 64 × 4 × 64 |
+| Instruction data / metadata banks | 8 / 2 | 8 / 2 |
+| Fetch / prefetch MSHRs | 4 / 10 | 2 / 2 |
+| L1D sets × ways, bytes per line | 256 × 4 × 64 | 64 × 4 × 64 |
+| Data banks / memory channels | 32 / 2 | 32 / 1 |
+| D-cache MSHRs / prefetch limit | 16 / 6 | 4 / 1 |
+| L2 banks × sets per bank × ways × bytes | 4 × 1024 × 8 × 64 | 1 × 256 × 8 × 64 |
+| L2 MSHRs per bank / beat bytes | 16 / 32 | 4 / 32 |
+| Load / store pipelines | 3 / 2 | 2 / 2 |
+| Virtual load / physical store queue | 120 / 64 | 8 / 8 |
+| RAW / RAR / replay entries | 56 / 96 / 36 | 4 / 4 / 4 |
+| Committed store buffer lines | 16 | 4 |
+
+The standard geometry follows DefaultConfig in `top/Configs.scala`, core parameters in `xiangshan/Parameters.scala`, ICacheParameters and the [pinned XSCache sources](https://github.com/OpenXiangShan/XSCache/tree/823359466494eb56dce7d8ce1496d9f58c0c1da3/src/main/scala/coupledL2). The small configuration exercises narrower interfaces and queue wrap. The host SRAM defaults to 4 KiB per test. Increase `words` independently of the cache capacities.
+
+The hit pipelines use `iCycles` and `dCycles` (both 2 from S0 to S2). The two instruction lookup ports cover consecutive lines. Data requests to different lines sharing a bank retry. Miss service models `l2Cycles` (5) plus the remaining beats of a 64-byte line. The host refill model uses `ramCycles` (16 standard, 6 small). These are timing assumptions. Arbitration, queueing, bank conflicts, probe priority and external stalls add cycles. The RTL comparison checks the two Pyrope cores. Matching Chisel latencies and IPC still requires reference traces.
+
+[LoadQueue](mem/pyrope2/LoadQueue.prp) selects the oldest ready entry per pipe. A load merges matching bytes from the store buffer and then the youngest matching older stores. The RAW tracker watches unresolved stores. The RAR tracker remembers released lines until retirement. The ROB restarts at a violating load before it or its dependents can retire. The folded-PC wait table learns repeated failures. Set `loadSpeculation=false` to wait for all older store addresses. [replay.S](programs/replay.S) tests both policies and partial forwarding.
+
+[Hierarchy](cache/pyrope2/Hierarchy.prp) uses tree PLRU in L1 and a set-dueling RRIP policy in L2. L1D writes through to a dirty L2 line. A probe on `probeKey` returns the resident line on `snoop` and invalidates local copies. Sample the response before the active edge. Dirty victims update backing memory. Next-line prefetch is optional. The implementation models a single coherent client and a probe source. Full TileLink or CHI transactions, dirty L1 ownership transfers, the upstream prefetch engines, parity and ECC, split unaligned accesses and independent vector load pipelines remain open.
+
 ### Running programs
 
 [XSCore](core/pyrope2/XSCore.prp) captures a 32-bit instruction window at the current byte PC when both `fetch` and `fetchReady` are high. The data port uses byte addresses, log2 byte sizes and right-justified data. Hold off `memReady` to stall a request. A faulting transaction must have no memory side effect. A vector operation can transfer many elements before a single instruction retires.
@@ -44,7 +69,7 @@ Use `cfg.params` with equal `decodeWidth`, `renameWidth`, `rabWidth` and `commit
 
 * Select `hasA`, `hasC`, `hasM`, `hasDiv`, `hasVPU`, `vlen`, `elen` and `resetVector` with `XSConfig.params`. The disabled-extension profile checks that attempted operations trap. The vector tests use VLEN 128 and 256 and ELEN 64.
 * Scalar execution includes RV64 integer, multiply/divide, compressed integer expansion, LR/SC, AMOs and machine-mode synchronous traps with direct entry and `mret`. Vector execution includes configuration, integer arithmetic with a shared scalar/vector divider, reductions, masks, permutations, unit-stride, strided and indexed memory operations, mask and whole-register transfers, segmented accesses, fault-only-first loads and restart at `vstart`. Masked and tail lanes remain undisturbed. The V bit in `misa` remains clear pending complete support.
-* The wide core still needs the FTQ, later branch predictors, early redirect and ROB walk, ROB compression, register port arbitration and cache, speculative load/store queues, coherent caches, translation, interrupts, additional privilege levels, floating point and the remaining vector operations. The current system cannot boot an OS. The cache and cached-fetch components above have separate tests. Timing and IPC remain unvalidated against Chisel.
+* The wide core still needs the FTQ, later branch predictors, early redirect and ROB walk, ROB compression, physical register port arbitration, full multi-agent coherence, translation, interrupts, additional privilege levels, floating point and the remaining vector operations. The current system cannot boot an OS. The standalone SpecMissPath and FetchDecode blocks have separate tests. Timing and IPC remain unvalidated against Chisel.
 
 ## Verification
 

@@ -1,0 +1,80 @@
+const cfg       = import("../../common/pyrope2/XSConfig")
+const line      = import("Line")
+const file      = import("MissFile.MissFile")
+const directory = import("Directory.Directory")
+
+// Inclusive private L2 slice. The backing array models the outer memory
+// behind the timed refill port. A dirty release writes a whole line.
+// Host reads observe the newest copy, including a dirty resident.
+pub mod L2Slice<C=cfg.standard, words=512>(
+  allow:U1,
+  clock:Clock,
+  host:line.Key,
+  load:U1,
+  offset:U3,
+  probe:line.Query,
+  request:line.Query,
+  reset:Reset,
+  store:line.Block,
+  word:U64,
+) -> (
+  evict:line.Query@[],
+  fill:U1@[],
+  miss:U1@[],
+  readback:U64@[],
+  response:line.Block@[],
+  snoop:line.Block@[],
+  waiting:U1@[],
+  writeback:U1@[],
+) {
+  comptime const n = words/(C.l2Banks*8)
+  cassert(n >= 2 and n == 1 << std.clog2(n))
+  reg ram:[n]U512 = nil
+  wire put:line.Block = nil
+  mut query:[2]line.Query = nil
+  query[0] = request
+  const debug = if probe.valid != 0 { probe.key } else { host }
+  query[1] = (key=debug, valid=1)
+  const tags     = directory<C=C, P=2, S=C.l2Sets, W=C.l2Ways, rrip=true>(
+    clock,
+    reset,
+    read=query,
+    put,
+    dirty=store.valid,
+    drop=probe,
+  )
+  const hit      = tags.result[0]
+  const resident = tags.result[1]
+  response    = hit
+  snoop       = resident
+  snoop.valid = resident.valid & probe.valid
+  const index = (host/C.l2Banks)%n
+  const prior = ram[index]
+  const data  = if resident.valid != 0 { resident.bits } else { prior }
+  readback = data#[offset*64..+64]
+
+  wire grant:line.Query = nil
+  mut misses:[1]line.Query = nil
+  misses[0] = (key=request.key, valid=request.valid & (hit.valid ^ 1))
+  const queue = file<N=C.l2Misses, P=1, delay=C.ramCycles, ports=1>(clock, reset, grant, hint=line.idle, miss=misses)
+  const reply = queue.issue[0]
+  waiting = reply.valid
+  miss    = queue.allocated
+  fill    = reply.valid & allow & (store.valid ^ 1) & (probe.valid ^ 1)
+  grant   = (key=reply.key, valid=fill)
+  const fetched:line.Block = (bits=ram[(reply.key/C.l2Banks)%n], key=reply.key, valid=fill)
+  put = if store.valid != 0 { store } else { fetched }
+  const victim = tags.victim
+  evict = (key=victim.key, valid=victim.valid)
+  // A probe exports the latest data and invalidates both clients. Write
+  // clean probes back too, matching the release-all mode.
+  const release:line.Block = if probe.valid != 0 { resident } else { victim }
+  writeback = release.valid & (probe.valid | tags.modified)
+  if load != 0 {
+    mut updated = prior
+    updated#[offset*64..+64] = word
+    ram[index]               = updated
+  } elif writeback != 0 {
+    ram[(release.key/C.l2Banks)%n] = release.bits
+  }
+}

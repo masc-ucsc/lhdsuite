@@ -1,0 +1,147 @@
+const cfg    = import("../../common/pyrope2/XSConfig")
+const order  = import("Order")
+const u      = import("../../backend/pyrope2/IntUop")
+const scalar = import("ScalarAccess")
+
+// Address and data wake independently. Stores are visible for forwarding
+// until their successful transfer at the ROB head. A branch squashes
+// speculative queue state without touching the cache.
+pub mod StoreQueue<C=cfg.standard>(
+  busy:Unsigned(bits=C.intPregs),
+  clock:Clock,
+  fire:Unsigned(bits=C.renameWidth),
+  flush:U1,
+  head:u.Index<C>,
+  loads:[C.loads]order.Match<C>,
+  ops:[C.renameWidth]u.Op<C>,
+  reset:Reset,
+  retire:U1,
+  values:[C.storePipes]order.Data,
+) -> (
+  forward:[C.loads]order.Forward<C>@[],
+  headReady:U1@[],
+  resolved:[C.storePipes]order.Address<C>@[],
+  space:U1@[],
+  tags:[C.storePipes]order.Tag<C>@[],
+) {
+  comptime const n = C.storeQueue
+  comptime const b = std.clog2(n)
+  comptime const p = C.storePipes
+  cassert(n >= C.renameWidth and n == 1 << b and p <= n)
+  reg queue:[n]u.Op<C>                            = nil
+  reg addr:[n]order.Match<C>                      = nil
+  reg pos:[n]U3                                   = nil
+  reg data:[n]U64                                 = nil
+  reg live:Unsigned(bits=n):[reset_pin=reset]     = 0
+  reg known:Unsigned(bits=n):[reset_pin=reset]    = 0
+  reg filled:Unsigned(bits=n):[reset_pin=reset]   = 0
+  reg first:Unsigned(bits=b):[reset_pin=reset]    = 0
+  reg tail:Unsigned(bits=b):[reset_pin=reset]     = 0
+  reg used:Unsigned(bits=b + 1):[reset_pin=reset] = 0
+  space     = U1(used + C.renameWidth <= n)
+  headReady = live#[first] & known#[first] & filled#[first]
+  mut issueA:[p]Unsigned(bits=b)    = 0
+  mut issueD:[p]Unsigned(bits=b)    = 0
+  mut bestA:[p]Unsigned(bits=b + 1) = nil
+  mut bestD:[p]Unsigned(bits=b + 1) = nil
+  for j in 0..<p {
+    bestA[j] = n
+    bestD[j] = n
+  }
+  for i in 0..<n {
+    comptime const j = i%p
+    const entry = queue[i]
+    const rank  = (i + n - first)#[0..<b]
+    if live#[i] != 0 and known#[i] == 0 and busy#[entry.a] == 0 and rank < bestA[j] {
+      issueA[j] = i
+      bestA[j]  = rank
+    }
+    if live#[i] != 0 and filled#[i] == 0 and busy#[entry.b] == 0 and rank < bestD[j] {
+      issueD[j] = i
+      bestD[j]  = rank
+    }
+  }
+  // Traverse the two contiguous parts of the ring in physical order.
+  // Masking the post-wrap stores over the pre-wrap stores gives the
+  // youngest matching byte, including partially overlapping writes.
+  for j in 0..<C.loads {
+    const ld       = loads[j]
+    const distance = order.distance<C>(head, slot=ld.slot)
+    mut unknown:Unsigned(bits=n) = 0
+    mut merged:[2]U64            = 0
+    mut mask:[2]U8               = 0
+    mut blocked:[2]U8            = 0
+    for i in 0..<n {
+      const st    = addr[i]
+      const older = live#[i] != 0 and order.distance<C>(head, slot=queue[i].slot) < distance
+      unknown#[i] = U1(older and known#[i] == 0)
+      if older and known#[i] != 0 and st.word == ld.word {
+        const section = U1(i < first)
+        const shifted = (data[i] << (pos[i] << 3))#[0..+64]
+        const overlap = ld.mask & st.mask
+        for k in 0..<8 {
+          if overlap#[k] != 0 {
+            merged[section]#[8*k..+8] = shifted#[8*k..+8]
+            blocked[section]#[k]      = filled#[i] ^ 1
+          }
+        }
+        mask[section] = mask[section] | overlap
+      }
+    }
+    mut bytes = merged[0]
+    for k in 0..<8 {
+      if mask[1]#[k] != 0 {
+        bytes#[8*k..+8] = merged[1]#[8*k..+8]
+      }
+    }
+    const wait = (blocked[0] & (mask[1] ^ 255)) | blocked[1]
+    forward[j] = (data=bytes, mask=mask[0] | mask[1], blocked=U1(wait != 0), unknown=unknown)
+  }
+  mut nextKnown  = known
+  mut nextFilled = filled
+  mut nextLive   = live
+  for j in 0..<p {
+    const a     = issueA[j]
+    const d     = issueD[j]
+    const op    = queue[a]
+    const value = queue[d]
+    tags[j] = (base=op.a, data=value.b)
+    const request                  = scalar.access<C>(x=op.inst.x, a=values[j].base, b=0, readData=0)
+    const matchAddr:order.Match<C> = (
+      word=request.req.address#[3..+61],
+      mask=order.bytes(address=request.req.address, size=request.req.size),
+      slot=op.slot,
+    )
+    resolved[j] = (entry=matchAddr, idx=a, valid=U1(bestA[j] < n))
+    if bestA[j] < n {
+      pos[a]        = request.req.address#[0..+3]
+      addr[a]       = matchAddr
+      nextKnown#[a] = 1
+    }
+    if bestD[j] < n {
+      data[d]        = values[j].data
+      nextFilled#[d] = 1
+    }
+  }
+  if retire != 0 {
+    nextLive#[first] = 0
+  }
+  mut end   = tail
+  mut count = used
+  for i in 0..<C.renameWidth {
+    if fire#[i] != 0 and ops[i].unit == u.ordered and ops[i].inst.x#[0..+7] == 0x23 {
+      queue[end]       = ops[i]
+      nextLive#[end]   = 1
+      nextKnown#[end]  = 0
+      nextFilled#[end] = 0
+      wrap end   += 1
+      wrap count += 1
+    }
+  }
+  known  = nextKnown
+  filled = nextFilled
+  live   = if flush != 0 { 0 } else { nextLive }
+  tail   = if flush != 0 { 0 } else { end }
+  first  = if flush != 0 { 0 } else { (first + retire)%n }
+  used   = if flush != 0 { 0 } else { (count - retire)#[0..+(b + 1)] }
+}

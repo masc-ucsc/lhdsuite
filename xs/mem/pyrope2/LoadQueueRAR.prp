@@ -1,0 +1,73 @@
+const cfg   = import("../../common/pyrope2/XSConfig")
+const u     = import("../../backend/pyrope2/IntUop")
+const order = import("Order")
+const line  = import("../../cache/pyrope2/Line")
+
+// A younger load may have seen an earlier coherence epoch. Remember
+// releases until retirement and replay that younger load if an older
+// load subsequently completes to the same bytes.
+pub mod LoadQueueRAR<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  flush:U1,
+  head:u.Index<C>,
+  count:Unsigned(bits=std.clog2(C.commitWidth + 1)),
+  loads:[C.loads]order.Match<C>,
+  complete:Unsigned(bits=C.loads),
+  release:[2]line.Query,
+) -> (poison:Unsigned(bits=C.robSize)@[], space:Unsigned(bits=C.loads)@[], violation:U1@[]) {
+  comptime const n = C.rarEntries
+  cassert(n >= C.loads)
+  reg entries:[n]order.Match<C>                         = nil
+  reg live:Unsigned(bits=n):[reset_pin=reset]           = 0
+  reg released:Unsigned(bits=n):[reset_pin=reset]       = 0
+  reg failed:Unsigned(bits=C.robSize):[reset_pin=reset] = 0
+  poison = failed
+  mut bad                          = failed
+  mut next                         = live
+  mut stale                        = released
+  mut found:Unsigned(bits=C.loads) = 0
+  mut rank:[C.loads]u.Index<C>     = nil
+  mut lost:Unsigned(bits=C.loads)  = 0
+  violation = 0
+  for j in 0..<C.loads {
+    rank[j] = order.distance<C>(head, slot=loads[j].slot)
+    for k in 0..<2 {
+      lost#[j] |= U1(release[k].valid != 0 and release[k].key == loads[j].word#[3..+58])
+    }
+  }
+  for i in 0..<n {
+    comptime const lane = i%C.loads
+    if live#[i] != 0 {
+      const prior = entries[i]
+      const age   = order.distance<C>(head, slot=prior.slot)
+      if age < count {
+        next#[i] = 0
+      }
+      for k in 0..<2 {
+        if release[k].valid != 0 and release[k].key == prior.word#[3..+58] {
+          stale#[i] = 1
+        }
+      }
+      if released#[i] != 0 {
+        for j in 0..<C.loads {
+          if complete#[j] != 0 and rank[j] < age and loads[j].word == prior.word and (loads[j].mask & prior.mask) != 0 {
+            bad#[prior.slot] = 1
+            violation        = 1
+          }
+        }
+      }
+    } elif found#[lane] == 0 {
+      found#[lane] = 1
+      if complete#[lane] != 0 and rank[lane] != 0 {
+        entries[i] = loads[lane]
+        next#[i]   = 1
+        stale#[i]  = lost#[lane]
+      }
+    }
+  }
+  space    = found
+  live     = if flush != 0 { 0 } else { next }
+  failed   = if flush != 0 { 0 } else { bad }
+  released = stale
+}

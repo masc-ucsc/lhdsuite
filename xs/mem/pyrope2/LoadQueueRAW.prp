@@ -1,0 +1,65 @@
+const cfg   = import("../../common/pyrope2/XSConfig")
+const order = import("Order")
+
+// Keep only loads that executed past an older unresolved store. Clear the
+// store bit on address resolution, before that SQ slot can be reused.
+// Retire older work, then restart at the oldest poisoned ROB slot.
+pub mod LoadQueueRAW<C=cfg.standard>(
+  clock:Clock,
+  flush:U1,
+  reset:Reset,
+  resolved:[C.storePipes]order.Address<C>,
+  watch:[C.loads]order.Watch<C>,
+) -> (
+  poison:Unsigned(bits=C.robSize)@[],
+  resolving:Unsigned(bits=C.storeQueue)@[],
+  space:Unsigned(bits=C.loads)@[],
+  violation:U1@[],
+) {
+  comptime const n = C.rawEntries
+  cassert(n >= C.loads)
+  reg live:Unsigned(bits=n):[reset_pin=reset]           = 0
+  reg entries:[n]order.Match<C>                         = nil
+  reg deps:[n]Unsigned(bits=C.storeQueue)               = nil
+  reg failed:Unsigned(bits=C.robSize):[reset_pin=reset] = 0
+  mut seen:Unsigned(bits=C.storeQueue) = 0
+  for j in 0..<C.storePipes {
+    if resolved[j].valid != 0 {
+      seen#[resolved[j].idx] = 1
+    }
+  }
+  resolving = seen
+  mut next                         = live
+  mut found:Unsigned(bits=C.loads) = 0
+  poison = failed
+  mut bad         = failed
+  mut conflict:U1 = 0
+  for i in 0..<n {
+    comptime const lane = i%C.loads
+    if live#[i] != 0 {
+      const ld      = entries[i]
+      const pending = deps[i]
+      for j in 0..<C.storePipes {
+        const st = resolved[j]
+        if st.valid != 0 and pending#[st.idx] != 0 and st.entry.word == ld.word and (st.entry.mask & ld.mask) != 0 {
+          bad#[ld.slot] = 1
+          conflict      = 1
+        }
+      }
+      const remaining = pending & (seen ^ ((1 << C.storeQueue) - 1))
+      deps[i]  = remaining
+      next#[i] = U1(remaining != 0)
+    } elif found#[lane] == 0 {
+      found#[lane] = 1
+      if watch[lane].valid != 0 {
+        entries[i] = watch[lane].entry
+        deps[i]    = watch[lane].pending
+        next#[i]   = 1
+      }
+    }
+  }
+  live      = if flush != 0 { 0 } else { next }
+  failed    = if flush != 0 { 0 } else { bad }
+  space     = found
+  violation = conflict
+}

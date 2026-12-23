@@ -1,3 +1,9 @@
+const rarQ      = import("../../mem/pyrope2/LoadQueueRAR.LoadQueueRAR")
+const order     = import("../../mem/pyrope2/Order")
+const line      = import("../../cache/pyrope2/Line")
+const stores    = import("../../mem/pyrope2/StoreQueue.StoreQueue")
+const loads     = import("../../mem/pyrope2/LoadQueue.LoadQueue")
+const track     = import("../../mem/pyrope2/LoadQueueRAW.LoadQueueRAW")
 const cfg       = import("../../common/pyrope2/XSConfig")
 const u         = import("IntUop")
 const rename    = import("IntRename.IntRename")
@@ -9,11 +15,16 @@ const rob       = import("IntRob.IntRob")
 // effects. Ordered operations receive operands only at the retirement head.
 pub mod IntBackend<C=cfg.standard>(
   clock:Clock,
+  drained:U1,
   inst:[C.renameWidth]u.Inst,
+  release:[2]line.Query,
+  reply:[C.loads]line.Reply,
   reset:Reset,
   serial:u.Result<C>,
   valid:Unsigned(bits=C.renameWidth),
 ) -> (
+  reads:[C.loads]line.Read@[],
+  memory:order.Events@[],
   accept:U1@[],
   arch:[C.commitWidth]u.Retire<C>@[],
   ordered:u.Issue<C>@[],
@@ -30,12 +41,101 @@ pub mod IntBackend<C=cfg.standard>(
   issued:Unsigned(bits=C.exus)@[],
   occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
 ) {
-  wire ops:[C.renameWidth]u.Op<C>        = nil
-  wire fire:Unsigned(bits=C.renameWidth) = nil
-  wire wb:[C.exus]u.Result<C>            = nil
-  wire grant:[C.exus]u.Issue<C>          = nil
-  const ring   = rob<C>(clock, reset, ops, fire, wb, serial)
-  const dp     = execute<C>(clock, reset, ops, fire, issue=grant, ordered=ring.ordered, flush=ring.flush, serial)
+  wire ops:[C.renameWidth]u.Op<C>              = nil
+  wire fire:Unsigned(bits=C.renameWidth)       = nil
+  wire wb:[C.completions]u.Result<C>           = nil
+  wire grant:[C.exus]u.Issue<C>                = nil
+  wire poison:Unsigned(bits=C.robSize)         = nil
+  wire watch:[C.loads]order.Watch<C>           = nil
+  wire matches:[C.loads]order.Match<C>         = nil
+  wire ldTags:Unsigned(bits=C.loads*C.tagBits) = nil
+  wire stTags:[C.storePipes]order.Tag<C>       = nil
+  wire loadResults:[C.loads]u.Result<C>        = nil
+  const ring = rob<C>(clock, reset, ops, fire, wb, serial, poison)
+  const dp   = execute<C>(
+    clock,
+    reset,
+    ops,
+    fire,
+    issue=grant,
+    ordered=ring.ordered,
+    flush=ring.flush,
+    serial,
+    loadTags=ldTags,
+    storeTags=stTags,
+    loads=loadResults,
+  )
+  const st   = ring.ordered.op.inst.x#[0..+7] == 0x23
+  const sq   = stores<C>(
+    clock,
+    reset,
+    ops,
+    fire,
+    busy=dp.pending,
+    values=dp.storeValues,
+    head=ring.head,
+    flush=ring.flush,
+    loads=matches,
+    retire=U1(st and ring.arch[0].valid != 0),
+  )
+  const raw  = track<C>(clock, reset, flush=ring.flush, watch, resolved=sq.resolved)
+  wire completeLoads:Unsigned(bits=C.loads) = nil
+  const rar = rarQ<C>(
+    clock,
+    reset,
+    flush=ring.flush,
+    head=ring.head,
+    count=ring.count,
+    loads=matches,
+    complete=completeLoads,
+    release,
+  )
+  const lq  = loads<C>(
+    clock,
+    reset,
+    ops,
+    fire,
+    busy=dp.pending,
+    values=dp.loadValues,
+    head=ring.head,
+    flush=ring.flush,
+    pc=ring.headPC,
+    retry=ring.retry,
+    arch=ring.arch,
+    reply,
+    forward=sq.forward,
+    room=raw.space,
+    rarSpace=rar.space,
+    resolving=raw.resolving,
+    barrierDone=U1(!st and ring.ordered.valid != 0 and ring.arch[0].valid != 0),
+  )
+  matches       = lq.loads
+  watch         = lq.watch
+  poison        = raw.poison | rar.poison
+  completeLoads = lq.complete
+  stTags        = sq.tags
+  loadResults   = lq.wb
+  reads         = lq.reads
+  memory        = (
+    blocked=lq.blocked,
+    forwarded=lq.forwarded,
+    issued=lq.issued,
+    replay=ring.retry,
+    retry=lq.again,
+    speculative=lq.speculative,
+    violation=raw.violation | rar.violation,
+  )
+  mut complete:[C.completions]u.Result<C>    = nil
+  mut bases:Unsigned(bits=C.loads*C.tagBits) = 0
+  for i in 0..<C.exus {
+    complete[i] = dp.wb[i]
+  }
+  for i in 0..<C.loads {
+    complete[C.exus + i]            = lq.wb[i]
+    bases#[i*C.tagBits..+C.tagBits] = lq.tags[i]
+  }
+  ldTags = bases
+  wb     = complete
   const queues = scheduler<C>(
     clock,
     reset,
@@ -54,15 +154,17 @@ pub mod IntBackend<C=cfg.standard>(
     arch=ring.arch,
     tail=ring.tail,
     flush=ring.flush,
-    space=ring.space & queues.accept,
+    space=ring.space & queues.accept & sq.space & lq.space,
   )
   fire       = rat.fire
   ops        = rat.ops
   grant      = queues.issue
-  wb         = dp.wb
   accept     = rat.accept
   arch       = ring.arch
-  ordered    = ring.ordered
+  ordered    = (
+    op=ring.ordered.op,
+    valid=U1(ring.ordered.valid != 0 and ((st and sq.headReady != 0) or (!st and drained != 0))),
+  )
   a          = dp.orderedA
   b          = dp.orderedB
   flush      = ring.flush

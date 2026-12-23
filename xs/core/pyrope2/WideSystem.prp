@@ -1,8 +1,12 @@
+const buffer = import("../../mem/pyrope2/StoreBuffer.StoreBuffer")
+const lsu    = import("../../mem/pyrope2/ScalarAccess")
+const order  = import("../../mem/pyrope2/Order")
 const cfg    = import("../../common/pyrope2/XSConfig")
-const memory = import("ProgramMemory.ProgramMemory")
+const memory = import("../../cache/pyrope2/Hierarchy")
+const line   = import("../../cache/pyrope2/Line")
 const core   = import("WideCore.WideCore")
 
-// Bare-metal host adapter. Program and data share a little-endian SRAM.
+// Bare-metal host adapter. Split L1s and inclusive banked L2 over the host SRAM.
 // Load words before asserting run. Permit independent stalls on both ports.
 pub mod WideSystem<C=cfg.standard, words=512>(
   clock:Clock,
@@ -14,11 +18,17 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   fetchEnable:U1,
   dataEnable:U1,
   injectFault:U1,
+  probe:U1,
+  probeKey:line.Key,
 ) -> (
   retired:Unsigned(bits=std.clog2(C.commitWidth + 1))@[],
   issued:Unsigned(bits=C.exus)@[],
   occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
   flush:U1@[],
+  events:memory.Events@[],
+  lsq:order.Events@[],
+  snoop:line.Block@[],
+  combined:U1@[],
   pcs:Unsigned(bits=64*C.commitWidth)@[],
   values:Unsigned(bits=64*C.commitWidth)@[],
   dest:Unsigned(bits=5*C.commitWidth)@[],
@@ -39,36 +49,70 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   comptime const lanes = C.decodeWidth
   wire packet:Unsigned(bits=32*lanes)                  = nil
   wire available:Unsigned(bits=std.clog2(4*lanes + 1)) = nil
-  wire data:U64                                        = nil
-  wire bad:U1                                          = nil
-  const cpu  = core<C>(
+  wire response:line.Reply                             = nil
+  wire fetched:U1                                      = nil
+  wire reply:[C.loads]line.Reply                       = nil
+  wire release:[2]line.Query                           = nil
+  wire drained:U1                                      = nil
+  wire done:U1                                         = nil
+  wire fromCache:[C.loads]line.Reply                   = nil
+  const cpu = core<C>(
+    drained,
+    reply,
+    release,
     clock,
     reset,
-    fetchReady=run & fetchEnable,
+    fetchReady=run & fetchEnable & fetched,
     packet,
     available,
-    memReady=run & dataEnable,
-    memData=data,
-    memFault=bad,
+    memReady=response.ready,
+    memData=response.data,
+    memFault=response.bad,
   )
-  const sram = memory<C=C, lanes=lanes, words=words>(
+  const sb  = buffer<C=C, words=words>(
+    clock,
+    reset,
+    run,
+    enable=dataEnable,
+    fault=injectFault,
+    valid=cpu.request & cpu.plainStore,
+    mem=cpu.mem,
+    done,
+    reads=cpu.reads,
+    reply=fromCache,
+  )
+  drained  = sb.empty
+  combined = sb.merged
+  const direct          = cpu.request & (cpu.plainStore ^ 1)
+  const req:lsu.Request = if sb.empty != 0 { cpu.mem } else { sb.drain }
+  const cache           = memory.Hierarchy<C=C, words=words>(
     clock,
     reset,
     run,
     load,
     slot,
     word,
-    dataEnable,
-    injectFault,
-    request=cpu.request,
-    mem=cpu.mem,
-    fetchPC=cpu.fetchPC,
+    enable=dataEnable,
+    injectFault=injectFault & sb.empty,
+    serial=direct | (sb.empty ^ 1),
+    mem=req,
+    update=sb.update,
+    pc=cpu.fetchPC,
+    reads=cpu.reads,
+    probe=(key=probeKey, valid=probe),
   )
-  packet    = sram.packet
-  available = sram.available
-  data      = sram.data
-  bad       = sram.bad
-  readback  = sram.readback
+  packet    = cache.packet
+  fromCache = cache.reply
+  reply     = sb.result
+  done      = cache.commit.ready
+  snoop     = cache.snoop
+  release   = cache.release
+  lsq       = cpu.memory
+  available = cache.available
+  response  = if cpu.plainStore != 0 { sb.accept } else { cache.commit }
+  fetched   = cache.ready
+  events    = cache.events
+  readback  = cache.readback
   pc        = cpu.pc
   commit    = U1(cpu.retired != 0)
   rd        = cpu.arch[0].rd

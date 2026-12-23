@@ -1,0 +1,24 @@
+.option norelax
+.option norvc
+auipc s0, 0
+addi s0, s0, 1024
+li t0, 1
+sd t0, 0(s0)
+li t1, 99
+# An older store waits for the division. The younger load has a ready
+# base. Its consumer must see 99 after memory-order recovery.
+divu t3, s0, t0
+sd t1, 0(t3)
+ld t4, 0(s0)
+addi t5, t4, 1
+sd t5, 8(s0)
+# Hold retirement while three overlapping stores forward different bytes.
+divu t3, s0, t0
+sd zero, 16(s0)
+li a0, 0x1234
+sh a0, 18(s0)
+li a1, -1
+sb a1, 19(s0)
+lw a2, 16(s0)
+sd a2, 24(s0)
+finish

@@ -1,0 +1,185 @@
+const cfg    = import("../common/pyrope2/XSConfig")
+const line   = import("../cache/pyrope2/Line")
+const hier   = import("../cache/pyrope2/Hierarchy")
+const scalar = import("../mem/pyrope2/ScalarAccess")
+
+// Very small L2 forces inclusive eviction of a still-resident L1 line.
+pub mod memory(
+  clock:Clock,
+  reset:Reset,
+  run:U1,
+  load:U1,
+  slot:U9,
+  word:U64,
+  address:U64,
+  active:U1,
+  store:U1,
+  probe:U1,
+  pair:U1,
+  parallel:U1,
+) -> (both:U2@[], copy:U64@[], data:U64@[], e:hier.Events@[], hit:U1@[], readback:U64@[], ready:U1@[]) {
+  const C                  = cfg.params(
+    sets=8,
+    ways=2,
+    iSets=8,
+    iWays=2,
+    l2Banks=2,
+    l2Sets=2,
+    l2Ways=2,
+    l2Misses=4,
+    nMissEntries=4,
+    dPrefetch=1,
+    iPrefetch=1,
+    ramCycles=4,
+    prefetch=false,
+    loadPipelineWidth=2,
+  )
+  const mem:scalar.Request = (address=address, size=3, data=word, store=store, command=if store != 0 { 1 } else { 0 })
+  const snoop:line.Query   = (key=address#[6..+58], valid=probe)
+  mut reads:[2]line.Read = nil
+  reads[0] = (address=address, size=3, valid=pair)
+  reads[1] = (address=if parallel != 0 { 0x80000448 } else { (address + 64)#[0..+64] }, size=3, valid=pair)
+  const system = hier.Hierarchy<C>(
+    clock,
+    reset,
+    run,
+    load,
+    slot,
+    word,
+    mem,
+    update=line.noUpdate,
+    reads,
+    pc=0x80000040,
+    serial=active,
+    enable=1,
+    injectFault=0,
+    probe=snoop,
+  )
+  ready    = system.commit.ready
+  data     = system.commit.data
+  readback = system.readback
+  reg sampled:hier.Events = nil
+  e       = sampled
+  sampled = system.events
+  reg got:U1:[reset_pin=reset] = 0
+  hit = got
+  got = system.snoop.valid
+  reg released:U64 = nil
+  copy     = released
+  released = system.snoop.bits#[0..+64]
+  both     = (system.reply[1].ready << 1) | system.reply[0].ready
+}
+test memory.dirty {
+  mut d = memory
+  tick 24 {
+    d.reset    = clock == 0
+    d.run      = U1(clock >= 2)
+    d.load     = U1(clock == 1)
+    d.slot     = 128
+    d.word     = if clock == 1 { 42 } else { 77 }
+    d.address  = 0x80000400
+    d.active   = U1(clock >= 2 and clock < 20)
+    d.store    = U1(clock == 18)
+    d.probe    = U1(clock == 21)
+    d.pair     = 0
+    d.parallel = 0
+    step
+    if clock == 4 {
+      assert(d.e.dMiss == 1)
+    }
+    if clock == 17 {
+      assert(d.e.dFill == 1)
+    }
+    if clock >= 2 and clock < 17 {
+      assert(d.ready == 0)
+    }
+    if clock == 17 {
+      assert(d.ready == 1 and d.data == 42)
+    }
+    if clock == 19 {
+      assert(d.ready == 1 and d.data == 77)
+    }
+    if clock == 21 {
+      assert(d.hit == 1 and d.copy == 77)
+    }
+    if clock == 22 {
+      assert(d.readback == 77)
+    }
+  }
+}
+test memory.replace {
+  mut d       = memory
+  mut dirty   = false
+  mut release = false
+  mut second  = false
+  tick 116 {
+    d.reset    = clock == 0
+    d.run      = U1(clock >= 2)
+    d.load     = U1(clock == 1)
+    d.slot     = 128
+    d.word     = if clock == 1 { 42 } else { 77 }
+    d.address  = if clock < 25 or clock >= 90 { 0x80000400 }
+      elif clock < 46 { 0x80000500 }
+      elif clock < 68 { 0x80000600 }
+      else { 0x80000700 }
+    d.active   = U1(clock >= 2 and (clock < 22 or clock >= 25))
+    d.store    = U1(clock == 19)
+    d.pair     = U1(clock == 23)
+    d.parallel = 0
+    d.probe    = 0
+    step
+    if clock == 23 {
+      assert(d.both == 1 and d.e.bankConflict == 1)
+    }
+    if clock >= 25 {
+      if d.e.writeback != 0 {
+        dirty = true
+      }
+      if d.e.invalidate != 0 {
+        release = true
+      }
+      if clock >= 90 and d.e.dMiss != 0 {
+        second = true
+      }
+    }
+    if clock == 114 {
+      assert(d.ready == 1 and d.data == 77)
+    }
+  }
+  assert(dirty and release and second)
+}
+// Hit under miss. The two requests use different
+// data banks. A stream of duplicate misses should allocate only once.
+test memory.parallelReads {
+  mut d      = memory
+  mut seen   = false
+  mut joined = false
+  tick 47 {
+    d.reset    = clock == 0
+    d.run      = U1(clock >= 2)
+    d.load     = U1(clock == 1)
+    d.slot     = 128
+    d.word     = 42
+    d.address  = 0x80000400
+    d.active   = U1(clock >= 2 and clock < 20)
+    d.store    = 0
+    d.probe    = 0
+    d.pair     = U1(clock >= 21)
+    d.parallel = 1
+    step
+    if clock >= 21 {
+      assert(d.both#[0] == 1 and d.e.bankConflict == 0)
+      if d.e.dMiss != 0 {
+        assert(!seen)
+        seen = true
+      }
+      if d.e.merged != 0 {
+        joined = true
+      }
+    }
+    if clock >= 42 {
+      assert(d.both == 3)
+    }
+  }
+  assert(seen and joined)
+}

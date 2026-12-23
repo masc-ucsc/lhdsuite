@@ -1,0 +1,35 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+
+// A blocked S2 request relinquishes its pipe. Revisit it after a short
+// dependency or bank delay, or after the L2 lookup on a miss. If its
+// partition is full leave the original LQ entry eligible for reissue.
+pub mod LoadQueueReplay<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  flush:U1,
+  again:Unsigned(bits=C.loads),
+  miss:Unsigned(bits=C.loads),
+  index:Unsigned(bits=C.loads*std.clog2(C.loadQueue)),
+) -> (defer:Unsigned(bits=C.loadQueue)@[]) {
+  comptime const n     = C.replayEntries
+  comptime const delay = C.l2Cycles + 64/C.beatBytes
+  cassert(n >= C.loads)
+  reg saved:[n]Unsigned(bits=std.clog2(C.loadQueue)) = nil
+  mut blocked:Unsigned(bits=C.loadQueue) = 0
+  mut pending                            = again
+  for i in 0..<n {
+    comptime const j = i%C.loads
+    reg left:Unsigned(bits=std.clog2(delay + 1)):[reset_pin=reset] = 0
+    if flush != 0 {
+      left = 0
+    } elif left != 0 {
+      blocked#[saved[i]] = 1
+      wrap left -= 1
+    } elif pending#[j] != 0 {
+      saved[i]    = index#[j*std.clog2(C.loadQueue)..+std.clog2(C.loadQueue)]
+      left        = if miss#[j] != 0 { delay } else { 1 }
+      pending#[j] = 0
+    }
+  }
+  defer = blocked
+}

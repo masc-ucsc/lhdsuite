@@ -1,0 +1,87 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const line = import("../../cache/pyrope2/Line")
+const lsu  = import("ScalarAccess")
+const cmd  = import("../../cache/pyrope2/MemoryOp")
+
+// Committed stores survive redirects. Combine writes to one cache line,
+// with a single FIFO drain to the main pipe. A draining line remains
+// forwardable until the edge on which the L1 accepts its masked update.
+pub mod StoreBuffer<C=cfg.standard, words=512>(
+  clock:Clock,
+  done:U1,
+  enable:U1,
+  fault:U1,
+  mem:lsu.Request,
+  reads:[C.loads]line.Read,
+  reply:[C.loads]line.Reply,
+  reset:Reset,
+  run:U1,
+  valid:U1,
+) -> (
+  accept:line.Reply@[],
+  drain:lsu.Request@[],
+  empty:U1@[],
+  merged:U1@[],
+  result:[C.loads]line.Reply@[],
+  update:line.Update@[],
+) {
+  comptime const n = C.storeBuffer
+  comptime const b = std.clog2(n)
+  cassert(n >= 2 and n == 1 << b)
+  reg keys:[n]line.Key                         = nil
+  reg masks:[n]U512                            = nil
+  reg data:[n]U512                             = nil
+  reg live:Unsigned(bits=n):[reset_pin=reset]  = 0
+  reg first:Unsigned(bits=b):[reset_pin=reset] = 0
+  reg tail:Unsigned(bits=b):[reset_pin=reset]  = 0
+  const key = mem.address#[6..+58]
+  const pop = live != 0 and done != 0
+  empty  = U1(live == 0)
+  drain  = (address=keys[first] << 6, command=cmd.store, data=0, size=3, store=1)
+  update = (bits=data[first], mask=masks[first], valid=U1(live != 0))
+  mut pos = tail
+  mut hit = false
+  for i in 0..<n {
+    if live#[i] != 0 and keys[i] == key {
+      pos = i
+      hit = true
+    }
+  }
+  for j in 0..<C.loads {
+    const addr  = reads[j].address
+    const shift = addr#[0..+6] << 3
+    mut value = reply[j].data
+    for i in 0..<n {
+      if live#[i] != 0 and keys[i] == addr#[6..+58] {
+        const mask = (masks[i] >> shift)#[0..+64]
+        const bits = (data[i] >> shift)#[0..+64]
+        value = value ^ ((value ^ bits) & mask)
+      }
+    }
+    result[j] = (bad=reply[j].bad, data=value, ready=reply[j].ready)
+  }
+  const bad  = fault != 0 or (mem.address - C.resetVector)#[0..+64] >= words*8
+  const room = if hit { !(pos == first and pop) } else { live#[tail] == 0 }
+  const take = valid != 0 and run != 0 and enable != 0 and (room or bad)
+  accept = (bad=U1(bad), ready=U1(take), data=0)
+  merged = U1(take and !bad and hit)
+  mut next = live
+  if pop {
+    next#[first] = 0
+    wrap first += 1
+  }
+  if take and !bad {
+    const shift = mem.address#[0..+6] << 3
+    const mask  = (line.mask(size=mem.size) << shift)#[0..+512]
+    const bits  = (mem.data << shift)#[0..+512]
+    const old   = if hit { data[pos] } else { 0 }
+    keys[pos]  = key
+    data[pos]  = old ^ ((old ^ bits) & mask)
+    masks[pos] = if hit { masks[pos] | mask } else { mask }
+    next#[pos] = 1
+    if !hit {
+      wrap tail += 1
+    }
+  }
+  live = next
+}

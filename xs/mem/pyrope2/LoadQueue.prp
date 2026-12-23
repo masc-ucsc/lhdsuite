@@ -1,0 +1,207 @@
+const cfg       = import("../../common/pyrope2/XSConfig")
+const line      = import("../../cache/pyrope2/Line")
+const u         = import("../../backend/pyrope2/IntUop")
+const order     = import("Order")
+const scalar    = import("ScalarAccess")
+const replay    = import("LoadQueueReplay.LoadQueueReplay")
+const waitTable = import("WaitTable.WaitTable")
+
+type Entry<C> = (slot:u.Index<C>, base:u.Tag<C>, dst:u.Tag<C>, x:U32, barrier:U1, wait:U1)
+
+// The virtual LQ retains loads through retirement. Each pipe selects its
+// oldest ready load. A response consumes the original slot at S2, even
+// when the next address issued on that pipe belongs to a different load.
+pub mod LoadQueue<C=cfg.standard>(
+  arch:[C.commitWidth]u.Retire<C>,
+  barrierDone:U1,
+  busy:Unsigned(bits=C.intPregs),
+  clock:Clock,
+  fire:Unsigned(bits=C.renameWidth),
+  flush:U1,
+  forward:[C.loads]order.Forward<C>,
+  head:u.Index<C>,
+  ops:[C.renameWidth]u.Op<C>,
+  pc:U64,
+  rarSpace:Unsigned(bits=C.loads),
+  reply:[C.loads]line.Reply,
+  reset:Reset,
+  resolving:Unsigned(bits=C.storeQueue),
+  retry:U1,
+  room:Unsigned(bits=C.loads),
+  values:[C.loads]U64,
+) -> (
+  again:U1@[],
+  blocked:U1@[],
+  complete:Unsigned(bits=C.loads)@[],
+  forwarded:U1@[],
+  issued:U1@[],
+  loads:[C.loads]order.Match<C>@[],
+  reads:[C.loads]line.Read@[],
+  space:U1@[],
+  speculative:U1@[],
+  tags:[C.loads]u.Tag<C>@[],
+  watch:[C.loads]order.Watch<C>@[],
+  wb:[C.loads]u.Result<C>@[],
+) {
+  comptime const n = C.loadQueue
+  comptime const b = std.clog2(n)
+  comptime const p = C.loads
+  comptime const d = C.dCycles
+  cassert(n >= C.renameWidth and n >= p and n >= 2 and C.decodeWidth == C.renameWidth)
+  reg queue:[n]Entry<C>                                       = nil
+  reg ready:Unsigned(bits=n):[reset_pin=reset]                = 0
+  reg first:Unsigned(bits=b):[reset_pin=reset]                = 0
+  reg tail:Unsigned(bits=b):[reset_pin=reset]                 = 0
+  reg used:Unsigned(bits=b + 1):[reset_pin=reset]             = 0
+  reg barriers:Unsigned(bits=C.robBits + 1):[reset_pin=reset] = 0
+  space = U1(used + C.renameWidth <= n)
+  mut folded:[C.decodeWidth]Unsigned(bits=std.clog2(C.waitTableSize)) = nil
+  for i in 0..<C.renameWidth {
+    folded[i] = order.folded<C>(pc=ops[i].inst.pc)
+  }
+  const pred = waitTable<C>(
+    clock,
+    reset,
+    pc=folded,
+    update=retry,
+    address=order.folded<C>(pc=pc),
+    disable=0,
+    noSpecLoad=U1(!C.loadSpeculation),
+    timeout=0,
+  )
+  wire retryMask:Unsigned(bits=p) = nil
+  wire miss:Unsigned(bits=p)      = nil
+  wire indices:Unsigned(bits=p*b) = nil
+  const replayQ = replay<C>(clock, reset, flush, again=retryMask, miss, index=indices)
+  mut best:[p]Unsigned(bits=C.robBits + 1) = nil
+  mut pick:[p]Unsigned(bits=b)             = 0
+  for j in 0..<p {
+    best[j] = C.robSize
+  }
+  for i in 0..<n {
+    comptime const j = i%p
+    const op   = queue[i]
+    const rank = order.distance<C>(head, slot=op.slot)
+    if ready#[i] != 0 and replayQ.defer#[i] == 0 and busy#[op.base] == 0 and (op.barrier == 0 or rank == 0) and rank
+        < best[j] {
+      best[j] = rank
+      pick[j] = i
+    }
+  }
+  mut next                       = ready
+  mut replaying:Unsigned(bits=p) = 0
+  mut missed:Unsigned(bits=p)    = 0
+  mut idx:Unsigned(bits=p*b)     = nil
+  speculative = 0
+  forwarded   = 0
+  blocked     = 0
+  issued      = 0
+  for j in 0..<p {
+    reg valid:Unsigned(bits=d):[reset_pin=reset] = 0
+    reg stageIdx:[d]Unsigned(bits=b)             = nil
+    reg address:[d]U64                           = nil
+    const launch   = best[j] < C.robSize
+    const incoming = queue[pick[j]%n]
+    tags[j] = incoming.base
+    if launch {
+      next#[pick[j]] = 0
+    }
+    issued |= U1(launch)
+    const active               = valid#[d - 1] != 0
+    const index                = stageIdx[d - 1]
+    const addr                 = address[d - 1]
+    const op                   = queue[index%n]
+    const size                 = op.x#[12..+2]
+    const misaligned           = (addr & ((1 << size) - 1)) != 0
+    const entry:order.Match<C> = (slot=op.slot, word=addr#[3..+61], mask=order.bytes(address=addr, size=size))
+    reads[j] = (valid=U1(active and !misaligned), address=addr, size=size)
+    loads[j] = entry
+    const f      = forward[j]
+    const deps   = f.unknown != 0
+    const hold   = (rarSpace#[j] == 0 and op.slot != head)
+      or f.blocked != 0
+      or (deps and (op.wait != 0 or room#[j] == 0 or (f.unknown & resolving) != 0))
+    const finish = active and (misaligned or (!hold and reply[j].ready != 0))
+    const bad    = misaligned or reply[j].bad != 0
+    const track  = finish and !bad and deps
+    complete#[j] = U1(finish and !bad)
+    watch[j]     = (valid=U1(track), entry=entry, pending=f.unknown)
+    speculative  |= U1(track)
+    forwarded    |= U1(finish and !bad and f.mask != 0)
+    blocked      |= U1(active and hold)
+    mut data:U64 = (reply[j].data << (addr#[0..+3] << 3))#[0..+64]
+    for k in 0..<8 {
+      if f.mask#[k] != 0 {
+        data#[8*k..+8] = f.data#[8*k..+8]
+      }
+    }
+    const result = scalar.extend(f=op.x#[12..+3], readData=(data >> (addr#[0..+3] << 3))#[0..+64])
+    wb[j]         = (
+      cause=if misaligned { 4 } else { 5 },
+      dst=op.dst,
+      next=0,
+      redirect=0,
+      slot=op.slot,
+      trap=U1(bad),
+      tval=addr,
+      valid=U1(finish),
+      value=result,
+    )
+    idx#[j*b..+b] = index
+    if active and !finish {
+      next#[index]  = 1
+      replaying#[j] = 1
+      missed#[j]    = U1(reply[j].ready == 0)
+    }
+    valid = if flush != 0 { 0 } else { ((valid << 1) | U1(launch))#[0..<d] }
+    for i in 0..<d {
+      comptime const k = d - 1 - i
+      if k == 0 {
+        stageIdx[k] = pick[j]
+        address[k]  = (values[j] + incoming.x#sext[20..+12])#[0..+64]
+      } else {
+        stageIdx[k] = stageIdx[k - 1]
+        address[k]  = address[k - 1]
+      }
+    }
+  }
+  indices   = idx
+  retryMask = replaying
+  miss      = missed
+  again     = U1(replaying != 0)
+  mut count = used
+  mut begin = first
+  for i in 0..<C.commitWidth {
+    if arch[i].valid != 0 and arch[i].x#[0..+7] == 3 {
+      begin = (begin + 1)%n
+      wrap count -= 1
+    }
+  }
+  mut ordered = (barriers - barrierDone)#[0..+(C.robBits + 1)]
+  mut end     = tail
+  for i in 0..<C.renameWidth {
+    const op = ops[i]
+    if fire#[i] != 0 {
+      if op.unit == u.load {
+        queue[end%n] = (
+          barrier=U1(ordered != 0),
+          base=op.a,
+          dst=op.dst,
+          slot=op.slot,
+          wait=pred.waitMask#[i],
+          x=op.inst.x,
+        )
+        next#[end]   = 1
+        end          = (end + 1)%n
+        wrap count += 1
+      } elif op.unit == u.ordered and op.inst.x#[0..+7] != 0x23 {
+        wrap ordered += 1
+      }
+    }
+  }
+  ready    = if flush != 0 { 0 } else { next }
+  tail     = if flush != 0 { 0 } else { end }
+  first    = if flush != 0 { 0 } else { begin }
+  used     = if flush != 0 { 0 } else { count }
+  barriers = if flush != 0 { 0 } else { ordered }
+}

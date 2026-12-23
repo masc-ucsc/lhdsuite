@@ -1,0 +1,154 @@
+const line = import("Line")
+const l1   = import("L1Cache")
+const cfg  = import("../../common/pyrope2/XSConfig")
+
+// L1D folds virtual alias bits. L2 selects its bank with the low bits
+// of the line address, leaving the rest of the index for the slice.
+comb index<C, S, hashed, sliced>(key:line.Key) -> (row:Unsigned(bits=std.clog2(S))) {
+  if hashed {
+    row = l1.index<C>(va=(key << 6)#[0..<C.vaBits])
+  } else {
+    if sliced {
+      row = (key/C.l2Banks)%S
+    } else {
+      comptime const depth = S/C.iMetaBanks
+      row = (key%C.iMetaBanks)*depth + (key/C.iMetaBanks)%depth
+    }
+  }
+}
+
+// One fill or committed update and an independent inclusive invalidation.
+// The caller arbitrates the data banks before using each read port.
+pub mod Directory<C=cfg.standard, S=256, W=4, P=2, hashed=false, rrip=false>(
+  clock:Clock,
+  dirty:U1,
+  drop:line.Query,
+  put:line.Block,
+  read:[P]line.Query,
+  reset:Reset,
+) -> (modified:U1@[], result:[P]line.Block@[], victim:line.Block@[]) {
+  comptime const b = std.clog2(W)
+  comptime const s = std.clog2(S)
+  cassert(W >= 2 and W == 1 << b and S == 1 << s)
+  const dst        = index<C=C, S=S, hashed=hashed, sliced=rrip>(key=put.key)
+  const invalidate = index<C=C, S=S, hashed=hashed, sliced=rrip>(key=drop.key)
+  mut rows:[P]Unsigned(bits=s) = nil
+  mut ways:[P]Unsigned(bits=b) = 0
+  mut touched                  = false
+  mut access:Unsigned(bits=s)  = 0
+  mut way:Unsigned(bits=b)     = 0
+  for j in 0..<P {
+    rows[j]   = index<C=C, S=S, hashed=hashed, sliced=rrip>(key=read[j].key)
+    result[j] = (bits=0, key=read[j].key, valid=0)
+  }
+  reg policy:[S]Unsigned(bits=2*W)   = nil
+  reg selector:U10:[reset_pin=reset] = 512
+  reg throttle:U5:[reset_pin=reset]  = 0
+  const state = policy[dst]
+  mut replace:Unsigned(bits=b) = 0
+  mut maxAge:U2                = 0
+  if rrip {
+    for i in 0..<W {
+      const age = state#[i*2..+2]
+      if age > maxAge {
+        maxAge  = age
+        replace = i
+      }
+    }
+  } else {
+    for level in 0..<b {
+      const node = (1 << level) - 1 + replace
+      replace = ((replace << 1) | state#[node])#[0..<b]
+    }
+  }
+  // Invalid ways beat policy and an existing copy beats an empty way.
+  mut hit                       = false
+  mut cold                      = true
+  mut live:Unsigned(bits=W)     = 0
+  mut selected:Unsigned(bits=b) = 0
+  reg tags:[S*W]line.Key                           = nil
+  reg data:[S*W]U512                               = nil
+  reg valid:Unsigned(bits=S*W):[reset_pin=reset]   = 0
+  reg changed:Unsigned(bits=S*W):[reset_pin=reset] = 0
+  mut next = valid
+  for k in 0..<W {
+    comptime const i = W - 1 - k
+    const wr  = dst*W + i
+    const inv = invalidate*W + i
+    live#[i] = valid#[wr]
+    if valid#[wr] == 0 {
+      replace = i
+    } else {
+      cold = false
+      if tags[wr] == put.key {
+        hit      = true
+        selected = i
+      }
+    }
+    if drop.valid != 0 and valid#[inv] != 0 and tags[inv] == drop.key {
+      next#[inv] = 0
+    }
+    for j in 0..<P {
+      const a = rows[j]*W + i
+      if read[j].valid != 0 and valid#[a] != 0 and tags[a] == read[j].key {
+        ways[j]         = i
+        result[j].valid = 1
+      }
+    }
+  }
+  for j in 0..<P {
+    result[j].bits = data[rows[j]*W + ways[j]]
+    if !touched and result[j].valid != 0 and (!rrip or j == 0) {
+      touched = true
+      access  = rows[j]
+      way     = ways[j]
+    }
+  }
+  const pick = if hit { selected } else { replace }
+  const loc  = dst*W + pick
+  victim   = (key=tags[loc], bits=data[loc], valid=U1(put.valid != 0 and !hit and valid#[loc] != 0))
+  modified = changed#[loc]
+  if put.valid != 0 {
+    next#[loc]    = 1
+    changed#[loc] = dirty
+    data[loc]     = put.bits
+    tags[loc]     = put.key
+    way           = pick
+    access        = dst
+  }
+  valid = next
+  mut updated = policy[access]
+  if put.valid != 0 and cold {
+    updated = 0
+  }
+  if rrip {
+    if put.valid != 0 and !hit {
+      // Set dueling between SRRIP and bimodal insertion. Age all
+      // resident ways together when no candidate yet has maximum RRPV.
+      const leader  = dst%64
+      const bimodal = leader == 1 or (leader > 1 and selector >= 512)
+      if leader == 0 and selector < 1023 {
+        wrap selector += 1
+      } elif leader == 1 and selector != 0 {
+        wrap selector -= 1
+      }
+      for i in 0..<W {
+        if live#[i] != 0 {
+          updated#[2*i..+2] = (state#[2*i..+2] + 3 - maxAge)#[0..+2]
+        }
+      }
+      updated#[2*way..+2] = if bimodal and throttle != 0 { 3 } else { 2 }
+      wrap throttle += 1
+    } else {
+      updated#[2*way..+2] = 0
+    }
+  } else {
+    for level in 0..<b {
+      const node = (1 << level) - 1 + (way >> (b - level))
+      updated#[node] = way#[b - level - 1] ^ 1
+    }
+  }
+  if touched or put.valid != 0 {
+    policy[access] = updated
+  }
+}

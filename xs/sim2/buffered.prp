@@ -1,0 +1,59 @@
+const cfg    = import("../common/pyrope2/XSConfig")
+const line   = import("../cache/pyrope2/Line")
+const scalar = import("../mem/pyrope2/ScalarAccess")
+const buffer = import("../mem/pyrope2/StoreBuffer.StoreBuffer")
+
+pub mod buffered(
+  clock:Clock,
+  reset:Reset,
+  push:U1,
+  done:U1,
+  address:U64,
+  value:U64,
+  size:U2,
+) -> (bad:U1@[], empty:U1@[], mask:U64@[], oldest:U64@[], ready:U1@[], result:U64@[]) {
+  const mem:scalar.Request = (address=address, store=1, size=size, data=value, command=1)
+  mut reads:[2]line.Read  = nil
+  mut reply:[2]line.Reply = nil
+  for j in 0..<2 {
+    reads[j] = (address=0x80000400 + 8*j, size=3, valid=1)
+    reply[j] = (bad=0, data=0x12345678, ready=1)
+  }
+  const sb = buffer<C=cfg.small>(clock, reset, run=1, enable=1, fault=0, valid=push, mem, done, reads, reply)
+  bad    = sb.accept.bad
+  ready  = sb.accept.ready
+  empty  = sb.empty
+  result = sb.result[0].data
+  mask   = sb.update.mask#[0..+64]
+  oldest = sb.drain.address
+}
+test buffered.masked {
+  mut d = buffered
+  tick 10 {
+    d.reset   = clock == 0
+    d.push    = U1(clock >= 1 and clock <= 7)
+    d.done    = U1(clock >= 8)
+    d.address = if clock == 1 { 0x80000402 }
+      elif clock == 2 { 0x80000403 }
+      elif clock == 3 { 0 }
+      else { 0x80000440 + (clock - 4)*64 }
+    d.value   = if clock == 1 { 0xabcd } else { 0xff }
+    d.size    = U2(clock == 1)
+    step
+    if clock == 1 {
+      assert(d.result == 0xabcd5678)
+    }
+    if clock >= 2 and clock <= 7 {
+      assert(d.result == 0xffcd5678 and d.mask == 0xffff0000 and d.oldest == 0x80000400)
+    }
+    if clock == 3 {
+      assert(d.bad == 1)
+    }
+    if clock == 7 {
+      assert(d.ready == 0)
+    }
+    if clock == 8 {
+      assert(d.oldest == 0x80000440)
+    }
+  }
+}

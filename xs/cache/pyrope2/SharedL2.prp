@@ -1,0 +1,128 @@
+const cfg   = import("../../common/pyrope2/XSConfig")
+const line  = import("Line")
+const slice = import("L2Slice.L2Slice")
+
+// Interleave by physical line number. Requests in distinct slices can
+// proceed together. The two clients have separate grant buses and share
+// a single outer refill port. No grant can race its own invalidation.
+pub mod SharedL2<C=cfg.standard, words=512>(
+  clock:Clock,
+  reset:Reset,
+  load:U1,
+  slot:Unsigned(bits=std.clog2(words)),
+  word:U64,
+  fetch:line.Query,
+  data:[C.channels]line.Query,
+  store:line.Block,
+  probe:line.Query,
+) -> (
+  conflict:U1@[],
+  dFill:line.Block@[],
+  hit:U1@[],
+  iFill:line.Block@[],
+  invalidate:line.Query@[],
+  miss:U1@[],
+  readback:U64@[],
+  snoop:line.Block@[],
+  writeback:U1@[],
+) {
+  comptime const n     = C.l2Banks
+  comptime const bits  = if n == 1 { 1 } else { std.clog2(n) }
+  comptime const beats = 64/C.beatBytes
+  reg turn:U1:[reset_pin=reset]                                      = 0
+  reg cursor:Unsigned(bits=bits):[reset_pin=reset]                   = 0
+  reg occupied:Unsigned(bits=std.clog2(beats + 1)):[reset_pin=reset] = 0
+  wire allow:Unsigned(bits=n) = nil
+  mut pending:Unsigned(bits=n) = 0
+  mut ready:Unsigned(bits=n)   = 0
+  mut blocks:[n]line.Block     = nil
+  mut i:line.Block             = line.empty
+  mut d:line.Block             = line.empty
+  mut blockD                   = false
+  const host:line.Key = ((C.resetVector >> 6) + (slot >> 3))#[0..+58]
+  readback   = 0
+  invalidate = probe
+  snoop      = line.empty
+  writeback  = 0
+  miss       = 0
+  hit        = 0
+  conflict   = 0
+  for bank in 0..<n {
+    const wantI = fetch.valid != 0 and fetch.key%n == bank
+    mut req:line.Query = line.idle
+    for j in 0..<C.channels {
+      if data[j].valid != 0 and data[j].key%n == bank {
+        req = data[j]
+      }
+    }
+    const clash = wantI and req.valid != 0 and req.key != fetch.key
+    conflict |= U1(clash)
+    if wantI and (!clash or turn != 0) {
+      req = fetch
+    }
+    const replace:line.Block = (bits=store.bits, key=store.key, valid=U1(store.valid != 0 and store.key%n == bank))
+    const drop:line.Query    = (key=probe.key, valid=U1(probe.valid != 0 and probe.key%n == bank))
+    if drop.valid != 0 or replace.valid != 0 {
+      req.valid = 0
+    }
+    const part = slice<C=C, words=words>(
+      clock,
+      reset,
+      host,
+      word,
+      allow=allow#[bank],
+      request=req,
+      offset=slot#[0..+3],
+      load=U1(load != 0 and host%n == bank),
+      probe=drop,
+      store=replace,
+    )
+    blocks[bank]   = part.response
+    pending#[bank] = part.waiting
+    ready#[bank]   = part.fill ^ 1
+    if part.evict.valid != 0 {
+      invalidate = part.evict
+    }
+    if drop.valid != 0 {
+      snoop = part.snoop
+    }
+    if host%n == bank {
+      readback = part.readback
+    }
+    writeback |= part.writeback
+    miss      |= part.miss
+    hit       |= part.response.valid
+  }
+  mut choose:Unsigned(bits=n)      = 0
+  mut rank:Unsigned(bits=bits + 1) = n
+  for bank in 0..<n {
+    const order = (bank + n - cursor)%n
+    if pending#[bank] != 0 and order < rank {
+      choose = 1 << bank
+      rank   = order
+    }
+    const row = blocks[bank]
+    if row.valid != 0 and ready#[bank] != 0 {
+      if fetch.valid != 0 and row.key == fetch.key {
+        i = row
+      }
+      for j in 0..<C.channels {
+        if data[j].valid != 0 and row.key == data[j].key and !blockD {
+          d      = row
+          blockD = true
+        }
+      }
+    }
+  }
+  const take = occupied == 0 and probe.valid == 0 and store.valid == 0 and choose != 0
+  allow = if take { choose } else { 0 }
+  if take {
+    occupied = beats - 1
+  } elif occupied != 0 {
+    wrap occupied -= 1
+  }
+  cursor = (cursor + 1)%n
+  turn   = turn ^ 1
+  iFill  = i
+  dFill  = d
+}

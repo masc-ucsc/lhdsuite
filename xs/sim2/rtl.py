@@ -33,7 +33,7 @@ print('''module Bench;
   wire request, store, trap;
   reg served, finished;
   integer i, lane;
-  MODULE dut(.clock, .reset, .run, .load, .fetchEnable, .dataEnable, .injectFault,
+  MODULE dut(.clock, .reset, .run, .load, .fetchEnable, .dataEnable, .injectFault,PROBE
                .slot, .word, .pc, .cause, .tval, .readback, .vstart, .request, .store, .trap);
   task step;
     begin #3 clock=1; #2 clock=0; #1; end
@@ -59,7 +59,7 @@ TRACE
       run=0; injectFault=0;
     end
   endtask
-  initial begin'''.replace('MODULE', module).replace('PRESENT', present).replace('TRACE', trace))
+  initial begin'''.replace('MODULE', module).replace('PROBE', ".probe(1'b0),.probeKey(58'b0)," if args.wide else '').replace('PRESENT', present).replace('TRACE', trace))
 for path in sorted(ROOT.glob('*.hex')):
     name = path.stem
     if name == 'machineBase':

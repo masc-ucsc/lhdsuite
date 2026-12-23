@@ -1,0 +1,91 @@
+const cfg       = import("../../common/pyrope2/XSConfig")
+const line      = import("Line")
+const directory = import("Directory.Directory")
+const file      = import("MissFile.MissFile")
+
+// Two consecutive line ports supply the unaligned instruction window.
+// Return the first partial window at the end of the physical SRAM so the
+// core can mark the actual faulting instruction.
+pub mod ICache<C=cfg.standard, words=512>(
+  clock:Clock,
+  drop:line.Query,
+  fill:line.Block,
+  pc:U64,
+  reset:Reset,
+  run:U1,
+) -> (
+  packet:Unsigned(bits=32*C.decodeWidth)@[],
+  available:Unsigned(bits=std.clog2(4*C.decodeWidth + 1))@[],
+  ready:U1@[],
+  request:line.Query@[],
+  grant:U1@[],
+  miss:U1@[],
+  prefetch:U1@[],
+) {
+  comptime const width = 4*C.decodeWidth
+  comptime const base  = C.resetVector >> 6
+  comptime const limit = base + words/8
+  cassert(width <= 64 and C.icacheBytes == 64)
+  const ip    = (pc - C.resetVector)#[0..+64]
+  const valid = ip < words*8
+  const key   = pc#[6..+58]
+  const other = (key + 1)#[0..+58]
+  const cross = pc#[0..+6] + width > 64 and other < limit
+  // The two interleaved metadata ports look up consecutive lines at S0.
+  // A later decode window can consume either result at S2. A redirect
+  // outside the pair pays the configured pipeline latency.
+  reg pipeline:[C.iCycles]line.Key                      = nil
+  reg active:Unsigned(bits=C.iCycles):[reset_pin=reset] = 0
+  const prior   = pipeline[C.iCycles - 1]
+  const covered = prior == key or (!cross and (prior + 1)#[0..+58] == key)
+  const lookup  = U1(run != 0 and active#[C.iCycles - 1] != 0 and covered)
+  active = ((active << 1) | run)#[0..<C.iCycles]
+  for i in 0..<C.iCycles {
+    comptime const j = C.iCycles - 1 - i
+    if j == 0 {
+      pipeline[j] = key
+    } else {
+      pipeline[j] = pipeline[j - 1]
+    }
+  }
+  mut read:[3]line.Query = nil
+  read[0] = (valid=U1(valid and lookup != 0), key=key)
+  read[1] = (valid=U1(valid and cross and lookup != 0), key=other)
+  const next = (other + U1(cross))#[0..+58]
+  read[2] = (valid=U1(C.prefetch and valid and next < limit), key=next)
+  const same = drop.valid != 0 and fill.key == drop.key
+  grant = U1(fill.valid != 0 and !same)
+  const put:line.Block = (bits=fill.bits, key=fill.key, valid=grant)
+  const tags           = directory<C=C, P=3, S=C.iSets, W=C.iWays>(clock, reset, read, put, drop, dirty=0)
+  mut misses:[2]line.Query = nil
+  for i in 0..<2 {
+    misses[i] = (key=read[i].key, valid=read[i].valid & (tags.result[i].valid ^ 1))
+  }
+  const ok              = misses[0].valid == 0 and misses[1].valid == 0
+  const hint:line.Query = (key=next, valid=U1(lookup != 0 and ok and read[2].valid != 0 and tags.result[2].valid == 0))
+  const ack:line.Query  = (key=fill.key, valid=grant)
+  comptime const depth   = C.iMisses + C.iPrefetch
+  comptime const latency = C.l2Cycles + 64/C.beatBytes - 1
+  const mq = file<N=depth, P=2, delay=latency, pf=C.iPrefetch, ports=1, separate=true>(
+    clock,
+    reset,
+    grant=ack,
+    hint,
+    miss=misses,
+  )
+  request  = mq.issue[0]
+  miss     = mq.allocated & (mq.prefetched ^ 1)
+  prefetch = mq.prefetched
+  const both   = (tags.result[1].bits << 512) | tags.result[0].bits
+  const offset = pc#[0..+6]
+  comptime const bankBytes = 64/C.iBanks
+  comptime const lanes     = (width + bankBytes - 2)/bankBytes + 1
+  mut window:Unsigned(bits=lanes*bankBytes*8) = 0
+  for i in 0..<lanes {
+    const bank = offset/bankBytes + i
+    window#[8*bankBytes*i..+(bankBytes*8)] = both#[(bank*bankBytes*8)..+(bankBytes*8)]
+  }
+  packet    = (window >> ((offset%bankBytes) << 3))#[0..+(width*8)]
+  available = if !valid { 0 } elif ip + width <= words*8 { width } else { (words*8 - ip)#[0..<std.clog2(width + 1)] }
+  ready     = U1(lookup != 0 and ok)
+}

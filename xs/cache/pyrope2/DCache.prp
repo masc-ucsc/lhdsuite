@@ -1,0 +1,138 @@
+const cfg       = import("../../common/pyrope2/XSConfig")
+const line      = import("Line")
+const cmd       = import("MemoryOp")
+const amo       = import("../../../chipyard/pyrope2/AMOALU.AMOALU")
+const lsu       = import("../../mem/pyrope2/ScalarAccess")
+const directory = import("Directory.Directory")
+const file      = import("MissFile.MissFile")
+
+// Physical load ports plus a commit port for stores, AMOs and vector
+// elements. Bank masks cover all rows touched by an access. Readers of
+// the same line can share a bank. A conflicting request retries.
+pub mod DCache<C=cfg.standard, words=512>(
+  clock:Clock,
+  drop:line.Query,
+  enable:U1,
+  fill:line.Block,
+  injectFault:U1,
+  mem:lsu.Request,
+  probe:U1,
+  reads:[C.loads]line.Read,
+  reset:Reset,
+  run:U1,
+  serial:U1,
+  update:line.Update,
+) -> (
+  commit:line.Reply@[],
+  conflict:U1@[],
+  grant:U1@[],
+  merged:U1@[],
+  miss:U1@[],
+  prefetch:U1@[],
+  release:line.Query@[],
+  reply:[C.loads]line.Reply@[],
+  request:[C.channels]line.Query@[],
+  write:line.Block@[],
+) {
+  comptime const p       = C.loads + 1
+  comptime const count   = p + 1
+  comptime const latency = C.l2Cycles + 64/C.beatBytes - 1
+  comptime const reserve = if C.dPrefetch < C.misses { C.dPrefetch } else { C.misses - 1 }
+  cassert(C.offsetBits == 6 and C.misses >= 2 and C.channels <= C.l2Banks)
+  mut port:[p]line.Read = nil
+  port[0] = (address=mem.address, size=mem.size, valid=serial)
+  for i in 0..<C.loads {
+    port[i + 1] = reads[i]
+  }
+  mut read:[count]line.Query         = nil
+  mut row:[p]Unsigned(bits=C.dBanks) = nil
+  mut bad:Unsigned(bits=p)           = 0
+  mut access:Unsigned(bits=p)        = 0
+  mut want:line.Query                = line.idle
+  conflict = 0
+  for i in 0..<p {
+    const addr   = port[i].address
+    const key    = addr#[6..+58]
+    const offset = (addr - C.resetVector)#[0..+64]
+    const size   = port[i].size
+    row[i] = line.banks<N=C.dBanks>(offset=addr#[0..+6], size=size)
+    mut stall = false
+    for j in 0..<i {
+      if read[j].valid != 0 and read[j].key != key and (row[i] & row[j]) != 0 {
+        stall = true
+      }
+    }
+    mut response = run & port[i].valid
+    if i == 0 {
+      const stageOut = line.Lookup<cycles=C.dCycles>(clock, reset, valid=response, address=addr)
+      response = stageOut.ready
+    }
+    conflict   |= U1(stall and response != 0)
+    bad#[i]    = U1(offset >= 8*words or addr#[0..+3] + (1 << size) > 8)
+    access#[i] = U1(response != 0 and !stall and probe == 0)
+    read[i]    = (key=key, valid=access#[i] & (bad#[i] ^ 1))
+    if C.prefetch and read[i].valid != 0 and offset + 64 < 8*words and want.valid == 0 {
+      want = (valid=1, key=(key + 1)#[0..+58])
+    }
+  }
+  read[p] = want
+  wire put:line.Block = nil
+  comptime const sets = 1 << C.indexBits
+  const tags = directory<C=C, P=count, S=sets, W=C.ways, hashed=true>(clock, reset, read, put, dirty=0, drop)
+  mut misses:[p]line.Query    = nil
+  mut responses:[p]line.Reply = nil
+  for i in 0..<p {
+    const hit   = tags.result[i]
+    const ready = U1(access#[i] != 0 and enable != 0 and (bad#[i] != 0 or hit.valid != 0))
+    const data  = (hit.bits >> (port[i].address#[0..+6] << 3))#[0..+64]
+    responses[i] = (ready=ready, bad=bad#[i] | injectFault, data=data)
+    misses[i]    = (key=read[i].key, valid=read[i].valid & (hit.valid ^ 1))
+  }
+  for i in 0..<C.loads {
+    reply[i] = responses[i + 1]
+  }
+  reg reserved:U1:[reset_pin=reset] = 0
+  reg lrAddr:U64                    = nil
+  reg lrSize:U2                     = nil
+  const sc      = mem.command == cmd.sc
+  const owns    = reserved != 0 and lrAddr == mem.address and lrSize == mem.size
+  const done    = responses[0].ready
+  const fault   = bad#[0] | injectFault
+  const success = done != 0 and fault == 0
+  const modify  = success and mem.store != 0 and (!sc or owns)
+  const prior   = responses[0].data
+  commit = (bad=fault, data=if sc { U1(!owns) } else { prior }, ready=done)
+  const alu    = amo<64>(io_cmd=mem.command, io_lhs=prior, io_rhs=mem.data, io_mask=if mem.size == 2 { 15 } else { 255 })
+  const mask   = line.mask(size=mem.size)
+  const shift  = mem.address#[0..+6] << 3
+  const old    = tags.result[0].bits
+  const direct = (old ^ ((old ^ (alu << shift)) & (mask << shift)))#[0..+512]
+  const bits   = if update.valid != 0 { old ^ ((old ^ update.bits) & update.mask) } else { direct }
+  write = (valid=U1(modify), key=mem.address#[6..+58], bits=bits)
+  if success and mem.command == cmd.lr {
+    reserved = 1
+    lrAddr   = mem.address
+    lrSize   = mem.size
+  } elif (success and mem.store != 0)
+    or (drop.valid != 0 and lrAddr#[6..+58] == drop.key)
+    or (tags.victim.valid != 0 and lrAddr#[6..+58] == tags.victim.key) {
+    reserved = 0
+  }
+  grant   = U1(fill.valid != 0 and !modify and !(drop.valid != 0 and drop.key == fill.key))
+  release = (key=tags.victim.key, valid=tags.victim.valid)
+  const fetched:line.Block = (bits=fill.bits, key=fill.key, valid=grant)
+  put = if modify { write } else { fetched }
+  const ack:line.Query  = (key=fill.key, valid=grant)
+  const hint:line.Query = (key=want.key, valid=want.valid & (tags.result[p].valid ^ 1))
+  const mq              = file<N=C.misses, P=p, delay=latency, pf=reserve, ports=C.channels>(
+    clock,
+    reset,
+    grant=ack,
+    hint,
+    miss=misses,
+  )
+  request  = mq.issue
+  miss     = mq.allocated & (mq.prefetched ^ 1)
+  prefetch = mq.prefetched
+  merged   = mq.merged
+}

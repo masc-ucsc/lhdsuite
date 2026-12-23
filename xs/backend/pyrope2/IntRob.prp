@@ -9,9 +9,10 @@ pub mod IntRob<C=cfg.standard>(
   clock:Clock,
   fire:Unsigned(bits=C.renameWidth),
   ops:[C.renameWidth]u.Op<C>,
+  poison:Unsigned(bits=C.robSize),
   reset:Reset,
   serial:u.Result<C>,
-  wb:[C.exus]u.Result<C>,
+  wb:[C.completions]u.Result<C>,
 ) -> (
   tail:u.Index<C>@[],
   space:U1@[],
@@ -25,19 +26,24 @@ pub mod IntRob<C=cfg.standard>(
   cause:U64@[],
   tval:U64@[],
   headPC:U64@[],
+  head:u.Index<C>@[],
+  retry:U1@[],
   occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
 ) {
   comptime const n = C.robSize
-  reg head:rob.Ptr<C>:[reset_pin=reset]                      = (flag=0, former=1, value=0)
+  reg firstPtr:rob.Ptr<C>:[reset_pin=reset]                  = (flag=0, former=1, value=0)
   reg endPtr:rob.Ptr<C>:[reset_pin=reset]                    = (flag=0, former=1, value=0)
   reg entries:[n]u.Op<C>                                     = nil
   reg results:[n]u.Result<C>                                 = nil
   reg completed:Unsigned(bits=n):[reset_pin=reset]           = 0
   reg used:Unsigned(bits=std.clog2(n + 1)):[reset_pin=reset] = 0
-  const first   = entries[head.value%n]
+  const first   = entries[firstPtr.value%n]
   const special = used != 0 and first.unit == u.ordered
-  ordered   = (op=first, valid=U1(special))
-  headPC    = first.inst.pc
+  ordered = (op=first, valid=U1(special))
+  headPC  = first.inst.pc
+  head    = firstPtr.value
+  const redo = used != 0 and poison#[firstPtr.value] != 0
+  retry     = U1(redo)
   tail      = endPtr.value
   space     = U1(used + C.renameWidth <= n)
   occupancy = used
@@ -47,17 +53,17 @@ pub mod IntRob<C=cfg.standard>(
   mut exception:Bool                                   = false
   mut target:U64                                       = 0
   correction = first.inst
-  const pos    = head.value%C.commitWidth
-  const oldest = if special { serial } else { results[head.value%n] }
+  const pos    = firstPtr.value%C.commitWidth
+  const oldest = if special { serial } else { results[firstPtr.value%n] }
   cause = oldest.cause
   tval  = oldest.tval
   for i in 0..<C.commitWidth {
-    const slot      = (head.value + i)%n
+    const slot      = (firstPtr.value + i)%n
     const entry     = entries[slot]
     const slow      = entry.unit == u.ordered
     const status    = if i == 0 { oldest } else { results[slot] }
     const ready     = if slow { i == 0 and serial.valid != 0 } else { completed#[slot] != 0 }
-    const available = !stop and i < used and pos + i < C.commitWidth and ready
+    const available = !stop and i < used and pos + i < C.commitWidth and ready and poison#[slot] == 0
     const take      = available and status.trap == 0
     arch[i] = (dst=entry.dst, pc=entry.inst.pc, rd=entry.rd, valid=U1(take), value=status.value, x=entry.inst.x)
     if i == 0 and available and status.trap != 0 {
@@ -72,11 +78,11 @@ pub mod IntRob<C=cfg.standard>(
     done += U1(take)
   }
   trap  = U1(exception)
-  flush = U1(exception or redirect)
-  next  = target
+  flush = U1(exception or redirect or redo)
+  next  = if redo { first.inst.pc } else { target }
   count = done
   mut readyBits = completed
-  for i in 0..<C.exus {
+  for i in 0..<C.completions {
     const r = wb[i]
     if r.valid != 0 {
       results[r.slot%n]    = r
@@ -92,9 +98,9 @@ pub mod IntRob<C=cfg.standard>(
       added                 += 1
     }
   }
-  const after   = rob.advance<C>(p=head, n=done)
+  const after   = rob.advance<C>(p=firstPtr, n=done)
   const endNext = rob.advance<C>(p=endPtr, n=added)
-  head      = after
+  firstPtr  = after
   endPtr    = if flush != 0 { after } else { endNext }
   completed = if flush != 0 { 0 } else { readyBits }
   used      = if flush != 0 { 0 } else { (used + added - done)#[0..<std.clog2(n + 1)] }

@@ -1,0 +1,99 @@
+const line = import("Line")
+
+// Associative MSHRs. Requests for the same line share one fill. A slow
+// miss yields the port to another ready entry rather than blocking hits.
+// Retrying clients retain the load or fetch until the installed line hits.
+pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
+  clock:Clock,
+  grant:line.Query,
+  hint:line.Query,
+  miss:[P]line.Query,
+  reset:Reset,
+) -> (
+  issue:[ports]line.Query@[],
+  allocated:U1@[],
+  merged:U1@[],
+  pending:Unsigned(bits=std.clog2(N + 1))@[],
+  prefetched:U1@[],
+) {
+  cassert(N >= 2 and delay > 0 and ports >= 1 and pf < N)
+  comptime const n = std.clog2(N)
+  comptime const t = std.clog2(delay + 1)
+  reg valid:Unsigned(bits=N):[reset_pin=reset]       = 0
+  reg speculative:Unsigned(bits=N):[reset_pin=reset] = 0
+  reg keys:[N]line.Key                               = nil
+  reg rotate:Unsigned(bits=n):[reset_pin=reset]      = 0
+  mut used:Unsigned(bits=n + 1)            = 0
+  mut extra:Unsigned(bits=n + 1)           = 0
+  mut duplicates:Unsigned(bits=P + 1)      = 0
+  mut next                                 = valid
+  mut free:Unsigned(bits=n)                = 0
+  mut priority:[ports]Unsigned(bits=n + 2) = nil
+  for p in 0..<ports {
+    issue[p]    = line.idle
+    priority[p] = N + 1
+  }
+  wire add:U1               = nil
+  wire idx:Unsigned(bits=n) = nil
+  for i in 0..<N {
+    reg wait:Unsigned(bits=t):[reset_pin=reset] = 0
+    const key = keys[i]
+    if valid#[i] == 0 {
+      free = i
+    } else {
+      used  += 1
+      extra += speculative#[i]
+      for j in 0..<P {
+        if key == miss[j].key {
+          duplicates#[j] = 1
+        }
+      }
+      if key == hint.key {
+        duplicates#[P] = 1
+      }
+      if grant.valid != 0 and key == grant.key {
+        next#[i] = 0
+      }
+      const rank = (if i >= rotate { i - rotate } else { i + N - rotate })#[0..<n]
+      for p in 0..<ports {
+        if wait == 0 and key%ports == p and rank < priority[p] {
+          priority[p] = rank
+          issue[p]    = (key=key, valid=1)
+        }
+      }
+    }
+    if add != 0 and idx == i {
+      wait = delay - 1
+    } elif wait != 0 {
+      wrap wait -= 1
+    }
+  }
+  mut keyIn:line.Key = 0
+  mut found          = false
+  mut mergedAny      = false
+  for j in 0..<P {
+    if miss[j].valid != 0 {
+      if duplicates#[j] != 0 {
+        mergedAny = true
+      } elif !found {
+        keyIn = miss[j].key
+        found = true
+      }
+    }
+  }
+  const demand = found and (!separate or used < extra + (N - pf))
+  const pre    = !found and hint.valid != 0 and duplicates#[P] == 0 and extra < pf and used + 1 < N
+  idx = free
+  add = U1(used < N and (demand or pre))
+  if add != 0 {
+    keys[free]         = if pre { hint.key } else { keyIn }
+    next#[free]        = 1
+    speculative#[free] = U1(pre)
+  }
+  rotate     = (rotate + 1)%N
+  valid      = next
+  pending    = used#[0..<std.clog2(N + 1)]
+  allocated  = add
+  merged     = U1(mergedAny)
+  prefetched = U1(pre)
+}

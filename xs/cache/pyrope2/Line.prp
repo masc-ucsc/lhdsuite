@@ -1,0 +1,38 @@
+// Byte addresses are split at a 64-byte coherence boundary. The SRAM
+// harness uses physical addresses. A key excludes the byte offset.
+pub type Key    = U58
+pub type Query  = (valid:U1, key:Key)
+pub type Block  = (valid:U1, key:Key, bits:U512)
+pub type Read   = (valid:U1, address:U64, size:U2)
+pub type Reply  = (ready:U1, bad:U1, data:U64)
+pub type Update = (mask:U512, bits:U512, valid:U1)
+pub const noUpdate:Update = (bits=0, mask=0, valid=0)
+pub const idle:Query      = (key=0, valid=0)
+pub const empty:Block     = (bits=0, key=0, valid=0)
+
+pub comb mask(size:U2) -> (bits:U64) {
+  bits = ((1 << (8 << size)) - 1)#[0..+64]
+}
+
+pub comb banks<N>(offset:U6, size:U2) -> (used:Unsigned(bits=N)) {
+  const first = offset/(64/N)
+  const last  = (offset + (1 << size) - 1)/(64/N)
+  used = (((1 << (last + 1)) - 1) ^ ((1 << first) - 1))#[0..<N]
+}
+
+// A retry may withdraw or change address at any time. Only a matching
+// response from the last stage can complete the current transfer.
+pub mod Lookup<cycles=2>(address:U64, clock:Clock, reset:Reset, valid:U1) -> (ready:U1@[]) {
+  reg live:Unsigned(bits=cycles):[reset_pin=reset] = 0
+  reg addr:[cycles]U64                             = nil
+  ready = U1(valid != 0 and live#[cycles - 1] != 0 and addr[cycles - 1] == address)
+  live  = ((live << 1) | valid)#[0..<cycles]
+  for i in 0..<cycles {
+    comptime const j = cycles - 1 - i
+    if j == 0 {
+      addr[j] = address
+    } else {
+      addr[j] = addr[j - 1]
+    }
+  }
+}

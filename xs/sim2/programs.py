@@ -33,6 +33,7 @@ test Boot.{name} {{
   mut finished=false
   mut count:U32=0
   mut peak:U16=0
+  mut seen:U8=0
   tick 2048 {
     d.run=U1(!finished)
     d.fetchEnable=U1(clock%4!=0)
@@ -43,6 +44,7 @@ test Boot.{name} {{
     }
     step
     if !finished {
+      seen|=d.events
       wrap count+=d.retired
       if d.retired>peak {peak=d.retired}
     }
@@ -53,6 +55,13 @@ test Boot.{name} {{
     }
   }
   assert(finished and count!=0)''')
+    if name == 'replay' and ooo:
+        print('  puts("LSQ events {seen}")')
+        print('  assert(seen#[0]!=0,"store forwarding")')
+        if profile == 'ooo256':
+            print('  assert((seen & 14)==0,"speculation disabled")')
+        else:
+            print('  assert((seen & 14)==14,"speculate, detect and replay")')
     if name == 'throughput':
         print('  assert(count==426)')
         if ooo:
@@ -70,7 +79,7 @@ if __name__ == '__main__':
     config = {
         'ooo': 'cfg.standard',
         'oooSmall': 'cfg.small',
-        'ooo256': ('cfg.params(vlen=256,decodeWidth=4,renameWidth=4,commitWidth=4,rabWidth=4,'
+        'ooo256': ('cfg.params(vlen=256,loadSpeculation=false,decodeWidth=4,renameWidth=4,commitWidth=4,rabWidth=4,'
                    'alus=4,branches=2,muls=1,intPregs=80,robSize=40,branchEntries=6,issueEntries=8)'),
         'oooBase': 'cfg.params(ubtb=false,hasM=false,hasVPU=false,hasC=false,hasA=false)',
         'standard': 'cfg.standard',
@@ -83,9 +92,12 @@ if __name__ == '__main__':
     print(f'const system=import("../core/pyrope2/{module}.{module}")')
     print('''
 pub mod Boot(clock:Clock,reset:Reset,run:U1,load:U1,slot:U9,word:U64,fetchEnable:U1,dataEnable:U1,injectFault:U1)
- -> (present:U1@[],retired:U16@[],pc:U64@[],trap:U1@[],cause:U64@[],tval:U64@[],vstart:U17@[],request:U1@[],store:U1@[],readback:U64@[]) {
+ -> (events:U8@[],present:U1@[],retired:U16@[],pc:U64@[],trap:U1@[],cause:U64@[],tval:U64@[],vstart:U17@[],request:U1@[],store:U1@[],readback:U64@[]) {
   const profile=CONFIG
-  const cpu=system<C=profile>(clock,reset,run,load,slot,word,fetchEnable,dataEnable,injectFault)
+  const cpu=system<C=profile>(clock,reset,run,load,slot,word,fetchEnable,dataEnable,injectFaultPROBE)
+  reg sampled:U8:[reset_pin=reset]=0
+  events=sampled
+  sampled=EVENTS
   present=PRESENT
   // Sample the transfer at the edge. A new memory stall can change
   // combinational retirement before the next step.
@@ -101,6 +113,8 @@ pub mod Boot(clock:Clock,reset:Reset,run:U1,load:U1,slot:U9,word:U64,fetchEnable
   store=cpu.store
   readback=cpu.readback
 }'''.replace('CONFIG', config)
+       .replace('PROBE', ',probe=0,probeKey=0' if ooo else '')
+       .replace('EVENTS', '(cpu.lsq.replay<<3)|(cpu.lsq.violation<<2)|(cpu.lsq.speculative<<1)|cpu.lsq.forwarded' if ooo else '0')
        .replace('PRESENT', 'U1(cpu.occupancy!=0)' if ooo else '1')
        .replace('RETIRED', 'cpu.retired' if ooo else 'cpu.commit'))
     for path in sorted(ROOT.glob('*.hex')):

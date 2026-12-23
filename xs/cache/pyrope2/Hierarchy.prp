@@ -1,0 +1,106 @@
+const cfg    = import("../../common/pyrope2/XSConfig")
+const line   = import("Line")
+const lsu    = import("../../mem/pyrope2/ScalarAccess")
+const iCache = import("ICache.ICache")
+const dCache = import("DCache.DCache")
+const shared = import("SharedL2.SharedL2")
+
+pub type Events = (
+  iMiss:U1,
+  dMiss:U1,
+  merged:U1,
+  bankConflict:U1,
+  l2Hit:U1,
+  l2Miss:U1,
+  sliceConflict:U1,
+  writeback:U1,
+  invalidate:U1,
+  iFill:U1,
+  dFill:U1,
+  prefetch:U1,
+)
+
+pub mod Hierarchy<C=cfg.standard, words=512>(
+  clock:Clock,
+  reset:Reset,
+  run:U1,
+  load:U1,
+  slot:Unsigned(bits=std.clog2(words)),
+  word:U64,
+  pc:U64,
+  enable:U1,
+  injectFault:U1,
+  serial:U1,
+  mem:lsu.Request,
+  update:line.Update,
+  reads:[C.loads]line.Read,
+  probe:line.Query,
+) -> (
+  reply:[C.loads]line.Reply@[],
+  release:[2]line.Query@[],
+  commit:line.Reply@[],
+  readback:U64@[],
+  events:Events@[],
+  snoop:line.Block@[],
+  packet:Unsigned(bits=32*C.decodeWidth)@[],
+  available:Unsigned(bits=std.clog2(4*C.decodeWidth + 1))@[],
+  ready:U1@[],
+) {
+  cassert(words == 1 << std.clog2(words) and C.resetVector%64 == 0 and C.beatBytes <= 64)
+  wire fetch:line.Block      = nil
+  wire grant:line.Block      = nil
+  wire invalidate:line.Query = nil
+  const d               = dCache<C=C, words=words>(
+    clock,
+    reset,
+    run,
+    enable,
+    injectFault,
+    serial,
+    mem,
+    update,
+    reads,
+    fill=grant,
+    drop=invalidate,
+    probe=probe.valid,
+  )
+  const code:line.Query = if d.write.valid != 0 { (key=d.write.key, valid=1) } else { invalidate }
+  const i               = iCache<C=C, words=words>(clock, reset, run, pc, fill=fetch, drop=code)
+  const l2              = shared<C=C, words=words>(
+    clock,
+    reset,
+    slot,
+    word,
+    load=load & (run ^ 1),
+    fetch=i.request,
+    data=d.request,
+    store=d.write,
+    probe,
+  )
+  fetch      = l2.iFill
+  grant      = l2.dFill
+  invalidate = l2.invalidate
+  snoop      = l2.snoop
+  readback   = l2.readback
+  packet     = i.packet
+  available  = i.available
+  ready      = i.ready & (probe.valid ^ 1)
+  commit     = d.commit
+  reply      = d.reply
+  release[0] = d.release
+  release[1] = invalidate
+  events     = (
+    bankConflict=d.conflict,
+    dFill=d.grant,
+    dMiss=d.miss,
+    iFill=i.grant,
+    iMiss=i.miss,
+    invalidate=l2.invalidate.valid,
+    l2Hit=l2.hit,
+    l2Miss=l2.miss,
+    merged=d.merged,
+    prefetch=i.prefetch | d.prefetch,
+    sliceConflict=l2.conflict,
+    writeback=l2.writeback,
+  )
+}

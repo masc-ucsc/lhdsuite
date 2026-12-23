@@ -1,3 +1,4 @@
+const order   = import("../../mem/pyrope2/Order")
 const cfg     = import("../../common/pyrope2/XSConfig")
 const u       = import("IntUop")
 const execute = import("IntExecute.IntExecute")
@@ -10,16 +11,22 @@ pub mod IntDatapath<C=cfg.standard>(
   fire:Unsigned(bits=C.renameWidth),
   flush:U1,
   issue:[C.exus]u.Issue<C>,
+  loadTags:Unsigned(bits=C.loads*C.tagBits),
+  loads:[C.loads]u.Result<C>,
   ops:[C.renameWidth]u.Op<C>,
   ordered:u.Issue<C>,
   reset:Reset,
   serial:u.Result<C>,
+  storeTags:[C.storePipes]order.Tag<C>,
 ) -> (
   block:Unsigned(bits=C.alus)@[],
   busy:Unsigned(bits=C.intPregs)@[],
+  loadValues:[C.loads]U64@[],
   orderedA:U64@[],
   orderedB:U64@[],
+  pending:Unsigned(bits=C.intPregs)@[],
   reserve:Unsigned(bits=C.alus)@[],
+  storeValues:[C.storePipes]order.Data@[],
   wb:[C.exus]u.Result<C>@[],
 ) {
   reg bank:[C.intPregs]U64                                = nil
@@ -56,7 +63,18 @@ pub mod IntDatapath<C=cfg.standard>(
       pipeOps[i] = issue[i].op
     }
   }
-  done[C.exus] = serial
+  pending = waiting
+  for i in 0..<C.loads {
+    const r = loadTags#[i*C.tagBits..+C.tagBits]
+    loadValues[i]    = if r == 0 { 0 } else { bank[r%C.intPregs] }
+    done[C.exus + i] = loads[i]
+  }
+  for i in 0..<C.storePipes {
+    const a = storeTags[i].base
+    const d = storeTags[i].data
+    storeValues[i] = (base=if a == 0 { 0 } else { bank[a%C.intPregs] }, data=if d == 0 { 0 } else { bank[d%C.intPregs] })
+  }
+  done[C.completions] = serial
   mut wake:Unsigned(bits=C.intPregs)      = 0
   mut allocated:Unsigned(bits=C.intPregs) = 0
   for i in 0..<C.wbPorts {
