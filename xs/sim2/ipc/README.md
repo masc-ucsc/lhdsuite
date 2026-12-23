@@ -31,3 +31,30 @@ The second command group exercises the outstanding vector issue. With no names t
 2. **Memory traffic.** The hot and conflict programs have the same 262 dynamic instructions and 40 dependent loads. Cycling through five lines in one four-way set instead of one line adds 719 cycles upstream and 455 in Pyrope. Pyrope records 2 versus 40 demand D-cache allocations including the signature store. Its L1 writes through to L2. The port retries when every replacement way is reserved. XSCache has additional ownership state, MSHR dependencies, grant and release traffic, prefetchers and a 32 MiB outer cache in this system. The miss path into host SRAM cannot reproduce those interactions. Trace request acceptance, grant beats and replay before changing latencies.
 3. **Retirement and scheduling.** Instruction two retires with instruction one upstream and a cycle later in Pyrope on all seven completed images. The Pyrope ROB lacks XiangShan's compression and paired slots. Track readiness, dispatch, bypass and commit separately. The dependent chain has similar total IPC but a gap of 18 versus one cycle at retirement 205.
 4. **Division and replay.** At retirement 15 in `throughput` the Pyrope gap fell from 65 to nine cycles with the SRT16 unit. The upstream group has zero gap there. The refill pipeline lengthened the full window from 180 to 192 cycles versus 143 upstream. On `replay` a divide by one now takes the special path, so an additional long dependency chain exercises speculative load recovery under stalls. Keep the original program for cross-core measurements.
+
+### Isolating warm-loop and retirement differences
+
+In the per-instruction CSVs for `hot` and `conflict`, the five setup
+instructions precede eight 32-instruction laps. Sum the gaps at
+retirements 102 through 261 to isolate the last five laps, excluding
+the signature store. Run in the output directory of a successful check.
+
+```sh
+for image in hot conflict; do
+  awk -F, '$1>=102 && $1<=261 {xs+=$5; port+=$6; n++}
+    END {if (n!=160) exit 1; print FILENAME, xs, port}' "$image.csv"
+done
+```
+
+The final five hot laps took 153 and 155 cycles respectively. The
+conflict laps took 524 and 400. Thus 126 cycles of the discrepancy in
+the conflict penalty remain late in the loop. Instrument L1 misses and
+L2 hits through grant completion before attributing this to any one
+stage.
+
+For `dependent`, counting distinct values in the two cycle columns
+gives 51 upstream cycles with a retirement and 260 in the port. After
+expanding compressed groups, the largest batches contain 14 and four
+guest instructions respectively. Similar total spans hide a very
+different retirement distribution. The expanded count is distinct
+from the number of physical commit slots.
