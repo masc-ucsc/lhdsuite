@@ -14,7 +14,7 @@ sh_test(
         "$(rlocationpath @livehd//lhd:lhd)",
         "$(rlocationpath @livehd//lhd:lhd_simrt)",
     ],
-    data = glob(["sim2/*.prp", "sim2/*.py", "programs/*.hex", "programs/*.sig"]) + [
+    data = glob(["sim2/*.prp", "sim2/*.py", "programs/*.hex", "programs/training/*.hex", "programs/*.sig"]) + [
         ":pyrope2",
         "@livehd//lhd:lhd",
         "@livehd//lhd:lhd_simrt",

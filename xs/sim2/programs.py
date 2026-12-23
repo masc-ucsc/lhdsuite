@@ -5,13 +5,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1] / 'programs'
 
 
-def emit(program, vlen, ooo):
+def emit(program, vlen, profile, training=False):
+    ooo = profile.startswith("ooo")
     name = program.stem
-    image = bytes.fromhex(program.read_text())
+    image = bytes.fromhex((ROOT / "training" / program.name if training else program).read_text())
     if len(image) > 1024:
         raise ValueError(f'{name} overlaps the signature')
     print(f'''
-test Boot.{name} {{
+test Boot.{name}{'Training' if training else ''} {{
   mut d=Boot
   d.run=0
   d.fetchEnable=0
@@ -34,6 +35,7 @@ test Boot.{name} {{
   mut count:U32=0
   mut peak:U16=0
   mut seen:U8=0
+  mut retries:U16=0
   tick 2048 {
     d.run=U1(!finished)
     d.fetchEnable=U1(clock%4!=0)
@@ -45,6 +47,7 @@ test Boot.{name} {{
     step
     if !finished {
       seen|=d.events
+      wrap retries+=d.events#[3]
       wrap count+=d.retired
       if d.retired>peak {peak=d.retired}
     }
@@ -56,7 +59,10 @@ test Boot.{name} {{
   }
   assert(finished and count!=0)''')
     if name == 'replay' and ooo:
-        print('  puts("LSQ events {seen}")')
+        print('  puts("LSQ events {seen} retries {retries}")')
+        if training:
+            expected = {'oooWait': 2, 'ooo256': 0}.get(profile, 1)
+            print(f'  assert(retries=={expected},"learn the repeated load/store pair")')
         print('  assert(seen#[0]!=0,"store forwarding")')
         if profile == 'ooo256':
             print('  assert((seen & 14)==0,"speculation disabled")')
@@ -78,6 +84,7 @@ if __name__ == '__main__':
     profile = sys.argv[1]
     config = {
         'ooo': 'cfg.standard',
+        'oooWait': 'cfg.params(storeSets=false)',
         'oooSmall': 'cfg.small',
         'ooo256': ('cfg.params(vlen=256,loadSpeculation=false,storeSets=false,decodeWidth=4,renameWidth=4,commitWidth=4,rabWidth=4,'
                    'alus=4,branches=2,muls=1,intPregs=80,robSize=40,branchEntries=6,issueEntries=8)'),
@@ -120,4 +127,8 @@ pub mod Boot(clock:Clock,reset:Reset,run:U1,load:U1,slot:U9,word:U64,fetchEnable
     for path in sorted(ROOT.glob('*.hex')):
         if (path.stem == 'machineBase') != (profile in ('base', 'oooBase')):
             continue
-        emit(path, 256 if profile in ('wide', 'ooo256') else 128, ooo)
+        vlen = 256 if profile in ('wide', 'ooo256') else 128
+        if profile != 'oooWait':
+            emit(path, vlen, profile)
+        if ooo and path.stem == 'replay':
+            emit(path, vlen, profile, training=True)

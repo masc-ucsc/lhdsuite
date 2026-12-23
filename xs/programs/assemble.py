@@ -16,10 +16,12 @@ def tool(name):
     raise SystemExit(f'Cannot find {name}')
 
 
-def build(src, work, vlen=None):
+def build(src, work, vlen=None, train=False):
     obj, elf = work / 'program.o', work / 'program.elf'
     size = 8 * len(src.with_suffix('.sig').read_text().split())
     define = f'.set USER, 1\n.set BYTES, {size}\n' if vlen else ''
+    if train:
+        define += '.set TRAIN, 1\n'
     source = define + (ROOT / 'host.inc').read_text() + '\n' + src.read_text()
     if vlen:
         source += '\n.org 2048\n.byte 0\n'
@@ -51,22 +53,27 @@ def main():
     parser.add_argument('--qemu', action='store_true', help='cross-check user-mode programs')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        for src in sorted(ROOT.glob('*.S')):
+        cases = [(src, False) for src in sorted(ROOT.glob('*.S'))]
+        cases.append((ROOT / 'replay.S', True))
+        for src, train in cases:
             dest = src.with_suffix('.hex')
-            data = build(src, Path(directory))
+            if train:
+                dest = ROOT / 'training' / dest.name
+            data = build(src, Path(directory), train=train)
             if args.write:
+                dest.parent.mkdir(exist_ok=True)
                 dest.write_text(''.join(data[i:i+16].hex(' ') + '\n' for i in range(0, len(data), 16)))
             if data != bytes.fromhex(dest.read_text()):
                 raise SystemExit(f'Stale image {dest}')
             if args.qemu and not src.stem.startswith('machine'):
                 for vlen in (128, 256):
-                    actual = build(src, Path(directory), vlen)
+                    actual = build(src, Path(directory), vlen, train=train)
                     expected = b''.join((vlen // 8 if word == 'VLENB' else int(word, 16)).to_bytes(8, 'little')
                                         for word in src.with_suffix('.sig').read_text().split())
                     if actual != expected:
                         raise SystemExit(f'{src.name} QEMU gave {actual.hex()} instead of {expected.hex()}')
-                    print(f'{src.name} QEMU VLEN={vlen} matched {len(actual)} signature bytes')
-            print(f'{src.name} checked {len(data)} program bytes')
+                    print(f'{dest.relative_to(ROOT)} QEMU VLEN={vlen} matched {len(actual)} signature bytes')
+            print(f'{dest.relative_to(ROOT)} checked {len(data)} program bytes')
 
 
 if __name__ == '__main__':
