@@ -1,0 +1,78 @@
+const vt = import("../../backend/pyrope2/VTypeGen")
+
+// NF encodes either a segment's field count minus one or the size of a
+// whole-register group. Indexed ops encode the offset width and use SEW
+// for data. Fractional EMUL still reserves one register per field.
+pub comb decode<C>(
+  field:U3,
+  length:Unsigned(bits=C.vlBits),
+  lmul:S5,
+  sew:U2,
+  x:U32,
+) -> (
+  base:U5,
+  faultFirst:Bool,
+  indexed:Bool,
+  last:U3,
+  leftSize:U2,
+  legal:Bool,
+  limit:Unsigned(bits=C.vlBits),
+  size:U2,
+  unit:Bool,
+  whole:Bool,
+) {
+  const op     = x#[0..+7]
+  const memory = op == 7 or op == 39
+  const vd     = x#[7..+5]
+  const form   = x#[12..+3]
+  const vs2    = x#[20..+5]
+  const vm     = x#[25]
+  const mop    = x#[26..+2]
+  const nf     = x#[29..+3]
+  const eew    = if form == 0 { 0 } else { form#[0..+2] }
+  const emul   = lmul + eew - sew
+  indexed    = memory and mop#[0] != 0
+  size       = if memory and !indexed { eew } else { sew }
+  leftSize   = if indexed { eew } else { sew }
+  unit       = mop == 0
+  faultFirst = op == 7 and unit and vs2 == 16
+  const maskIO = unit and vs2 == 11 and vm != 0 and form == 0 and nf == 0
+  whole = memory
+    and unit
+    and vs2 == 8
+    and vm != 0
+    and (op == 7 or form == 0)
+    and (nf == 0 or nf == 1 or nf == 3 or nf == 7)
+    and (vd & nf) == 0
+  last  = if whole { 0 } else { nf }
+  const scale    = if indexed { lmul } else { emul }
+  const stepRegs = vt.span(scale) + 1
+  const total    = (nf + 1)*stepRegs
+  const disjoint = vd + total <= vs2 or vs2 + vt.span(scale=emul) < vd
+  const indexOk  = !indexed or (vt.aligned(base=vs2, scale=emul) and (op == 39 or disjoint))
+  const groupOk  = emul >= -3 and emul <= 3 and vt.aligned(base=vd, scale) and vd + total <= 32 and total <= 8 and indexOk
+  legal = memory
+    and x#[28] == 0
+    and (form == 0 or form >= 5)
+    and (8 << eew) <= C.elen
+    and (whole or maskIO or (groupOk and (!unit or vs2 == 0 or faultFirst)))
+  base  = (vd + field*stepRegs)#[0..+5]
+  limit = if whole { (((nf + 1)*(C.vlen/8)) >> eew)#[0..<C.vlBits] }
+    elif memory and maskIO { ((length + 7) >> 3)#[0..<C.vlBits] }
+    else { length }
+}
+
+pub comb address(
+  a:U64,
+  b:U64,
+  field:U3,
+  index:U64,
+  indexed:Bool,
+  last:U3,
+  offset:U64,
+  size:U2,
+  unit:Bool,
+) -> (addr:U64) {
+  const start = if unit { (index*(last + 1)) << size } elif indexed { offset } else { index*b }
+  addr = (a + start + (field << size))#[0..+64]
+}

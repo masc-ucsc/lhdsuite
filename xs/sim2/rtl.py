@@ -1,0 +1,59 @@
+"""Emit an independent SystemVerilog testbench for the standard XSSystem."""
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1] / 'programs'
+
+print('''module Bench;
+  reg clock=0, reset=0, run=0, load=0, fetchEnable=0, dataEnable=0, injectFault=0;
+  reg [8:0] slot=0;
+  reg [63:0] word=0;
+  wire [63:0] pc, cause, tval, readback;
+  wire [7:0] vstart;
+  wire request, store, trap;
+  reg served, finished;
+  integer i;
+  XSSystem dut(.clock, .reset, .run, .load, .fetchEnable, .dataEnable, .injectFault,
+               .slot, .word, .pc, .cause, .tval, .readback, .vstart, .request, .store, .trap);
+  task step;
+    begin #3 clock=1; #2 clock=0; #1; end
+  endtask
+  task execute(input recover);
+    begin
+      load=0; run=1; served=0; finished=0;
+      for (i=0; i<2048 && !finished; i=i+1) begin
+        fetchEnable=(i%4)!=0; dataEnable=(i%8)>=3;
+        #1;
+        if (pc=='h80000100) served=1;
+        injectFault=recover && !served && vstart==2 && request && !store;
+        #1;
+        if (trap) begin
+          if (cause==3) finished=1;
+          else if (!recover || (cause!=2 && cause!=5))
+            $fatal(1,"unexpected trap pc=%h cause=%h tval=%h",pc,cause,tval);
+        end
+        step;
+      end
+      if (!finished) $fatal(1,"timeout pc=%h",pc);
+      run=0; injectFault=0;
+    end
+  endtask
+  initial begin''')
+for path in sorted(ROOT.glob('*.hex')):
+    name = path.stem
+    if name == 'machineBase':
+        continue
+    print(f'    $display("Starting {name}");')
+    print('    reset=1; step; reset=0; load=1;')
+    data = bytes.fromhex(path.read_text())
+    for i in range(0, len(data), 8):
+        value = int.from_bytes(data[i:i+8], 'little')
+        print(f"    slot={i//8}; word=64'h{value:x}; step;")
+    print(f"    execute({int(name == 'machine')});")
+    for i, word in enumerate(path.with_suffix('.sig').read_text().split()):
+        expected = 16 if word == 'VLENB' else int(word, 16)
+        print(f"    slot={128+i}; #2; if (readback !== 64'h{expected:x})")
+        print(f'      $fatal(1,"{name} signature word {i}, expected {expected:x}, got %h",readback);')
+    print(f'    $display("PASS {name}");')
+print('''    $finish;
+  end
+endmodule''')

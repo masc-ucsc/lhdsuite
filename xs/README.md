@@ -29,7 +29,7 @@ Start with [XSConfig](common/pyrope2/XSConfig.prp). The `standard` profile uses 
 [XSSystem](core/pyrope2/XSSystem.prp) supplies the instruction window, atomic operations, a reservation and a power-of-two SRAM of 512 doublewords by default. With `run=0`, load a little-endian program via `load`, `slot` and `word`. Assert `run` and drive `fetchEnable` and `dataEnable`. The [examples](programs/) start at `resetVector` (default 0x80000000), store a signature at byte offset 1024 and stop the test at a breakpoint. Set `mstatus.VS` before vector use.
 
 * Select `hasA`, `hasC`, `hasM`, `hasDiv`, `hasVPU`, `vlen`, `elen` and `resetVector` with `XSConfig.params`. The disabled-extension profile checks that attempted operations trap. The vector tests use VLEN 128 and 256 and ELEN 64.
-* Scalar execution includes RV64 integer, multiply/divide, compressed integer expansion, LR/SC, AMOs and machine-mode synchronous traps with direct entry and `mret`. Vector execution includes configuration, integer arithmetic, reductions, masks, permutations, unit-stride, strided and indexed memory operations, mask transfers, fault-only-first loads and restart at `vstart`. Masked and tail lanes remain undisturbed. The V bit in `misa` remains clear pending complete support.
+* Scalar execution includes RV64 integer, multiply/divide, compressed integer expansion, LR/SC, AMOs and machine-mode synchronous traps with direct entry and `mret`. Vector execution includes configuration, integer arithmetic with a shared scalar/vector divider, reductions, masks, permutations, unit-stride, strided and indexed memory operations, mask and whole-register transfers, segmented accesses, fault-only-first loads and restart at `vstart`. Masked and tail lanes remain undisturbed. The V bit in `misa` remains clear pending complete support.
 * The running core issues one instruction at a time. The wider frontend, rename, ROB and speculative cache paths above are tested separately. Connecting them, adding prediction, issue queues, a full LSU and coherent cache hierarchy, virtual memory, interrupts, additional privilege levels, floating point and the remaining vector instructions are open work. The current system cannot boot an OS.
 
 ## Verification
@@ -45,6 +45,18 @@ For a local LiveHD checkout add `--override_module=livehd=../livehd`. With an ex
 The test checks Pyrope style, compiles modules with default parameters and runs the [simulation cases](sim2/). They exercise recovery, stalls, queue wrap, exception priority, branch correction, vector configuration changes, allocation conflicts and cancellation. A deterministic 2,048-cycle stream checks instruction ordering, stalls and flushes at the standard eight-wide decode setting. The ALU test generates deterministic Python reference values. Compressed legality is checked across all 65,536 halfwords with FS enabled and disabled. Expansion bits are checked on selected instructions. Simulation initializes unknown data to zero. The checks do not establish cycle equivalence to the Chisel design.
 
 The test also runs the committed program images under independent instruction and data stalls. Regenerate them with `python3 xs/programs/assemble.py --write`. Omit `--write` to detect stale images. Add `--qemu` to compare user-mode signatures at both widths with qemu-riscv64. This optional step needs Clang, LLD and llvm-objcopy (tested with LLVM 19). The user-mode harness omits machine CSR setup and writes the same signature via a system call. Machine-mode programs use directed expectations.
+
+[kernel.c](programs/kernel.c) is compiled with Clang at `-O3`. The LLVM 19 image processes 19 integers using whole-register loads and stores, vector multiply-accumulate and a scalar tail. Compiler versions may generate different bytes. The assembler links each optional C file to its assembly harness by stem.
+
+For a separate check of the default profile using the exported RTL, run from `lhdsuite/xs` with Icarus Verilog, `lhd` on PATH and `LIVEHD` set to the LiveHD source directory.
+
+```sh
+work=$(mktemp -d)
+lhd compile core/pyrope2/XSSystem.prp --workdir "$work/build" --emit "$work/XSSystem.v"
+python3 sim2/rtl.py > "$work/Bench.sv"
+iverilog -g2012 -I"$LIVEHD/tech/rtl" -s Bench -o "$work/dut" "$work/XSSystem.v" "$work/Bench.sv"
+vvp "$work/dut"
+```
 
 ## Attribution
 

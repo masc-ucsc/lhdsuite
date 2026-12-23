@@ -26,10 +26,17 @@ def build(src, work, vlen=None):
     subprocess.run([tool('clang'), '--target=riscv64', '-march=rv64imacv_zicsr',
                     '-mno-relax', '-x', 'assembler', '-c', '-', '-o', obj],
                    input=source, text=True, check=True)
+    objects = [obj]
+    kernel = src.with_suffix('.c')
+    if kernel.exists():
+        objects.append(work / 'kernel.o')
+        subprocess.run([tool('clang'), '--target=riscv64', '-march=rv64imacv_zicsr',
+                        '-mno-relax', '-O3', '-ffreestanding', '-c', kernel,
+                        '-o', objects[-1]], check=True)
     script = work / 'sram.ld'
     script.write_text('PHDRS { ram PT_LOAD FLAGS(7); } SECTIONS { . = 0x80000000; .text : { *(.text*) } :ram }')
     subprocess.run([tool('ld.lld'), '-m', 'elf64lriscv', '--no-relax', '-T', script,
-                    '-e', hex(BASE), '-o', elf, obj], check=True)
+                    '-e', hex(BASE), '-o', elf, *objects], check=True)
     if vlen:
         return subprocess.check_output([tool('qemu-riscv64'), '-cpu',
                                         f'rv64,v=true,vlen={vlen},elen=64,vext_spec=v1.0', elf], timeout=10)

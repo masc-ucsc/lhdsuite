@@ -1,7 +1,9 @@
-const perm = import("VectorPermute")
-const cfg  = import("../../common/pyrope2/XSConfig")
-const vt   = import("VTypeGen")
-const alu  = import("VectorALU")
+const lsu      = import("../../mem/pyrope2/VectorAccess")
+const division = import("Divide")
+const perm     = import("VectorPermute")
+const cfg      = import("../../common/pyrope2/XSConfig")
+const vt       = import("VTypeGen")
+const alu      = import("VectorALU")
 
 // Split a group-relative index into an architectural register and bit offset.
 comb position<C>(
@@ -14,20 +16,15 @@ comb position<C>(
   row   = (base + (offset >> std.clog2(C.vlen)))#[0..+5]
   shift = offset#[0..<std.clog2(C.vlen)]
 }
-comb span(scale:S5) -> (mask:U5) {
-  mask = if scale <= 0 { 0 } elif scale == 1 { 1 } elif scale == 2 { 3 } else { 7 }
-}
-comb aligned(base:U5, scale:S5) -> (ok:Bool) {
-  ok = (base & span(scale)) == 0
-}
-
-// A single element is committed per cycle. The host holds x and both
+// At most one element commits per cycle. The host holds x and both
 // scalar operands until done. An access fault preserves the failing vstart.
 pub mod Vector<C=cfg.standard>(
   a:U64,
   active:U1,
   b:U64,
   clock:Clock,
+  divReady:U1,
+  divValue:U64,
   memData:U64,
   memFault:U1,
   memReady:U1,
@@ -38,6 +35,7 @@ pub mod Vector<C=cfg.standard>(
 ) -> (
   address:U64@[],
   data:U64@[],
+  div:division.Request@[],
   done:U1@[],
   legal:U1@[],
   request:U1@[],
@@ -82,31 +80,13 @@ pub mod Vector<C=cfg.standard>(
   const sew       = kind#[3..+2]
   const lmul      = kind#sext[0..+3]
   const memory    = op == 7 or op == 39
-  const mop       = x#[26..+2]
-  // Indexed instructions encode the index width. Their data uses SEW.
-  // Mask transfers always use one register and count bytes, even at LMUL=8.
-  const indexed     = memory and mop#[0] != 0
-  const maskIO      = memory and mop == 0 and vs2 == 11 and vm != 0 and form == 0
-  const faultFirst  = op == 7 and mop == 0 and vs2 == 16
-  const unit        = mop == 0 and (vs2 == 0 or maskIO or faultFirst)
-  const eew         = if form == 0 { 0 } else { form#[0..+2] }
-  const emul        = lmul + eew - sew
-  const distinct    = (vd ^ vs2) > (span(scale=emul) | span(scale=lmul))
-  const groupOk     = if indexed {
-    aligned(base=vs2, scale=emul) and aligned(base=vd, scale=lmul) and (op == 39 or distinct)
-  } else {
-    aligned(base=vd, scale=emul)
-  }
-  const transfer    = memory
-    and (form == 0 or form >= 5)
-    and (8 << eew) <= C.elen
-    and (unit or mop != 0)
-    and x#[28..+4] == 0
-    and (maskIO or (emul >= -3 and emul <= 3 and groupOk))
-  const limit       = if maskIO { (length + 7) >> 3 } else { length }
+  reg field:U3:[reset_pin=reset] = 0
+  const access      = lsu.decode<C>(x, field, sew, lmul, length)
+  const limit       = access.limit
   const mv          = form == 2 or form == 6
+  const divide      = !memory and mv and fn >= 32 and fn <= 35
   const toInt       = fn == 16 and form == 2 and vs1 == 0 and vm != 0
-  const fromInt     = fn == 16 and form == 6 and vs2 == 0 and vm != 0
+  const fromInt     = !memory and fn == 16 and form == 6 and vs2 == 0 and vm != 0
   const vid         = form == 2 and fn == 20 and vs1 == 17 and vs2 == 0
   const merge       = !mv and fn == 23
   const reduction   = form == 2 and fn < 8
@@ -117,11 +97,11 @@ pub mod Vector<C=cfg.standard>(
   const scan        = count or iota or prefix
   const compress    = form == 2 and fn == 23 and vm != 0
   const fold        = reduction or scan or compress
-  const predicate   = prefix or (fn >= 24 and fn <= 31 and (!mv or bitOp))
+  const predicate   = prefix or (!memory and fn >= 24 and fn <= 31 and (!mv or bitOp))
   const maskBit     = regs[0]#[index#[0..<std.clog2(C.vlen)]]
   const enabled     = vm != 0 or maskBit != 0 or merge
   const single      = fromInt or toInt
-  const elementSize = if memory and !indexed { eew } else { sew }
+  const elementSize = access.size
 
   const ei16       = form == 0 and fn == 14
   const rightSize  = if ei16 { 1 } else { sew }
@@ -138,12 +118,7 @@ pub mod Vector<C=cfg.standard>(
     second=second & alu.mask(size=rightSize),
     vs1,
   )
-  const left       = position<C>(
-    base=vs2,
-    bit=bitOp or scan,
-    idx=if toInt { 0 } else { move.idx },
-    size=if indexed { eew } else { sew },
-  )
+  const left       = position<C>(base=vs2, bit=bitOp or scan, idx=if toInt { 0 } else { move.idx }, size=access.leftSize)
   const first      = (regs[left.row] >> left.shift)#[0..+64]
   const seq        = perm.prefix(
     accum,
@@ -154,7 +129,7 @@ pub mod Vector<C=cfg.standard>(
     vs1,
   )
   const destIndex  = if reduction or single { 0 } elif compress { seq.before#[0..<C.vlBits] } else { index }
-  const dest       = position<C>(base=vd, bit=predicate, idx=destIndex, size=elementSize)
+  const dest       = position<C>(base=access.base, bit=predicate, idx=destIndex, size=elementSize)
   const prior      = regs[dest.row]
   const previous   = (prior >> dest.shift)#[0..+64]
   const operand    = if reduction and index != 0 { accum }
@@ -162,45 +137,62 @@ pub mod Vector<C=cfg.standard>(
     elif form == 4 or form == 6 { a }
     else { second }
   const calc       = alu.element(a=first, b=operand, d=previous, fn, form, size=sew, select=vm | maskBit)
-  const srcOk      = (bitOp or single or scan or vid or aligned(base=vs2, scale=lmul))
+  const srcOk      = (bitOp or single or scan or vid or vt.aligned(base=vs2, scale=lmul))
     and (
       (
         form != 0 and form != 2
       ) or fold or bitOp or toInt or vid or (
-          rightScale >= -3 and rightScale <= 3 and aligned(base=vs1, scale=rightScale)
+          rightScale >= -3 and rightScale <= 3 and vt.aligned(base=vs1, scale=rightScale)
         )
     )
-  const dstOk      = predicate or reduction or single or count or aligned(base=vd, scale=lmul)
+  const dstOk      = predicate or reduction or single or count or vt.aligned(base=vd, scale=lmul)
   const goodMask   = vm != 0 or ((vd != 0 or predicate or reduction or count or op == 39) and !bitOp)
-  const disjoint   = (vd ^ vs2) > span(scale=lmul)
+  const disjoint   = (vd ^ vs2) > vt.span(scale=lmul)
   const safe       = if move.gather {
-    disjoint and (form != 0 or (vd ^ vs1) > (span(scale=rightScale) | span(scale=lmul)))
+    disjoint and (form != 0 or (vd ^ vs1) > (vt.span(scale=rightScale) | vt.span(scale=lmul)))
   } elif compress {
-    disjoint and (vd ^ vs1) > span(scale=lmul)
+    disjoint and (vd ^ vs1) > vt.span(scale=lmul)
   } elif prefix {
     vd != vs2 and (vm != 0 or vd != 0)
   } else {
     !(iota or move.up) or disjoint
   }
   const arith      = op == 0x57
-    and (calc.legal != 0 or single or vid or move.active or scan or compress)
+    and (calc.legal != 0 or divide or single or vid or move.active or scan or compress)
     and srcOk
     and dstOk
     and safe
     and (!merge or vm == 0 or vs2 == 0)
     and (!fold or index == 0 or reducing != 0)
-  const okay       = C.hasVPU and (set or (kind#[8] == 0 and goodMask and (arith or transfer)))
+  const okay       = C.hasVPU
+    and (
+      set or (access.legal and (access.whole or (kind#[8] == 0 and goodMask))) or (kind#[8] == 0 and goodMask and arith)
+    )
   const body       = index < limit and (!fromInt or index == 0)
   const issue      = active != 0 and okay
   const needs      = memory and body and enabled
-  const shorten    = faultFirst and index != 0 and needs and memReady != 0 and memFault != 0
-  const progress   = issue and (!needs or shorten or (memReady != 0 and memFault == 0))
-  const last       = shorten or set or single or index + 1 >= limit
+  const shorten    = access.faultFirst and index != 0 and needs and memReady != 0 and memFault != 0
+  // Vector funct6 encodes signedness with the opposite polarity from DIV.
+  const startDiv = issue and divide and body and enabled
+  div = (active=U1(startDiv), a=first, b=operand, fn=fn#[0..+2] ^ 1, size=sew)
+  const progress = issue and (!startDiv or divReady != 0) and (!needs or shorten or (memReady != 0 and memFault == 0))
+  const advance  = !needs or shorten or field == access.last
+  const last     = advance and (shorten or set or single or index + 1 >= limit)
   legal   = U1(okay)
   request = U1(issue and needs)
   store   = U1(op == 39)
   size    = elementSize
-  address = (a + (if unit { index << eew } elif indexed { first & alu.mask(size=eew) } else { index*b }))#[0..+64]
+  address = lsu.address(
+    a,
+    b,
+    field,
+    index,
+    offset=first & alu.mask(size=access.leftSize),
+    size=elementSize,
+    last=access.last,
+    indexed=access.indexed,
+    unit=access.unit,
+  )
   data    = previous & alu.mask(size=elementSize)
   write   = U1(set or toInt or count)
   value   = if set { config.length } elif count { seq.after } else { alu.extend(x=first, size=sew) }
@@ -209,6 +201,7 @@ pub mod Vector<C=cfg.standard>(
   // Undisturbed is also a legal implementation of mask/tail agnostic.
   const reduced = if enabled { calc.result } else { operand }
   const output  = if memory { memData }
+    elif divide { divValue }
     elif vid { index }
     elif fromInt or move.insert { a }
     elif move.active { if move.outside { 0 } else { first } }
@@ -224,7 +217,11 @@ pub mod Vector<C=cfg.standard>(
     const insert = ((output & bits) << dest.shift)#[0..<C.vlen]
     regs[dest.row] = (prior & (clear ^ ((1 << C.vlen) - 1))) | insert
   }
-  if progress {
+  // On a trap restart at the first field of the interrupted segment.
+  if issue and needs and memReady != 0 {
+    field = if advance or memFault != 0 { 0 } else { (field + 1)#[0..+3] }
+  }
+  if progress and advance {
     reducing = U1(fold and !last)
     if shorten {
       length = index
