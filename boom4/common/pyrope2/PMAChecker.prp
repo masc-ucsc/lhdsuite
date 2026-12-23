@@ -1,0 +1,58 @@
+const regions = import("BoomPMP")
+
+// BOOM tile memory map in 4 KiB pages. All regions are readable.
+// The ROM is the only read-only region. I/O generally has side effects.
+pub comb PMAChecker(
+  io_paddr:U40
+) -> (
+  io_resp_aa:U1,
+  io_resp_al:U1,
+  io_resp_cacheable:U1,
+  io_resp_eff:U1,
+  io_resp_pp:U1,
+  io_resp_r:U1,
+  io_resp_w:U1,
+  io_resp_x:U1,
+) {
+  const page       = io_paddr#[12..+28]
+  const rom        = page >> 4 == 1
+  const memory     = page >> 4 == 0x800 or page >> 16 == 8
+  const debug      = page == 0
+  const executable = debug or page == 3 or rom or memory
+  const effects    = debug or page in (1, 0x100, 0x110, 0x10020) or (page >= 0x2000 and page <= 0x2010) or page >> 14 == 3
+  const writable   = U1((executable or effects) and !rom)
+  io_resp_aa        = writable
+  io_resp_al        = writable
+  io_resp_pp        = writable
+  io_resp_w         = writable
+  io_resp_r         = U1(executable or effects)
+  io_resp_x         = U1(executable)
+  io_resp_eff       = U1(effects)
+  io_resp_cacheable = U1(memory)
+}
+
+// Special entries, refills and physical accesses recheck PMA and PMP.
+// Cached translations save these permissions with their PTE.
+pub comb check<count>(
+  page:U28,
+  offset:U12,
+  privilege:U3,
+  table:U608,
+  size:U2,
+) -> (arithmetic:U1, cacheable:U1, effects:U1, logical:U1, r:U1, w:U1, x:U1) {
+  const pma     = PMAChecker(io_paddr=(page << 12) | offset)
+  const pmp     = regions.check<count=count>(
+    table,
+    privilege=privilege#[0..+2],
+    address=(page#[0..+20] << 12) | offset,
+    size,
+  )
+  const allowed = U1(privilege#[2] != 0 or page != 0)
+  r          = pma.io_resp_r & allowed & pmp.io_r
+  w          = pma.io_resp_w & allowed & pmp.io_w
+  x          = pma.io_resp_x & allowed & pmp.io_x
+  cacheable  = pma.io_resp_cacheable
+  effects    = pma.io_resp_eff
+  logical    = pma.io_resp_al
+  arithmetic = pma.io_resp_aa
+}

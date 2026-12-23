@@ -193,6 +193,12 @@ The CSR file supports zero through 29 hardware performance counters. Medium sele
 
 ## Memory requests and replay
 
+The instruction and data TLBs share superpage matching in `PageGeometry`
+and physical permissions in `common/pyrope2/PMAChecker.prp`. The page
+walker uses the same map for leaf coverage and checks the PMP boundaries.
+The `page_permissions` driver exercises the normal entry and each cached
+superpage with all combinations of user, SUM and MXR bits.
+
 The LSU, tile, cache, miss handlers and replay queue share the
 [Memory micro-op](common/pyrope2/MicroOp.prp). The LSU takes a dispatch
 snapshot and updates queue tags, destinations, exceptions and branch masks

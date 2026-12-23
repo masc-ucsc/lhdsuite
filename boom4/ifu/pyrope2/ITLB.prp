@@ -1,7 +1,6 @@
 const replacementPolicy = import("../../util/pyrope2/ReplacementPolicy.replacementPolicy")
 const geometry          = import("../../common/pyrope2/PageGeometry")
-const PMAChecker        = import("PMAChecker.PMAChecker")
-const regions           = import("../../common/pyrope2/BoomPMP")
+const permissions       = import("../../common/pyrope2/PMAChecker.check")
 
 // Fields consumed by the instruction-side permission and address checks.
 comb entry(data:U42) -> (ae_final:U1, ae_ptw:U1, gf:U1, pf:U1, ppn:U20, px:U1, sx:U1, u:U1) {
@@ -137,17 +136,15 @@ pub mod ITLB<pgLevels=3, nPMPs=8, ways=32, sets=1, sectors=4, superpages=4>::[
   mut superPF:U1                          = 0
   mut superAE:U1                          = 0
   for i in 0..<superpages {
-    const tag    = superTags[i%superpages]
-    const offset = geometry.pageMask<levels=pgLevels>(level=superLevels#[(i*levelBits)..+levelBits])
-    const same   = (tag & ~offset) == (vpn & ~offset)
-    if same and superValid#[i] != 0 and vmEnabled != 0 {
-      const e = entry(superData[i%superpages])
+    const tag  = superTags[i%superpages]
+    const e    = entry(superData[i%superpages])
+    const page = geometry.lookup<levels=pgLevels>(vpn, tag, level=superLevels#[(i*levelBits)..+levelBits], ppn=e.ppn)
+    if page.matches and superValid#[i] != 0 and vmEnabled != 0 {
       superHits#[i] = 1
       superWay      = superWay | i
-      const pageOffset = vpn#[0..+20] & offset#[0..+20]
-      superPPN = superPPN | e.ppn | pageOffset
-      superPF  = superPF | (~e.gf & (e.pf | (~e.ae_ptw & ~(e.sx & (e.u ^ io_req_bits_prv.e0)))))
-      superAE  = superAE | ~e.px | e.ae_ptw | e.ae_final
+      superPPN      = superPPN | page.physical
+      superPF       = superPF | (~e.gf & (e.pf | (~e.ae_ptw & ~(e.sx & (e.u ^ io_req_bits_prv.e0)))))
+      superAE       = superAE | ~e.px | e.ae_ptw | e.ae_final
     }
   }
   const specialMask      = geometry.pageMask<levels=pgLevels>(level=specialLevel)
@@ -173,15 +170,14 @@ pub mod ITLB<pgLevels=3, nPMPs=8, ways=32, sets=1, sectors=4, superpages=4>::[
   const physicalPage:U28 = if io_ptw_resp_valid != 0 { io_ptw_resp_bits_pte_ppn#[0..+20] }
     elif vmEnabled != 0 { specialPPN }
     else { io_req_bits_vaddr#[12..+28] }
-  const denyDebug        = U1(privilege#[2] == 0 and physicalPage == 0)
-  mut pmp = regions.check<count=nPMPs>(
+  const rights           = permissions<count=nPMPs>(
+    page=physicalPage,
+    offset=io_req_bits_vaddr#[0..+12],
+    privilege,
     table=pmpTable,
-    privilege=privilege#[0..+2],
-    address=(physicalPage#[0..<20] << 12) | io_req_bits_vaddr#[0..<12],
     size=3,
   )
-  mut pma = PMAChecker::[name=pma](io_paddr=(physicalPage#[0..<28] << 12) | io_req_bits_vaddr#[0..<12])
-  const execute:U1 = pma.io_resp_x & ~denyDebug & pmp.io_x
+  const execute          = rights.x
   // Only instruction permissions, the global bit, and the PPN feed an I-TLB lookup.
   const refillData:U42 = (io_ptw_resp_bits_pte_ppn#[0..+20] << 22)
     | (io_ptw_resp_bits_pte_u << 21)

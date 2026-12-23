@@ -23,6 +23,21 @@ const dispatch           = import("QueueDispatch.QueueDispatch")
 const NBDTLB             = import("NBDTLB.NBDTLB")
 const storeQueue         = import("StoreExecuteQueue.StoreExecuteQueue")
 
+type LoadResult<branches, robBits, pregBits>  = (
+  mask:Unsigned(bits=branches),
+  rob:Unsigned(bits=robBits),
+  pdst:Unsigned(bits=pregBits),
+  size:U2,
+  kind:U2,
+)
+type StoreAck<branches, robBits>              = (valid:U1, mask:Unsigned(bits=branches), rob:Unsigned(bits=robBits))
+type MemoryFault<branches, robBits, addrBits> = (
+  valid:U1,
+  mask:Unsigned(bits=branches),
+  rob:Unsigned(bits=robBits),
+  cause:U5,
+  address:Unsigned(bits=addrBits),
+)
 pub mod LSU<
   pgLevels=3,
   memTrace=false,
@@ -168,18 +183,11 @@ pub mod LSU<
   reg stq_execute_head:Unsigned(bits=stBits):[ordering="old", reset_pin=false] = 0b?
   // Rocket HellaCache states in the same order as v4/lsu/lsu.scala.
   enum Hella = (ready=0, s1=1, s2=2, nack=3, waiting=4, replay=5, dead=6)
-  reg hellaState:Hella:[ordering="old"]                                     = Hella.ready
-  reg hella_req_addr:Unsigned(bits=addrBits):[reset_pin=false]              = 0b?
-  reg hella_data_data:U64:[ordering="old", reset_pin=false]                 = 0b?
+  reg hellaState:Hella:[ordering="old"]                        = Hella.ready
+  reg hella_req_addr:Unsigned(bits=addrBits):[reset_pin=false] = 0b?
+
   reg hella_paddr:U32:[reset_pin=false]                                     = 0b?
-  reg hella_xcpt_ma_ld:U1:[reset_pin=false]                                 = 0b?
-  reg hella_xcpt_ma_st:U1:[reset_pin=false]                                 = 0b?
-  reg hella_xcpt_pf_ld:U1:[reset_pin=false]                                 = 0b?
-  reg hella_xcpt_pf_st:U1:[reset_pin=false]                                 = 0b?
-  reg hella_xcpt_gf_ld:U1:[reset_pin=false]                                 = 0b?
-  reg hella_xcpt_gf_st:U1:[reset_pin=false]                                 = 0b?
-  reg hella_xcpt_ae_ld:U1:[reset_pin=false]                                 = 0b?
-  reg hella_xcpt_ae_st:U1:[reset_pin=false]                                 = 0b?
+  reg hellaErrors:(loadAccess:U1, anyFault:Bool)                            = nil
   reg loadsPending:Unsigned(bits=loadEntries)                               = nil
   reg storesPending:Unsigned(bits=storeEntries)                             = nil
   reg blockedLastCycle:Unsigned(bits=loadEntries):[reset_pin=false]         = 0b?
@@ -196,14 +204,14 @@ pub mod LSU<
   reg faultUsesLoad:U1:[reset_pin=false]                                    = 0b?
   reg faultCode:U4:[ordering="old", reset_pin=false]                        = 0b?
   reg faultAddress:U64:[ordering="old", reset_pin=false]                    = 0b?
-  reg io_dmem_s1_kill_0_REG:U1:[reset_pin=false]                            = 0b?
-  reg fired_load_agen_exec_REG:U1:[reset_pin=false]                         = 0b?
-  reg fired_load_agen_REG:U1:[ordering="old", reset_pin=false]              = 0b?
-  reg fired_store_agen_REG:U1:[ordering="old", reset_pin=false]             = 0b?
+  reg killLast:U1:[reset_pin=false]                                         = 0b?
+  reg issuedLoad:U1:[reset_pin=false]                                       = 0b?
+  reg addressedLoad:U1:[ordering="old", reset_pin=false]                    = 0b?
+  reg addressedStore:U1:[ordering="old", reset_pin=false]                   = 0b?
   reg fired_release_0:U1:[reset_pin=false]                                  = 0b?
-  reg fired_load_retry_REG:U1:[ordering="old", reset_pin=false]             = 0b?
-  reg fired_store_retry_REG:U1:[ordering="old", reset_pin=false]            = 0b?
-  reg fired_load_wakeup_REG:U1:[ordering="old", reset_pin=false]            = 0b?
+  reg retriedLoad:U1:[ordering="old", reset_pin=false]                      = 0b?
+  reg retriedStore:U1:[ordering="old", reset_pin=false]                     = 0b?
+  reg wokeLoad:U1:[ordering="old", reset_pin=false]                         = 0b?
   reg mem_incoming_uop_0_br_mask:Unsigned(bits=branches):[reset_pin=false]  = 0b?
   reg mem_incoming_uop_0_ldq_idx:Unsigned(bits=ldBits):[reset_pin=false]    = 0b?
   reg mem_incoming_uop_0_stq_idx:Unsigned(bits=stBits):[reset_pin=false]    = 0b?
@@ -211,66 +219,47 @@ pub mod LSU<
   reg mem_incoming_uop_0_dst_rtype:U2:[reset_pin=false]                     = 0b?
   reg mem_incoming_uop_0_fp_val:U1:[reset_pin=false]                        = 0b?
   type Search = (mask:Unsigned(bits=branches), rob:Unsigned(bits=robBits), stq:Unsigned(bits=stBits), size:U2)
-  reg incomingLoadMeta:Search:[ordering="old"]                                                   = nil
-  reg incomingStoreMeta:Search:[ordering="old"]                                                  = nil
-  reg retryLoadMeta:Search:[ordering="old"]                                                      = nil
-  reg retryStoreMeta:Search:[ordering="old"]                                                     = nil
-  reg wakeMeta:Search:[ordering="old"]                                                           = nil
-  reg incomingLoadMetaTail:Unsigned(bits=stBits):[reset_pin=false]                               = 0b?
-  reg mem_ldq_wakeup_e_bits_addr_is_uncacheable:U1:[ordering="old", reset_pin=false]             = 0b?
-  reg wakeMetaTail:Unsigned(bits=stBits):[reset_pin=false]                                       = 0b?
-  reg retryLoadMetaTail:Unsigned(bits=stBits):[reset_pin=false]                                  = 0b?
-  reg mem_tlb_miss_0:U1:[reset_pin=false]                                                        = 0b?
-  reg mem_tlb_uncacheable_0:U1:[ordering="old", reset_pin=false]                                 = 0b?
-  reg mem_paddr_0:Unsigned(bits=addrBits):[reset_pin=false]                                      = 0b?
-  reg stq_clr_head_idx:Unsigned(bits=stBits):[ordering="old", reset_pin=false]                   = 0b?
-  reg clr_valid:U1:[ordering="old", reset_pin=false]                                             = 0b?
-  reg clr_uop_br_mask:Unsigned(bits=branches):[ordering="old", reset_pin=false]                  = 0b?
-  reg clr_uop_rob_idx:Unsigned(bits=robBits):[ordering="old", reset_pin=false]                   = 0b?
-  reg clr_valid_1:U1:[reset_pin=false]                                                           = 0b?
-  reg clr_uop_1_br_mask:Unsigned(bits=branches):[reset_pin=false]                                = 0b?
-  reg clr_uop_1_rob_idx:Unsigned(bits=robBits):[reset_pin=false]                                 = 0b?
-  reg lcam_addr_REG:U32:[reset_pin=false]                                                        = 0b?
-  reg lcam_addr_REG_1:U32:[reset_pin=false]                                                      = 0b?
-  reg lcam_ldq_idx_reg:Unsigned(bits=ldBits):[reset_pin=false]                                   = 0b?
-  reg lcam_ldq_idx_reg_1:Unsigned(bits=ldBits):[reset_pin=false]                                 = 0b?
-  reg lcam_stq_idx_reg:Unsigned(bits=stBits):[reset_pin=false]                                   = 0b?
-  reg s1Executing:Unsigned(bits=loadEntries):[reset_pin=false]                                   = 0b?
-  reg wb_ldst_forward_e_REG_uop_br_mask:Unsigned(bits=branches):[reset_pin=false]                = 0b?
-  reg wb_ldst_forward_e_REG_uop_rob_idx:Unsigned(bits=robBits):[ordering="old", reset_pin=false] = 0b?
-  reg wb_ldst_forward_e_REG_uop_ldq_idx:Unsigned(bits=ldBits):[reset_pin=false]                  = 0b?
-  reg wb_ldst_forward_e_REG_uop_stq_idx:Unsigned(bits=stBits):[reset_pin=false]                  = 0b?
-  reg wb_ldst_forward_e_REG_uop_pdst:Unsigned(bits=pregBits):[reset_pin=false]                   = 0b?
-  reg wb_ldst_forward_e_REG_uop_mem_size:U2:[reset_pin=false]                                    = 0b?
-  reg wb_ldst_forward_e_REG_uop_mem_signed:U1:[ordering="old", reset_pin=false]                  = 0b?
-  reg wb_ldst_forward_e_REG_uop_dst_rtype:U2:[ordering="old", reset_pin=false]                   = 0b?
-  reg wb_ldst_forward_e_REG_observed:U1:[reset_pin=false]                                        = 0b?
-  reg wb_ldst_forward_e_REG_next_stq_idx:Unsigned(bits=stBits):[reset_pin=false]                 = 0b?
-  reg wb_ldst_forward_ldq_idx_0:Unsigned(bits=ldBits):[ordering="old", reset_pin=false]          = 0b?
-  reg wb_ldst_forward_ld_addr_0:Unsigned(bits=addrBits):[reset_pin=false]                        = 0b?
-  reg issuedRequest:U1:[reset_pin=false]                                                         = 0b?
-  reg forwardCandidate:U1:[reset_pin=false]                                                      = 0b?
-  reg forwardKilled:U1:[reset_pin=false]                                                         = 0b?
-  reg hadOverlap:U1:[reset_pin=false]                                                            = 0b?
-  reg storeWait:U4:[reset_pin=false]                                                             = 0b?
-  reg io_core_clr_unsafe_0_valid_REG:U1:[reset_pin=false]                                        = 0b?
-  reg io_core_clr_unsafe_0_valid_REG_1:U1:[ordering="old", reset_pin=false]                      = 0b?
-  reg io_core_clr_unsafe_0_valid_REG_2:U1:[reset_pin=false]                                      = 0b?
-  reg io_core_clr_unsafe_0_valid_REG_3:U1:[reset_pin=false]                                      = 0b?
-  reg io_core_clr_unsafe_0_bits_REG:Unsigned(bits=robBits):[reset_pin=false]                     = 0b?
-  reg r_xcpt_valid:U1:[reset_pin=false]                                                          = 0b?
-  reg r_xcpt_uop_br_mask:Unsigned(bits=branches):[reset_pin=false]                               = 0b?
-  reg r_xcpt_uop_rob_idx:Unsigned(bits=robBits):[reset_pin=false]                                = 0b?
-  reg r_xcpt_cause:U5:[reset_pin=false]                                                          = 0b?
-  reg r_xcpt_badvaddr:Unsigned(bits=addrBits):[reset_pin=false]                                  = 0b?
-  reg wakeupArbs_0_io_in_1_valid_REG:U1:[reset_pin=false]                                        = 0b?
-  reg w1_valid:U1:[ordering="old", reset_pin=false]                                              = 0b?
-  reg w1_bits_uop_br_mask:Unsigned(bits=branches):[ordering="old", reset_pin=false]              = 0b?
-  reg w1_bits_uop_pdst:Unsigned(bits=pregBits):[ordering="old", reset_pin=false]                 = 0b?
-  reg w1_bits_uop_dst_rtype:U2:[ordering="old", reset_pin=false]                                 = 0b?
-  reg w2_valid:U1:[reset_pin=false]                                                              = 0b?
-  reg w2_bits_uop_pdst:Unsigned(bits=pregBits):[reset_pin=false]                                 = 0b?
-  reg w2_bits_uop_dst_rtype:U2:[reset_pin=false]                                                 = 0b?
+  reg incomingLoadMeta:Search:[ordering="old"]                                          = nil
+  reg incomingStoreMeta:Search:[ordering="old"]                                         = nil
+  reg retryLoadMeta:Search:[ordering="old"]                                             = nil
+  reg retryStoreMeta:Search:[ordering="old"]                                            = nil
+  reg wakeMeta:Search:[ordering="old"]                                                  = nil
+  reg incomingLoadMetaTail:Unsigned(bits=stBits):[reset_pin=false]                      = 0b?
+  reg wakeUncached:U1:[ordering="old", reset_pin=false]                                 = 0b?
+  reg wakeMetaTail:Unsigned(bits=stBits):[reset_pin=false]                              = 0b?
+  reg retryLoadMetaTail:Unsigned(bits=stBits):[reset_pin=false]                         = 0b?
+  reg mem_tlb_miss_0:U1:[reset_pin=false]                                               = 0b?
+  reg mem_tlb_uncacheable_0:U1:[ordering="old", reset_pin=false]                        = 0b?
+  reg mem_paddr_0:Unsigned(bits=addrBits):[reset_pin=false]                             = 0b?
+  reg stq_clr_head_idx:Unsigned(bits=stBits):[ordering="old", reset_pin=false]          = 0b?
+  reg ack:StoreAck<branches,robBits>                                                    = nil
+  reg ackOut:StoreAck<branches,robBits>                                                 = nil
+  reg priorAddress:U32:[reset_pin=false]                                                = 0b?
+  reg releaseAddress:U32:[reset_pin=false]                                              = 0b?
+  reg lcam_ldq_idx_reg:Unsigned(bits=ldBits):[reset_pin=false]                          = 0b?
+  reg lcam_ldq_idx_reg_1:Unsigned(bits=ldBits):[reset_pin=false]                        = 0b?
+  reg lcam_stq_idx_reg:Unsigned(bits=stBits):[reset_pin=false]                          = 0b?
+  reg s1Executing:Unsigned(bits=loadEntries):[reset_pin=false]                          = 0b?
+  reg forwardMeta:LoadResult<branches,robBits,pregBits>                                 = nil
+  reg forwardLoadTag:Unsigned(bits=ldBits)                                              = nil
+  reg forwardStoreTag:Unsigned(bits=stBits)                                             = nil
+  reg forwardSigned:U1                                                                  = nil
+  reg forwardObserved:U1                                                                = nil
+  reg forwardBoundary:Unsigned(bits=stBits)                                             = nil
+  reg wb_ldst_forward_ldq_idx_0:Unsigned(bits=ldBits):[ordering="old", reset_pin=false] = 0b?
+  reg wb_ldst_forward_ld_addr_0:Unsigned(bits=addrBits):[reset_pin=false]               = 0b?
+  reg issuedRequest:U1:[reset_pin=false]                                                = 0b?
+  reg forwardCandidate:U1:[reset_pin=false]                                             = 0b?
+  reg forwardKilled:U1:[reset_pin=false]                                                = 0b?
+  reg hadOverlap:U1:[reset_pin=false]                                                   = 0b?
+  reg storeWait:U4:[reset_pin=false]                                                    = 0b?
+  reg checked:(store:Bool, load:Bool, violated:Bool, rob:Unsigned(bits=robBits))        = nil
+  reg acceptedLast:U1                                                                   = nil
+  reg pendingFault:MemoryFault<branches,robBits,addrBits>                               = nil
+  reg cacheAccepted:U1:[reset_pin=false]                                                = 0b?
+  type Wakeup = (valid:U1, mask:Unsigned(bits=branches), pdst:Unsigned(bits=pregBits), kind:U2)
+  reg wake1:Wakeup = nil
+  reg wake2:Wakeup = nil
   wire dmem_req_0_valid:U1 = nil
   wire stq_execute_queueFeedback:(
     io_enq_ready:U1,
@@ -292,22 +281,19 @@ pub mod LSU<
     io_resp_0_ma_st:U1,
     io_resp_0_cacheable:U1,
   ) = nil
-  const newLoadMask                               = loadState[memoryControl.agenLdqIdx#[0..+ldAddr]%loadEntries].mask
-  const newLoadRob                                = loadUops[memoryControl.agenLdqIdx#[0..+ldAddr]%loadEntries].rob_idx
-  const newLoadTag                                = loadUops[memoryControl.agenLdqIdx#[0..+ldAddr]%loadEntries].stq_idx
-  const newLoadSize                               = loadUops[memoryControl.agenLdqIdx#[0..+ldAddr]%loadEntries].mem_size
-  const newStoreMask                              = storeState[memoryControl.agenStqIdx#[0..+stAddr]%storeEntries].mask
-  const newStoreRob                               = storeUops[memoryControl.agenStqIdx#[0..+stAddr]%storeEntries].rob_idx
-  const newStoreTag                               = storeUops[memoryControl.agenStqIdx#[0..+stAddr]%storeEntries].stq_idx
-  const newStoreSize                              = storeUops[memoryControl.agenStqIdx#[0..+stAddr]%storeEntries].mem_size
-  const ldq_wakeup_e_bits_uop_br_mask__w1         = loadState[wakeTag#[0..+ldAddr]%loadEntries].mask
-  const ldq_wakeup_e_bits_uop_rob_idx__w1         = loadUops[wakeTag#[0..+ldAddr]%loadEntries].rob_idx
-  const ldq_wakeup_e_bits_uop_stq_idx__w1         = loadUops[wakeTag#[0..+ldAddr]%loadEntries].stq_idx
-  const ldq_wakeup_e_bits_uop_mem_size__w1        = loadUops[wakeTag#[0..+ldAddr]%loadEntries].mem_size
-  const ldq_wakeup_e_bits_addr_is_uncacheable__w1 = ((loadAddrIsUncacheable << 1) >> (wakeTag#[0..+ldAddr] + 1)) & 1
-  const ldq_wakeup_e_bits_next_stq_idx__w1        = loadsOppositeTag#[(wakeTag#[0..+ldAddr]*stBits)..+stBits]
-  const readSlot                                  = second.ldq#[0..+ldAddr]
-  const secondOp                                  = loadUops[readSlot%loadEntries]
+  const newLoadMask  = loadState[memoryControl.agenLdqIdx#[0..+ldAddr]%loadEntries].mask
+  const newLoadRob   = loadUops[memoryControl.agenLdqIdx#[0..+ldAddr]%loadEntries].rob_idx
+  const newLoadTag   = loadUops[memoryControl.agenLdqIdx#[0..+ldAddr]%loadEntries].stq_idx
+  const newLoadSize  = loadUops[memoryControl.agenLdqIdx#[0..+ldAddr]%loadEntries].mem_size
+  const newStoreMask = storeState[memoryControl.agenStqIdx#[0..+stAddr]%storeEntries].mask
+  const newStoreRob  = storeUops[memoryControl.agenStqIdx#[0..+stAddr]%storeEntries].rob_idx
+  const newStoreTag  = storeUops[memoryControl.agenStqIdx#[0..+stAddr]%storeEntries].stq_idx
+  const newStoreSize = storeUops[memoryControl.agenStqIdx#[0..+stAddr]%storeEntries].mem_size
+  const wakeSlot     = wakeTag#[0..+ldAddr]
+  const wakeOp       = loadUops[wakeSlot%loadEntries]
+  const wakeMask     = loadState[wakeSlot%loadEntries].mask
+  const readSlot     = second.ldq#[0..+ldAddr]
+  const secondOp     = loadUops[readSlot%loadEntries]
   wire translation:(allow:U1, physical:U32) = nil
   const otherTrigger = trigger<count=nBreakpoints, vaddrBits=(12 + 9*pgLevels)>(
     table=triggerTable,
@@ -382,66 +368,46 @@ pub mod LSU<
     rob=lastRead.rob,
     valid=secondDone,
   )
-  const can_enq_load_retry__w1             = ~pendingRead#[retryLoadTag#[0..+ldAddr]]
-    & loadValid#[retryLoadTag#[0..+ldAddr]]
-    & loadAddrValid#[retryLoadTag#[0..+ldAddr]]
-    & 1
-    & loadAddrIsVirtual#[retryLoadTag#[0..+ldAddr]]
-    & 1
-  const can_enq_store_retry__w1            = storeValid#[retryStoreTag#[0..+stAddr]]
-    & storeAddrValid#[retryStoreTag#[0..+stAddr]]
-    & 1
-    & storeAddrIsVirtual#[retryStoreTag#[0..+stAddr]]
-    & 1
-  const enqueueRetry                       = (can_enq_store_retry__w1 | can_enq_load_retry__w1) & 1
-  const stq_enq_e_bits_uop_is_fence__w1    = storeUops[stq_execute_head#[0..+stAddr]%storeEntries].is_fence
-  const stq_enq_e_bits_uop_is_amo__w1      = storeUops[stq_execute_head#[0..+stAddr]%storeEntries].is_amo
-  const stq_enq_e_bits_uop_exception__w1   = storeState[stq_execute_head#[0..+stAddr]%storeEntries].exception
-  const stq_enq_e_bits_addr_valid__w1      = storeAddrValid#[stq_execute_head#[0..+stAddr]]
-  const stq_enq_e_bits_addr_is_virtual__w1 = storeAddrIsVirtual#[stq_execute_head#[0..+stAddr]]
-  const stq_enq_e_bits_data_valid__w1      = storeDataValid#[stq_execute_head#[0..+stAddr]]
-  const stq_enq_e_bits_committed__w1       = storeCommitted#[stq_execute_head#[0..+stAddr]]
-  const enqueueStore                       = storeValid#[stq_execute_head#[0..+stAddr]]
-    & stq_enq_e_bits_addr_valid__w1
-    & 1
-    & stq_enq_e_bits_data_valid__w1
-    & 1
-    & (~stq_enq_e_bits_addr_is_virtual__w1#[0])
-    & 1
-    & (~stq_enq_e_bits_uop_exception__w1#[0])
-    & 1
-    & (~stq_enq_e_bits_uop_is_fence__w1#[0])
-    & 1
-    & (stq_enq_e_bits_committed__w1 | stq_enq_e_bits_uop_is_amo__w1)
-    & 1
-  const loadAddressValid                   = memoryControl.agenValid & memoryControl.agenUsesLdq & 1
+  const retryLd = retryLoadTag#[0..+ldAddr]
+  const retrySt = retryStoreTag#[0..+stAddr]
+  const canRetryLoad = ~pendingRead#[retryLd] & loadValid#[retryLd] & loadAddrValid#[retryLd] & loadAddrIsVirtual#[retryLd]
+  const canRetryStore = storeValid#[retrySt] & storeAddrValid#[retrySt] & storeAddrIsVirtual#[retrySt]
+  const enqueueRetry = canRetryStore | canRetryLoad
+  const executeSlot = stq_execute_head#[0..+stAddr]
+  const executingStore = storeUops[executeSlot%storeEntries]
+  const enqueueStore = U1(
+    storeValid#[executeSlot] != 0 and storeAddrValid#[executeSlot] != 0 and storeDataValid#[executeSlot] != 0 and storeAddrIsVirtual#[executeSlot] == 0 and storeState[executeSlot%storeEntries].exception == 0 and executingStore.is_fence == 0 and (
+        storeCommitted#[executeSlot] != 0 or executingStore.is_amo != 0
+      )
+  )
+  const loadAddressValid = memoryControl.agenValid & memoryControl.agenUsesLdq & 1
   // Select all CAM metadata together. A store search preempts a load
   // search. The load age boundary is independent of that arbitration.
-  const incomingSearch = fired_load_agen_REG != 0 or fired_load_agen_exec_REG != 0
-  const storeAccess    = fired_store_agen_REG != 0 or fired_store_retry_REG != 0
+  const incomingSearch = addressedLoad != 0 or issuedLoad != 0
+  const storeAccess    = addressedStore != 0 or retriedStore != 0
   const searchStore    = storeAccess and mem_tlb_miss_0 == 0
-  const searchLoad     = ((incomingSearch or fired_load_retry_REG != 0) and mem_tlb_miss_0 == 0) or fired_load_wakeup_REG != 0
+  const searchLoad     = ((incomingSearch or retriedLoad != 0) and mem_tlb_miss_0 == 0) or wokeLoad != 0
   mut selected:Search = (mask=0, rob=0, size=0, stq=0)
   if searchStore {
-    selected = if fired_store_agen_REG != 0 { incomingStoreMeta } else { retryStoreMeta }
+    selected = if addressedStore != 0 { incomingStoreMeta } else { retryStoreMeta }
   } elif searchLoad {
-    selected = if incomingSearch { incomingLoadMeta } elif fired_load_retry_REG != 0 { retryLoadMeta } else { wakeMeta }
+    selected = if incomingSearch { incomingLoadMeta } elif retriedLoad != 0 { retryLoadMeta } else { wakeMeta }
   }
   const storeBoundary                          = selected.stq#[0..+stAddr]
   const loadTail                               = if incomingSearch { incomingLoadMetaTail }
-    elif fired_load_retry_REG != 0 { retryLoadMetaTail }
-    elif fired_load_wakeup_REG != 0 { wakeMetaTail }
+    elif retriedLoad != 0 { retryLoadMetaTail }
+    elif wokeLoad != 0 { wakeMetaTail }
     else { 0 }
-  const searchAddress:Unsigned(bits=addrBits)  = if storeAccess or incomingSearch { lcam_addr_REG#[0..+32] }
-    elif fired_release_0 != 0 { lcam_addr_REG_1#[0..+32] }
+  const searchAddress:Unsigned(bits=addrBits)  = if storeAccess or incomingSearch { priorAddress#[0..+32] }
+    elif fired_release_0 != 0 { releaseAddress#[0..+32] }
     else { mem_paddr_0 }
   const searchBytes                            = byteMask(offset=searchAddress#[0..+3], size=selected.size)
   const searchLoadIndex:Unsigned(bits=ldBits)  = if incomingSearch { mem_incoming_uop_0_ldq_idx }
-    elif fired_load_wakeup_REG != 0 { lcam_ldq_idx_reg }
-    elif fired_load_retry_REG != 0 { lcam_ldq_idx_reg_1 }
+    elif wokeLoad != 0 { lcam_ldq_idx_reg }
+    elif retriedLoad != 0 { lcam_ldq_idx_reg_1 }
     else { 0 }
-  const searchStoreIndex:Unsigned(bits=stBits) = if fired_store_agen_REG != 0 { mem_incoming_uop_0_stq_idx }
-    elif fired_store_retry_REG != 0 { lcam_stq_idx_reg }
+  const searchStoreIndex:Unsigned(bits=stBits) = if addressedStore != 0 { mem_incoming_uop_0_stq_idx }
+    elif retriedStore != 0 { lcam_stq_idx_reg }
     else { 0 }
   const youngerLoads                           = age<entries=loadEntries, excludeHead=true>(head=searchLoadIndex, tail=ldq_tail)
   mut sameLoadBlock:Unsigned(bits=loadEntries)    = 0
@@ -505,8 +471,7 @@ pub mod LSU<
     & forwardCandidate
     & ~forwardKilled
   const blockWake        = storeWait == 15 or (hadOverlap != 0 and canForward == 0)
-  const speculativeValid = if fastLoadUse { issueLoad }
-    else { fired_load_agen_exec_REG & wakeupArbs_0_io_in_1_valid_REG & 1 & (~mem_incoming_uop_0_fp_val) & 1 }
+  const speculativeValid = if fastLoadUse { issueLoad } else { issuedLoad & cacheAccepted & 1 & (~mem_incoming_uop_0_fp_val) & 1 }
   const speculativeMask  = if fastLoadUse { memoryControl.agenBrMask } else { mem_incoming_uop_0_br_mask }
   const speculativeDst   = if fastLoadUse { memoryControl.agenPdst } else { mem_incoming_uop_0_pdst }
   const speculativeType  = if fastLoadUse { memoryControl.agenDstRtype } else { mem_incoming_uop_0_dst_rtype }
@@ -528,72 +493,72 @@ pub mod LSU<
   mut usesStore:U1 = if cacheResult.respValid != 0 { cacheResult.respUsesStq & 1 } else { cacheResult.llRespUsesStq & 1 }
   mut responseData:U64 = if cacheResult.respValid != 0 { cacheResult.respData#[0..<0x40] }
     else { cacheResult.llRespData#[0..<0x40] }
-  const longReady     = (~cacheResult.respValid) & (~(if fastLoadUse { w2_valid } else { w1_valid })) & 1
+  const longReady     = (~cacheResult.respValid) & (~(if fastLoadUse { wake2.valid } else { wake1.valid })) & 1
   const longResponse  = longReady & cacheResult.llRespValid & 1
   const cacheResponse = (cacheResult.respValid | longResponse) & 1
-  mut _b2i_222 = U1(loadUops[responseLoad%loadEntries].dst_rtype == 0)
-  mut _b2i_223 = U1(loadUops[responseLoad%loadEntries].dst_rtype == 1)
+
   const queueResponse:U1 = cacheResponse & (usesStore | usesLoad) & 1
   // Cache responses take priority over store-to-load forwarding.
   const forwardWriteback = canForward & ~queueResponse
   const loadValue        = loadData(
     data=storeData(data=storeDataBits#[(forwardSlot*64)..+64], size=storeUops[forwardSlot%storeEntries].mem_size),
-    size=wb_ldst_forward_e_REG_uop_mem_size,
+    size=forwardMeta.size,
     offset=wb_ldst_forward_ld_addr_0#[0..+3],
-    signedLoad=wb_ldst_forward_e_REG_uop_mem_signed,
+    signedLoad=forwardSigned,
   )
   const resultData       = if forwardWriteback != 0 { loadValue } else { responseData }
-  mut _b2i_224 = U1(wb_ldst_forward_e_REG_uop_dst_rtype == 0)
-  mut integerResult:U1 = if forwardWriteback == 0 { cacheResponse & (usesStore | (usesLoad & _b2i_222 & 1)) & 1 }
-    else { _b2i_224 & 1 }
-  mut cacheMask:Unsigned(bits=branches) = if usesStore != 0 {
-    storeState[responseStore%storeEntries].mask
-  } else {
-    loadState[responseLoad%loadEntries].mask
-  }
-  mut resultMask:Unsigned(bits=branches) = if forwardWriteback == 0 { cacheMask } else { wb_ldst_forward_e_REG_uop_br_mask }
-  mut _b2i_228 = U1(wb_ldst_forward_e_REG_uop_dst_rtype == 1)
-  mut floatResult:U1 = if forwardWriteback == 0 { (cacheResponse & usesLoad & 1) & _b2i_223 & 1 } else { _b2i_228 & 1 }
-  const retiring     = retireQueues<lanes=lanes, loadEntries=loadEntries, storeEntries=storeEntries>(
+  // Select the load metadata once for both writeback ports. AMOs
+  // take their integer result tag from the store queue.
+  const loadIndex = responseLoad%loadEntries
+  const storeIndex = responseStore%storeEntries
+  const cached:LoadResult<branches,robBits,pregBits> = (
+    kind=loadUops[loadIndex].dst_rtype,
+    mask=loadState[loadIndex].mask,
+    pdst=loadState[loadIndex].pdst,
+    rob=loadUops[loadIndex].rob_idx,
+    size=loadUops[loadIndex].mem_size,
+  )
+  const loadMeta = if forwardWriteback != 0 { forwardMeta } else { cached }
+  const loadDone = forwardWriteback != 0 or (cacheResponse != 0 and usesLoad != 0)
+  const integerResult = U1((cacheResponse != 0 and usesStore != 0) or (loadDone and loadMeta.kind == 0))
+  const floatResult = U1(loadDone and loadMeta.kind == 1)
+  const storeResult = forwardWriteback == 0 and usesStore != 0
+  const resultMask = if storeResult { storeState[storeIndex].mask } else { loadMeta.mask }
+  const resultRob = if storeResult { storeUops[storeIndex].rob_idx } else { loadMeta.rob }
+  const resultKind = if storeResult { storeUops[storeIndex].dst_rtype } else { loadMeta.kind }
+  const retiring = retireQueues<lanes=lanes, loadEntries=loadEntries, storeEntries=storeEntries>(
     loadHead=ldq_head,
     storeHead=stq_commit_head,
     valid=memoryControl.commitValids,
     loads=memoryControl.commitUopsUsesLdq,
     stores=memoryControl.commitUopsUsesStq,
   )
-  const _GEN_419__w1 = storeValid#[stq_head#[0..+stAddr]] & storeCommitted#[stq_head#[0..+stAddr]] & 1
-  const _GEN_420__w1 = storeUops[stq_head#[0..+stAddr]%storeEntries].is_fence
-  const _GEN_421__w1 = _GEN_420__w1 & (~cacheResult.ordered) & 1
-  const hellaLong    = longResponse & cacheResult.llRespIsHella
-  const hellaLoad    = cacheResult.respValid & cacheResult.respIsHella
-  const hellaShort   = hellaLoad | (cacheResult.storeAckValid & cacheResult.storeAckIsHella)
-  const hellaDone    = hellaShort | hellaLong
+  const headSlot = stq_head#[0..+stAddr]
+  const headCommitted = storeValid#[headSlot] != 0 and storeCommitted#[headSlot] != 0
+  const headFence = storeUops[headSlot%storeEntries].is_fence
+  const waitingForOrder = headCommitted and headFence != 0 and cacheResult.ordered == 0
+  const hellaLong = longResponse & cacheResult.llRespIsHella
+  const hellaLoad = cacheResult.respValid & cacheResult.respIsHella
+  const hellaShort = hellaLoad | (cacheResult.storeAckValid & cacheResult.storeAckIsHella)
+  const hellaDone = hellaShort | hellaLong
 
-  const nextStoreTail                            = advance<entries=storeEntries>(tag=stq_tail).next
-  const tailPlusTwo                              = advance<entries=storeEntries>(tag=nextStoreTail).next
-  const ldqAddrValid:Unsigned(bits=loadEntries)  = loadAddrValid
-  const ldqVirtual:Unsigned(bits=loadEntries)    = loadAddrIsVirtual
+  const nextStoreTail = advance<entries=storeEntries>(tag=stq_tail).next
+  const tailPlusTwo = advance<entries=storeEntries>(tag=nextStoreTail).next
+  const ldqAddrValid:Unsigned(bits=loadEntries) = loadAddrValid
+  const ldqVirtual:Unsigned(bits=loadEntries) = loadAddrIsVirtual
   const stqAddrValid:Unsigned(bits=storeEntries) = storeAddrValid
-  const stqVirtual:Unsigned(bits=storeEntries)   = storeAddrIsVirtual
-  const exe_agen_killed_0__w1                    = (
-    U1((memoryControl.brupdateB1MispredictMask & memoryControl.agenBrMask) != 0) | memoryControl.exception
+  const stqVirtual:Unsigned(bits=storeEntries) = storeAddrIsVirtual
+  const mispredicted = memoryControl.brupdateB1MispredictMask
+  const unresolved = ~memoryControl.brupdateB1ResolveMask
+  const flush = memoryControl.exception != 0
+  const addressLive = !flush and (mispredicted & memoryControl.agenBrMask) == 0
+  const ackSlot = stq_clr_head_idx#[0..+stAddr]
+  const ackMask = storeState[ackSlot%storeEntries].mask
+  const canAck = U1(
+    storeValid#[ackSlot] != 0 and storeAddrValid#[ackSlot] != 0 and storeDataValid#[ackSlot] != 0 and storeAddrIsVirtual#[ackSlot] == 0 and storeUops[ackSlot%storeEntries].is_amo == 0 and storeCleared#[ackSlot] == 0 and (
+        mispredicted & ackMask
+      ) == 0 and !flush
   )
-    & 1
-  const s_uop_br_mask__w1                        = storeState[stq_clr_head_idx#[0..+stAddr]%storeEntries].mask
-  mut _b2i_381 = U1((memoryControl.brupdateB1MispredictMask & s_uop_br_mask__w1) != 0)
-  const _GEN_529__w1 = storeValid#[stq_clr_head_idx#[0..+stAddr]]
-    & storeAddrValid#[stq_clr_head_idx#[0..+stAddr]]
-    & 1
-    & storeDataValid#[stq_clr_head_idx#[0..+stAddr]]
-    & 1
-    & (~(storeAddrIsVirtual#[stq_clr_head_idx#[0..+stAddr]])#[0])
-    & 1
-    & (~(storeUops[stq_clr_head_idx#[0..+stAddr]%storeEntries].is_amo)#[0])
-    & 1
-    & (~(storeCleared#[stq_clr_head_idx#[0..+stAddr]])#[0])
-    & 1
-    & (~((_b2i_381 | memoryControl.exception) & 1)#[0])
-    & 1
   mut violatedLoads:Unsigned(bits=loadEntries) = 0
   for entry in 0..<loadEntries {
     const addr       = loadState[entry].address
@@ -615,39 +580,28 @@ pub mod LSU<
   }
   // Also check the in-flight forward. Its load has not yet written
   // the queue state scanned above. Both searches use the same byte overlap.
-  const forwardBytes  = byteMask(offset=wb_ldst_forward_ld_addr_0#[0..+3], size=wb_ldst_forward_e_REG_uop_mem_size)
+  const forwardBytes  = byteMask(offset=wb_ldst_forward_ld_addr_0#[0..+3], size=forwardMeta.size)
   const overlap       = canForward != 0
     and searchAddress#[3..<addrBits] == wb_ldst_forward_ld_addr_0#[3..<addrBits]
     and (forwardBytes & searchBytes) != 0
   const olderLoad     = beforeFrom<ldAddr>(first=searchLoadIndex, second=wb_ldst_forward_ldq_idx_0, origin=ldq_head)
-  const loadViolation = U1(searchLoad) & U1(overlap) & wb_ldst_forward_e_REG_observed & olderLoad
-  const olderStore    = precedes<stAddr>(a=searchStoreIndex, b=wb_ldst_forward_e_REG_next_stq_idx)
+  const loadViolation = U1(searchLoad) & U1(overlap) & forwardObserved & olderLoad
+  const olderStore    = precedes<stAddr>(a=searchStoreIndex, b=forwardBoundary)
   // Compare from the forwarding load's store boundary. Equal slot indices
   // are ties, so reversing both comparisons changes the result on wrap.
-  const staleForward           = beforeFrom<stAddr>(
-    first=forwardSlot,
-    second=searchStoreIndex,
-    origin=wb_ldst_forward_e_REG_uop_stq_idx,
-  )
-  const storeViolation         = U1(searchStore) & U1(overlap) & olderStore & staleForward
-  const _ld_xcpt_valid_T_2__w1 = loadOrderFail & loadValid
-  const faultingTag            = oldest<entries=loadEntries>(head=ldq_head, candidates=_ld_xcpt_valid_T_2__w1)
-  const faultingSlot           = faultingTag#[0..+ldAddr]
-  mut _b2i_531 = U1(faultRob < loadUops[faultingSlot%loadEntries].rob_idx)
-  mut _b2i_532 = U1(faultRob < memoryControl.robHeadIdx)
-  mut _b2i_533 = U1(loadUops[faultingSlot%loadEntries].rob_idx < memoryControl.robHeadIdx)
-  mut _b2i_534 = U1(_ld_xcpt_valid_T_2__w1 != 0)
-  const use_mem_xcpt__w1 = ((faultValid & (((_b2i_531 ^ _b2i_532) & 1) ^ _b2i_533) & 1) | (~_b2i_534#[0])) & 1
-  mut _mux_535:Unsigned(bits=branches) = if use_mem_xcpt__w1 != 0 { faultMask }
-    else { loadState[faultingSlot%loadEntries].mask }
-  const storeAck = cacheResult.storeAckValid & (~cacheResult.storeAckIsHella) & 1
-  mut cacheDst:Unsigned(bits=pregBits)         = if usesStore != 0 {
-    storeState[responseStore%storeEntries].pdst
-  } else {
-    loadState[responseLoad%loadEntries].pdst
-  }
-  mut resultDst:Unsigned(bits=pregBits)        = if forwardWriteback == 0 { cacheDst#[0..<pregBits] }
-    else { wb_ldst_forward_e_REG_uop_pdst#[0..<pregBits] }
+  const staleForward   = beforeFrom<stAddr>(first=forwardSlot, second=searchStoreIndex, origin=forwardStoreTag)
+  const storeViolation = U1(searchStore) & U1(overlap) & olderStore & staleForward
+  const violations     = loadOrderFail & loadValid
+  const faultingTag    = oldest<entries=loadEntries>(head=ldq_head, candidates=violations)
+  const faultingSlot   = faultingTag#[0..+ldAddr]
+  // Pick the older fault across ROB wrap. A memory-order violation has cause 16.
+  const violationRob = loadUops[faultingSlot%loadEntries].rob_idx
+  const headRob      = memoryControl.robHeadIdx
+  const faultFirst   = U1(faultRob < violationRob) ^ U1(faultRob < headRob) ^ U1(violationRob < headRob)
+  const useFault     = violations == 0 or (faultValid != 0 and faultFirst != 0)
+  const chosenMask   = if useFault { faultMask } else { loadState[faultingSlot%loadEntries].mask }
+  const storeAck     = cacheResult.storeAckValid & (~cacheResult.storeAckIsHella) & 1
+  const resultDst    = if storeResult { storeState[storeIndex].pdst } else { loadMeta.pdst }
   mut killedStores:Unsigned(bits=storeEntries) = 0
   mut killedLoads:Unsigned(bits=loadEntries)   = 0
   for entry in 0..<storeEntries {
@@ -659,38 +613,26 @@ pub mod LSU<
     killedLoads#[entry] = loadValid#[entry]
       & (memoryControl.exception | U1((loadState[entry].mask & memoryControl.brupdateB1MispredictMask) != 0))
   }
-  const store_needs_order__w1 = _GEN_419__w1 & _GEN_421__w1 & 1
-  mut _mux_565:U1 = if _GEN_420__w1 != 0 { cacheResult.ordered & 1 } else { storeSucceeded#[stq_head#[0..+stAddr]] }
-  const clear_store__w1 = _GEN_419__w1 & _mux_565 & 1
-  const acceptHella     = hellaState == Hella.ready and io_hellacache_req_valid != 0
+  const clearStore  = U1(headCommitted and (if headFence != 0 { cacheResult.ordered } else { storeSucceeded#[headSlot] }) != 0)
+  const acceptHella = hellaState == Hella.ready and io_hellacache_req_valid != 0
 
-  const _GEN_597__w1 = (U1(reset) | memoryControl.exception) & 1
-  mut wakeupArbs_0                      = Arbiter2_Wakeup<pregBits=pregBits>(
-    io_in_0_valid=responseWake.done ^ w2_valid,
+  mut wakeupArbs_0 = Arbiter2_Wakeup<pregBits=pregBits>(
+    io_in_0_valid=responseWake.done ^ wake2.valid,
     io_in_0_bits_uop_pdst=if responseWake.done != 0 {
       responseWake.pdst
     } else {
-      w2_bits_uop_pdst
+      wake2.pdst
     },
-    io_in_0_bits_uop_dst_rtype=if responseWake.done != 0 { responseWake.rtype } else { w2_bits_uop_dst_rtype },
+    io_in_0_bits_uop_dst_rtype=if responseWake.done != 0 { responseWake.rtype } else { wake2.kind },
     io_in_0_bits_bypassable=~responseWake.done,
     io_in_0_bits_rebusy=~responseWake.done,
     io_in_1_valid=speculativeValid,
     io_in_1_bits_uop_pdst=speculativeDst,
     io_in_1_bits_uop_dst_rtype=speculativeType,
   )
-  mut floatMask:Unsigned(bits=branches) = if forwardWriteback == 0 { loadState[responseLoad%loadEntries].mask }
-    else { wb_ldst_forward_e_REG_uop_br_mask }
-  mut floatRob:Unsigned(bits=robBits)   = if forwardWriteback == 0 { loadUops[responseLoad%loadEntries].rob_idx }
-    else { wb_ldst_forward_e_REG_uop_rob_idx#[0..<robBits] }
-  mut floatDst:Unsigned(bits=pregBits)  = if forwardWriteback == 0 { loadState[responseLoad%loadEntries].pdst }
-    else { wb_ldst_forward_e_REG_uop_pdst#[0..<pregBits] }
-  mut floatSize:U2                      = if forwardWriteback == 0 { loadUops[responseLoad%loadEntries].mem_size }
-    else { wb_ldst_forward_e_REG_uop_mem_size#[0..<2] }
-  mut floatKind:U2                      = if forwardWriteback == 0 { loadUops[responseLoad%loadEntries].dst_rtype }
-    else { wb_ldst_forward_e_REG_uop_dst_rtype#[0..<2] }
-  const ldqOccupied:Unsigned(bits=loadEntries)  = loadValid | loadsPending
-  const loads                                   = dispatch<compact=compactDispatch, entries=loadEntries, lanes=lanes>(
+
+  const ldqOccupied:Unsigned(bits=loadEntries) = loadValid | loadsPending
+  const loads = dispatch<compact=compactDispatch, entries=loadEntries, lanes=lanes>(
     tail=ldq_tail,
     occupied=ldqOccupied,
     uses=dispatched.uses_ldq,
@@ -698,38 +640,28 @@ pub mod LSU<
     exceptions=dispatched.exception,
   )
   const stqOccupied:Unsigned(bits=storeEntries) = storeValid | storesPending
-  const stores                                  = dispatch<compact=compactDispatch, entries=storeEntries, lanes=lanes>(
+  const stores = dispatch<compact=compactDispatch, entries=storeEntries, lanes=lanes>(
     tail=stq_tail,
     occupied=stqOccupied,
     uses=dispatched.uses_stq,
     valid=memoryControl.disUopsValid,
     exceptions=dispatched.exception,
   )
-  mut _b2i_591 = U1((memoryControl.brupdateB1MispredictMask & clr_uop_1_br_mask) != 0)
-  const io_core_clr_bsy_0_valid__w1    = clr_valid_1 & (~((_b2i_591 | memoryControl.exception) & 1)#[0]) & 1
-  const io_core_clr_bsy_0_bits__w1     = clr_uop_1_rob_idx
-  const io_core_clr_unsafe_0_valid__w1 = (
-    io_core_clr_unsafe_0_valid_REG | ((~cacheResult.nackValid) & io_core_clr_unsafe_0_valid_REG_2 & 1)
-  )
-    & 1
-    & (~io_core_clr_unsafe_0_valid_REG_3)
-    & 1
-  const io_core_clr_unsafe_0_bits__w1  = io_core_clr_unsafe_0_bits_REG
-  const io_core_fencei_rdy__w1         = U1(storeValid == 0) & cacheResult.ordered
-  mut _b2i_592 = U1((memoryControl.brupdateB1MispredictMask & r_xcpt_uop_br_mask) != 0)
-  const io_core_lxcpt_valid__w1            = r_xcpt_valid & (~((_b2i_592 | memoryControl.exception) & 1)#[0]) & 1
-  const io_core_lxcpt_bits_uop_br_mask__w1 = r_xcpt_uop_br_mask
-  const io_core_lxcpt_bits_uop_rob_idx__w1 = r_xcpt_uop_rob_idx
-  const io_core_lxcpt_bits_cause__w1       = r_xcpt_cause
-  const io_core_lxcpt_bits_badvaddr__w1    = r_xcpt_badvaddr
-  const io_dmem_force_order__w1            = ((_GEN_419__w1 & _GEN_421__w1 & 1) | memoryControl.fenceDmem) & 1
-  const hellaResponse                      = U1(hellaState == Hella.waiting and hellaDone != 0)
-  const hellaData                          = if hellaState == Hella.waiting and hellaShort != 0 {
+  const ackValid = U1(ackOut.valid != 0 and (mispredicted & ackOut.mask) == 0 and !flush)
+  const ackRob = ackOut.rob
+  const clearUnsafe = U1(!checked.violated and (checked.store or (checked.load and cacheResult.nackValid == 0)))
+  const clearRob = checked.rob
+  const fenceReady = U1(storeValid == 0) & cacheResult.ordered
+  const faultOut = pendingFault
+  const reportFault = U1(faultOut.valid != 0 and (mispredicted & faultOut.mask) == 0 and !flush)
+  const forceOrder = U1(waitingForOrder or memoryControl.fenceDmem != 0)
+  const hellaResponse = U1(hellaState == Hella.waiting and hellaDone != 0)
+  const hellaData = if hellaState == Hella.waiting and hellaShort != 0 {
     cacheResult.respData#[0..+64]
   } else {
     cacheResult.llRespData#[0..+64]
   }
-  const hellaAccessFault                   = U1(hellaState == Hella.s2) & hella_xcpt_ae_ld
+  const hellaAccessFault = U1(hellaState == Hella.s2) & hellaErrors.loadAccess
   mut completingLoads:Unsigned(bits=loadEntries) = loadSucceeded & ~loadsPending
   if cacheResponse != 0 and usesLoad != 0 {
     completingLoads#[responseLoad] = integerResult | floatResult
@@ -740,11 +672,11 @@ pub mod LSU<
   const completedLoads    = loadExecuted & (loadSucceeded | completingLoads)
   const waitsForOlderLoad = U1((searchedLoads & ~atOrAfterSearch & ~completedLoads) != 0)
   const replaySearch      = waitsForOlderLoad | olderNack | storeConflict
-  const killMemoryRequest = io_dmem_s1_kill_0_REG | (replaySearch & issuedRequest & ~fired_load_agen_REG)
+  const killMemoryRequest = killLast | (replaySearch & issuedRequest & ~addressedLoad)
   // An uncached load must reach the head and wait for all older stores.
-  const storesDrained                           = precedes<bits=stAddr>(a=stq_head, b=ldq_wakeup_e_bits_next_stq_idx__w1) == 0
-  const orderedWake                             = memoryControl.commitLoadAtRobHead != 0 and ldq_head == wakeTag and storesDrained
-  const wakeEligible                            = eligible<entries=loadEntries>(
+  const storesDrained = precedes<bits=stAddr>(a=stq_head, b=loadsOppositeTag#[(wakeSlot*stBits)..+stBits]) == 0
+  const orderedWake = memoryControl.commitLoadAtRobHead != 0 and ldq_head == wakeTag and storesDrained
+  const wakeEligible = eligible<entries=loadEntries>(
     index=wakeTag#[0..+ldAddr],
     valid=loadValid,
     addressed=loadAddrValid,
@@ -755,8 +687,8 @@ pub mod LSU<
     previous=blockedLastCycle,
     older=blockedTwoCyclesAgo,
   )
-  const storeReady                              = stq_execute_queueFeedback.io_deq_valid != 0 and faultValid == 0
-  const grant                                   = schedule(
+  const storeReady = stq_execute_queueFeedback.io_deq_valid != 0 and faultValid == 0
+  const grant = schedule(
     store=storeReady,
     full=almostFull != 0,
     load=loadAddressValid != 0,
@@ -768,9 +700,9 @@ pub mod LSU<
     retryStore=retryQueue.valid and retryRequest.uses_stq != 0,
     retryLoad=retryQueue.valid and retryRequest.uses_ldq != 0,
     ordered=orderedLastCycle,
-    wake=wakeEligible and !blockWake and (ldq_wakeup_e_bits_addr_is_uncacheable__w1 == 0 or orderedWake),
+    wake=wakeEligible and !blockWake and (loadAddrIsUncacheable#[wakeSlot] == 0 or orderedWake),
   )
-  const retrySlot:Unsigned(bits=loadEntries)    = (1 << retryRequest.ldq_idx#[0..+ldAddr])#[0..+loadEntries]
+  const retrySlot:Unsigned(bits=loadEntries) = (1 << retryRequest.ldq_idx#[0..+ldAddr])#[0..+loadEntries]
   const blockedLoads:Unsigned(bits=loadEntries) = if grant.wakeLoad {
     (1 << wakeTag#[0..+ldAddr])#[0..+loadEntries]
   } elif grant.loadAddress {
@@ -871,17 +803,14 @@ pub mod LSU<
   } else {
     retryRequest.stq_idx#[0..+stAddr]
   }
-  const loadsExecuted:Unsigned(bits=loadEntries) = loadExecuted
+  const loadsExecuted:Unsigned(bits=loadEntries)  = loadExecuted
   const loadsSucceeded:Unsigned(bits=loadEntries) = loadSucceeded
-  const retryAccepted = retryQueue.ready != 0 and enqueueRetry != 0
-  const queueStoreRetry = retryAccepted and can_enq_store_retry__w1 != 0
-  const queueLoadRetry = retryAccepted and !queueStoreRetry
-  const translatedBytes = byteMask(offset=virtualAddress#[0..+3], size=translated.mem_size)
-  const _fired_store_retry_T__w1 = memoryControl.brupdateB1MispredictMask & retryQueue.mask
-  const hellaFault = (
-    hella_xcpt_ma_ld | hella_xcpt_ma_st | hella_xcpt_pf_ld | hella_xcpt_pf_st | hella_xcpt_gf_ld | hella_xcpt_gf_st | hella_xcpt_ae_ld | hella_xcpt_ae_st
-  )
-    != 0
+  const retryAccepted                             = retryQueue.ready != 0 and enqueueRetry != 0
+  const queueStoreRetry                           = retryAccepted and canRetryStore != 0
+  const queueLoadRetry                            = retryAccepted and !queueStoreRetry
+  const translatedBytes                           = byteMask(offset=virtualAddress#[0..+3], size=translated.mem_size)
+  const retryLive                                 = !flush and (mispredicted & retryQueue.mask) == 0
+  const hellaFault                                = hellaErrors.anyFault
   if ((cacheResult.nackValid & (~cacheResult.nackIsHella) & 1) & cacheResult.nackUsesLdq & 1 & (~U1(reset)) & 1) != 0 {
     assert(loadExecuted#[cacheResult.nackLdqIdx#[0..+ldAddr]] != 0)
   }
@@ -921,7 +850,7 @@ pub mod LSU<
       invalidate=killedLoads#[entry],
       saved=savedAddress,
       translated=addressWrite,
-      accepted=exe_agen_killed_0__w1 == 0 or grant.loadRetry,
+      accepted=addressLive or grant.loadRetry,
       retry=retryAddress,
     )
     row.mask              = status.remaining
@@ -991,7 +920,7 @@ pub mod LSU<
     const addressWrite = writeStoreAddress != 0 and storeAddressIndex == entry
     const retryAddress = queueStoreRetry and retryStoreTag#[0..+stAddr] == entry
     const savedAddress = acceptSecond and second.store != 0 and second.stq#[0..+stAddr] == entry
-    const retired      = clear_store__w1 != 0 and stq_head#[0..+stAddr] == entry
+    const retired      = clearStore != 0 and stq_head#[0..+stAddr] == entry
     const flushed      = memoryControl.exception != 0 and storeCommitted#[entry] == 0 and storeSucceeded#[entry] == 0
     const status       = update<branches=branches>(
       valid=storeValid#[entry],
@@ -1006,7 +935,7 @@ pub mod LSU<
       invalidate=killedStores#[entry],
       saved=savedAddress,
       translated=addressWrite,
-      accepted=(exe_agen_killed_0__w1 == 0 or grant.storeRetry) and pageStore == 0,
+      accepted=(addressLive or grant.storeRetry) and pageStore == 0,
       retry=retryAddress,
     )
     row.mask               = status.remaining
@@ -1037,15 +966,14 @@ pub mod LSU<
     incomingDst = loadState[memoryControl.agenLdqIdx#[0..+ldAddr]%loadEntries].pdst
     retryDst    = loadState[retryRequest.ldq_idx#[0..+ldAddr]%loadEntries].pdst
     wakeupDst   = loadState[wakeTag#[0..+ldAddr]%loadEntries].pdst
-    const destination = if incomingSearch { incomingDst } elif fired_load_retry_REG != 0 { retryDst } else { wakeupDst }
+    const destination = if incomingSearch { incomingDst } elif retriedLoad != 0 { retryDst } else { wakeupDst }
     mut integerStores:Unsigned(bits=storeEntries)    = 0
     mut sources:Unsigned(bits=storeEntries*pregBits) = 0
     for entry in 0..<storeEntries {
       integerStores#[entry]                 = U1(storeUops[entry].lrs2_rtype == 0)
       sources#[(entry*pregBits)..+pregBits] = storeUops[entry].prs2
     }
-    const tag       = if forwardWriteback == 0 { loadUops[responseLoad%loadEntries].ldq_idx }
-      else { wb_ldst_forward_e_REG_uop_ldq_idx }
+    const tag       = if forwardWriteback == 0 { loadUops[responseLoad%loadEntries].ldq_idx } else { forwardLoadTag }
     const isLoad    = forwardWriteback != 0 or (usesLoad != 0 and usesStore == 0)
     const candidate = loadToStore<entries=storeEntries, loadBits=ldBits, pregBits=pregBits>(
       clock=clock,
@@ -1096,7 +1024,7 @@ pub mod LSU<
     } elif replay or storesPending#[entry] != 0 {
       storeSucceeded#[entry] = 0
     }
-    if _GEN_529__w1 != 0 and stq_clr_head_idx#[0..+stAddr] == entry {
+    if canAck != 0 and stq_clr_head_idx#[0..+stAddr] == entry {
       storeCleared#[entry] = 1
     } elif storesPending#[entry] != 0 {
       storeCleared#[entry] = 0
@@ -1109,11 +1037,10 @@ pub mod LSU<
       storesOppositeTag#[(entry*ldBits)..+ldBits] = loads.tags#[(lane*ldBits)..+ldBits]
     }
   }
-  if _GEN_597__w1 != 0 {
+  if reset or flush {
     ldq_head = 0
     ldq_tail = 0
-    const _mux_958:Unsigned(bits=stBits) = if reset { 0 } else { stq_commit_head#[0..+stBits] }
-    stq_tail = _mux_958
+    stq_tail = if reset { 0 } else { stq_commit_head#[0..+stBits] }
   } else {
     ldq_head = retiring.nextLoad
     if (memoryControl.brupdateB2Mispredict & (~memoryControl.exception) & 1) != 0 {
@@ -1124,16 +1051,16 @@ pub mod LSU<
       stq_tail = stores.nextTail
     }
   }
-  if (_GEN_597__w1 & U1(reset) & 1) != 0 {
+  if reset {
     stq_head         = 0
     stq_commit_head  = 0
     stq_execute_head = 0
   } else {
-    if clear_store__w1 != 0 {
+    if clearStore != 0 {
       stq_head = advance<entries=storeEntries>(tag=stq_head).next
     }
     stq_commit_head = retiring.nextStore
-    if (clear_store__w1 & _GEN_420__w1 & 1) != 0 {
+    if (clearStore & headFence & 1) != 0 {
       stq_execute_head = advance<entries=storeEntries>(tag=stq_execute_head).next
     } elif !storeNack {
       if !blockedStore {
@@ -1152,111 +1079,100 @@ pub mod LSU<
     hella_req_addr = io_hellacache_req_bits_addr
   }
   if hellaState == Hella.s1 {
-    hella_data_data  = 0
-    hella_xcpt_ma_ld = dtlbFeedback.io_resp_0_ma_ld
-    hella_xcpt_ma_st = dtlbFeedback.io_resp_0_ma_st
-    hella_xcpt_pf_ld = dtlbFeedback.io_resp_0_pf_ld
-    hella_xcpt_pf_st = dtlbFeedback.io_resp_0_pf_st
-    hella_xcpt_gf_ld = 0
-    hella_xcpt_gf_st = 0
-    hella_xcpt_ae_ld = dtlbFeedback.io_resp_0_ae_ld
-    hella_xcpt_ae_st = dtlbFeedback.io_resp_0_ae_st
+    hellaErrors = (
+      anyFault=(
+        dtlbFeedback.io_resp_0_ma_ld | dtlbFeedback.io_resp_0_ma_st | dtlbFeedback.io_resp_0_pf_ld | dtlbFeedback.io_resp_0_pf_st | dtlbFeedback.io_resp_0_ae_ld | dtlbFeedback.io_resp_0_ae_st
+      ) != 0,
+      loadAccess=dtlbFeedback.io_resp_0_ae_ld,
+    )
   }
   if coreRequest == 0 and grant.hellaRequest {
     hella_paddr = physicalAddress
   }
   blockedTwoCyclesAgo = blockedLastCycle
   // Would two further allocations cross the head, including wrap?
-  almostFull               = beforeFrom<stAddr>(first=stq_head, second=tailPlusTwo, origin=stq_tail)
-  wakeTag                  = oldest<entries=loadEntries>(
+  almostFull                   = beforeFrom<stAddr>(first=stq_head, second=tailPlusTwo, origin=stq_tail)
+  wakeTag                      = oldest<entries=loadEntries>(
     head=ldq_head,
     candidates=ldqAddrValid & ~(ldqVirtual | loadsExecuted | loadsSucceeded | blockedLoads | blockedLastCycle),
   )
-  retryLoadTag             = oldest<entries=loadEntries>(
+  retryLoadTag                 = oldest<entries=loadEntries>(
     head=ldq_head,
     candidates=ldqAddrValid & ldqVirtual & ~pendingRead & (((1 << loadEntries) - 1) ^ (1 << retryLoadTag#[0..+ldAddr])),
   )
-  retryStoreTag            = oldest<entries=storeEntries>(
+  retryStoreTag                = oldest<entries=storeEntries>(
     head=stq_commit_head,
     candidates=stqAddrValid & stqVirtual & (((1 << storeEntries) - 1) ^ (1 << retryStoreTag#[0..+stAddr])),
   )
-  blockedLastCycle         = blockedLoads
-  orderedLastCycle         = store_needs_order__w1 != 0
-  faultValid               = U1(
+  blockedLastCycle             = blockedLoads
+  orderedLastCycle             = waitingForOrder
+  faultValid                   = U1(
     grant.translate and faultCause != 0 and memoryControl.exception == 0 and (
         memoryControl.brupdateB1MispredictMask & translated.br_mask
       ) == 0
   )
-  faultMask                = translated.br_mask & (~memoryControl.brupdateB1ResolveMask)
-  faultRob                 = translated.rob_idx
-  faultLoad                = translated.ldq_idx
-  faultStore               = translated.stq_idx
-  faultUsesLoad            = translated.uses_ldq
-  faultCode                = faultCause
-  faultAddress             = virtualAddress
-  io_dmem_s1_kill_0_REG    = cancelLoad & cacheFire & 1
-  fired_load_agen_exec_REG = U1(grant.issue) & (~exe_agen_killed_0__w1#[0]) & 1
-  fired_load_agen_REG      = U1(grant.addressOnly) & (~exe_agen_killed_0__w1#[0]) & 1
-  fired_store_agen_REG     = U1(grant.storeAddress) & (~exe_agen_killed_0__w1#[0]) & 1
-  fired_release_0          = U1(grant.releaseLine)
-  fired_load_retry_REG     = U1(grant.loadRetry) & (
-      ~((U1(_fired_store_retry_T__w1 != 0) | memoryControl.exception) & 1)#[0]
-    ) & 1
-  fired_store_retry_REG    = U1(grant.storeRetry) & (
-      ~((U1(_fired_store_retry_T__w1 != 0) | memoryControl.exception) & 1)#[0]
-    ) & 1
-  mut _b2i_985 = U1((memoryControl.brupdateB1MispredictMask & ldq_wakeup_e_bits_uop_br_mask__w1) != 0)
-  const t12125 = U1(grant.wakeLoad) & (~((_b2i_985 | memoryControl.exception) & 1)#[0])
-  const t12126 = t12125 & 1
-  fired_load_wakeup_REG = t12126
-  mem_incoming_uop_0_br_mask = memoryControl.agenBrMask & (~memoryControl.brupdateB1ResolveMask)
-  mem_incoming_uop_0_ldq_idx = memoryControl.agenLdqIdx
-  mem_incoming_uop_0_stq_idx = memoryControl.agenStqIdx
-  mem_incoming_uop_0_pdst = memoryControl.agenPdst
+  faultMask                    = translated.br_mask & (~memoryControl.brupdateB1ResolveMask)
+  faultRob                     = translated.rob_idx
+  faultLoad                    = translated.ldq_idx
+  faultStore                   = translated.stq_idx
+  faultUsesLoad                = translated.uses_ldq
+  faultCode                    = faultCause
+  faultAddress                 = virtualAddress
+  killLast                     = cancelLoad & cacheFire & 1
+  issuedLoad                   = U1(grant.issue and addressLive)
+  addressedLoad                = U1(grant.addressOnly and addressLive)
+  addressedStore               = U1(grant.storeAddress and addressLive)
+  fired_release_0              = U1(grant.releaseLine)
+  retriedLoad                  = U1(grant.loadRetry and retryLive)
+  retriedStore                 = U1(grant.storeRetry and retryLive)
+  wokeLoad                     = U1(grant.wakeLoad and !flush and (mispredicted & wakeMask) == 0)
+  mem_incoming_uop_0_br_mask   = memoryControl.agenBrMask & (~memoryControl.brupdateB1ResolveMask)
+  mem_incoming_uop_0_ldq_idx   = memoryControl.agenLdqIdx
+  mem_incoming_uop_0_stq_idx   = memoryControl.agenStqIdx
+  mem_incoming_uop_0_pdst      = memoryControl.agenPdst
   mem_incoming_uop_0_dst_rtype = memoryControl.agenDstRtype
-  mem_incoming_uop_0_fp_val = memoryControl.agenFpVal
-  incomingLoadMeta.mask = newLoadMask & (~memoryControl.brupdateB1ResolveMask)
-  incomingLoadMeta.rob = newLoadRob
-  incomingLoadMeta.stq = newLoadTag
-  incomingLoadMeta.size = newLoadSize
-  incomingLoadMetaTail = loadsOppositeTag#[(memoryControl.agenLdqIdx#[0..+ldAddr]*stBits)..+stBits]
-  incomingStoreMeta.mask = newStoreMask & (~memoryControl.brupdateB1ResolveMask)
-  incomingStoreMeta.rob = newStoreRob
-  incomingStoreMeta.stq = newStoreTag
-  incomingStoreMeta.size = newStoreSize
-  wakeMeta.mask = ldq_wakeup_e_bits_uop_br_mask__w1 & (~memoryControl.brupdateB1ResolveMask)
-  wakeMeta.rob = ldq_wakeup_e_bits_uop_rob_idx__w1
-  wakeMeta.stq = ldq_wakeup_e_bits_uop_stq_idx__w1
-  wakeMeta.size = ldq_wakeup_e_bits_uop_mem_size__w1
-  mem_ldq_wakeup_e_bits_addr_is_uncacheable = ldq_wakeup_e_bits_addr_is_uncacheable__w1
-  wakeMetaTail = ldq_wakeup_e_bits_next_stq_idx__w1
-  retryLoadMeta.mask = loadState[retryRequest.ldq_idx#[0..+ldAddr]%loadEntries].mask & (
+  mem_incoming_uop_0_fp_val    = memoryControl.agenFpVal
+  incomingLoadMeta.mask        = newLoadMask & (~memoryControl.brupdateB1ResolveMask)
+  incomingLoadMeta.rob         = newLoadRob
+  incomingLoadMeta.stq         = newLoadTag
+  incomingLoadMeta.size        = newLoadSize
+  incomingLoadMetaTail         = loadsOppositeTag#[(memoryControl.agenLdqIdx#[0..+ldAddr]*stBits)..+stBits]
+  incomingStoreMeta.mask       = newStoreMask & (~memoryControl.brupdateB1ResolveMask)
+  incomingStoreMeta.rob        = newStoreRob
+  incomingStoreMeta.stq        = newStoreTag
+  incomingStoreMeta.size       = newStoreSize
+  wakeMeta                     = (mask=wakeMask & unresolved, rob=wakeOp.rob_idx, size=wakeOp.mem_size, stq=wakeOp.stq_idx)
+  wakeUncached                 = loadAddrIsUncacheable#[wakeSlot]
+  wakeMetaTail                 = loadsOppositeTag#[(wakeSlot*stBits)..+stBits]
+  retryLoadMeta.mask           = loadState[retryRequest.ldq_idx#[0..+ldAddr]%loadEntries].mask & (
       ~memoryControl.brupdateB1ResolveMask
     )
-  retryLoadMeta.rob = loadUops[retryRequest.ldq_idx#[0..+ldAddr]%loadEntries].rob_idx
-  retryLoadMeta.stq = loadUops[retryRequest.ldq_idx#[0..+ldAddr]%loadEntries].stq_idx
-  retryLoadMeta.size = loadUops[retryRequest.ldq_idx#[0..+ldAddr]%loadEntries].mem_size
-  retryLoadMetaTail = loadsOppositeTag#[(retryRequest.ldq_idx#[0..+ldAddr]*stBits)..+stBits]
-  retryStoreMeta.mask = storeState[retryRequest.stq_idx#[0..+stAddr]%storeEntries].mask
+  retryLoadMeta.rob            = loadUops[retryRequest.ldq_idx#[0..+ldAddr]%loadEntries].rob_idx
+  retryLoadMeta.stq            = loadUops[retryRequest.ldq_idx#[0..+ldAddr]%loadEntries].stq_idx
+  retryLoadMeta.size           = loadUops[retryRequest.ldq_idx#[0..+ldAddr]%loadEntries].mem_size
+  retryLoadMetaTail            = loadsOppositeTag#[(retryRequest.ldq_idx#[0..+ldAddr]*stBits)..+stBits]
+  retryStoreMeta.mask          = storeState[retryRequest.stq_idx#[0..+stAddr]%storeEntries].mask
     & (~memoryControl.brupdateB1ResolveMask)
-  retryStoreMeta.rob = storeUops[retryRequest.stq_idx#[0..+stAddr]%storeEntries].rob_idx
-  retryStoreMeta.stq = storeUops[retryRequest.stq_idx#[0..+stAddr]%storeEntries].stq_idx
-  retryStoreMeta.size = storeUops[retryRequest.stq_idx#[0..+stAddr]%storeEntries].mem_size
-  mem_tlb_miss_0 = tlbMiss
-  mem_tlb_uncacheable_0 = ~dtlbFeedback.io_resp_0_cacheable
-  mem_paddr_0 = requestAddress
-  stq_clr_head_idx = oldest<entries=storeEntries>(head=stq_commit_head, candidates=storeValid & ~storeCleared)
-  clr_valid = _GEN_529__w1
-  if _GEN_529__w1 != 0 {
-    clr_uop_br_mask = s_uop_br_mask__w1 & (~memoryControl.brupdateB1ResolveMask)
-    clr_uop_rob_idx = storeUops[stq_clr_head_idx#[0..+stAddr]%storeEntries].rob_idx
+  retryStoreMeta.rob           = storeUops[retryRequest.stq_idx#[0..+stAddr]%storeEntries].rob_idx
+  retryStoreMeta.stq           = storeUops[retryRequest.stq_idx#[0..+stAddr]%storeEntries].stq_idx
+  retryStoreMeta.size          = storeUops[retryRequest.stq_idx#[0..+stAddr]%storeEntries].mem_size
+  mem_tlb_miss_0               = tlbMiss
+  mem_tlb_uncacheable_0        = ~dtlbFeedback.io_resp_0_cacheable
+  mem_paddr_0                  = requestAddress
+  stq_clr_head_idx             = oldest<entries=storeEntries>(head=stq_commit_head, candidates=storeValid & ~storeCleared)
+  // Advance the second stage before capturing the next store acknowledgement.
+  ackOut    = (
+    mask=ack.mask & unresolved,
+    rob=ack.rob,
+    valid=U1(ack.valid != 0 and (mispredicted & ack.mask) == 0 and !flush),
+  )
+  ack.valid = canAck
+  if canAck != 0 {
+    ack.mask = ackMask & unresolved
+    ack.rob  = storeUops[ackSlot%storeEntries].rob_idx
   }
-  mut _b2i_987 = U1((memoryControl.brupdateB1MispredictMask & clr_uop_br_mask) != 0)
-  clr_valid_1        = clr_valid & (~((_b2i_987 | memoryControl.exception) & 1)#[0]) & 1
-  clr_uop_1_br_mask  = clr_uop_br_mask & (~memoryControl.brupdateB1ResolveMask)
-  clr_uop_1_rob_idx  = clr_uop_rob_idx
-  lcam_addr_REG      = physicalAddress
-  lcam_addr_REG_1    = cacheResult.releaseAddress
+  priorAddress       = physicalAddress
+  releaseAddress     = cacheResult.releaseAddress
   lcam_ldq_idx_reg   = wakeTag
   lcam_ldq_idx_reg_1 = retryRequest.ldq_idx
   lcam_stq_idx_reg   = retryRequest.stq_idx
@@ -1268,22 +1184,25 @@ pub mod LSU<
   } elif !grant.drain and grant.wakeLoad {
     s1Executing#[wakeTag#[0..+ldAddr]] = cacheFire
   }
-  wb_ldst_forward_e_REG_uop_br_mask    = loadState[searchLoadIndex#[0..+ldAddr]%loadEntries].mask
-    & (~memoryControl.brupdateB1ResolveMask)
-  wb_ldst_forward_e_REG_uop_rob_idx    = loadUops[searchLoadIndex#[0..+ldAddr]%loadEntries].rob_idx
-  wb_ldst_forward_e_REG_uop_ldq_idx    = loadUops[searchLoadIndex#[0..+ldAddr]%loadEntries].ldq_idx
-  wb_ldst_forward_e_REG_uop_stq_idx    = loadUops[searchLoadIndex#[0..+ldAddr]%loadEntries].stq_idx
-  wb_ldst_forward_e_REG_uop_pdst       = loadState[searchLoadIndex#[0..+ldAddr]%loadEntries].pdst
-  wb_ldst_forward_e_REG_uop_mem_size   = loadUops[searchLoadIndex#[0..+ldAddr]%loadEntries].mem_size
-  wb_ldst_forward_e_REG_uop_mem_signed = loadUops[searchLoadIndex#[0..+ldAddr]%loadEntries].mem_signed
-  wb_ldst_forward_e_REG_uop_dst_rtype  = loadUops[searchLoadIndex#[0..+ldAddr]%loadEntries].dst_rtype
-  wb_ldst_forward_e_REG_observed       = loadObserved#[searchLoadIndex#[0..+ldAddr]]
-  wb_ldst_forward_e_REG_next_stq_idx   = loadsOppositeTag#[(searchLoadIndex#[0..+ldAddr]*stBits)..+stBits]
-  wb_ldst_forward_ldq_idx_0            = searchLoadIndex
-  wb_ldst_forward_ld_addr_0            = searchAddress
-  issuedRequest                        = cacheIssued
-  const cacheableSearch = if incomingSearch or fired_load_retry_REG != 0 { mem_tlb_uncacheable_0 == 0 }
-    else { mem_ldq_wakeup_e_bits_addr_is_uncacheable == 0 }
+  const forwardIndex = searchLoadIndex#[0..+ldAddr]
+  const searchUop    = loadUops[forwardIndex%loadEntries]
+  const searchState  = loadState[forwardIndex%loadEntries]
+  forwardMeta               = (
+    kind=searchUop.dst_rtype,
+    mask=searchState.mask & unresolved,
+    pdst=searchState.pdst,
+    rob=searchUop.rob_idx,
+    size=searchUop.mem_size,
+  )
+  forwardLoadTag            = searchUop.ldq_idx
+  forwardStoreTag           = searchUop.stq_idx
+  forwardSigned             = searchUop.mem_signed
+  forwardObserved           = loadObserved#[forwardIndex]
+  forwardBoundary           = loadsOppositeTag#[(searchSlot*stBits)..+stBits]
+  wb_ldst_forward_ldq_idx_0 = searchLoadIndex
+  wb_ldst_forward_ld_addr_0 = searchAddress
+  issuedRequest             = cacheIssued
+  const cacheableSearch = if incomingSearch or retriedLoad != 0 { mem_tlb_uncacheable_0 == 0 } else { wakeUncached == 0 }
   const blockedSearch   = olderNack != 0 or waitsForOlderLoad != 0 or (storeConflict != 0 and storesFound.barriers != 0)
   forwardCandidate = U1(searchLoad and cacheableSearch and not blockedSearch)
   forwardKilled    = U1((memoryControl.brupdateB1MispredictMask & selected.mask) != 0 or memoryControl.exception != 0)
@@ -1293,46 +1212,34 @@ pub mod LSU<
   } elif storeWait != 15 {
     wrap storeWait += 1
   }
-  io_core_clr_unsafe_0_valid_REG   = U1(searchStore)
-  io_core_clr_unsafe_0_valid_REG_1 = cacheFire
-  io_core_clr_unsafe_0_valid_REG_2 = U1(searchLoad)
-    & (~fired_load_agen_REG)
-    & 1
-    & (~killMemoryRequest#[0])
-    & 1
-    & io_core_clr_unsafe_0_valid_REG_1
-    & 1
-  io_core_clr_unsafe_0_valid_REG_3 = storeViolation | loadViolation | U1(violatedLoads != 0)
-  io_core_clr_unsafe_0_bits_REG    = selected.rob
-  r_xcpt_uop_br_mask               = _mux_535 & (~memoryControl.brupdateB1ResolveMask)
-  mut _mux_1035:Unsigned(bits=robBits) = if use_mem_xcpt__w1 != 0 { faultRob#[0..<robBits] }
-    else { loadUops[faultingSlot%loadEntries].rob_idx }
-  r_xcpt_uop_rob_idx = _mux_1035
-  mut _mux_1036:U5 = if use_mem_xcpt__w1 != 0 { faultCode#[0..<4] } else { 16 }
-  r_xcpt_cause                   = _mux_1036
-  r_xcpt_badvaddr                = faultAddress#[0..<addrBits]
-  issueLoad                      = U1(grant.issue) & cacheFire & (~memoryControl.agenFpVal)
-  wakeupArbs_0_io_in_1_valid_REG = cacheFire
-  mut cacheRob:Unsigned(bits=robBits)  = if usesStore != 0 { storeUops[responseStore%storeEntries].rob_idx }
-    else { loadUops[responseLoad%loadEntries].rob_idx }
-  mut resultRob:Unsigned(bits=robBits) = if forwardWriteback == 0 { cacheRob#[0..<robBits] }
-    else { wb_ldst_forward_e_REG_uop_rob_idx#[0..<robBits] }
-  w1_valid              = wakeupArbs_0.io_in_1_ready
-    & speculativeValid
-    & 1
-    & (~((U1((memoryControl.brupdateB1MispredictMask & speculativeMask) != 0) | memoryControl.exception) & 1)#[0])
-    & 1
-  w1_bits_uop_br_mask   = speculativeMask & (~memoryControl.brupdateB1ResolveMask)
-  w1_bits_uop_pdst      = speculativeDst
-  w1_bits_uop_dst_rtype = speculativeType
-  w2_valid              = w1_valid
-    & (~((U1((memoryControl.brupdateB1MispredictMask & w1_bits_uop_br_mask) != 0) | memoryControl.exception) & 1)#[0])
-    & 1
-  w2_bits_uop_pdst      = w1_bits_uop_pdst
-  w2_bits_uop_dst_rtype = w1_bits_uop_dst_rtype
-  mut cacheKind:U2  = if usesStore != 0 { storeUops[responseStore%storeEntries].dst_rtype }
-    else { loadUops[responseLoad%loadEntries].dst_rtype }
-  mut resultKind:U2 = if forwardWriteback == 0 { cacheKind#[0..<2] } else { wb_ldst_forward_e_REG_uop_dst_rtype#[0..<2] }
+  checked       = (
+    load=searchLoad and addressedLoad == 0 and killMemoryRequest == 0 and acceptedLast != 0,
+    rob=selected.rob,
+    store=searchStore,
+    violated=storeViolation != 0 or loadViolation != 0 or violatedLoads != 0,
+  )
+  acceptedLast  = cacheFire
+  pendingFault  = (
+    address=faultAddress#[0..+addrBits],
+    cause=if useFault { faultCode#[0..+4] } else { 16 },
+    mask=chosenMask & unresolved,
+    rob=if useFault { faultRob } else { violationRob },
+    valid=U1(!reset and !flush and (violations != 0 or faultValid != 0) and (mispredicted & chosenMask) == 0),
+  )
+  issueLoad     = U1(grant.issue) & cacheFire & (~memoryControl.agenFpVal)
+  cacheAccepted = cacheFire
+
+  wake2       = wake1
+  wake2.valid = U1(wake1.valid != 0 and !flush and (mispredicted & wake1.mask) == 0)
+  wake1       = (
+    kind=speculativeType,
+    mask=speculativeMask & unresolved,
+    pdst=speculativeDst,
+    valid=U1(
+      wakeupArbs_0.io_in_1_ready != 0 and speculativeValid != 0 and !flush and (mispredicted & speculativeMask) == 0
+    ),
+  )
+
   if cacheResponse != 0 and usesStore != 0 {
     storeDebugWbData#[(64*responseStore)..+64] = responseData
   }
@@ -1409,13 +1316,7 @@ pub mod LSU<
       hellaState = Hella.ready
     }
   }
-  if reset {
-    r_xcpt_valid = 0
-  } else {
-    const _b2i_1054 = U1(_ld_xcpt_valid_T_2__w1 != 0)
-    const _b2i_1055 = U1((memoryControl.brupdateB1MispredictMask & _mux_535) != 0)
-    r_xcpt_valid = (_b2i_1054 | faultValid) & 1 & (~((_b2i_1055 | memoryControl.exception) & 1)#[0]) & 1
-  }
+
   const coreTranslation       = grant.loadAddress or grant.storeAddress or grant.popRetry
   const translationSize:U2    = if coreTranslation { translated.mem_size } elif grant.hellaRequest { 3 } else { 0 }
   const translationCommand:U5 = if coreTranslation { translated.mem_cmd }
@@ -1481,14 +1382,14 @@ pub mod LSU<
   // A retry reuses the original operation, with the queue tags of this
   // attempt. BranchQueue updates the mask separately as branches resolve.
   type Retry = (op:QueueUop, address:Unsigned(bits=addrBits))
-  const retryStore = can_enq_store_retry__w1 != 0
+  const retryStore = canRetryStore != 0
   const stSlot     = retryStoreTag#[0..+stAddr]
   const ldSlot     = retryLoadTag#[0..+ldAddr]
   mut retryOp:QueueUop = if retryStore { storeUops[stSlot%storeEntries] } else { loadUops[ldSlot%loadEntries] }
   retryOp.ldq_idx   = retryLoadTag
   retryOp.stq_idx   = retryStoreTag
-  retryOp.uses_ldq  = U1(!retryStore and can_enq_load_retry__w1 != 0)
-  retryOp.uses_stq  = can_enq_store_retry__w1
+  retryOp.uses_ldq  = U1(!retryStore and canRetryLoad != 0)
+  retryOp.uses_stq  = canRetryStore
   retryOp.pdst      = if retryStore { storeState[stSlot%storeEntries].pdst } else { loadState[ldSlot%loadEntries].pdst }
   retryOp.exception = if retryStore { storeState[stSlot%storeEntries].exception }
     else { loadState[ldSlot%loadEntries].exception }
@@ -1514,7 +1415,6 @@ pub mod LSU<
 
   // The store execution FIFO holds a snapshot until the cache accepts it.
   type Store = (op:QueueUop, address:Unsigned(bits=addrBits), data:U64)
-  const executeSlot = stq_execute_head#[0..+stAddr]
   mut executeOp:QueueUop = storeUops[executeSlot%storeEntries]
   executeOp.stq_idx   = stq_execute_head
   executeOp.br_mask   = storeState[executeSlot%storeEntries].mask
@@ -1545,19 +1445,17 @@ pub mod LSU<
   // a waking load and a HellaCache request, in that order.
   const front     = translatedRequest != 0
   const executing = grant.drain
-  const waking    = grant.wakeLoad
-  const wakeSlot  = wakeTag#[0..+ldAddr]
   mut cacheOp:QueueUop = if front {
     translated
   } elif executing {
     storeRequest
-  } elif waking {
+  } elif grant.wakeLoad {
     loadUops[wakeSlot%loadEntries]
   } else {
     idle
   }
-  if !front and !executing and waking {
-    cacheOp.br_mask   = ldq_wakeup_e_bits_uop_br_mask__w1
+  if !front and !executing and grant.wakeLoad {
+    cacheOp.br_mask   = wakeMask
     cacheOp.pdst      = loadState[wakeSlot%loadEntries].pdst
     cacheOp.exception = loadState[wakeSlot%loadEntries].exception
   } elif !front and !executing and (grant.hellaRequest or grant.hellaReplay) {
@@ -1565,7 +1463,6 @@ pub mod LSU<
   }
   const cacheData:U64 = if front { 0 }
     elif executing { storeData(data=stq_execute_queueFeedback.io_deq_bits_data_bits, size=storeRequest.mem_size) }
-    elif !waking and !grant.hellaRequest and grant.hellaReplay { hella_data_data }
     else { 0 }
   io_ptw_req_valid                = dtlb.io_ptw_req_valid
   io_ptw_req_bits_valid           = dtlb.io_ptw_req_bits_valid
@@ -1581,26 +1478,26 @@ pub mod LSU<
   memoryResult.irespPdst          = completed.pdst
   memoryResult.irespData          = completed.value
   memoryResult.frespValid         = floatResult
-  memoryResult.frespBrMask        = floatMask
-  memoryResult.frespRobIdx        = floatRob
-  memoryResult.frespPdst          = floatDst
-  memoryResult.frespMemSize       = floatSize
-  memoryResult.frespDstRtype      = floatKind
+  memoryResult.frespBrMask        = loadMeta.mask
+  memoryResult.frespRobIdx        = loadMeta.rob
+  memoryResult.frespPdst          = loadMeta.pdst
+  memoryResult.frespMemSize       = loadMeta.size
+  memoryResult.frespDstRtype      = loadMeta.kind
   memoryResult.frespData          = resultData
   memoryResult.disLdqIdx          = loads.tags
   memoryResult.disStqIdx          = stores.tags
   memoryResult.ldqFull            = loads.full
   memoryResult.stqFull            = stores.full
-  memoryResult.clrBsyValid        = io_core_clr_bsy_0_valid__w1
-  memoryResult.clrBsyBits         = io_core_clr_bsy_0_bits__w1
-  memoryResult.clrUnsafeValid     = io_core_clr_unsafe_0_valid__w1
-  memoryResult.clrUnsafeBits      = io_core_clr_unsafe_0_bits__w1
-  memoryResult.fenceiRdy          = io_core_fencei_rdy__w1
-  memoryResult.lxcptValid         = io_core_lxcpt_valid__w1
-  memoryResult.lxcptBrMask        = io_core_lxcpt_bits_uop_br_mask__w1
-  memoryResult.lxcptRobIdx        = io_core_lxcpt_bits_uop_rob_idx__w1
-  memoryResult.lxcptCause         = io_core_lxcpt_bits_cause__w1
-  memoryResult.lxcptBadvaddr      = io_core_lxcpt_bits_badvaddr__w1
+  memoryResult.clrBsyValid        = ackValid
+  memoryResult.clrBsyBits         = ackRob
+  memoryResult.clrUnsafeValid     = clearUnsafe
+  memoryResult.clrUnsafeBits      = clearRob
+  memoryResult.fenceiRdy          = fenceReady
+  memoryResult.lxcptValid         = reportFault
+  memoryResult.lxcptBrMask        = faultOut.mask
+  memoryResult.lxcptRobIdx        = faultOut.rob
+  memoryResult.lxcptCause         = faultOut.cause
+  memoryResult.lxcptBadvaddr      = faultOut.address
   memoryResult.perfAcquire        = cacheResult.perfAcquire
   memoryResult.perfTlbMiss        = io_ptw_req_ready & dtlb.io_ptw_req_valid & 1
   memoryResult.perfRelease        = cacheResult.perfRelease
@@ -1609,7 +1506,7 @@ pub mod LSU<
     brupdateB1MispredictMask=memoryControl.brupdateB1MispredictMask,
     brupdateB1ResolveMask=memoryControl.brupdateB1ResolveMask,
     exception=memoryControl.exception,
-    forceOrder=io_dmem_force_order__w1,
+    forceOrder=forceOrder,
     llRespReady=longReady,
     releaseReady=U1(grant.releaseLine),
     reqAddr=requestAddress,
