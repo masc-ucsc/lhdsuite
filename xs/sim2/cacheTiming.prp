@@ -1,0 +1,92 @@
+const cfg         = import("../common/pyrope2/XSConfig")
+const line        = import("../cache/pyrope2/Line")
+const instruction = import("../cache/pyrope2/ICache.ICache")
+const data        = import("../cache/pyrope2/DCache.DCache")
+const scalar      = import("../mem/pyrope2/ScalarAccess")
+
+// Preinstall two lines. The requested word spans the instruction metadata
+// banks. The two data probes touch adjacent doublewords on distinct lines.
+mod warm<C>(
+  clock:Clock,
+  install:U1,
+  reset:Reset,
+  run:U1,
+  second:U1,
+) -> (conflict:U1@[], fetch:U1@[], load:U1@[], value:U32@[]) {
+  const fill:line.Block = (bits=if second != 0 { 0x5678 } else { 0x1234 << 496 }, key=(C.resetVector >> 6) + second, valid=install)
+  const i = instruction<C>(clock, reset, run, drop=line.idle, fill, pc=C.resetVector + 62)
+  const mem:scalar.Request = (address=C.resetVector + 16, command=0, data=0, size=3, store=0)
+  mut reads:[2]line.Read = nil
+  reads[0] = (address=C.resetVector, size=3, valid=run)
+  reads[1] = (address=C.resetVector + 72, size=3, valid=run)
+  const d = data<C>(
+    clock,
+    reset,
+    run,
+    enable=1,
+    injectFault=0,
+    drop=line.idle,
+    fill,
+    probe=0,
+    serial=run,
+    mem,
+    reads,
+    update=line.noUpdate,
+  )
+  fetch    = i.ready
+  load     = d.commit.ready
+  conflict = d.conflict
+  value    = i.packet#[0..+32]
+}
+pub mod cacheTiming(
+  clock:Clock,
+  reset:Reset,
+  install:U1,
+  second:U1,
+  run:U1,
+) -> (conflict:U2@[], fast:U2@[], slow:U2@[], x:U32@[], y:U32@[]) {
+  const fastC = cfg.params(iSets=8, sets=8, loadPipelineWidth=2, prefetch=false)
+  const slowC = cfg.params(
+    iSets=8,
+    sets=8,
+    loadPipelineWidth=2,
+    prefetch=false,
+    iCycles=3,
+    dCycles=4,
+    iMetaBanks=4,
+    iBanks=4,
+    dBanks=4,
+  )
+  const a     = warm<C=fastC>(clock, install, reset, run, second)
+  const b     = warm<C=slowC>(clock, install, reset, run, second)
+  fast     = (a.load << 1) | a.fetch
+  slow     = (b.load << 1) | b.fetch
+  conflict = (b.conflict << 1) | a.conflict
+  x        = a.value
+  y        = b.value
+}
+test cacheTiming.stages {
+  mut d = cacheTiming
+  tick 8 {
+    d.reset   = clock == 0
+    d.install = U1(clock == 1 or clock == 2)
+    d.second  = U1(clock == 2)
+    d.run     = U1(clock >= 3)
+    step
+    if clock == 3 {
+      assert(d.fast == 0 and d.slow == 0)
+    }
+    if clock >= 4 {
+      assert(d.fast == 3 and d.x == 0x56781234 and d.conflict == 2)
+    }
+    if clock == 4 {
+      assert(d.slow == 0)
+    }
+    if clock == 5 {
+      assert(d.slow == 1 and d.y == 0x56781234)
+    }
+    if clock >= 6 {
+      assert(d.slow == 3)
+    }
+  }
+}
