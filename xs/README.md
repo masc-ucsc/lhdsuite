@@ -62,6 +62,12 @@ The test also runs the committed program images under independent instruction an
 
 [kernel.c](programs/kernel.c) is compiled with Clang at `-O3`. The LLVM 19 image processes 19 integers using whole-register loads and stores, vector multiply-accumulate and a scalar tail. Compiler versions may generate different bytes. The assembler links each optional C file to its assembly harness by stem.
 
+### Comparing individual blocks to XiangShan
+
+Run [sim2/reference/check.sh](sim2/reference/check.sh) with NOOP_HOME set to a disposable checkout of the pinned revision with its submodules, LIVEHD set to the compiler source tree and Mill 0.12.17, Java 17, lhd and Icarus Verilog on PATH. The script adds a temporary Scala wrapper during the Mill build and removes it on exit. It uses DefaultConfig, with performance logging disabled. Only the design portion of the emitted Chisel RTL enters Icarus because it lacks support for the separate verification layer bindings.
+
+The bench compares both 18-entry age-selector outputs and the micro BTB hit on each of 8,192 cycles. A hit also checks the target, position and branch attributes. The first cycle always requests a lookup because the Chisel predictor leaves the stage-one hit register uninitialized until then. The stimulus includes held lookups, two enqueue ports, simultaneous training and replacement pressure from 64 distinct PCs. This is a sampled comparison of two blocks.
+
 ### Retirement timing
 
 Run `sim2/check_rtl.sh` from this directory with Icarus Verilog and lhd on PATH and LIVEHD set to its source directory. Set WORK to keep the generated RTL, logs and traces in a chosen directory. The script checks signatures and compares ordered retired PCs and trap causes before printing one CSV row per program. Its reference is XSSystem. The throughput program spans multiple ROB revolutions and includes a wrong-path store. Its expected count is 426 retired instructions.
