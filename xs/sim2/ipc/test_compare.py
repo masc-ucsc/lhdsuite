@@ -5,7 +5,7 @@ from forward_trace import decisions
 from retirement import groups
 from fetch_trace import predictions
 from stage_trace import FIELDS, stock, windows
-from compare import BASE, annotate, check_reference, port_events, reference_events, upstream
+from compare import BASE, annotate, check_reference, extra_mask, port_events, reference_events, upstream
 
 # addi, compressed nop, ebreak
 IMAGE = bytes.fromhex('13 05 10 00 01 00 73 00 10 00')
@@ -17,6 +17,12 @@ END 15 2'''
 
 
 class RetirementTest(unittest.TestCase):
+    def test_extra_mask(self):
+        self.assertEqual(extra_mask(TRACE, 1), 0xff00)
+        self.assertEqual(extra_mask(TRACE, 2), 0)
+        self.assertEqual(extra_mask(TRACE, 3), 0)
+        self.assertEqual(extra_mask(TRACE.replace('65280', '255'), 1), 0)
+
     def test_expanded_slots_and_relative_cycles(self):
         trace = ['PC 1 268435456 0 0 0 0', f'PC 20 {BASE} 0 1 0 0',
                  f'PC 20 {BASE+8} 0 0 0 0', f'PC 25 {BASE+12} 0 0 0 0']

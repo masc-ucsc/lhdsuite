@@ -1,0 +1,143 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+
+// LoadReplayCauses in LSQ order. WPU and misalignment-buffer replays
+// are reserved in this NewLoadUnit configuration.
+pub type Causes   = U13
+pub type Sq<C>    = Unsigned(bits=std.clog2(C.storeQueue) + 2)
+pub type Age<C>   = (flag:U1, row:Unsigned(bits=std.clog2(C.robSize)), former:U1)
+pub type Store<C> = (valid:U1, addr:Unsigned(bits=C.paBits), mask:U16, line:U1, age:Age<C>, slot:Sq<C>)
+pub type Write<C> = (valid:U1, slot:Sq<C>)
+
+pub comb classify(
+  ambiguous:U1,
+  conflict:U1,
+  fresh:U1,
+  miss:U1,
+  missing:U1,
+  multiple:U1,
+  nack:U1,
+  nc:U1,
+  nuke:U1,
+  nukeFirst:U1,
+  rar:U1,
+  raw:U1,
+  special:U1,
+  tlb:U1,
+  trouble:U1,
+  uncache:U1,
+  uncachedRetry:U1,
+) -> (bank:U1, causes:Causes, fast:U1) {
+  mut c:Causes = 0
+  if trouble != 0 {
+    c#[0]  = if uncachedRetry != 0 { nc & (missing | rar | raw | nuke | multiple) } else { uncache }
+    c#[1]  = multiple
+    c#[2]  = ambiguous
+    c#[3]  = tlb
+    c#[4]  = missing
+    c#[5]  = nack
+    c#[6]  = miss
+    c#[8]  = conflict
+    c#[9]  = rar
+    c#[10] = raw
+    c#[11] = nuke
+  }
+  c#[3]  |= special
+  causes = c
+  const data     = c#[4] != 0 and c#[0..<4] == 0 and fresh != 0
+  const rejected = c#[5] != 0 and c#[0..<5] == 0
+  const clash    = c#[8] != 0 and c#[0..<8] == 0
+  // A predicted producer arriving now may override address ambiguity.
+  // Queue capacity is checked again on the retry.
+  const retry = c#[11] != 0 and c#[0..<2] == 0 and (c#[2] == 0 or nukeFirst != 0) and c#[3..<9] == 0
+  bank = U1(clash)
+  fast = U1(data or rejected or clash or retry)
+}
+
+pub comb firstCause(causes:Causes) -> (one:Causes) {
+  one = (causes & (-causes))#[0..<13]
+}
+
+// LoadUnitS2. The same-row test distinguishes the two ROB slots even
+// across wrap. A line probe matches any overlapping byte in the line.
+pub mod LoadReplay<C=cfg.standard>(
+  addr:Unsigned(bits=C.paBits),
+  age:Age<C>,
+  buffer:U16,
+  conflict:U1,
+  grant:U1,
+  head:U1,
+  invalid:U1,
+  mask:U16,
+  miss:U1,
+  missing:U1,
+  mshr:U16,
+  multiple:U1,
+  nack:U1,
+  nc:U1,
+  predicted:U1,
+  priorFast:U1,
+  priorFirst:U1,
+  priorNuke:U1,
+  producer:Sq<C>,
+  rar:U1,
+  raw:U1,
+  retried:U1,
+  special:U1,
+  sq:U16,
+  stores:[C.storePipes]Store<C>,
+  tail:U1,
+  tlb:U1,
+  trouble:U1,
+  uncache:U1,
+  uncached:U16,
+  uncachedRetry:U1,
+  waitFor:Sq<C>,
+  writes:[2*C.storePipes]Write<C>,
+) -> (any:U1@[], bank:U1@[], causes:Causes@[], eligible:U1@[], fast:U1@[], full:U1@[], need:U1@[]) {
+  mut hit   = priorNuke
+  mut first = priorFirst
+  for i in 0..<C.storePipes {
+    const s       = stores[i]
+    const matches = if s.line != 0 { addr >> C.offsetBits == s.addr >> C.offsetBits } else { addr >> 4 == s.addr >> 4 }
+    const after   = (age.flag ^ s.age.flag ^ U1(age.row > s.age.row)) != 0
+    const same    = age.flag == s.age.flag and age.row == s.age.row and age.former == 0 and s.age.former != 0
+    if s.valid != 0 {
+      hit   |= U1(tlb == 0 and matches and (after or same) and (s.mask & mask) != 0)
+      first |= predicted & U1(s.slot == waitFor)
+    }
+  }
+  mut fresh:U1 = 0
+  for i in 0..<(2*C.storePipes) {
+    fresh |= writes[i].valid & U1(writes[i].slot == producer)
+  }
+  const covered   = ((sq | buffer | uncached) & mask) == mask and missing == 0
+  const forwarded = covered or (mshr & mask) == mask or grant != 0
+  const access    = U1(!forwarded and uncache == 0 and uncachedRetry == 0)
+  const result    = classify(
+    ambiguous=predicted & invalid,
+    conflict=(conflict & access) | (head & priorFast),
+    fresh,
+    miss=miss & access,
+    missing,
+    multiple,
+    nack=nack & access,
+    nc,
+    nuke=hit,
+    nukeFirst=first,
+    rar,
+    raw,
+    special,
+    tlb,
+    trouble,
+    uncache,
+    uncachedRetry,
+  )
+  const allow     = U1((retried | head | tail | tlb | special) == 0)
+  full     = U1(forwarded)
+  need     = access
+  eligible = allow
+  causes   = result.causes
+  bank     = result.bank
+  fast     = priorFast | (allow & result.fast)
+  any      = U1(result.causes != 0)
+}

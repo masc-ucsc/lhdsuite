@@ -6,7 +6,7 @@ given the other implementation of a replaced controller.
 import re
 import subprocess
 
-ROOTS = ('ICache', 'DCache', 'Slice', 'MissQueue', 'MSHR', 'MSHRCtl', 'MainPipe_1')
+ROOTS = ('NewLoadUnit', 'LoadQueueReplay', 'ICache', 'DCache', 'Slice', 'MissQueue', 'MSHR', 'MSHRCtl', 'MainPipe_1')
 
 
 def expose_storage(stock, header, memory, interface):
@@ -72,6 +72,7 @@ def translate(top, rtl, work, lhd, interface):
 
 
 REPLACEMENTS = {
+    'NewLoadUnit': ('LoadUnitS2', 'LoadUnitS3'),
     'ICache': ('ICacheMainPipe', 'ICachePrefetchPipe', 'ICacheMissUnit', 'ICacheDataArray', 'ICacheMetaArray'),
     'MissQueue': ('MissEntry', 'CMOUnit'),
     'DCache': ('MissEntry', 'CMOUnit', 'DCacheEccCorrect', 'DCacheEccDetect', 'DCacheEccDetect_160'),

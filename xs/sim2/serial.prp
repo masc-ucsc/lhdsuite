@@ -1,0 +1,111 @@
+const mach   = import("../backend/pyrope2/Machine")
+const csr    = import("../backend/pyrope2/CsrAccess.CsrAccess")
+const wb     = import("../backend/pyrope2/CsrWriteback")
+const select = import("../mem/pyrope2/ReplaySelect.ReplaySelect")
+const cfg    = import("../common/pyrope2/XSConfig")
+
+pub mod serial(clock:Clock, reset:Reset, send:U1, asyncReply:U1, kill:U1, ready:U1) -> (accept:U1@[], bypass:U1@[], reply:U1@[]) {
+  const r = csr(clock, reset, ready, external=1, valid=send, killed=kill, arrived=asyncReply)
+  accept = r.accept
+  reply  = r.reply
+  reg observed:U1:[reset_pin=reset] = 0
+  bypass   = observed
+  observed = r.bypass
+}
+test serial.interrupt {
+  mut d = serial
+  tick 9 {
+    d.reset      = clock == 0
+    d.send       = U1(clock == 1 or clock == 6)
+    d.asyncReply = U1(clock == 3 or clock == 8)
+    d.kill       = U1(clock == 7)
+    d.ready      = U1(clock >= 5)
+    step
+    assert(d.accept == U1(clock == 0 or clock == 5 or clock >= 7))
+    assert(d.reply == U1(clock == 3 or clock == 4))
+    assert(d.bypass == U1(clock == 3))
+  }
+}
+
+pub mod redirect(clock:Clock, reset:Reset, send:U1, former:U1, wrapRow:U1, inclusive:U1, flush:U1) -> (done:U1@[]) {
+  const r = wb.CsrWriteback<C=cfg.small>(
+    clock,
+    reset,
+    inclusive,
+    flush,
+    valid=send,
+    xret=0,
+    position=(flag=wrapRow, row=if wrapRow != 0 { 0 } else { 3 }, former=former),
+    boundary=(flag=0, former=0, row=3),
+  )
+  done = r.done
+}
+test redirect.sameRow {
+  mut d = redirect
+  tick 12 {
+    d.reset     = clock == 0
+    d.send      = U1(clock%3 == 1)
+    d.flush     = U1(clock%3 == 2)
+    d.inclusive = U1(clock < 9)
+    d.wrapRow   = U1(clock == 7)
+    d.former    = U1(clock == 1)
+    step
+    assert(d.done == U1(clock == 3))
+  }
+}
+
+pub mod recovery(error:U1, ready:U1, joined:U1) -> (direct:U1@[], enqueue:U1@[], why:U13@[]) {
+  const r = select(
+    error,
+    ready,
+    joined,
+    any=1,
+    causes=256,
+    clean=1,
+    fast=1,
+    grant=1,
+    head=3,
+    headRetry=1,
+    killed=0,
+    roundRobin=1,
+    split=0,
+    trouble=1,
+    valid=1,
+  )
+  direct  = r.direct
+  enqueue = r.enqueue
+  why     = r.selected
+}
+test recovery.lateError {
+  mut d = recovery
+  tick 8 {
+    d.error  = clock#[0]
+    d.ready  = clock#[1]
+    d.joined = clock#[2]
+    step
+    assert(d.direct == U1(clock%2 == 0))
+    assert(d.enqueue == U1(clock%4 != 2))
+    assert(d.why == (if clock >= 4 { 1 } elif clock%2 == 0 { 256 } else { 32 }))
+  }
+}
+
+pub mod csrFlush(id:U12, old:U64, data:U64, write:U1) -> (flush:U1@[]) {
+  flush = mach.changeMode<C=cfg.standard>(id, old, data, write)
+}
+test csrFlush.zeroCrossing {
+  mut d = csrFlush
+  tick 9 {
+    d.id    = if clock < 5 { 0x300 } else { 8 }
+    d.write = U1(clock != 3)
+    d.old   = if clock == 1 or clock == 2 { 0x600 } elif clock == 7 { 1 } else { 0 }
+    d.data  = if clock == 2 { 0x200 }
+      elif clock == 1 { 0 }
+      elif clock == 4 { 8 }
+      elif clock < 5 { 0x600 }
+      elif clock == 5 { 128 }
+      elif clock == 7 { 0 }
+      else { 3 }
+    step
+    assert(d.flush == U1(clock <= 1 or clock > 5))
+  }
+}

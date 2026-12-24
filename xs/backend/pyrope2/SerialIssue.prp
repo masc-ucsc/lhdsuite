@@ -1,0 +1,43 @@
+const cfg       = import("../../common/pyrope2/XSConfig")
+const access    = import("CsrAccess.CsrAccess")
+const writeback = import("CsrWriteback")
+
+// Ordered operations keep their ROB head until the execution grant.
+// No younger instruction can cancel this CSR, including during writeback.
+pub mod SerialIssue<C=cfg.standard>(change:U1, clock:Clock, reset:Reset, slot:Unsigned(bits=C.opBits), valid:U1, x:U32) -> (grant:U1@[]) {
+  const op        = x#[0..+7]
+  const csr       = op == 0x73 and x#[12..+2] != 0
+  const setup     = C.hasVPU and op == 0x57 and x#[12..+3] == 7
+  const dependent = op == 0x57 or op == 7 or op == 39
+
+  // From the previous retirement through drain and issue to CSR.in.
+  reg active:U1:[reset_pin=reset] = 0
+  reg issue:U5:[reset_pin=reset]  = 0
+  const launch  = valid & (active ^ 1)
+  const request = issue#[4]
+  issue = (issue#[0..+4] << 1) | (launch & U1(csr))
+  const reply = access(clock, reset, valid=request, external=0, arrived=0, killed=0, ready=1)
+  const position:writeback.Position<C> = (flag=0, former=0, row=slot#[0..<C.robBits])
+  const wb = writeback.CsrWriteback<C>(clock, reset, position, boundary=position, valid=reply.reply, flush=0, inclusive=0, xret=0)
+  // Writeback to ROB completion. A mode change must also complete the
+  // flush handshake before retirement can restart the fetch pipeline.
+  reg completion:U4:[reset_pin=reset] = 0
+  reg drain:U4:[reset_pin=reset]      = 0
+  const complete = completion#[3]
+  const flushed  = drain#[3]
+  completion = (completion#[0..+3] << 1) | wb.done
+  drain      = (drain#[0..+3] << 1) | (complete & change)
+  const responded = if change != 0 { flushed } else { complete }
+
+  // VSET issues on the integer side. Wakeup crosses into vector issue
+  // and execution. Intervening scalar work overlaps this dependency.
+  // Dispatch to ALU3 input takes three cycles, then writeback and retirement.
+  reg vset:U5:[reset_pin=reset] = 0
+  reg wake:U4:[reset_pin=reset] = 0
+  const configured = vset#[4]
+  const waiting    = wake != 0
+  vset   = (vset#[0..+4] << 1) | (launch & U1(setup))
+  wake   = (wake#[0..+3] << 1) | configured
+  grant  = valid & (if csr { responded } elif setup { configured } else { U1(!dependent or !waiting) })
+  active = valid & U1(csr or setup) & (grant ^ 1)
+}

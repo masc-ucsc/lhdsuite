@@ -52,6 +52,8 @@ pub mod StoreQueue<C=cfg.standard>(
   reg complete:Unsigned(bits=n):[reset_pin=reset] = 0
   mut wb = complete
   headReady = live#[first] & complete#[first] & filled#[first]
+  reg issuing:Unsigned(bits=n):[reset_pin=reset] = 0
+  mut launched:Unsigned(bits=n)     = 0
   mut issueA:[p]Unsigned(bits=b)    = 0
   mut issueD:[p]Unsigned(bits=b)    = 0
   mut bestA:[p]Unsigned(bits=b + 1) = nil
@@ -64,7 +66,7 @@ pub mod StoreQueue<C=cfg.standard>(
     comptime const j = i%p
     const entry = queue[i]
     const rank  = (i + n - first)#[0..<b]
-    if live#[i] != 0 and known#[i] == 0 and busy#[entry.a] == 0 and rank < bestA[j] {
+    if live#[i] != 0 and known#[i] == 0 and issuing#[i] == 0 and busy#[entry.a] == 0 and rank < bestA[j] {
       issueA[j] = i
       bestA[j]  = rank
     }
@@ -72,42 +74,6 @@ pub mod StoreQueue<C=cfg.standard>(
       issueD[j] = i
       bestD[j]  = rank
     }
-  }
-  // Traverse the two contiguous parts of the ring in physical order.
-  // Masking the post-wrap stores over the pre-wrap stores gives the
-  // youngest matching byte, including partially overlapping writes.
-  for j in 0..<C.loads {
-    const ld       = loads[j]
-    const distance = order.distance<C>(head, slot=ld.slot)
-    mut unknown:Unsigned(bits=n) = 0
-    mut merged:[2]U64            = 0
-    mut mask:[2]U8               = 0
-    mut blocked:[2]U8            = 0
-    for i in 0..<n {
-      const st    = addr[i]
-      const older = live#[i] != 0 and order.distance<C>(head, slot=queue[i].slot) < distance
-      unknown#[i] = U1(older and known#[i] == 0)
-      if older and known#[i] != 0 and st.word == ld.word {
-        const section = U1(i < first)
-        const shifted = (data[i] << (pos[i] << 3))#[0..+64]
-        const overlap = ld.mask & st.mask
-        for k in 0..<8 {
-          if overlap#[k] != 0 {
-            merged[section]#[8*k..+8] = shifted#[8*k..+8]
-            blocked[section]#[k]      = filled#[i] ^ 1
-          }
-        }
-        mask[section] = mask[section] | overlap
-      }
-    }
-    mut bytes = merged[0]
-    for k in 0..<8 {
-      if mask[1]#[k] != 0 {
-        bytes#[8*k..+8] = merged[1]#[8*k..+8]
-      }
-    }
-    const wait = (blocked[0] & (mask[1] ^ 255)) | blocked[1]
-    forward[j] = (data=bytes, mask=mask[0] | mask[1], blocked=U1(wait != 0), unknown=unknown)
   }
   mut nextKnown  = known
   mut nextFilled = filled
@@ -124,7 +90,21 @@ pub mod StoreQueue<C=cfg.standard>(
       mask=order.bytes(address=request.req.address, size=request.req.size),
       slot=op.slot,
     )
-    resolved[j] = (entry=matchAddr, idx=a, valid=U1(bestA[j] < n))
+    // The address issues at S0. Translation, the SQ write and nuke
+    // broadcast share S1. Suppress reissue while the address is in flight.
+    reg pending:order.Address<C>   = nil
+    reg valid:U1:[reset_pin=reset] = 0
+    reg offset:U3                  = nil
+    resolved[j]       = pending
+    resolved[j].valid = valid
+    if valid != 0 {
+      pos[pending.idx]        = offset
+      addr[pending.idx]       = pending.entry
+      nextKnown#[pending.idx] = 1
+    }
+    pending = (entry=matchAddr, idx=a, valid=U1(bestA[j] < n))
+    offset  = request.req.address#[0..+3]
+    valid   = U1(bestA[j] < n and flush == 0)
     reg pipeline:Unsigned(bits=delay):[reset_pin=reset] = 0
     reg slots:[delay]Unsigned(bits=b)                   = nil
     if pipeline#[delay - 1] != 0 {
@@ -140,15 +120,69 @@ pub mod StoreQueue<C=cfg.standard>(
       }
     }
     if bestA[j] < n {
-      pos[a]        = request.req.address#[0..+3]
-      addr[a]       = matchAddr
-      nextKnown#[a] = 1
+      launched#[a] = 1
     }
     if bestD[j] < n {
       data[d]        = values[j].data
       nextFilled#[d] = 1
     }
   }
+  // Select exactly one producer in S1. If several stores overlap and
+  // the youngest covers only part of the load, S2 must request C_SMF.
+  // The buffer can merge the stores after they leave the queue.
+  for j in 0..<C.loads {
+    const ld       = loads[j]
+    const distance = order.distance<C>(head, slot=ld.slot)
+    mut unknown:Unsigned(bits=n)  = 0
+    mut youngest:Unsigned(bits=b) = 0
+    mut found:U1                  = 0
+    mut multiple:U1               = 0
+    for i in 0..<n {
+      const st    = addr[i]
+      const older = live#[i] != 0 and order.distance<C>(head, slot=queue[i].slot) < distance
+      unknown#[i] = U1(older and known#[i] == 0)
+      if older and known#[i] != 0 and st.word == ld.word and (st.mask & ld.mask) != 0 {
+        // Wrapped entries are younger. Within each region the largest index wins.
+        if found == 0 or i < first or youngest >= first {
+          youngest = i
+        }
+        multiple = found
+        found    = 1
+      }
+    }
+    const lanes = if found != 0 { addr[youngest].mask & ld.mask } else { 0 }
+    const bytes = (data[youngest] << (pos[youngest] << 3))#[0..+64]
+    mut nuke:U1  = 0
+    mut fresh:U1 = 0
+    for k in 0..<p {
+      const st    = resolved[k]
+      const other = st.entry
+      if st.valid != 0 and unknown#[st.idx] != 0 {
+        nuke             |= U1(other.word == ld.word and (other.mask & ld.mask) != 0)
+        unknown#[st.idx] = 0
+      }
+      fresh |= U1(bestD[k] < n and issueD[k] == youngest)
+    }
+    reg select:order.Forward<C>   = nil
+    reg producer:Unsigned(bits=b) = nil
+    forward[j] = select
+    for k in 0..<p {
+      if bestD[k] < n and issueD[k] == producer {
+        forward[j].fresh = 1
+      }
+    }
+    producer = youngest
+    select   = (
+      data=bytes,
+      mask=lanes,
+      blocked=found & (filled#[youngest] ^ 1),
+      unknown=unknown,
+      multiple=multiple & U1(lanes != ld.mask),
+      nuke=nuke,
+      fresh=fresh,
+    )
+  }
+  issuing = if flush != 0 { 0 } else { launched }
   if retire != 0 {
     nextLive#[first] = 0
     wb#[first]       = 0

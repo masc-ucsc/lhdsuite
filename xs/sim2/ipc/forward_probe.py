@@ -65,6 +65,9 @@ def build(directory, out, instrument=probe):
     subprocess.run(cc + ['-o', obj, str(cpp)], cwd=directory, check=True)
     ld = ld[:ld.index('-o')]
     ld.insert(ld.index('VSimTop__ALL.a'), obj)
+    # Some single-hart builds add the disassembler object at link time.
+    if (directory/'spikedasm.o').is_file() and not any(Path(arg).name == 'spikedasm.o' for arg in ld):
+        ld.insert(ld.index('VSimTop__ALL.a'), 'spikedasm.o')
     subprocess.run(ld + ['-o', str(out / 'emu')], cwd=directory, check=True)
 
 

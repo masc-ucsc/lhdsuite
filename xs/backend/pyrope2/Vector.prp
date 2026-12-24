@@ -1,3 +1,4 @@
+const setUnit  = import("VSetFuncUnit.VSetFuncUnit")
 const reduce   = import("VectorReduce.VectorReduce")
 const line     = import("../../cache/pyrope2/Line")
 const moves    = import("VectorMove.VectorMove")
@@ -65,17 +66,27 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const fn        = x#[26..+6]
   const set       = vt.isVSet(inst=x) != 0
   const immediate = x#[30..+2] == 3
-  const config    = vt.set<C>(
-    form=if immediate { 2 } elif x#[31] != 0 { 0 } else { 1 },
-    kind=if immediate { x#[20..+10] } elif x#[31] != 0 { b } else { x#[20..+11] },
-    old=kind,
-    checkOld=1,
-    rdZero=U1(vd == 0),
-    rsZero=U1(!immediate and vs1 == 0),
-    avl=if immediate { vs1 } else { a },
-    vl=length,
+  const config    = setUnit<C>(
+    gp=a,
+    gpValid=U1(!immediate),
+    immediate=vs1,
+    immediateValid=U1(immediate),
+    immType=x#[20..+11],
+    immValid=U1(x#[31] == 0),
+    shortType=x#[20..+10],
+    shortValid=U1(immediate),
+    regType=b,
+    regValid=U1(x#[30..+2] == 2),
+    oldLmul=kind#[0..+3],
+    oldSew=kind#[3..+3],
+    oldValid=1,
+    prior=length,
+    retain=1,
+    saved=length,
     readVl=0,
     vill=0,
+    rdZero=U1(vd == 0),
+    rsZero=U1(!immediate and vs1 == 0),
   )
   const sew       = kind#[3..+2]
   const lmul      = kind#sext[0..+3]
@@ -110,16 +121,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const rightScale = if ei16 { lmul + 1 - sew } else { lmul }
   const right      = position<C>(base=vs1, bit=bitOp or compress, idx=if reduction { 0 } else { index }, size=rightSize)
   const second     = (regs[right.row] >> right.shift)#[0..+64]
-  const move       = perm.source<C>(
-    a,
-    fn,
-    form,
-    index,
-    length,
-    limit=vt.maximum<C>(kind=kind#[0..+8]),
-    second=second & alu.mask(size=rightSize),
-    vs1,
-  )
+  const move       = perm.source<C>(a, fn, form, index, length, limit=vt.maximum<C>(kind=kind#[0..+8]), second=second & alu.mask(size=rightSize), vs1)
   const left       = position<C>(base=vs2, bit=bitOp or scan, idx=if toInt { 0 } else { move.idx }, size=access.leftSize)
   const first      = (regs[left.row] >> left.shift)#[0..+64]
   const seq        = perm.prefix(
@@ -134,10 +136,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const dest       = position<C>(base=access.base, bit=predicate, idx=destIndex, size=elementSize)
   const prior      = regs[dest.row]
   const previous   = (prior >> dest.shift)#[0..+64]
-  const operand    = if reduction and index != 0 { accum }
-    elif form == 3 { vs1#sext[0..+5]#[0..+64] }
-    elif form == 4 or form == 6 { a }
-    else { second }
+  const operand    = if reduction and index != 0 { accum } elif form == 3 { vs1#sext[0..+5]#[0..+64] } elif form == 4 or form == 6 { a } else { second }
   const calc       = alu.element(a=first, b=operand, d=previous, fn, form, size=sew)
   const srcOk      = (bitOp or single or scan or vid or vt.aligned(base=vs2, scale=lmul))
     and (
@@ -164,8 +163,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     and safe
     and (!merge or vm == 0 or vs2 == 0)
     and (!fold or index == 0 or reducing != 0)
-  const okay       = C.hasVPU
-    and (set or (access.legal and (access.whole or (kind#[8] == 0 and goodMask))) or (kind#[8] == 0 and goodMask and arith))
+  const okay       = C.hasVPU and (set or (access.legal and (access.whole or (kind#[8] == 0 and goodMask))) or (kind#[8] == 0 and goodMask and arith))
   const body       = index < limit and (!fromInt or index == 0)
   const issue      = active != 0 and okay
   const needs      = memory and body and enabled
@@ -183,31 +181,11 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     sew,
     vm,
   )
-  const unit     = division<V=C.vlen>(
-    clock,
-    reset,
-    sew,
-    active=U1(startDiv),
-    sign=fn#[0],
-    flush=U1(!startDiv),
-    a=regs[left.row],
-    b=moved.operand,
-  )
+  const unit     = division<V=C.vlen>(clock, reset, sew, active=U1(startDiv), sign=fn#[0], flush=U1(!startDiv), a=regs[left.row], b=moved.operand)
   const computed = if merge { moved.result } elif fn#[1] != 0 { unit.remainder } else { unit.quotient }
   const progress = issue and (!startDiv or unit.done != 0) and (!needs or shorten or (memReady != 0 and memFault == 0))
   const advance  = !needs or shorten or field == access.last
-  const group    = indices<C>(
-    vid=U1(vid),
-    computed,
-    index,
-    length,
-    sew,
-    vm=vm | U1(merge),
-    vta=kind#[6],
-    vma=kind#[7],
-    mask=regs[0],
-    prior,
-  )
+  const group    = indices<C>(vid=U1(vid), computed, index, length, sew, vm=vm | U1(merge), vta=kind#[6], vma=kind#[7], mask=regs[0], prior)
   const cmp      = compare<C>(
     a=regs[left.row],
     b=regs[right.row],
@@ -255,18 +233,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   value = if set { config.length } elif count { seq.after } else { alu.extend(x=first, size=sew) }
   done  = U1(progress and last)
 
-  const reduced = reduce<C>(
-    data=regs[left.row],
-    seed=operand,
-    fn=fn#[0..+3],
-    index,
-    length,
-    mask=regs[0],
-    prior,
-    sew,
-    vm,
-    vta=kind#[6],
-  )
+  const reduced = reduce<C>(data=regs[left.row], seed=operand, fn=fn#[0..+3], index, length, mask=regs[0], prior, sew, vm, vta=kind#[6])
   // Element-serial operations leave masked and tail lanes undisturbed.
   const output = if memory { memData#[0..+64] }
     elif fromInt or move.insert { a }
@@ -314,7 +281,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       length = index
     } elif set {
       length = config.length
-      kind   = config.vtype
+      kind   = config.kind
     }
     if reduction {
       accum = reduced#[0..+64]

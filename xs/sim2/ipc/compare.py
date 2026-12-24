@@ -90,6 +90,23 @@ def upstream(trace, image, sig, trap):
     raise ValueError(f'no breakpoint after {len(pcs)} guest instructions, last PC {last}')
 
 
+def extra_mask(trace, words):
+    """Report store enables beyond the signature in its last 16-byte beat."""
+    if words % 2 == 0:
+        return 0
+    last = BASE + 1024 + 8 * (words - 1)
+    extra = 0
+    for line in trace.splitlines():
+        op, _, *args = line.split()
+        if op == 'TRAP':
+            break
+        if op == 'STORE':
+            address, mask = map(int, args[:2])
+            if address & ~15 == last:
+                extra |= mask & 0xff00
+    return extra
+
+
 def check_reference(status, trace):
     if 'Difftest enabled' not in status:
         raise ValueError('reference model disabled')
@@ -164,7 +181,11 @@ def compare(work, name, log):
     status = (work / f'{name}.log').read_text()
     trace = (work / f'{name}.txt').read_text()
     check_reference(status, trace)
-    ref = upstream(trace, image, path.with_suffix('.sig').read_text().split(), trap)
+    signature = path.with_suffix('.sig').read_text().split()
+    ref = upstream(trace, image, signature, trap)
+    extra = extra_mask(trace, len(signature))
+    if extra:
+        print(f'{name}: reference store mask extends beyond signature by {extra:#06x}', file=sys.stderr)
     gaps = []
     for i, (a, b) in enumerate(zip_longest(ref, port)):
         if not a or not b or a[1] != b[1]:
@@ -197,7 +218,7 @@ def compare(work, name, log):
     a, b = (s[-1][0] - s[0][0] + 1 for s in (ref, port))
     n = len(ref)
     misses = sum(mask >> 1 & 1 for _, mask in events)
-    return [name, n, a, b, f'{n/a:.3f}', f'{n/b:.3f}', point(first), point(worst), misses]
+    return [name, n, a, b, f'{n/a:.3f}', f'{n/b:.3f}', point(first), point(worst), misses, f'{extra:#06x}']
 
 
 def main():
@@ -208,7 +229,7 @@ def main():
     log = (args.work / 'run').read_text()
     rows = csv.writer(sys.stdout, lineterminator='\n')
     rows.writerow(['program', 'retired', 'xs_span', 'port_span', 'xs_ipc', 'port_ipc',
-                   'first_gap_xs_port', 'max_gap_delta_xs_port', 'port_dmiss'])
+                   'first_gap_xs_port', 'max_gap_delta_xs_port', 'port_dmiss', 'xs_extra_mask'])
     failed = False
     for name in args.names or DEFAULT:
         try:

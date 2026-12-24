@@ -256,6 +256,53 @@ python3 -B sim2/reference/ifu_swap.py "$RTL" "$WORK/paths" --block CachePaths \
   --livehd "$LIVEHD" --lhd "$(command -v "${LHD:-lhd}")" --emit-only
 ```
 
+### Load replay, CSR and vector configuration
+
+Use the same DefaultConfig RTL and compiler as above. To replay the
+seven seeds per top, run
+
+```bash
+for block in LoadUnitS2 LoadUnitS3 NewLoadUnit LoadQueueReplay NewCSR CSR VSetFuncUnit VSetUnit; do
+  python3 -B sim2/reference/ifu_swap.py "$RTL" "$WORK/$block" --block "$block" \
+    --livehd "$LIVEHD" --lhd "$(command -v "${LHD:-lhd}")" -j 12 --extra-seeds 1 7 123 987 12345 98765
+done
+```
+
+The scoreboard compares every output bit, including inactive payloads,
+for 114,684 cycles per top after initial reset. Randomized inputs exercise
+control combinations outside regular program execution. They do not
+guarantee legal transaction sequences or exhaustive coverage.
+
+| Top | What runs in Pyrope |
+|---|---|
+| LoadUnitS2 | Forwarding, store address overlap and age, cause bits and fast replay eligibility in [LoadReplay](mem/pyrope2/LoadReplay.prp) |
+| LoadUnitS3 | Fast retry, queue fallback, joined head selection and late ECC in [ReplaySelect](mem/pyrope2/ReplaySelect.prp) |
+| NewLoadUnit | Generated parent and both replacements above |
+| LoadQueueReplay | Generated replay queue, independent of the smaller manual queue in WideCore |
+| NewCSR | Request and response state machine, including asynchronous IMSIC replies |
+| CSR | NewCSR replacement and three-stage writeback with redirect filtering |
+| VSetFuncUnit | VL, VLMAX and VTYPE computation for all three forms and saved VL |
+| VSetUnit | Stock wrapper around the replacement VSetFuncUnit |
+
+The stage and CSR adapters preserve the remaining Chisel logic, including
+the CSR register file and privilege checks. To reproduce the mixed cache
+and LSU SimTop, add the two stage files to the 13 cache files above.
+Replace each matching original once in a fresh RTL build.
+
+```bash
+for block in LoadUnitS2 LoadUnitS3; do
+  python3 -B sim2/reference/ifu_swap.py "$RTL" "$WORK/paths" --block "$block" \
+    --livehd "$LIVEHD" --lhd "$(command -v "${LHD:-lhd}")" --emit-only
+done
+```
+
+WideCore uses the S2 classification, S3 selection, CSR access and
+writeback, and vector configuration logic directly. Its head-only CSR
+path has no speculative redirects during writeback. Vector memory still
+borrows scalar cache ports at the ROB head. See the
+[retirement diagnostics](sim2/ipc/README.md) for the remaining differences.
+
+
 ### Comparing individual blocks to XiangShan
 
 Run [sim2/reference/check.sh](sim2/reference/check.sh) with NOOP_HOME set to a disposable checkout of the pinned revision with its submodules, LIVEHD set to the compiler source tree and Mill 0.12.17, Java 17, lhd and Icarus Verilog on PATH. The script adds temporary Scala wrappers during the Mill build and removes them on exit. It uses DefaultConfig, with performance logging disabled. Only the design portion of the emitted Chisel RTL enters Icarus because it lacks support for the separate verification layer bindings.

@@ -1,10 +1,12 @@
-const cfg     = import("../../common/pyrope2/XSConfig")
-const line    = import("../../cache/pyrope2/Line")
-const u       = import("../../backend/pyrope2/IntUop")
-const order   = import("Order")
-const scalar  = import("ScalarAccess")
-const replay  = import("LoadQueueReplay.LoadQueueReplay")
-const predict = import("StoreSet.StoreSet")
+const choose   = import("ReplaySelect.ReplaySelect")
+const cfg      = import("../../common/pyrope2/XSConfig")
+const line     = import("../../cache/pyrope2/Line")
+const u        = import("../../backend/pyrope2/IntUop")
+const order    = import("Order")
+const scalar   = import("ScalarAccess")
+const decision = import("LoadReplay")
+const replay   = import("LoadQueueReplay.LoadQueueReplay")
+const predict  = import("StoreSet.StoreSet")
 
 type Entry<C> = (
   slot:u.Index<C>,
@@ -22,6 +24,7 @@ type Entry<C> = (
 pub mod LoadQueue<C=cfg.standard>(
   arch:[C.retireWidth]u.Retire<C>,
   barrierDone:U1,
+  bankRetry:Unsigned(bits=C.loads),
   handled:Unsigned(bits=C.loads),
   wake:[C.l2Banks + 1]line.Query,
   busy:Unsigned(bits=C.intPregs),
@@ -52,6 +55,7 @@ pub mod LoadQueue<C=cfg.standard>(
   forwarded:U1@[],
   issued:U1@[],
   loads:[C.loads]order.Match<C>@[],
+  lookup:[C.loads]order.Match<C>@[],
   oldest:Unsigned(bits=C.opBits + 1)@[],
   query:Unsigned(bits=C.loads)@[],
   reads:[C.loads]line.Read@[],
@@ -113,6 +117,7 @@ pub mod LoadQueue<C=cfg.standard>(
   mut finished:Unsigned(bits=p)  = 0
   mut replaying:Unsigned(bits=p) = 0
   mut noEntry:Unsigned(bits=p)   = 0
+  mut fast:Unsigned(bits=p)      = 0
   mut missed:Unsigned(bits=p)    = 0
   mut idx:Unsigned(bits=p*b)     = nil
   speculative = 0
@@ -130,6 +135,12 @@ pub mod LoadQueue<C=cfg.standard>(
       next#[pick[j]] = 0
     }
     issued |= U1(launch)
+    const launchAddress = (values[j] + incoming.x#sext[20..+12])#[0..+64]
+    // SQ selection is sampled one edge before the load response.
+    comptime const s1 = if d > 1 { d - 2 } else { 0 }
+    const early    = if d == 1 { launchAddress } else { address[s1] }
+    const lookupOp = if d == 1 { incoming } else { queue[stageIdx[s1]%n] }
+    lookup[j] = (slot=lookupOp.slot, word=early#[3..+61], mask=order.bytes(address=early, size=lookupOp.x#[12..+2]))
     const active               = valid#[d - 1] != 0
     const index                = stageIdx[d - 1]
     const addr                 = address[d - 1]
@@ -147,11 +158,62 @@ pub mod LoadQueue<C=cfg.standard>(
     loads[j] = entry
     beat#[j] = U1(addr#[0..+6] >= C.beatBytes)
     lines[j] = addr#[6..+58]
-    const f      = forward[j]
-    const deps   = f.unknown != 0
-    const hazard = f.blocked != 0 or (deps and (op.strict != 0 or room#[j] == 0 or (f.unknown & resolving) != 0))
+    const f = forward[j]
+    // Only an older, overlapping store should revoke this load.
+    // Remove resolving indices before allocating a RAW watch.
+    const remaining = f.unknown & unresolved & (resolving ^ ((1 << C.storeQueue) - 1))
+    const deps      = remaining != 0
+    mut nuke = f.nuke
+    for k in 0..<C.storePipes {
+      const st = resolved[k]
+      if st.valid != 0 and f.unknown#[st.idx] != 0 {
+        nuke |= U1(st.entry.word == entry.word and (st.entry.mask & entry.mask) != 0)
+      }
+    }
+    const waitingStore = U1(deps and op.strict != 0)
+    const unavailable  = U1(reply[j].ready == 0)
+    const cause        = decision.classify(
+      trouble=1,
+      uncache=0,
+      uncachedRetry=0,
+      nc=0,
+      multiple=f.multiple,
+      ambiguous=waitingStore,
+      tlb=0,
+      special=0,
+      missing=f.blocked,
+      nack=unavailable & (handled#[j] ^ 1) & (bankRetry#[j] ^ 1),
+      miss=unavailable & handled#[j],
+      conflict=bankRetry#[j],
+      rar=rarSpace#[j] ^ 1,
+      raw=U1(deps and room#[j] == 0),
+      nuke,
+      nukeFirst=0,
+      fresh=f.fresh,
+    )
+    // Each scalar pipe has its own retry lane. Split and late ECC
+    // responses exist only at the NewLoadUnit RTL boundary.
+    const route  = choose(
+      valid=U1(active),
+      killed=flush,
+      clean=U1(!misaligned),
+      trouble=1,
+      causes=cause.causes,
+      any=U1(cause.causes != 0),
+      fast=cause.fast,
+      error=0,
+      split=0,
+      joined=0,
+      head=0,
+      headRetry=0,
+      roundRobin=0,
+      grant=1,
+      ready=1,
+    )
+    const why    = route.selected
+    const hazard = (f.blocked | f.multiple | waitingStore | nuke) != 0 or (deps and room#[j] == 0)
     const hold   = hazard or rarSpace#[j] == 0
-    const finish = active and (misaligned or (!hold and reply[j].ready != 0))
+    const finish = active and (misaligned or route.required == 0)
     const bad    = misaligned or reply[j].bad != 0
     const track  = finish and !bad and deps
     query#[j]    = U1(active and !bad and !hazard and reply[j].ready != 0)
@@ -159,7 +221,7 @@ pub mod LoadQueue<C=cfg.standard>(
     if finish {
       pending#[index] = 0
     }
-    watch[j]    = (valid=U1(track), entry=entry, pending=f.unknown)
+    watch[j]    = (valid=U1(track), entry=entry, pending=remaining)
     speculative |= U1(track)
     forwarded   |= U1(finish and !bad and f.mask != 0)
     blocked     |= U1(active and hold)
@@ -190,15 +252,16 @@ pub mod LoadQueue<C=cfg.standard>(
     if active and !finish {
       next#[index]  = 1
       replaying#[j] = 1
-      noEntry#[j]   = U1(rarSpace#[j] == 0)
-      missed#[j]    = U1(reply[j].ready == 0)
+      noEntry#[j]   = why#[9]
+      missed#[j]    = why#[5] | why#[6]
+      fast#[j]      = route.direct
     }
     valid = if flush != 0 { 0 } else { ((valid << 1) | U1(launch))#[0..<d] }
     for i in 0..<d {
       comptime const k = d - 1 - i
       if k == 0 {
         stageIdx[k] = pick[j]
-        address[k]  = (values[j] + incoming.x#sext[20..+12])#[0..+64]
+        address[k]  = launchAddress
       } else {
         stageIdx[k] = stageIdx[k - 1]
         address[k]  = address[k - 1]
@@ -214,6 +277,7 @@ pub mod LoadQueue<C=cfg.standard>(
     keys=lines,
     lastBeat=beat,
     again=replaying,
+    direct=fast,
     finished,
     miss=missed,
     index=idx,

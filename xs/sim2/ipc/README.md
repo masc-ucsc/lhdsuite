@@ -2,6 +2,72 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## LSU, CSR and vector setup, December 24
+
+[Current spans](results.csv) and [retirement groups](retirement.csv) cover
+22 guest images. The earlier sections below record previous checkpoints.
+Each span includes the first and last guest retirement. All 22 ordered PC
+streams, breakpoints and requested signature bytes agree. Only two programs
+match at every retirement interval. Both have a store mask discrepancy.
+
+| Program | Stock cycles | Prior WideCore | Current WideCore |
+|---|---:|---:|---:|
+| replay | 75 | 35 | 64 |
+| s2s | 56 | 9 | 55 |
+| vmove | 44 | 5 | 44 |
+| vquot | 55 | 16 | 55 |
+| s2v | 75 | 12 | 50 |
+| v2s | 72 | 13 | 52 |
+| v2v | 75 | 11 | 50 |
+| mixed | 76 | 18 | 57 |
+| partial | 83 | 62 | 100 |
+| lowpart | 66 | 62 | 100 |
+| warm | 106 | 70 | 109 |
+
+The two short vector tests request eight bytes. New unmodified stock
+traces and the instrumented runs agree on a DiffTest STORE mask of
+`0xffff`. The earlier archive recorded `0x00ff`. The comparison now
+reports store enables past the last requested byte in `xs_extra_mask`.
+The upper eight bytes are outside both signature checks. This observation
+does not establish what was written to physical memory. The two runs
+cannot establish store equivalence.
+
+Use the stock build and the same program runner as for the forwarding
+probe. The relink leaves the original emulator intact.
+
+```bash
+python3 -B sim2/ipc/serial_probe.py "$NOOP_HOME/build/verilator-compile" "$work/serial"
+EMU="$work/serial/emu" sim2/ipc/check.sh vmove vquot s2v
+```
+
+On the stock `vmove` trace, the leading group commits at probe edge
+8297. ALU0 issues the CSR at 8303, the CSR responds at 8307, and the ROB
+flushes at 8311. The FTQ redirects at 8317. Dispatch accepts VSET at 8328,
+ALU3 issues it at 8332, and the ROB commits it at 8334. The vector move
+commits at 8339. DiffTest and the internal probe have different cycle
+origins. The three successive retirement gaps are 18, 19 and 5 cycles
+in both designs. WideCore models these stage latencies at the ordered ROB
+head. It does not implement general vector issue or the full privileged
+CSR file. These tests guided the timing changes.
+
+The scalar queue now samples the youngest matching store at S1, checks
+newly resolved overlaps at S2 and distinguishes a bank retry from an
+MSHR rejection. In `replay`, retirement seven still stalls 46 cycles
+upstream versus five here. Retirement eight stalls zero versus 41.
+In `s2v`, the dependent vector load takes 31 cycles upstream and four
+here. The port can forward at the head after older stores have retired.
+Conversely, a partial mask can expose the entire cache miss. The next
+comparison needs speculative vector memory issue, per-beat store
+visibility and replay wakeup before retirement.
+
+The mixed Verilator SimTop used the 13 cache files plus LoadUnitS2 and
+LoadUnitS3. Counter, copy, pattern, calls, recurse, conflict and vmove
+matched the stock decoded traces through their breakpoints. Raw trace
+differences remained in initialization and inactive trap fields. This
+run left the stock CSR and vector paths in place. The CSR and VSET swaps
+were tested separately.
+
+
 ## Reproduce
 
 Use a clean XiangShan checkout at `d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2` with its pinned submodules. Use the standard single-hart DefaultConfig, OpenLLC and the bundled NEMU library. Keep the default unbatched, uncompressed DiffTest trace and the generated headers from that exact build. The run below used Verilator 5.032, Mill 0.12.17, Java 17 and GCC 14. Use the LiveHD revision from the suite's MODULE.bazel and its simulation runtime.

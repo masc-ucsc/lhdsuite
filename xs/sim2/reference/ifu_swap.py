@@ -12,6 +12,8 @@ import icache_swap
 import icache_arrays
 import cache_pipe_swap
 import cache_hierarchy
+import lsu_swap
+import serial_swap
 import miss_entry_swap
 import directory_swap
 import l2_storage_swap
@@ -301,7 +303,7 @@ def compare(outputs, reference, actual, block="Ifu"):
     activity = {n: p for n, p in outputs.items() if n.endswith('_valid') and 'bits_' not in n
                 and not re.search(r'_(?:msInfo|msStatus|pCrd)_[1-9]', n)} if block in (
                     "Directory", "CMOUnit", "MissEntry", "SourceB", "ICacheMainPipe", "ICachePrefetchPipe",
-                    *cache_hierarchy.ROOTS) else {}
+                    *serial_swap.BLOCKS, *lsu_swap.STAGES, *cache_hierarchy.ROOTS) else {}
     unconditional = 0
     groups = Counter()
     lanes = Counter()
@@ -476,6 +478,24 @@ def run(ref, inputs, outputs, cycles, seed, stimulus, golden, block="Ifu"):
                 values['reset'] = 1
         elif block == "ICache":
             values = traffic.drive(cycle)
+        elif block in serial_swap.BLOCKS:
+            values = {n: rng.getrandbits(p.width) for n, p in inputs.items() if n not in ("clock", "reset")}
+            if block == "CSR" and cycle % 3:
+                values["io_flush_valid"] = 0
+        elif block in ("LoadQueueReplay", "NewLoadUnit", "LoadUnitS2", "LoadUnitS3"):
+            values = {n: rng.getrandbits(p.width) for n,p in inputs.items() if n not in ("clock", "reset")}
+            values["io_redirect_valid"] = int(rng.randrange(29) == 0)
+            if block == "LoadQueueReplay":
+                for i in range(3):
+                    req = f"io_enq_{i}_bits_"
+                    values[req+"schedIndex"] %= 36
+                    cause = rng.randrange(13)
+                    for j in range(13):
+                        values[req+f"rep_info_cause_{j}"] = int(j == cause)
+            elif cycle % 3:
+                for name in values:
+                    if "exceptionVec" in name or "trigger" in name or name.endswith("kill"):
+                        values[name] = 0
         elif block == "MSHRSelector":
             # The final idle bit drops out of the elaborated priority mux.
             values = {f'io_idle_{i}': ((cycle-4) >> i) & 1 for i in range(15)}
@@ -649,7 +669,7 @@ def fetch_path(rtl):
 
 
 def write_swap(swap, rtl, content):
-    if swap.is_symlink() or (swap.exists() and swap.samefile(rtl/swap.name)):
+    if swap.is_symlink() or (swap.exists() and (rtl/swap.name).exists() and swap.samefile(rtl/swap.name)):
         raise ValueError("the output must be separate from stock RTL")
     swap.write_text(content)
     return swap
@@ -674,6 +694,10 @@ def emit_paths(work, rtl, livehd, lhd):
 
 
 def emit(block, work, rtl, livehd, lhd):
+    if block in serial_swap.BLOCKS:
+        return serial_swap.emit(block, work, rtl, lhd, interface, write_swap)
+    if block in lsu_swap.STAGES:
+        return lsu_swap.emit(block, work, rtl, lhd, interface, write_swap, namespace)
     if block in cache_hierarchy.ROOTS:
         source, wrapper = cache_hierarchy.translate(block, rtl, work, lhd, interface)
         path = work / f"{block}Linked.sv"
@@ -703,7 +727,7 @@ def main():
                         help="reuse the simulators for additional seeds, each with --cycles post-reset cycles")
     parser.add_argument("-j", type=int, default=8)
     parser.add_argument("--emit-only", action="store_true")
-    parser.add_argument("--block", choices=("CachePaths", "SourceB", "MSHRSelector", "Ifu", "IfuUncacheUnit", "FrontendTrigger", "IBuffer", "FetchPath", "PrefetchQueue", "ResolveQueue", "FtqQueues", "Ftq", "CMOUnit", "Directory", "MissEntry", "ICacheMainPipe", "ICachePrefetchPipe", "ICacheMissUnit", "DataStorage", "DCacheEccCorrect", "DCacheEccDetect", "DCacheEccDetect_160", *icache_arrays.ARRAYS, *cache_hierarchy.ROOTS), default="Ifu")
+    parser.add_argument("--block", choices=(*serial_swap.BLOCKS, *lsu_swap.STAGES, "CachePaths", "SourceB", "MSHRSelector", "Ifu", "IfuUncacheUnit", "FrontendTrigger", "IBuffer", "FetchPath", "PrefetchQueue", "ResolveQueue", "FtqQueues", "Ftq", "CMOUnit", "Directory", "MissEntry", "ICacheMainPipe", "ICachePrefetchPipe", "ICacheMissUnit", "DataStorage", "DCacheEccCorrect", "DCacheEccDetect", "DCacheEccDetect_160", *icache_arrays.ARRAYS, *cache_hierarchy.ROOTS), default="Ifu")
     args = parser.parse_args()
     block = args.block
     rtl, work, livehd = (p.resolve() for p in (args.rtl, args.work, args.livehd))
@@ -769,7 +793,7 @@ def main():
             outputs[name] = Pin(1, sum(pin.width for pin in outputs.values()))
     (work/"Replay.sv").write_text(driver(inputs, outputs, block))
     build(work/"reference", stock, rtl, args.j, livehd)
-    stock_children = args.block in ("FtqQueues", "DataStorage", "Directory", "Slice", "ICache", *icache_arrays.ARRAYS)
+    stock_children = args.block in ("CSR", "NewCSR", "FtqQueues", "DataStorage", "Directory", "Slice", "ICache", *icache_arrays.ARRAYS)
     build(work/"candidate", swap, rtl if stock_children else livehd/"tech/rtl", args.j, livehd, extra)
     if block == "Slice":
         cache_hierarchy.probe_sequence(inputs, outputs, pack, word_count, compare, work)

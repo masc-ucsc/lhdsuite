@@ -1,16 +1,17 @@
-const order      = import("../../mem/pyrope2/Order")
-const line       = import("../../cache/pyrope2/Line")
-const cfg        = import("../../common/pyrope2/XSConfig")
-const pipeFetch  = import("../../frontend/pyrope2/FetchPipeline.FetchPipeline")
-const btb        = import("../../frontend/pyrope2/MicroBtb")
-const pd         = import("../../frontend/pyrope2/PreDecode")
-const ib         = import("../../frontend/pyrope2/IBuffer")
-const rvc        = import("../../frontend/pyrope2/RvcExpander")
-const vt         = import("../../backend/pyrope2/VTypeGen")
-const u          = import("../../backend/pyrope2/IntUop")
-const engine     = import("../../backend/pyrope2/IntBackend.IntBackend")
-const commitUnit = import("CommitUnit.CommitUnit")
-const lsu        = import("../../mem/pyrope2/ScalarAccess")
+const serialIssue = import("../../backend/pyrope2/SerialIssue.SerialIssue")
+const order       = import("../../mem/pyrope2/Order")
+const line        = import("../../cache/pyrope2/Line")
+const cfg         = import("../../common/pyrope2/XSConfig")
+const pipeFetch   = import("../../frontend/pyrope2/FetchPipeline.FetchPipeline")
+const btb         = import("../../frontend/pyrope2/MicroBtb")
+const pd          = import("../../frontend/pyrope2/PreDecode")
+const ib          = import("../../frontend/pyrope2/IBuffer")
+const rvc         = import("../../frontend/pyrope2/RvcExpander")
+const vt          = import("../../backend/pyrope2/VTypeGen")
+const u           = import("../../backend/pyrope2/IntUop")
+const engine      = import("../../backend/pyrope2/IntBackend.IntBackend")
+const commitUnit  = import("CommitUnit.CommitUnit")
+const lsu         = import("../../mem/pyrope2/ScalarAccess")
 
 // Fetch from a contiguous byte window starting at fetchPC. The window
 // supplies at most decodeWidth instructions, including mixed 16/32-bit code.
@@ -28,6 +29,7 @@ pub mod WideCore<C=cfg.standard>(
   reply:[C.loads]line.Reply,
   drained:U1,
   release:[2]line.Query,
+  bankRetry:Unsigned(bits=C.loads),
   handled:Unsigned(bits=C.loads),
   wake:[C.l2Banks + 1]line.Query,
 ) -> (
@@ -57,28 +59,17 @@ pub mod WideCore<C=cfg.standard>(
   comptime const w = C.decodeWidth
   cassert(w == C.renameWidth and 2*w <= C.halfwords and C.halfwords <= 256 and C.ibufSize > w)
   wire accept:U1                         = nil
+  wire redirect:U1                       = nil
   wire clear:U1                          = nil
   wire ready:U1                          = nil
   wire restart:U64                       = nil
   wire commit:[C.retireWidth]u.Retire<C> = nil
   wire progress:u.Cursor<C>              = nil
   wire resolve:btb.Update<C>             = nil
-  const front = pipeFetch<C>(
-    clock,
-    reset,
-    ready,
-    fetchReady,
-    packet,
-    available,
-    arch=commit,
-    flush=clear,
-    restart,
-    resolve,
-    progress,
-  )
+  const front = pipeFetch<C>(clock, reset, ready, fetchReady, packet, available, arch=commit, flush=redirect, restart, resolve, progress)
   hints = front.hints
   // The redirect target drives the metadata lookup on the recovery edge.
-  fetchPC    = if clear != 0 { restart } else { front.pc }
+  fetchPC    = if redirect != 0 { restart } else { front.pc }
   prediction = front.events
   const control:vt.Control = (commit=0, committed=0, fromVl=0, setVl=0, toArch=0, walk=0, walked=0)
   const fault:ib.Fault     = (backend=0, crossPage=0, kind=if front.faults != 0 { 1 } else { 0 }, satpFlush=0)
@@ -116,19 +107,20 @@ pub mod WideCore<C=cfg.standard>(
     )
   }
   wire serial:u.Result<C> = nil
-  const back = engine<C>(drained, release, wake, handled, reply, clock, reset, inst, serial, valid=q.valid)
+  const back = engine<C>(drained, release, wake, handled, bankRetry, reply, clock, reset, inst, serial, valid=q.valid)
   stages = (back.dispatched << 7) | (back.renamed << 6) | ((q.valid#[0] & back.accept) << 5) | front.stages
   accept = back.accept
-  clear  = back.flush
-  const op   = back.ordered.op
-  const unit = commitUnit<C=C, single=false>(
+  const op = back.ordered.op
+  wire change:U1 = nil
+  const issue = serialIssue<C>(clock, reset, valid=back.ordered.valid, x=op.inst.x, slot=op.slot, change)
+  const unit  = commitUnit<C=C, single=false>(
     clock,
     reset,
     memData,
     memReady,
     memFault,
     faultByte,
-    busy=back.ordered.valid,
+    busy=issue.grant,
     current=back.headPC,
     x=op.inst.x,
     raw=op.inst.x,
@@ -142,6 +134,7 @@ pub mod WideCore<C=cfg.standard>(
     code=back.cause,
     badAddr=back.tval,
   )
+  change = unit.change
   serial = (
     cause=unit.cause,
     dst=op.dst,
@@ -161,7 +154,7 @@ pub mod WideCore<C=cfg.standard>(
   const start  = (endPC - 2*branch.offset)#[0..+64]
   const where  = (start%C.halfwords)/2 + branch.offset
   const kind   = pd.decode<C>(inst=branch.x, rvc=0, valid=1)
-  resolve    = (
+  resolve  = (
     valid=U1(back.flush != 0 and back.trap == 0 and back.progress.valid != 0 and kind.kind != 0 and where < C.halfwords),
     start=start,
     target=back.next,
@@ -169,9 +162,22 @@ pub mod WideCore<C=cfg.standard>(
     attr=(kind.ras << 2) | kind.kind,
     taken=back.progress.taken,
   )
-  progress   = back.progress
-  commit     = back.arch
-  restart    = if back.trap != 0 { unit.handler } else { back.next }
+  progress = back.progress
+  commit   = back.arch
+  // A mode-change flush invalidates decode immediately. The redirect
+  // traverses the backend and FTQ registers before restarting prediction.
+  reg recovery:U2:[reset_pin=reset] = 0
+  reg resumePC:U64                  = nil
+  const modeChange = back.flush & unit.change & unit.commit
+  const pending    = recovery
+  const target     = resumePC
+  clear    = back.flush | U1(pending != 0)
+  redirect = (back.flush & (modeChange ^ 1)) | pending#[1]
+  restart  = if pending#[1] != 0 { target } elif back.trap != 0 { unit.handler } else { back.next }
+  if modeChange != 0 {
+    resumePC = back.next
+  }
+  recovery   = (pending#[0] << 1) | modeChange
   pc         = back.headPC
   reads      = back.reads
   memory     = back.memory
