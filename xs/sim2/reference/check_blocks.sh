@@ -13,11 +13,17 @@ if [[ $(git -C "$NOOP_HOME" rev-parse HEAD) != d42c05513be1dc1dee9e1541bbcc8bbf8
   exit 1
 fi
 if (($# == 0)); then
-  set -- Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorDivide SSIT LFST LoadQueueRAR StoreData
+  set -- Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorReduce VectorDivide SSIT LFST LoadQueueRAR StoreData
 fi
 for top in "$@"; do
   flags=()
   case "$top" in
+    VectorReduce)
+      if [[ ${VECTOR_PATCH:-0} == 1 ]]; then
+        [[ -f "$RTL/IntegerReduction.sv" ]] || { echo "Expected patched integer reduction RTL" >&2; exit 1; }
+        flags+=(-DVECTOR_PATCH)
+      fi
+      area=backend ;;
     StoreData)
       if [[ ${VECTOR_PATCH:-0} == 1 ]]; then
         grep -q out_ex_0_bits_data_vstd_activeBytes "$RTL/VStdWrapper.sv" ||

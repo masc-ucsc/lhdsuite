@@ -1,3 +1,4 @@
+const reduce   = import("VectorReduce.VectorReduce")
 const line     = import("../../cache/pyrope2/Line")
 const moves    = import("VectorMove.VectorMove")
 const compare  = import("VectorCompare.VectorCompare")
@@ -15,8 +16,9 @@ comb position<C>(base:U5, bit:Bool, idx:Unsigned(bits=C.vlBits), size:U2) -> (ro
   row   = (base + (offset >> std.clog2(C.vlen)))#[0..+5]
   shift = offset#[0..<std.clog2(C.vlen)]
 }
-// Moves, indices, comparisons and division process one register per step. The host holds x and both
-// scalar operands until done. An access fault preserves the failing vstart.
+// Moves, indices, comparisons, reductions and division process a register
+// per step. The host holds x and both scalar operands until done. An
+// access fault preserves the failing vstart.
 pub mod Vector<C=cfg.standard, buffered=false>(
   a:U64,
   active:U1,
@@ -86,7 +88,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const fromInt     = !memory and fn == 16 and form == 6 and vs2 == 0 and vm != 0
   const vid         = op == 0x57 and form == 2 and fn == 20 and vs1 == 17 and vs2 == 0
   const merge       = op == 0x57 and (form == 0 or form == 3 or form == 4) and fn == 23
-  const reduction   = form == 2 and fn < 8
+  const reduction   = op == 0x57 and form == 2 and fn < 8
   const bitOp       = form == 2 and fn >= 24 and fn <= 31
   const count       = form == 2 and fn == 16 and (vs1 == 16 or vs1 == 17)
   const iota        = form == 2 and fn == 20 and vs1 == 16
@@ -96,7 +98,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const fold        = reduction or scan or compress
   const compareMask = op == 0x57 and !mv and fn >= 24 and fn <= 31
   const predicate   = prefix or compareMask or bitOp
-  const parallel    = vid or compareMask or divide or merge
+  const parallel    = vid or compareMask or divide or merge or reduction
   const maskBit     = regs[0]#[index#[0..<std.clog2(C.vlen)]]
   const enabled     = vm != 0 or maskBit != 0 or merge
   const single      = fromInt or toInt
@@ -155,7 +157,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     !(iota or move.up) or disjoint
   }
   const arith      = op == 0x57
-    and (calc.legal != 0 or merge or divide or single or vid or move.active or scan or compress)
+    and (calc.legal != 0 or reduction or merge or divide or single or vid or move.active or scan or compress)
     and srcOk
     and dstOk
     and safe
@@ -252,19 +254,35 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   value = if set { config.length } elif count { seq.after } else { alu.extend(x=first, size=sew) }
   done  = U1(progress and last)
 
+  const reduced = reduce<C>(
+    data=regs[left.row],
+    seed=operand,
+    fn=fn#[0..+3],
+    index,
+    length,
+    mask=regs[0],
+    prior,
+    sew,
+    vm,
+    vta=kind#[6],
+  )
   // Element-serial operations leave masked and tail lanes undisturbed.
-  const reduced = if enabled { calc.result } else { operand }
-  const output  = if memory { memData }
+  const output = if memory { memData }
     elif fromInt or move.insert { a }
     elif move.active { if move.outside { 0 } else { first } }
     elif prefix { seq.bit }
     elif iota { seq.before }
     elif compress { first }
-    elif reduction { reduced }
     else { calc.result }
-  const bits    = if predicate { 1 } else { alu.mask(size=elementSize) }
-  const change  = if reduction { last } elif compress { second#[0] != 0 } else { enabled and !move.keep and !count }
-  if progress and !shorten and body and parallel {
+  const bits   = if predicate { 1 } else { alu.mask(size=elementSize) }
+  const change = if compress { second#[0] != 0 } else { enabled and !move.keep and !count }
+  // Delay the architectural write until all source registers have
+  // been read. A reduction destination may overlap either source.
+  if progress and body and reduction {
+    if last {
+      regs[dest.row] = reduced
+    }
+  } elif progress and !shorten and body and parallel {
     regs[dest.row] = if compareMask { cmp.result } else { group.result }
   } elif progress and !shorten and body and change and !set and !toInt and op != 39 {
     const clear  = (bits << dest.shift)#[0..<C.vlen]
@@ -284,7 +302,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       kind   = config.vtype
     }
     if reduction {
-      accum = reduced
+      accum = reduced#[0..+64]
     } elif scan or compress {
       accum = seq.after
     }

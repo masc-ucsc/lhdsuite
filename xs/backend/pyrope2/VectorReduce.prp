@@ -1,0 +1,55 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+
+comb join<W>(a:Unsigned(bits=W), b:Unsigned(bits=W), fn:U3) -> (value:Unsigned(bits=W)) {
+  const sign = fn#[0] << (W - 1)
+  const less = (a ^ sign) < (b ^ sign)
+  value = match fn {
+    == 0 { (a + b)#[0..<W] }
+    == 1 { a & b }
+    == 2 { a | b }
+    == 3 { a ^ b }
+    else { if less != (fn#[1] != 0) { a } else { b } }
+  }
+}
+
+// A register contributes one partial result. Masked lanes contribute the
+// identity, or another copy of the seed for idempotent min and max.
+pub comb VectorReduce<C=cfg.standard>(
+  data:Unsigned(bits=C.vlen),
+  fn:U3,
+  index:Unsigned(bits=C.vlBits),
+  length:Unsigned(bits=C.vlBits),
+  mask:Unsigned(bits=C.vlen),
+  prior:Unsigned(bits=C.vlen),
+  seed:U64,
+  sew:U2,
+  vm:U1,
+  vta:U1,
+) -> (result:Unsigned(bits=C.vlen)) {
+  result = prior
+  for k in 0..<4 {
+    comptime const w     = 8 << k
+    comptime const lanes = C.vlen/w
+    if sew == k and length != 0 {
+      const initial = seed#[0..<w]
+      const idle    = if fn >= 4 { initial } elif fn == 1 { (1 << w) - 1 } else { 0 }
+      const enabled = (mask >> index)#[0..<lanes]
+      mut tree:[lanes]Unsigned(bits=w) = nil
+      for i in 0..<lanes {
+        const take = index + i < length and (vm != 0 or enabled#[i] != 0)
+        tree[i] = if take { data#[i*w..+w] } else { idle }
+      }
+      for level in 0..<std.clog2(lanes) {
+        comptime const stride = 1 << level
+        for j in 0..<(lanes/(2*stride)) {
+          comptime const i = j*2*stride
+          tree[i] = join<W=w>(a=tree[i], b=tree[i + stride], fn)
+        }
+      }
+      if vta != 0 {
+        result = (1 << C.vlen) - 1
+      }
+      result#[0..<w] = join<W=w>(a=initial, b=tree[0], fn)
+    }
+  }
+}
