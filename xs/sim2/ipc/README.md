@@ -46,6 +46,32 @@ The largest gaps initially occurred at the same PC, 0x8000002c, just after a sto
 * In `divide`, `vrem.vv` needs only registers. Waiting for store drain took the interval from ten cycles to 38. Allowing register-only vector operations to proceed restored ten cycles on both cores. The full spans are 88 cycles in the experimental build and 70 in Pyrope. The first configuration instruction alone still takes 19 versus one.
 * In `vector`, `vle32.v` reads the 32 bytes just stored. The port previously waited for the store buffer to drain, then loaded each element. Two 16-byte requests now take eight cycles in total, down from 49. The experimental reference takes 21. The full spans are 86 cycles in the experimental build and 71 in Pyrope.
 
+### Checking the IFU in the upstream core
+
+Generate the replacement as described in [the XS guide](../../README.md#swapping-the-ifu-in-defaultconfig). Use separate output directories for the stock and hybrid Verilator builds. The hybrid uses the same SimTop and differs only in the IFU source. Keep the generated DiffTest headers, single-hart configuration and NEMU reference identical.
+
+To repeat the event comparison, set `STOCK` and `HYBRID` to absolute paths to the two emulators. Run from `lhdsuite/xs` with the pinned checkout in `NOOP_HOME`.
+
+```bash
+set -euo pipefail
+out=$(mktemp -d)
+python3 sim2/ipc/prepare.py "$out" counter copy pattern calls recurse conflict vmove
+g++ -std=c++17 -I"$NOOP_HOME/build/generated-src" sim2/ipc/read_trace.cpp -o "$out/read"
+for spec in counter:8445 copy:8353 pattern:8829 calls:8449 recurse:8687 conflict:9284 vmove:8309; do
+  name=${spec%:*}
+  for run in STOCK HYBRID; do
+    path="$out/$run-$name"
+    (cd "$NOOP_HOME" && "${!run}" --diff "$NOOP_HOME/ready-to-run/riscv64-nemu-interpreter-so" \
+      -i "$out/$name.bin" --dump-difftrace="$path" -C "${spec#*:}" --ram-size=128MB)
+    "$out/read" "$path/0.bin" >"$path.txt"
+    grep -q '^TRAP .* 3 0$' "$path.txt"
+  done
+  diff -u "$out/STOCK-$name.txt" "$out/HYBRID-$name.txt"
+done
+```
+
+All seven programs matched through the breakpoint on the pinned DefaultConfig. Comparison includes retirement cycle, PC, instruction, fusion flags, stores, refills, traps and final counters. The raw buffers contained different initial floating-point, vector, vector CSR and scratch register values and inactive trap payloads. No differing register byte took a new unequal pair of values during these runs. The all-Pyrope measurements below use WideSystem.
+
 ## Regular loops
 
 [Counter](../../programs/ipc/counter.S) increments one register 128 times, then stores the result. [Copy](../../programs/ipc/copy.S) copies 32 distinct 64-bit words across four cache lines. The signature covers every destination byte. Both start from reset with no warm-up and use the [measurement window](#measurement) below.
