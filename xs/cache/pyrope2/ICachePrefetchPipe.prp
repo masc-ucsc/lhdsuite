@@ -1,0 +1,272 @@
+const array = import("ICacheMetaArray")
+const cfg   = import("../../common/pyrope2/XSConfig")
+const miss  = import("ICacheMissUnit")
+pub type Address<C>     = Unsigned(bits=C.vaBits)
+pub type Tag<C>         = Unsigned(bits=C.paBits - 12)
+pub type Ptr<C>         = Unsigned(bits=C.ftqBits)
+pub type Ways<C>        = Unsigned(bits=C.iWays)
+pub type AddressPair<C> = (pc:Address<C>, nextLine:Address<C>, ptr:Ptr<C>, soft:U1)
+pub type Fetch<C>       = (pc:Address<C>, nextLine:Address<C>, first:miss.Set<C>, second:miss.Set<C>, cross:U1, ptr:Ptr<C>, soft:U1)
+pub type Meta<C>        = (ways:Ways<C>, mapping:miss.Mapping<C>, parity:U1)
+pub type Refill<C>      = (valid:U1, block:miss.Block<C>, index:miss.Set<C>, ways:Ways<C>, mapping:miss.Mapping<C>, corrupt:U1)
+pub type Lookup<C>      = (
+  first:miss.Set<C>,
+  second:miss.Set<C>,
+  lines:[2]Meta<C>,
+  tag:Tag<C>,
+  mmio:U1,
+  pbmt:U2,
+  ptr:Ptr<C>,
+  pc:Unsigned(bits=C.vaBits - 1),
+)
+pub type Translation<C> = (tag:Tag<C>, fault:U3, guest:U55, nonLeaf:U1, pbmt:U2)
+pub type Probe<C>       = (pc:Address<C>, index:miss.Set<C>)
+
+pub comb killed<C>(cut:Ptr<C>, ptr:Ptr<C>) -> (yes:U1) {
+  comptime const w = C.ftqBits - 1
+  yes = ptr#[w] ^ cut#[w] ^ U1(cut%C.ftqSize <= ptr%C.ftqSize)
+}
+
+// A fill can evict a matching way between the array response and enqueue.
+pub comb update<C>(index:miss.Set<C>, old:Meta<C>, refill:Refill<C>, tag:Tag<C>) -> (info:Meta<C>) {
+  mut result = old
+  if refill.valid != 0 and refill.corrupt == 0 and refill.index == index {
+    if (refill.block >> (12 - C.offsetBits)) == tag {
+      result = (mapping=refill.mapping, parity=tag#^[0..<(C.paBits - 12)] ^ refill.mapping#^[0..<(1 << (C.offsetBits - 1))], ways=refill.ways)
+    } elif refill.ways == old.ways {
+      result.ways = 0
+    }
+  }
+  info = result
+}
+
+pub mod ICachePrefetchPipe<C=cfg.standard>(
+  af:U1,
+  backendFault:U3,
+  clock:Clock,
+  cut2:Ptr<C>,
+  cut3:Ptr<C>,
+  denied:U1,
+  enable:U1,
+  entries:[2]array.Tags<C>,
+  flush:U1,
+  gp:U64,
+  gpf:U1,
+  metaReady:U1,
+  missReady:U1,
+  mmio:U1,
+  mode:U4,
+  nonLeaf:U1,
+  override2:U1,
+  override3:U1,
+  pa:Unsigned(bits=C.paBits),
+  pbmt:U2,
+  pf:U1,
+  refill:Refill<C>,
+  req:[2]Fetch<C>,
+  reset:Reset,
+  retry:U1,
+  valid:U1,
+  wayReady:U1,
+) -> (
+  both:U1@[],
+  cancel:U1@[],
+  checkAddr:Unsigned(bits=C.paBits)@[],
+  enqueue:U1@[],
+  extra:U1@[],
+  fault:U3@[],
+  first:miss.Set<C>@[],
+  full:U64@[],
+  guest:U55@[],
+  line:miss.Request<C>@[],
+  lookup:[2]Lookup<C>@[],
+  pte:U1@[],
+  read:U1@[],
+  ready:U1@[],
+  request:U1@[],
+  second:miss.Set<C>@[],
+  translate:U1@[],
+  va:Address<C>@[],
+) {
+  comptime const idx  = std.clog2(C.iSets)
+  comptime const low  = C.offsetBits - 1
+  comptime const page = 12 - C.offsetBits
+  reg occupied:U1:[reset_pin=reset]             = 0
+  reg fetch:[2]AddressPair<C>:[reset_pin=reset] = 0
+  reg exception:U3:[reset_pin=reset]            = 0
+  reg layout:U4                                 = nil
+  reg probe:[2]Probe<C>                         = nil
+  reg doubleLine:U1                             = nil
+  reg state:U3:[reset_pin=reset]                = 0
+  reg arrival:U1                                = nil
+  reg reread:U1                                 = nil
+  reg waiting:U1:[reset_pin=reset]              = 0
+  reg translated:U1:[reset_pin=reset]           = 0
+  reg saved:Translation<C>:[reset_pin=reset]    = 0
+  reg held:[2]Meta<C>:[reset_pin=reset]         = 0
+
+  // Stage two tracks fills even while an earlier request is stalled.
+  reg active:U1:[reset_pin=reset]                = 0
+  reg needed:U2:[reset_pin=reset]                = 0
+  reg sent:U2:[reset_pin=reset]                  = 0
+  reg filled:U2:[reset_pin=reset]                = 0
+  reg lines:[2]miss.Request<C>:[reset_pin=reset] = 0
+  mut hits:U2 = filled
+  for i in 0..<2 {
+    if active != 0 and refill.valid != 0 and refill.corrupt == 0 and lines[i].index == refill.index and (lines[i].block >> page)
+        == (refill.block >> page) {
+      hits#[i] = 1
+    }
+  }
+  const pending  = needed & ~hits & ~sent
+  const issue:U1 = active & U1(pending != 0)
+  request = issue
+  line    = if issue != 0 and pending#[0] != 0 { lines[0] } else { lines[1] }
+  const abort:U1 = flush | (occupied & U1(fetch[0].soft == 0) & override3 & killed<C>(cut=cut3, ptr=fetch[0].ptr))
+  cancel = abort
+  const again:U1 = (arrival | waiting) & retry
+  const pulse:U1 = (arrival | waiting) & ~retry
+  const complete = translated | pulse
+  const pc       = if again != 0 { fetch[0].pc } else { req[0].pc }
+  translate = valid | again
+  va        = (pc << 1)#[0..+C.vaBits]
+  full      = (pc << 1) | (if pc#[C.vaBits - 1] != 0 { (1 << 64) - (1 << (C.vaBits + 1)) } else { 0 })
+  mut t = saved
+  if pulse != 0 {
+    t.tag     = pa >> 12
+    t.guest   = gp#[1..<56]
+    t.nonLeaf = nonLeaf
+    t.pbmt    = pbmt
+    t.fault   = if pf != 0 { 1 } elif gpf != 0 { 2 } elif af != 0 { 3 } else { 0 }
+  }
+  const error    = if exception != 0 { exception } else { t.fault }
+  const uncached = mmio | U1(t.pbmt == 1 or t.pbmt == 2)
+  fault     = error
+  guest     = t.guest
+  pte       = t.nonLeaf
+  checkAddr = (t.tag << 12) | (fetch[0].pc#[0..<11] << 1)
+
+  // Stage one can retry the TLB and metadata independently. A software
+  // prefetch bypasses the way queue but still competes for miss slots.
+  const offer:U1 = U1(state == 3 or (state == 0 and complete != 0)) & U1(refill.valid == 0) & ~abort & U1(fetch[0].soft == 0)
+  enqueue = offer
+  const blocked = issue != 0
+  mut phase = state
+  if abort != 0 {
+    phase = 0
+  } elif state == 0 and occupied != 0 {
+    phase = if complete == 0 { 1 } elif (offer & wayReady) == 0 { 3 } elif blocked { 4 } else { 0 }
+  } elif state == 1 and complete != 0 {
+    phase = if metaReady != 0 { 3 } else { 2 }
+  } elif state == 2 and metaReady != 0 {
+    phase = 3
+  } elif state == 3 and ((offer & wayReady) | fetch[0].soft) != 0 {
+    phase = if blocked { 4 } else { 0 }
+  } elif state == 4 and !blocked {
+    phase = 0
+  }
+  const leave:U1   = U1(phase == 0) & occupied & ~abort
+  const forward:U1 = leave & enable
+  const reject:U1  = valid & U1(req[0].soft == 0) & (
+      (override2 & killed<C>(cut=cut2, ptr=req[0].ptr)) | (override3 & killed<C>(cut=cut3, ptr=req[0].ptr))
+    )
+  const take:U1    = U1(phase == 0) & metaReady & ~reject & ~abort
+  const fire:U1    = take & valid
+  ready = take
+
+  mut info:[2]Meta<C> = nil
+  mut want:U2         = 0
+  for i in 0..<2 {
+    const useLine = U1(i == 0) | doubleLine
+    mut prev = held[i]
+    if ((arrival | reread) & useLine) != 0 {
+      prev.ways    = 0
+      prev.mapping = 0
+      prev.parity  = 0
+      for j in 0..<C.iWays {
+        comptime const mapWidth = 1 << (C.offsetBits - 1)
+        comptime const bits     = C.paBits - 12 + mapWidth + 2
+        const entry = entries[i]#[j*bits..+bits]
+        if entry#[bits - 1] != 0 and entry#[(mapWidth + 1)..<(bits - 1)] == t.tag {
+          prev.ways#[j] = 1
+          prev.mapping  = prev.mapping | entry#[1..+mapWidth]
+          prev.parity   = prev.parity | entry#[0]
+        }
+      }
+    }
+    info[i]  = update<C>(index=probe[i].index, old=prev, refill, tag=t.tag)
+    want#[i] = useLine & U1(info[i].ways == 0 and error == 0 and denied == 0 and uncached == 0)
+    if forward != 0 {
+      lines[i].index = probe[i].index
+      lines[i].block = (t.tag << page) | probe[i].pc#[low..+page]
+    }
+  }
+  held = info
+  mut blocks:[2]Lookup<C> = nil
+  for i in 0..<2 {
+    blocks[i].ptr    = fetch[i].ptr
+    blocks[i].pc     = fetch[i].pc#[0..<(C.vaBits - 1)]
+    blocks[i].first  = fetch[i].pc#[low..+idx]
+    blocks[i].second = fetch[i].nextLine#[low..+idx]
+    blocks[i].tag    = t.tag
+    blocks[i].mmio   = uncached
+    blocks[i].pbmt   = t.pbmt
+  }
+  blocks[0].lines[0] = if layout#[2] != 0 { info[1] } else { info[0] }
+  if (layout & 12) == 0 {
+    blocks[0].lines[1] = info[1]
+  }
+  blocks[1].lines[0] = if (layout & 5) != 0 { info[0] } else { info[1] }
+  if (layout & 10) == 0 {
+    blocks[1].lines[1] = info[1]
+  }
+  lookup = blocks
+  extra  = U1(fetch[1].soft == 0) & U1(layout != 0 and error == 0)
+
+  // Two predicted blocks can share a line, reverse the ports or span
+  // distinct lines. Keep the selected addresses stable for metadata retries.
+  mut incoming:[2]Probe<C> = nil
+  incoming[0].pc    = req[0].pc
+  incoming[0].index = req[0].first
+  incoming[1].pc    = req[0].nextLine
+  incoming[1].index = req[0].second
+  if mode#[2] != 0 {
+    incoming[0].pc    = req[1].pc
+    incoming[0].index = req[1].first
+    incoming[1].pc    = req[1].nextLine
+    incoming[1].index = req[1].second
+  } elif mode#[3] != 0 {
+    incoming[1].pc    = req[1].pc
+    incoming[1].index = req[1].first
+  }
+  const dual          = req[0].cross | (if mode#[0] != 0 { req[1].cross } else { U1(mode != 0) })
+  const repeatMeta:U1 = U1((state == 1 and complete != 0) or state == 2)
+  read   = repeatMeta | valid
+  first  = if repeatMeta != 0 { probe[0].index } else { incoming[0].index }
+  second = if repeatMeta != 0 { probe[1].index } else { incoming[1].index }
+  both   = if repeatMeta != 0 { doubleLine } else { dual }
+  filled = if (active != 0 and issue == 0) or flush != 0 { 0 } else { hits }
+  active = ~flush & (forward | issue)
+  if forward != 0 {
+    sent   = 0
+    needed = want
+  } elif (issue & missReady) != 0 {
+    sent = sent | (if pending#[0] != 0 { 1 } else { 2 })
+  }
+  saved      = t
+  translated = (~abort & ~leave) & complete
+  waiting    = ~abort & again
+  arrival    = fire
+  reread     = repeatMeta & metaReady
+  occupied   = ~abort & (fire | (occupied & ~leave))
+  state      = phase
+  if fire != 0 {
+    for i in 0..<2 {
+      fetch[i] = (nextLine=req[i].nextLine, pc=req[i].pc, ptr=req[i].ptr, soft=req[i].soft)
+    }
+    exception  = backendFault
+    probe      = incoming
+    doubleLine = dual
+    layout     = mode
+  }
+}

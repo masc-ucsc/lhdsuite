@@ -18,10 +18,11 @@ def connect(stock, bind, fields, wires, used):
     # Reuse only the memory-test harness. No functional signals in these wires.
     mbist = re.findall(r'^  wire [^;]*?\b(?:childBd_\w+|bd_\w+)(?: = boreChildrenBd_bore_\w+)?;$', stock, re.M)
     mbist += re.findall(r'^  assign boreChildrenBd_bore_\w+ = bd_\w+;$', stock, re.M)
-    mbist.append(re.search(r'^  L2DataStorage mbistPl \(.*?^  \);', stock, re.M | re.S)[0])
+    mbist.append(re.search(r'^  L2DataStorage(?:_[123])? mbistPl \(.*?^  \);', stock, re.M | re.S)[0])
     used.update(re.findall(r'\bboreChildrenBd_bore_\w+', '\n'.join(mbist)))
     wires.extend(mbist)
-    for b, module in enumerate(('GatedSplittedSRAM', 'GatedSplittedSRAM_1')):
+    for b in range(2):
+        module = re.search(rf"^  (GatedSplittedSRAM(?:_\d+)?) arrays_{b} ", stock, re.M)[1]
         instance = f'{module} arrays_{b}'
         body = stock.split(instance+' (', 1)[1].split('  );', 1)[0]
         ports = dict(clock='clock', reset='reset', io_en=f'launch[{b}]',

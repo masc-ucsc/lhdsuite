@@ -48,7 +48,7 @@ The largest gaps initially occurred at the same PC, 0x8000002c, just after a sto
 
 ### Checking the IFU in the upstream core
 
-Generate the replacement as described in [the XS guide](../../README.md#swapping-the-ifu-in-defaultconfig). Use separate output directories for the stock and hybrid Verilator builds. Each hybrid uses the same SimTop. Use three separate builds. Replace `Ifu.sv` alone, `IBuffer.sv` alone, then `Ftq.sv` and `ICacheMissUnit.sv` together. The last build already includes both FTQ queue children. Keep the generated DiffTest headers, single-hart configuration and NEMU reference identical.
+Generate the replacement as described in [the XS guide](../../README.md#swapping-the-ifu-in-defaultconfig). Use separate output directories for the stock and hybrid Verilator builds. Each hybrid uses the same SimTop. The first three builds replace `Ifu.sv` alone, `IBuffer.sv` alone, then `Ftq.sv` and `ICacheMissUnit.sv` together. The FTQ replacement includes both queue children. A fourth build replaces ICacheMainPipe, ICachePrefetchPipe and ICacheMissUnit together. The fifth uses [CachePaths](../../README.md#cache-controllers-and-hierarchies), adding MissEntry, CMOUnit and all four banks of Directory and DataStorage to the fourth build. Keep the generated DiffTest headers, single-hart configuration and NEMU reference identical.
 
 To repeat the event comparison, set `STOCK` and `HYBRID` to absolute paths to the two emulators. Run from `lhdsuite/xs` with the pinned checkout in `NOOP_HOME`.
 
@@ -70,7 +70,7 @@ for spec in counter:8445 copy:8353 pattern:8829 calls:8449 recurse:8687 conflict
 done
 ```
 
-All three builds matched all seven programs through the breakpoint on the pinned DefaultConfig. Comparison includes retirement cycle, PC, instruction, fusion flags, stores, refills, traps and final counters. The raw buffers contained different initial floating-point, vector, vector CSR and scratch register values and inactive trap payloads. No differing register byte took a new unequal pair of values during these runs. The all-Pyrope measurements below use WideSystem.
+The first three builds matched all seven programs through the breakpoint on the pinned DefaultConfig. Comparison includes retirement cycle, PC, instruction, fusion flags, stores, refills, traps and final counters. The raw buffers contained different initial floating-point, vector, vector CSR and scratch register values and inactive trap payloads. No differing register byte took a new unequal pair of values during these runs. The all-Pyrope measurements below use WideSystem.
 
 ## Regular loops
 

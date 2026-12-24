@@ -13,12 +13,12 @@ if [[ $(git -C "$NOOP_HOME" rev-parse HEAD) != d42c05513be1dc1dee9e1541bbcc8bbf8
   exit 1
 fi
 if (($# == 0)); then
-  set -- Ifu IBuffer PrefetchQueue ResolveQueue Ftq ICacheMissUnit ICacheDataArray ICacheMetaArray DataStorage DCacheEccDetect DCacheEccDetect_160 DCacheEccCorrect IfuUncacheUnit FrontendTrigger Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorReduce VectorDivide SSIT LFST LoadQueueRAR Forward StoreData MicroRas RasStack PathKeys AheadBtb BranchTables FtqControl FetchBuffer ICacheReplacer CompressUnit
+  set -- Ifu IBuffer PrefetchQueue ResolveQueue Ftq ICache DCache Slice MissQueue MSHR MSHRCtl MainPipe_1 MSHRSelector SourceB CMOUnit Directory MissEntry ICacheMainPipe ICachePrefetchPipe ICacheMissUnit ICacheDataArray ICacheMetaArray DataStorage DCacheEccDetect DCacheEccDetect_160 DCacheEccCorrect IfuUncacheUnit FrontendTrigger Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorReduce VectorDivide SSIT LFST LoadQueueRAR Forward StoreData MicroRas RasStack PathKeys AheadBtb BranchTables FtqControl FetchBuffer ICacheReplacer CompressUnit
 fi
 for top in "$@"; do
   flags=()
   case "$top" in
-    Ifu|IBuffer|FetchPath|PrefetchQueue|ResolveQueue|Ftq|ICacheMissUnit|ICacheDataArray|ICacheMetaArray|DataStorage|DCacheEccDetect|DCacheEccDetect_160|DCacheEccCorrect|FtqQueues|IfuUncacheUnit|FrontendTrigger)
+    Ifu|IBuffer|FetchPath|PrefetchQueue|ResolveQueue|Ftq|ICache|DCache|Slice|MissQueue|MSHR|MSHRCtl|MainPipe_1|MSHRSelector|SourceB|CMOUnit|Directory|MissEntry|ICacheMainPipe|ICachePrefetchPipe|ICacheMissUnit|ICacheDataArray|ICacheMetaArray|DataStorage|DCacheEccDetect|DCacheEccDetect_160|DCacheEccCorrect|FtqQueues|IfuUncacheUnit|FrontendTrigger)
       python3 -B sim2/reference/ifu_swap.py "$RTL" "$work/$top" --block "$top" \
         --livehd "${LIVEHD:?Set LIVEHD to the LiveHD source directory}" \
         --lhd "$(command -v "${LHD:-lhd}")" -j "${JOBS:-8}"

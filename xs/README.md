@@ -217,20 +217,44 @@ done
 
 [ICacheDataArray](cache/pyrope2/ICacheDataArray.prp) and [ICacheMetaArray](cache/pyrope2/ICacheMetaArray.prp) control the eight data banks and two interleaved tag banks. [L2DataPipe](cache/pyrope2/L2DataPipe.prp) controls the two multicycle set banks of the coupled L2 DataStorage. These three tests instantiate the same Chisel SRAM banks and memory-test wiring on both sides and compare internal commands in addition to public outputs. Memory-test pins are idle. The D-cache tests cover both SECDED detectors and the registered tag and combinational data correction paths.
 
-Run these targets with the environment above. Each default run compares 16,380 cycles after four reset cycles. To repeat the extended check, pass each additional seed to the driver with 16,388 cycles. The seven runs compare 114,684 cycles for each target.
+#### Cache controllers and hierarchies
+
+The hand-written controllers in [cache/pyrope2](cache/pyrope2) use the XS configuration. The pin adapters target the pinned DefaultConfig elaboration. The separate WideSystem still uses its earlier cache models.
+
+| Replay target | Hand-written logic in the candidate |
+|---|---|
+| ICache | ICacheMainPipe and ICachePrefetchPipe, the miss unit and both array controllers |
+| MissQueue | All 16 MissEntry instances and CMOUnit |
+| DCache | MissQueue substitutions plus both ECC detectors and correction |
+| MSHRCtl | MSHRSelector and the four-entry SourceB probe queue |
+| Slice | L2DirectoryPipe, L2DataPipe and the MSHRCtl substitutions |
+| MSHR and MainPipe_1 | Generated Pyrope only, to check the coherence state machine and main pipeline separately |
+
+The ICache demand path aligns two fetch blocks, each spanning up to two lines. It handles refill bypass, RVC alignment, PMP faults and ECC reporting. The prefetch path retries translation, checks tags and tracks fills while waiting for the way queue. MissEntry merges pending stores byte by byte with two grant beats. It tracks forwarding, retries, probes and victim blocking. The two-stage directory checks tags, reservations and RRIP state. Its tag code requires ECC with 26 to 57 tag bits. SourceB delays probes behind conflicting grants and arbitrates ready probes in two levels.
+
+[cache_hierarchy.py](sim2/reference/cache_hierarchy.py) translates the remaining hierarchy from the reference SystemVerilog to Pyrope in the work directory, compiles that Pyrope, and substitutes the manual modules. The generated parent retains the reference parameters. ICache and Slice retain physical arrays and test wiring. The Slice wrapper reconnects DataStorage across the memory clock boundary. The standalone Directory replay compares 20 internal memory signals as well as the public interface. This checks integration with the generated logic and does not establish an independent translation of every controller.
+
+Use the environment above and a separate scratch directory. Each run compares every output bit after four reset cycles, including inactive payloads. The first seed uses 16,384 total cycles and the other six each use 16,384 post-reset cycles. The selector test enumerates all 15 exposed input bits. Its last choice is implicit. ICache receives held requests and two-beat fills. SourceB receives deliberate grant conflicts. The remaining cache tests include independent pin stress and can exercise combinations outside the protocol.
 
 ```bash
-targets=(Ftq ICacheMissUnit ICacheDataArray ICacheMetaArray DataStorage DCacheEccDetect DCacheEccDetect_160 DCacheEccCorrect)
-sim2/reference/check_blocks.sh "${targets[@]}"
+targets=(Ftq ICacheMissUnit ICacheDataArray ICacheMetaArray DataStorage DCacheEccDetect DCacheEccDetect_160 DCacheEccCorrect
+         ICacheMainPipe ICachePrefetchPipe ICache MissEntry CMOUnit MissQueue DCache Directory SourceB MSHR MSHRCtl MainPipe_1 Slice)
 for block in "${targets[@]}"; do
-  for seed in 1 7 123 987 12345 98765; do
-    python3 -B sim2/reference/ifu_swap.py "$RTL" "$WORK/$block-$seed" \
-      --block "$block" --livehd "$LIVEHD" --cycles 16388 --seed "$seed"
-  done
+  python3 -B sim2/reference/ifu_swap.py "$RTL" "$WORK/$block" --block "$block" \
+    --livehd "$LIVEHD" --lhd "$(command -v "${LHD:-lhd}")" --extra-seeds 1 7 123 987 12345 98765
 done
+python3 -B sim2/reference/ifu_swap.py "$RTL" "$WORK/MSHRSelector" --block MSHRSelector \
+  --livehd "$LIVEHD" --lhd "$(command -v "${LHD:-lhd}")" --cycles 32772
 ```
 
-The [mixed emulator](sim2/ipc/README.md#checking-the-ifu-in-the-upstream-core) replaces Ftq and ICacheMissUnit together. The other array and ECC tests run at the block boundary.
+The LiveHD simulation in [cachePipelines.prp](sim2/cachePipelines.prp) uses four ways, four L2 miss slots, eight L1 data miss slots and two load pipelines. It checks a fully reserved set, a grant conflict, a masked store across a refill, a cache management request and the two fetch paths.
+
+For the [mixed emulator](sim2/ipc/README.md#checking-the-ifu-in-the-upstream-core), generate the following files in a fresh directory. Use the 13 `.sv` files in place of their namesakes in a separate SimTop build. The four Directory wrappers share one implementation, as do the four DataStorage wrappers. The `.v` files are intermediate results. This build leaves the other upstream modules, including MSHRCtl, intact.
+
+```bash
+python3 -B sim2/reference/ifu_swap.py "$RTL" "$WORK/paths" --block CachePaths \
+  --livehd "$LIVEHD" --lhd "$(command -v "${LHD:-lhd}")" --emit-only
+```
 
 ### Comparing individual blocks to XiangShan
 

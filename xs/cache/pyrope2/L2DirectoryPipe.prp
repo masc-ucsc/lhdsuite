@@ -1,0 +1,199 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const ecc  = import("DataECC")
+const rrip = import("RRIP")
+pub type Set<C>         = Unsigned(bits=std.clog2(C.l2Sets))
+pub type Way<C>         = Unsigned(bits=std.clog2(C.l2Ways))
+pub type Mask<C>        = Unsigned(bits=C.l2Ways)
+pub type Ages<C>        = Unsigned(bits=2*C.l2Ways)
+pub type Tag<C>         = Unsigned(bits=C.paBits - C.offsetBits - std.clog2(C.l2Banks) - std.clog2(C.l2Sets))
+pub type Encoded<C>     = Unsigned(bits=C.paBits - C.offsetBits - std.clog2(C.l2Banks) - std.clog2(C.l2Sets) + 7)
+pub type Policy         = (channel:U3, opcode:U3, source:U5, prefetch:U1)
+pub type Read<C>        = (tag:Tag<C>, index:Set<C>, policy:Policy, refill:U1, id:U8, all:U1, way:Way<C>)
+pub type Reservation<C> = (valid:U1, index:Set<C>, way:Way<C>, block:U1, hit:U1)
+pub type Result<C>      = (tag:Tag<C>, way:Way<C>, meta:U16)
+comb choose<C>(mask:Mask<C>, metadata:[C.l2Ways]U16, tags:[C.l2Ways]Encoded<C>) -> (result:Result<C>) {
+  comptime const n = C.paBits - C.offsetBits - std.clog2(C.l2Banks) - std.clog2(C.l2Sets)
+  mut selected:Result<C> = nil
+  selected.tag  = 0
+  selected.way  = 0
+  selected.meta = 0
+  for i in 0..<C.l2Ways {
+    if mask#[i] != 0 {
+      selected.tag  = selected.tag | tags[i]#[0..<n]
+      selected.way  = selected.way | i
+      selected.meta = selected.meta | metadata[i]
+    }
+  }
+  result = selected
+}
+
+// Tag, coherence metadata, RRIP state and origin use four independent
+// set-banked SRAMs. Their responses are sampled together at stage two.
+pub mod L2DirectoryPipe<C=cfg.standard>(
+  ages:Ages<C>,
+  busy:[C.l2Misses]Reservation<C>,
+  clock:Clock,
+  meta:[C.l2Ways]U16,
+  metaSet:Set<C>,
+  metaWrite:U1,
+  origin:Mask<C>,
+  req:Read<C>,
+  reset:Reset,
+  tagSet:Set<C>,
+  tagWrite:U1,
+  tags:[C.l2Ways]Encoded<C>,
+  valid:U1,
+  writeTag:Tag<C>,
+) -> (
+  cmoInvalid:U1@[],
+  earlyRetry:U1@[],
+  encoded:Encoded<C>@[],
+  error:U1@[],
+  hit:U1@[],
+  hold:U1@[],
+  id:U8@[],
+  index:Set<C>@[],
+  nextAges:Ages<C>@[],
+  onHit:U16@[],
+  policy:Policy@[],
+  read:U1@[],
+  ready:U1@[],
+  replMask:Mask<C>@[],
+  replacing:U1@[],
+  response:U1@[],
+  result:Result<C>@[],
+  retry:U1@[],
+  selected:Mask<C>@[],
+  snoopError:U1@[],
+  update:U1@[],
+  victim:Result<C>@[],
+) {
+  comptime const w     = C.l2Ways
+  comptime const bits  = C.paBits - C.offsetBits - std.clog2(C.l2Banks) - std.clog2(C.l2Sets)
+  comptime const banks = C.dirSetSplit
+  cassert(C.enableTagECC and bits > 25 and bits <= 57)
+  reg reading:U1:[reset_pin=reset]    = 0
+  reg lookup:Read<C>                  = nil
+  reg occupied:Mask<C>                = nil
+  reg s3:Read<C>:[reset_pin=reset]    = 0
+  reg active:U1:[reset_pin=reset]     = 0
+  reg free:Mask<C>                    = nil
+  reg blocked:U1                      = nil
+  reg delayed:U1:[reset_pin=reset]    = 0
+  reg values:[w]U16:[reset_pin=reset] = 0
+  reg keys:[w]Encoded<C>              = nil
+  reg state:Ages<C>:[reset_pin=reset] = 0
+  reg reused:Mask<C>                  = nil
+  reg selector:U10:[reset_pin=reset]  = 512
+  reg cmo:Mask<C>                     = nil
+  const refill  = active & s3.refill
+  const reserve = reading & lookup.refill
+  mut hits:Mask<C>     = 0
+  mut empty:Mask<C>    = 0
+  mut errors:Mask<C>   = 0
+  mut invalid:Mask<C>  = 0
+  mut fallback:Mask<C> = 0
+  // Metadata is packed low to high in declaration order. State is
+  // adjacent to dirty, with prefetch above clients and alias.
+  for i in 0..<w {
+    const key     = keys[i]#[0..<bits]
+    const present = values[i]#[1..+2] != 0
+    hits#[i]   = U1(present and key == s3.tag)
+    empty#[i]  = U1(!present)
+    errors#[i] = U1(keys[i] != ecc.encode<H=6, N=bits>(data=key))
+    if invalid == 0 and !present {
+      invalid#[i] = 1
+    }
+    if fallback == 0 and free#[i] != 0 {
+      fallback#[i] = 1
+    }
+  }
+  const oldest   = rrip.victim<W=w>(state=state)
+  const chosen   = if invalid != 0 { invalid } else { (1 << oldest)#[0..<w] }
+  const eviction = if (chosen & free) != 0 { chosen } else { fallback }
+  const found    = U1(hits != 0) | s3.all
+  const mask     = if s3.all != 0 { cmo } elif hits != 0 { hits } else { eviction }
+  const entry    = choose<C>(mask, metadata=values, tags=keys)
+  const exact    = choose<C>(mask=hits, metadata=values, tags=keys)
+  response   = active
+  result     = entry
+  hit        = found
+  index      = s3.index
+  policy     = s3.policy
+  error      = active & U1(s3.all == 0 and (mask & errors) != 0 and entry.meta#[1..+2] != 0)
+  snoopError = U1((hits & errors) != 0)
+  onHit      = exact.meta
+  selected   = mask
+  cmoInvalid = U1((cmo & empty) != 0 or cmo == 0)
+  replacing  = refill
+  replMask   = eviction
+  victim     = choose<C>(mask=eviction, metadata=values, tags=keys)
+  id         = s3.id
+  retry      = blocked
+  hold       = delayed
+  earlyRetry = reserve & occupied#&[..]
+  encoded    = ecc.encode<H=6, N=bits>(data=writeTag)
+
+  const p        = s3.policy
+  const release  = p.channel#[2]
+  const acquire  = p.channel#[0]
+  const train    = active & found & U1((acquire != 0 and p.opcode >= 5) or (release != 0 and p.opcode >= 6))
+  const insert   = refill & ~blocked
+  const write    = train | insert
+  const prefetch = (U1(refill == 0 and p.opcode == 5) & acquire) | (release & entry.meta#[6]) | (refill & p.prefetch)
+  const kind     = (U1((hits & reused) != 0) << 3) | (release << 2) | (prefetch << 1) | s3.refill
+  const change   = rrip.updateMask<S=C.l2Sets, W=w, dynamic=C.l2DynamicRRIP>(
+    state=state,
+    mask=mask,
+    row=s3.index,
+    hit=found,
+    invalid=U1(empty != 0),
+    kind=kind,
+    selector=selector,
+  )
+  nextAges = change.next
+  update   = write
+  if insert != 0 {
+    selector = change.psel
+  }
+  const bank     = req.index%banks
+  const conflict = (metaWrite != 0 and bank == metaSet%banks) or (tagWrite != 0 and bank == tagSet%banks) or (
+      write != 0 and bank == s3.index%banks
+    )
+  const fire     = valid & U1(!conflict)
+  ready = U1(!conflict)
+  read  = fire
+  mut reserved:Mask<C> = 0
+  for i in 0..<C.l2Misses {
+    const slot = busy[i]
+    if slot.valid != 0 and slot.index == req.index and (slot.hit | slot.block) != 0 {
+      reserved = reserved | (1 << slot.way)#[0..<w]
+    }
+  }
+  if refill != 0 or (active & found) != 0 {
+    reserved = reserved | (1 << entry.way)#[0..<w]
+  }
+  if refill == 0 {
+    delayed = reserve
+  }
+  if reserve != 0 {
+    free    = ~occupied
+    blocked = occupied#&[..]
+  }
+  if reading != 0 {
+    s3     = lookup
+    cmo    = (1 << lookup.way)#[0..<w]
+    keys   = tags
+    values = meta
+    state  = ages
+    reused = origin
+  }
+  active  = reading
+  reading = fire
+  if fire != 0 {
+    lookup = req
+    if req.refill != 0 {
+      occupied = reserved
+    }
+  }
+}

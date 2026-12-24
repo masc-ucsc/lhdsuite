@@ -1,0 +1,259 @@
+const cfg   = import("../common/pyrope2/XSConfig")
+const pf    = import("../cache/pyrope2/ICachePrefetchPipe")
+const ic    = import("../cache/pyrope2/ICacheMainPipe")
+const dc    = import("../cache/pyrope2/MissEntry")
+const cmo   = import("../cache/pyrope2/CMOUnit")
+const probe = import("../cache/pyrope2/SourceB")
+const alloc = import("../cache/pyrope2/MSHRSelector")
+const dir   = import("../cache/pyrope2/L2DirectoryPipe")
+
+// Launch a fetch and a cache management operation while filling a
+// partially written line. Reserve all four L2 ways in the same set.
+pub mod cachePipelines(
+  clock:Clock,
+  reset:Reset,
+  start:U1,
+  beat:U1,
+  accept:U1,
+  word:U16,
+  stall:U1,
+) -> (
+  awake:U1@[],
+  chosen:U4@[],
+  early:U1@[],
+  fetch:U1@[],
+  high:U16@[],
+  hold:U1@[],
+  lookup:U1@[],
+  low:U16@[],
+  miss:U1@[],
+  probeAddr:U48@[],
+  probeOut:U1@[],
+  read:U1@[],
+  refill:U1@[],
+  reply:U1@[],
+  response:U1@[],
+  retry:U1@[],
+  send:U1@[],
+  wake:U1@[],
+) {
+  const C = cfg.params(l2Ways=4, l2Misses=4, nMissEntries=8, loadPipelineWidth=2)
+  mut grants:[4]probe.Grant<C> = nil
+  for i in 0..<4 {
+    grants[i] = (index=3, tag=2, valid=U1(i == 2) & start)
+  }
+  const b = probe.SourceB<C>(clock, reset, grant=grants, valid=start, ready=accept, req=(alias=2, index=3, opcode=6, param=1, tag=2))
+  probeOut  = b.issue
+  probeAddr = b.address
+  const selector = alloc.MSHRSelector<C>(idle=if start != 0 { 12 } else { 0 })
+  chosen = selector.chosen
+  mut slots:[4]dir.Reservation<C> = nil
+  for i in 0..<4 {
+    slots[i] = (block=1, hit=0, index=2, valid=1, way=i)
+  }
+  mut tags:[4]dir.Encoded<C> = 0
+  mut meta:[4]U16            = 0
+  const d = dir.L2DirectoryPipe<C>(
+    clock,
+    reset,
+    valid=start,
+    req=(all=0, id=1, index=2, policy=(channel=1, opcode=6, prefetch=0, source=0), refill=1, tag=3, way=0),
+    busy=slots,
+    metaWrite=stall,
+    metaSet=6,
+    tagWrite=0,
+    tagSet=0,
+    writeTag=0,
+    tags=tags,
+    meta=meta,
+    ages=0,
+    origin=0,
+  )
+  read  = d.read
+  early = d.earlyRetry
+  retry = d.retry
+  reply = d.replacing
+  hold  = d.hold
+  const a = cmo.CMOUnit<C>(
+    clock,
+    reset,
+    valid=start,
+    opcode=2,
+    address=64,
+    accept=accept,
+    ready=1,
+    grant=beat,
+    denied=0,
+    corrupt=0,
+    sleep=stall,
+  )
+  send     = a.send
+  response = a.response
+  awake    = a.safe
+  mut q:[3]dc.Query<C> = nil
+  for i in 0..<3 {
+    q[i] = (addr=128, alias=0, source=0)
+  }
+  const m = dc.MissEntry<C>(
+    clock,
+    reset,
+    slot=0,
+    claim=0,
+    req=(addr=128, amo=0, cmd=1, compare=0, id=1, mask=0, pf=0, source=1, vaddr=128, word=0),
+    alias=0,
+    pc=0,
+    full=0,
+    state=0,
+    upgrade=0,
+    ways=1,
+    ntl=0,
+    store=0xab,
+    bytes=1,
+    merge=0,
+    alloc=start,
+    acquired=0,
+    query=q,
+    pf=0,
+    acquireReady=accept,
+    grant=(corrupt=0, data=word, denied=0, opcode=1, param=0, sink=0, size=6, valid=beat),
+    finishReady=1,
+    hint=0,
+    mainReady=1,
+    response=0,
+    refilled=0,
+    replay=0,
+    evict=0,
+    victim=0,
+    probe=(addr=0, vaddr=0),
+    replace=(addr=0, vaddr=0),
+    storeOnly=0,
+    head=0,
+    check=0,
+    sleep=0,
+  )
+  fetch  = m.acquire
+  wake   = m.wake
+  refill = m.refill
+  low    = m.data#[0..+16]
+  high   = m.data#[256..+16]
+  mut pre:[2]pf.Fetch<C>    = nil
+  mut blocks:[2]ic.Block<C> = nil
+  mut lines:[4]pf.Meta<C>   = nil
+  mut banks:[4]U8           = 0
+  mut sets:[4]U8            = 0
+  mut words:[2]U512         = 0
+  mut codes:[2]U8           = 0
+  mut entries:[2]U280       = 0
+  for i in 0..<2 {
+    pre[i]    = (cross=0, first=0, nextLine=32, pc=0, ptr=0, second=1, soft=0)
+    blocks[i] = (endPos=1, fault=0, guest=0, nextLine=32, pc=0, pte=0, ptr=0, taken=0)
+  }
+  for i in 0..<4 {
+    lines[i] = (mapping=0, parity=0, ways=0)
+  }
+  const fill:pf.Refill<C> = (block=0, corrupt=0, index=0, mapping=0, valid=0, ways=0)
+  const p                 = pf.ICachePrefetchPipe<C>(
+    clock,
+    reset,
+    enable=1,
+    flush=0,
+    valid=start,
+    req=pre,
+    backendFault=0,
+    mode=0,
+    override2=0,
+    override3=0,
+    cut2=0,
+    cut3=0,
+    pa=0,
+    gp=0,
+    pbmt=0,
+    retry=stall,
+    nonLeaf=0,
+    pf=0,
+    gpf=0,
+    af=0,
+    denied=0,
+    mmio=0,
+    metaReady=1,
+    entries=entries,
+    missReady=1,
+    refill=fill,
+    wayReady=1,
+  )
+  lookup = p.enqueue
+  const f = ic.ICacheMainPipe<C>(
+    clock,
+    reset,
+    flush=0,
+    ecc=1,
+    override2=0,
+    override3=0,
+    cut2=0,
+    cut3=0,
+    ftq=start,
+    way=start,
+    ftqPair=0,
+    wayPair=0,
+    req=blocks,
+    sets=sets,
+    banks=banks,
+    backend=0,
+    satp=0,
+    meta=lines,
+    indexes=sets,
+    tag=0,
+    pbmt=0,
+    device=0,
+    dataReady=1,
+    data=words,
+    codes=codes,
+    mmio=0,
+    denied=0,
+    ifuReady=1,
+    missReady=1,
+    refill=fill,
+    busError=0,
+    fillData=0,
+  )
+  miss = f.request
+}
+
+test cachePipelines.conflict {
+  mut d = cachePipelines
+  d.reset  = true
+  d.start  = 0
+  d.accept = 0
+  d.beat   = 0
+  d.word   = 0
+  d.stall  = 0
+  step
+  d.reset = false
+  d.start = 1
+  step
+  // A matching grant stalls the probe until the cycle after it clears.
+  assert(d.chosen == 4 and d.probeOut == 0)
+  assert(d.early == 1 and d.reply == 0 and d.lookup == 1 and d.miss == 1)
+  assert(d.fetch == 1 and d.send == 1 and d.low == 0xab)
+  d.start  = 0
+  d.accept = 1
+  step
+  assert(d.chosen == 8 and d.probeOut == 1 and d.probeAddr == 0x200c0)
+  assert(d.reply == 1 and d.retry == 1 and d.hold == 1)
+  assert(d.fetch == 0 and d.send == 0 and d.miss == 0)
+  d.beat = 1
+  d.word = 0x1234
+  step
+  assert(d.probeOut == 0)
+  assert(d.wake == 1 and d.low == 0x12ab and d.refill == 0 and d.response == 1)
+  assert(d.reply == 0 and d.hold == 1)
+  d.word = 0x5678
+  step
+  assert(d.wake == 1 and d.high == 0x5678 and d.low == 0x12ab and d.refill == 1)
+  assert(d.hold == 0)
+  d.beat  = 0
+  d.start = 1
+  d.stall = 1
+  step
+  assert(d.read == 0 and d.early == 0 and d.awake == 1)
+}

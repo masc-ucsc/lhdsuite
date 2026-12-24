@@ -1,0 +1,298 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+pub type Pa<C>      = Unsigned(bits=C.paBits)
+pub type Va<C>      = Unsigned(bits=C.vaBits)
+pub type Line<C>    = Unsigned(bits=8 << C.offsetBits)
+pub type Mask<C>    = Unsigned(bits=1 << C.offsetBits)
+pub type Way<C>     = Unsigned(bits=C.ways)
+pub type Address<C> = (addr:Pa<C>, vaddr:Va<C>)
+pub type Query<C>   = (source:U4, addr:Pa<C>, alias:U2)
+pub type Request<C> = (source:U4, pf:U3, cmd:U5, addr:Pa<C>, vaddr:Va<C>, word:U3, amo:U128, mask:U16, compare:U128, id:U6)
+pub type Grant<C>   = (valid:U1, opcode:U4, param:U2, size:U3, sink:U10, denied:U1, corrupt:U1, data:Unsigned(bits=C.beatBytes*8))
+
+// XiangShan folds pairs of VPN bits for VIPT synonym checks.
+comb matches<C>(addr:Pa<C>, alias:U2, key:Address<C>) -> (yes:U1) {
+  mut hash:U2 = 0
+  for i in 0..<((C.paBits - 12)/2) {
+    hash = hash ^ key.vaddr#[(12 + 2*i)..+2]
+  }
+  yes = U1((key.addr >> C.offsetBits) == (addr >> C.offsetBits) and hash == alias)
+}
+
+comb grow(cmd:U5, state:U2) -> (param:U3) {
+  const write     = cmd == 1 or cmd == 17 or cmd == 7 or cmd == 4 or (cmd >= 8 and cmd <= 15) or cmd == 24 or (cmd >= 26 and cmd <= 29)
+  const exclusive = write or cmd == 3 or cmd == 6
+  param = if !exclusive { state } elif state == 0 { 1 } elif state == 1 { 2 } elif write or state == 3 { 3 } else { 2 }
+}
+
+// One entry holds its own pending store bytes until both grant beats arrive.
+// A replay can reopen the main pipe without issuing a second acquire.
+pub mod MissEntry<C=cfg.standard>(
+  acquireReady:U1,
+  acquired:U1,
+  alias:U2,
+  alloc:U1,
+  bytes:Mask<C>,
+  check:U1,
+  claim:Unsigned(bits=C.loads + 1),
+  clock:Clock,
+  evict:U1,
+  finishReady:U1,
+  full:U1,
+  grant:Grant<C>,
+  head:Va<C>,
+  hint:U1,
+  mainReady:U1,
+  merge:U1,
+  ntl:U1,
+  pc:Va<C>,
+  pf:U3,
+  probe:Address<C>,
+  query:[C.loads + 1]Query<C>,
+  refilled:U1,
+  replace:Address<C>,
+  replay:U1,
+  req:Request<C>,
+  reset:Reset,
+  response:U1,
+  sleep:U1,
+  slot:Unsigned(bits=C.idBits),
+  state:U2,
+  store:Line<C>,
+  storeOnly:U1,
+  upgrade:U1,
+  victim:Way<C>,
+  ways:Way<C>,
+) -> (
+  access:U1@[],
+  acquire:U1@[],
+  atHead:U1@[],
+  blockProbe:U1@[],
+  blockReplace:U1@[],
+  canMerge:U1@[],
+  channel:U1@[],
+  corrupt:U1@[],
+  cycles:U16@[],
+  data:Line<C>@[],
+  denied:U1@[],
+  done:U1@[],
+  failed:U1@[],
+  finish:U1@[],
+  first:U1@[],
+  fromStore:U1@[],
+  hasData:U1@[],
+  hasStore:U1@[],
+  index:Unsigned(bits=C.idBits)@[],
+  isUpgrade:U1@[],
+  issue:U1@[],
+  last:U1@[],
+  latency:U16@[],
+  main:Request<C>@[],
+  matched:Unsigned(bits=C.loads + 1)@[],
+  needHint:U1@[],
+  nonTemporal:U1@[],
+  occupied:Way<C>@[],
+  opcode:U4@[],
+  origin:U5@[],
+  param:U3@[],
+  permission:U2@[],
+  prefetch:U1@[],
+  raw:Line<C>@[],
+  ready:U1@[],
+  refill:U1@[],
+  requestAlias:U2@[],
+  safe:U1@[],
+  secondary:Unsigned(bits=C.loads + 1)@[],
+  sink:U10@[],
+  source:U6@[],
+  trainingPC:Va<C>@[],
+  valid:U1@[],
+  vpn:Unsigned(bits=C.vaBits - C.offsetBits)@[],
+  wake:U1@[],
+  wakeAddr:Pa<C>@[],
+  written:Mask<C>@[],
+) {
+  comptime const off  = C.offsetBits
+  comptime const beat = C.beatBytes
+  cassert((1 << off) == beat*2)
+  reg busy:U1:[reset_pin=reset]         = 0
+  reg held:U1:[reset_pin=reset]         = 0
+  reg current:Request<C>                = nil
+  reg addressAlias:U2                   = nil
+  reg instr:Va<C>                       = nil
+  reg target:Way<C>                     = nil
+  reg btot:U1                           = nil
+  reg coh:U2                            = nil
+  reg overwrite:U1                      = nil
+  reg initialStore:U1:[reset_pin=reset] = 0
+  reg dirty:U1:[reset_pin=reset]        = 0
+  reg replacement:U1:[reset_pin=reset]  = 0
+  reg speculative:U1:[reset_pin=reset]  = 0
+  reg used:U1:[reset_pin=reset]         = 0
+  reg bypass:U1:[reset_pin=reset]       = 0
+  reg sentA:U1:[reset_pin=reset]        = 1
+  reg sentE:U1:[reset_pin=reset]        = 1
+  reg sentMain:U1:[reset_pin=reset]     = 1
+  reg gotFirst:U1:[reset_pin=reset]     = 1
+  reg gotLast:U1:[reset_pin=reset]      = 1
+  reg gotMain:U1:[reset_pin=reset]      = 1
+  reg gotRefill:U1:[reset_pin=reset]    = 1
+  reg gotHint:U1:[reset_pin=reset]      = 1
+  reg quiet:U1:[reset_pin=reset]        = 1
+  reg safeQ:U1:[reset_pin=reset]        = 0
+  reg reject:U1:[reset_pin=reset]       = 0
+  reg poison:U1:[reset_pin=reset]       = 0
+  reg grantSink:U10                     = nil
+  reg grantParam:U2                     = nil
+  reg count:U1:[reset_pin=reset]        = 0
+  reg mask:Mask<C>                      = nil
+  reg buffer:Line<C>                    = nil
+  reg beats:Line<C>                     = nil
+  reg payload:U1:[reset_pin=reset]      = 1
+  reg notify:U1:[reset_pin=reset]       = 0
+  reg location:Pa<C>                    = nil
+  reg finalBeat:U1                      = nil
+  reg timer:U64:[reset_pin=reset]       = 0
+  reg start:U64                         = nil
+  reg elapsed:U16                       = nil
+  const isStore     = U1(req.source == 1)
+  const atomic      = U1(req.source == 2)
+  const merging     = merge & isStore
+  const newPf       = U1((req.cmd == 2 or req.cmd == 3) and !(req.source == 3 and req.pf == 0))
+  const release     = busy & sentE & gotMain & gotRefill
+  const loadWindow  = U1(gotFirst == 0 and current.source != 2)
+  const storeWindow = initialStore & ~gotRefill & ~refilled
+  ready    = ~busy & ~held
+  canMerge = busy & loadWindow
+  for i in 0..<(C.loads + 1) {
+    const q    = query[i]
+    const same = busy & U1((q.addr >> off) == (current.addr >> off))
+    const load = q.source == 0 or (q.source == 3 and (i != 0 or pf == 0))
+    matched#[i]   = same
+    secondary#[i] = same & U1(q.alias == addressAlias) & ((loadWindow & U1(load)) | (storeWindow & U1(q.source == 1)))
+  }
+
+  const sendA    = ~sentA & U1(merging == 0) & ~sleep
+  const sendE    = ~sentE & gotFirst
+  const sendMain = ~sentMain & (gotHint | gotLast)
+  const fireA    = sendA & acquireReady
+  const multi    = grant.opcode#[0] & U1(grant.size >= off)
+  const high     = count & multi
+  const complete = grant.valid & U1(count != 0 or multi == 0)
+  acquire      = sendA
+  opcode       = 6 | overwrite
+  param        = grow(cmd=current.cmd, state=coh)
+  source       = slot
+  requestAlias = addressAlias
+  vpn          = current.vaddr >> off
+  origin       = if speculative != 0 { 6 } elif current.source == 1 { 3 } elif current.source == 0 { 2 } elif current.source == 2 { 4 } else { 6 }
+  needHint     = U1(storeOnly == 0 or current.source == 1)
+  finish       = sendE
+  sink         = grantSink
+  channel      = busy & current.addr#[off]
+  wake         = notify
+  wakeAddr     = location
+  raw          = beats
+  hasData      = payload
+  done         = finalBeat
+  issue        = sendMain
+  index        = slot
+  occupied     = target
+  failed       = replacement
+  main         = current
+  access       = used
+  nonTemporal  = bypass
+  refill       = busy & gotLast
+  data         = buffer
+  permission   = grantParam
+  denied       = reject
+  corrupt      = poison
+  latency      = if current.pf >= 2 { elapsed } else { 0 }
+  cycles       = elapsed
+  trainingPC   = instr
+  blockProbe   = busy & gotFirst & matches<C>(addr=current.addr, alias=addressAlias, key=probe)
+  blockReplace = busy & matches<C>(addr=current.addr, alias=addressAlias, key=replace)
+  valid        = busy
+  isUpgrade    = btot
+  hasStore     = busy & dirty
+  fromStore    = U1(current.source == 1)
+  written      = mask
+  first        = gotFirst
+  last         = gotLast
+  atHead       = check & busy & U1((head >> off) == (current.vaddr >> off))
+  prefetch     = busy & speculative
+  safe         = safeQ
+
+  // New store bytes win over a simultaneous beat. Otherwise a refill
+  // may change only bytes that have never been written by a store.
+  for i in 0..<(1 << off) {
+    comptime const pos  = 8*i
+    comptime const lane = 8*(i%beat)
+    if isStore != 0 and (alloc != 0 or (merge & bytes#[i]) != 0) {
+      buffer#[pos..+8] = store#[pos..+8]
+    } elif grant.valid != 0 and grant.opcode#[0] != 0 and high == i/beat and mask#[i] == 0 {
+      buffer#[pos..+8] = grant.data#[lane..+8]
+    }
+  }
+  if grant.valid != 0 {
+    beats#[high*(beat*8)..+(beat*8)] = grant.data
+    grantParam                       = grant.param
+    grantSink                        = grant.sink
+    count                            = ~count & multi
+    payload                          = grant.opcode#[0]
+  }
+  notify = grant.valid & ~gotLast
+  if grant.valid != 0 and gotLast == 0 {
+    location  = (current.addr + (high*beat))#[0..+C.paBits]
+    finalBeat = complete
+  }
+  if complete != 0 {
+    const delay = timer - start
+    elapsed = if timer < start or delay >= 65536 { 0 } else { delay#[0..<16] }
+  }
+  if alloc != 0 {
+    start = timer
+  }
+  timer       = (timer + 1)#[0..<64]
+  held        = U1(claim != 0)
+  safeQ       = sleep & quiet
+  quiet       = if grant.valid != 0 { U1(grant.opcode#[0] == 0) | quiet | complete } elif fireA != 0 { 0 } elif alloc != 0 { ~acquired } else { quiet }
+  busy        = alloc | (U1(release == 0) & busy)
+  sentA       = fireA | (if alloc != 0 { acquired } else { sentA })
+  sentE       = (finishReady & sendE) | (~alloc & sentE)
+  sentMain    = ~replay & ~evict & ((mainReady & sendMain) | (~alloc & sentMain))
+  gotFirst    = grant.valid | (~alloc & gotFirst)
+  gotLast     = if grant.valid != 0 { U1(grant.opcode#[0] == 0) | gotLast | complete } else { ~alloc & gotLast }
+  gotMain     = response | (U1((alloc & atomic) == 0) & gotMain)
+  gotRefill   = refilled | ((~alloc | atomic) & gotRefill)
+  gotHint     = hint | (~alloc & gotHint)
+  reject      = if grant.valid != 0 { reject | grant.denied } else { ~alloc & reject }
+  poison      = if grant.valid != 0 { poison | grant.corrupt } else { ~alloc & poison }
+  replacement = ~replay & (evict | (U1((merging | alloc) == 0) & replacement))
+  if alloc != 0 {
+    initialStore = isStore
+  }
+  dirty  = merging | (if alloc != 0 { isStore } else { dirty })
+  used   = (merge & U1(newPf == 0)) | (~alloc & used)
+  bypass = if (alloc | merge) != 0 { ntl } else { U1(release == 0) & bypass }
+  if (alloc | merge) != 0 {
+    coh = state
+  }
+  if evict != 0 and replay == 0 {
+    target = victim
+  } elif (alloc | merging) != 0 {
+    target = ways
+  }
+  if (alloc | merging) != 0 {
+    current      = req
+    current.addr = (req.addr >> off) << off
+    addressAlias = alias
+    instr        = pc
+    btot         = upgrade
+    mask         = if merging != 0 { mask | bytes } elif isStore != 0 { bytes } else { 0 }
+    overwrite    = if merging != 0 { overwrite | full } else { isStore & full }
+  }
+  if (merge & speculative) != 0 {
+    current.pf = 1
+  }
+  speculative = U1((merge & speculative) == 0) & (if alloc != 0 { newPf } else { speculative })
+}

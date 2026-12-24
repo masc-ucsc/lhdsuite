@@ -1,0 +1,338 @@
+const cfg   = import("../../common/pyrope2/XSConfig")
+const pf    = import("ICachePrefetchPipe")
+const array = import("ICacheDataArray")
+const miss  = import("ICacheMissUnit")
+pub type Offset<C> = Unsigned(bits=C.offsetBits - 1)
+pub type Size<C>   = Unsigned(bits=C.offsetBits)
+pub type Block<C>  = (pc:pf.Address<C>, nextLine:pf.Address<C>, ptr:pf.Ptr<C>, taken:U1, endPos:Offset<C>, fault:U3, guest:U55, pte:U1)
+pub type Info<C>   = (pc:pf.Address<C>, ptr:pf.Ptr<C>, taken:U1, offset:Offset<C>, size:Size<C>, data:miss.Line<C>, fault:U3, guest:U55, pte:U1)
+pub type Touch<C>  = (valid:U1, index:miss.Set<C>, way:miss.Way<C>)
+
+comb align<C>(base:Size<C>, mapping:miss.Mapping<C>, second:U1, start:Offset<C>, tail:U1) -> (bits:miss.Mapping<C>) {
+  comptime const w = C.offsetBits - 1
+  comptime const n = 1 << w
+  const delta  = if start > base { start - base } else { base - start }
+  const amount = delta#[0..<w]
+  const shift  = (n - 1 - start + base - second)#[0..<w]
+  bits = if tail != 0 { (mapping << (shift + second + 1))#[0..<n] } elif start > base { mapping >> amount } else { (mapping << amount)#[0..<n] }
+}
+
+// Two FTQ blocks share a page translation. The four line ports arbitrate
+// misses in program order. The refill data bypass is one cycle after the match.
+pub mod ICacheMainPipe<C=cfg.standard>(
+  backend:U1,
+  banks:[4]array.Banks<C>,
+  busError:U1,
+  clock:Clock,
+  codes:[2]array.Banks<C>,
+  cut2:pf.Ptr<C>,
+  cut3:pf.Ptr<C>,
+  data:[2]miss.Line<C>,
+  dataReady:U1,
+  denied:U1,
+  device:U2,
+  ecc:U1,
+  fillData:miss.Line<C>,
+  flush:U1,
+  ftq:U1,
+  ftqPair:U1,
+  ifuReady:U1,
+  indexes:[4]miss.Set<C>,
+  meta:[4]pf.Meta<C>,
+  missReady:U1,
+  mmio:U1,
+  override2:U1,
+  override3:U1,
+  pbmt:U2,
+  refill:pf.Refill<C>,
+  req:[2]Block<C>,
+  reset:Reset,
+  satp:U1,
+  sets:[4]miss.Set<C>,
+  tag:pf.Tag<C>,
+  way:U1,
+  wayPair:U1,
+) -> (
+  address:Unsigned(bits=C.paBits)@[],
+  attr:U2@[],
+  checkAddr:Unsigned(bits=C.paBits)@[],
+  corrupt:U4@[],
+  cross:U1@[],
+  dual:U1@[],
+  error:U1@[],
+  first:miss.Mapping<C>@[],
+  hasSatp:U1@[],
+  info:[2]Info<C>@[],
+  isBackend:U1@[],
+  isMmio:U1@[],
+  line:miss.Request<C>@[],
+  mapping:miss.Mapping<C>@[],
+  pair:U1@[],
+  pending:U1@[],
+  physical:Unsigned(bits=C.paBits - 1)@[],
+  raw:U2@[],
+  read:U1@[],
+  readBanks:[4]array.Banks<C>@[],
+  readSets:[4]miss.Set<C>@[],
+  readWays:[4]pf.Ways<C>@[],
+  ready:U1@[],
+  request:U1@[],
+  severity:U2@[],
+  source:U1@[],
+  total:miss.Mapping<C>@[],
+  touch:[4]Touch<C>@[],
+  valid:U1@[],
+  wayReady:U1@[],
+) {
+  comptime const w     = C.offsetBits - 1
+  comptime const n     = 1 << w
+  comptime const width = (8 << C.offsetBits)/C.iBanks
+  comptime const per   = n/C.iBanks
+  reg ranges:[2]miss.Mapping<C>       = nil
+  reg active:U1:[reset_pin=reset]     = 0
+  reg arrived:U1                      = nil
+  reg two:U1                          = nil
+  reg fetch:[2]Block<C>               = nil
+  reg indices:[4]miss.Set<C>          = nil
+  reg tags:[4]pf.Meta<C>              = nil
+  reg page:pf.Tag<C>                  = nil
+  reg flags:U2                        = nil
+  reg back:U1                         = nil
+  reg fence:U1                        = nil
+  reg sent:U4:[reset_pin=reset]       = 0
+  reg hit:U4                          = nil
+  reg maps:[4]miss.Mapping<C>         = nil
+  reg buffer:[2]miss.Line<C>          = nil
+  reg faults:[2]U3                    = nil
+  reg returned:U4                     = nil
+  reg returnedBanks:[2]array.Banks<C> = nil
+  reg returnedData:miss.Line<C>       = nil
+  reg returnedMap:[2]miss.Mapping<C>  = nil
+
+  mut conflict:U1 = 0
+  for a in 0..<2 {
+    for b in 2..<4 {
+      if (banks[a] & banks[b]) != 0 and meta[a].ways == meta[b].ways and indexes[a] != indexes[b] {
+        conflict = 1
+      }
+    }
+  }
+  const both = ftqPair & wayPair & U1(conflict == 0 and device == 0 and req[0].fault == 0 and req[1].fault == 0)
+  dual      = both
+  readSets  = sets
+  readBanks = banks
+  for k in 0..<4 {
+    readWays[k] = meta[k].ways
+  }
+  const kill:U1  = flush | (active & override3 & pf.killed<C>(ptr=fetch[0].ptr, cut=cut3))
+  const reject   = flush | (
+      ftq & way & ((override2 & pf.killed<C>(ptr=req[0].ptr, cut=cut2)) | (override3 & pf.killed<C>(ptr=req[0].ptr, cut=cut3)))
+    )
+  const uncached = mmio != 0 or flags == 1 or flags == 2
+  const phys     = (page << 11) | fetch[0].pc#[0..<11]
+  checkAddr = phys << 1
+  physical  = phys
+  isMmio    = mmio
+  isBackend = back
+  hasSatp   = fence
+  attr      = flags
+  pair      = two
+  mut found                         = hit
+  mut held:[2]miss.Line<C>          = buffer
+  mut incoming:U4                   = 0
+  mut need:U4                       = 0
+  mut refillBanks:[2]array.Banks<C> = 0
+  mut combined:miss.Mapping<C>      = 0
+  mut base:Size<C>                  = 0
+  mut out:[2]Info<C>                = nil
+  mut metaErrors:U4                 = 0
+  mut dataErrors:U4                 = 0
+  mut offsets:[4]U11                = nil
+  for i in 0..<2 {
+    const b         = fetch[i]
+    const enabled   = U1(i == 0) | two
+    const start     = b.pc#[0..<w]
+    const offset    = (b.endPos - start#[0..<(w - 1)])#[0..<w]
+    const size      = offset + 1
+    const endPos    = (start + offset)#[0..<w]
+    const crosses   = start#[w - 1] & b.endPos#[w - 1]
+    const exception = if b.fault != 0 { b.fault } elif denied != 0 { 3 } else { 0 }
+    const last      = (base + size)#[0..+C.offsetBits]
+    const limit     = (base + n - start)#[0..+C.offsetBits]
+    const span      = if last >= n { (1 << n) - 1 } else { (1 << last#[0..<w]) - 1 }
+    const top       = if limit >= n { (1 << n) - 1 } else { (1 << limit#[0..<w]) - 1 }
+    const mask      = span & (((1 << n) - 1) ^ ((1 << base) - 1))
+    if i == 0 {
+      first = ranges[0]
+      cross = crosses
+    }
+    if enabled != 0 {
+      total = ranges[i]
+    }
+
+    for j in 0..<2 {
+      comptime const k = 2*i + j
+      const live    = enabled & (U1(j == 0) | crosses)
+      const tagInfo = tags[k]
+      const ways    = tagInfo.ways
+      const present = U1(ways != 0)
+      const sram    = arrived & live
+      if i == 0 {
+        raw#[j] = present
+      }
+      offsets[k] = if j == 0 { b.pc#[0..<11] } else { b.nextLine#[0..<11] }
+      mut wayIndex:miss.Way<C> = 0
+      for a in 0..<C.iWays {
+        if ways#[a] != 0 {
+          wayIndex = wayIndex | a
+        }
+      }
+      touch[k]     = (index=indices[k], valid=sram & present, way=wayIndex)
+      incoming#[k] = active & live & refill.valid & U1(indices[k] == refill.index and page == (refill.block >> (12 - C.offsetBits)))
+      if (sram | returned#[k]) != 0 {
+        found#[k] = present | returned#[k]
+      }
+      need#[k] = live & U1(found#[k] == 0 and exception == 0 and !uncached)
+      const shifted = align<C>(base, mapping=tagInfo.mapping, second=U1(i), start, tail=U1(j))
+      if (arrived | returned#[k]) != 0 {
+        maps[k] = if returned#[k] != 0 { returnedMap[i] } else { shifted }
+      }
+      if enabled != 0 {
+        const part = if j == 0 { top } else { ((1 << n) - 1) ^ top }
+        combined = combined | (maps[k] & mask & part)
+      }
+      const parity = page#^[0..<(C.paBits - 12)] ^ tagInfo.mapping#^[0..<n]
+      const multi  = (ways & (ways - 1)) != 0
+      metaErrors#[k] = live & present & U1(multi or parity != tagInfo.parity)
+      for a in 0..<C.iBanks {
+        comptime const bit = a*width
+        const selected = if j == 0 { a >= start/per and (crosses != 0 or a <= endPos/per) } else { a <= endPos/per and crosses != 0 }
+        const routes   = if j == 0 { a >= start/per } else { a < start/per }
+        if routes {
+          refillBanks[i]#[a] = incoming#[k]
+          if sram != 0 {
+            held[i]#[bit..+width] = data[i]#[bit..+width]
+            if selected and present != 0 and data[i]#^[bit..+width] != codes[i]#[a] {
+              dataErrors#[k] = 1
+            }
+          }
+        }
+      }
+    }
+    for a in 0..<C.iBanks {
+      comptime const bit = a*width
+      if returnedBanks[i]#[a] != 0 {
+        held[i]#[bit..+width] = returnedData#[bit..+width]
+      }
+    }
+    out[i]         = (
+      pc=b.pc,
+      ptr=b.ptr,
+      taken=b.taken,
+      offset=offset,
+      size=size,
+      data=held[i],
+      fault=if exception != 0 { exception } else { faults[i] },
+      guest=b.guest,
+      pte=b.pte,
+    )
+    returnedMap[i] = align<C>(base, mapping=refill.mapping, second=U1(i), start, tail=U1(incoming#[2*i] == 0))
+    base           = last
+  }
+  info    = out
+  mapping = combined
+  const done    = U1(need == 0)
+  const canRead = U1(active == 0 or (done & ifuReady) != 0)
+  const accept  = canRead & U1(reject == 0)
+  ready    = accept & dataReady & way
+  wayReady = accept & dataReady & ftq
+  read     = accept & ftq & way
+  const fire   = accept & ftq & way & dataReady
+  const result = active & done & ~kill
+  const leave  = result & ifuReady
+  valid   = result
+  pending = active & U1(need != 0)
+  const offers = if (active & ~kill) != 0 { need & ~sent } else { 0 }
+  request = U1(offers != 0)
+  mut choice:U4           = 0
+  mut bus:miss.Request<C> = nil
+  for i in 0..<4 {
+    comptime const k = 3 - i
+    if k == 3 or offers#[k] != 0 {
+      bus.index = indices[k]
+      bus.block = (page << (12 - C.offsetBits)) | (offsets[k] >> w)
+      choice    = 1 << k
+    }
+  }
+  line = bus
+  if (kill | leave) != 0 {
+    sent = 0
+  } elif missReady != 0 and offers != 0 {
+    sent = sent | choice
+  }
+  for i in 0..<2 {
+    if incoming#[i*2..+2] != 0 {
+      if faults[i] == 0 {
+        faults[i] = if busError != 0 { 3 } elif refill.corrupt != 0 { 5 } else { 0 }
+      }
+    } elif fire != 0 {
+      faults[i] = 0
+    }
+  }
+  // Report ECC with the retiring fetch, including under IFU backpressure.
+  reg retired:U1        = nil
+  reg badMeta:U4        = nil
+  reg badData:U4        = nil
+  reg oldPage:pf.Tag<C> = nil
+  reg oldOffsets:[4]U11 = nil
+  reg reported:U4       = nil
+  const bad    = if ecc != 0 { badMeta | badData } else { 0 }
+  const report = retired & U1(bad != 0)
+  if retired != 0 {
+    reported = bad
+  }
+  corrupt  = reported
+  error    = report
+  severity = if report != 0 { 3 } else { 0 }
+  mut position:U11 = 0
+  mut cause:U1     = 0
+  for i in 0..<4 {
+    comptime const k = 3 - i
+    if k == 3 or bad#[k] != 0 {
+      position = oldOffsets[k]
+      cause    = badMeta#[k]
+    }
+  }
+  source  = U1(ecc == 0 or cause == 0)
+  address = (oldPage << 12) | (position << 1)
+  if arrived != 0 {
+    oldPage    = page
+    oldOffsets = offsets
+    badMeta    = metaErrors
+    badData    = dataErrors
+  }
+  retired       = leave
+  returned      = incoming
+  returnedData  = fillData
+  returnedBanks = refillBanks
+  buffer        = held
+  hit           = found
+  arrived       = fire
+  active        = ~kill & (fire | (active & U1(leave == 0)))
+  if fire != 0 {
+    mut count:Size<C> = 0
+    for i in 0..<2 {
+      const off = (req[i].endPos - req[i].pc#[0..<(w - 1)])#[0..<w]
+      count     = (count + off + 1)#[0..+C.offsetBits]
+      ranges[i] = if count >= n { (1 << n) - 1 } else { (1 << count#[0..<w]) - 1 }
+    }
+    fetch   = req
+    two     = both
+    tags    = meta
+    indices = sets
+    page    = tag
+    flags   = pbmt
+    back    = backend
+    fence   = satp
+  }
+}

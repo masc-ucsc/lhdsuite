@@ -1,0 +1,86 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const dir = import("L2DirectoryPipe")
+pub type Grant<C> = (valid:U1, index:dir.Set<C>, tag:dir.Tag<C>)
+pub type Probe<C> = (opcode:U3, param:U2, alias:U2, index:dir.Set<C>, tag:dir.Tag<C>)
+
+// Each pair remembers the second request only if it lost to the first
+// on the last transfer. The upper arbiter alternates on contention.
+comb pick(pair:U2, prefer:U1) -> (choice:U2) {
+  choice = if pair == 3 { if prefer != 0 { 2 } else { 1 } } else { pair }
+}
+
+pub mod SourceB<C=cfg.standard>(
+  clock:Clock,
+  grant:[C.l2Misses]Grant<C>,
+  ready:U1,
+  req:Probe<C>,
+  reset:Reset,
+  valid:U1,
+) -> (accept:U1@[], address:Unsigned(bits=C.paBits)@[], data:Unsigned(bits=8*C.beatBytes)@[], issue:U1@[], opcode:U3@[], param:U2@[]) {
+  comptime const setBits = std.clog2(C.l2Sets)
+  reg probes:[4]Probe<C>:[reset_pin=reset]                              = 0
+  reg waiting:[4]Unsigned(bits=std.clog2(C.l2Misses)):[reset_pin=reset] = 0
+  reg active:U4:[reset_pin=reset]                                       = 0
+  reg eligible:U4:[reset_pin=reset]                                     = 0
+  reg preferLow:U1:[reset_pin=reset]                                    = 0
+  reg prefer:U2:[reset_pin=reset]                                       = 0
+
+  mut conflict:U1                             = 0
+  mut id:Unsigned(bits=std.clog2(C.l2Misses)) = 0
+  mut busy:Unsigned(bits=C.l2Misses)          = 0
+  for i in 0..<C.l2Misses {
+    const g = grant[i]
+    busy#[i] = g.valid
+    if g.valid != 0 and g.tag == req.tag and g.index == req.index {
+      conflict = 1
+      id       = id | i
+    }
+  }
+
+  const pending = active & eligible
+  const lo      = pending#[0..+2]
+  const hi      = pending#[2..+2]
+  const low     = lo != 0 and (hi == 0 or preferLow != 0)
+  const win:U4  = if low { pick(pair=lo, prefer=prefer#[0]) } else { pick(pair=hi, prefer=prefer#[1]) << 2 }
+  const fire    = ready != 0 and pending != 0
+  accept = U1(active != 15)
+  issue  = U1(pending != 0)
+  if fire {
+    preferLow = if low { U1(hi == 0) } else { U1(lo != 0) }
+    if low {
+      prefer#[0] = win#[0] & lo#[1]
+    } else {
+      prefer#[1] = win#[2] & hi#[1]
+    }
+  }
+
+  mut out:Probe<C> = (alias=0, index=0, opcode=0, param=0, tag=0)
+  mut insert       = valid
+  mut occupied     = active
+  mut available    = eligible
+  for i in 0..<4 {
+    if win#[i] != 0 {
+      out = probes[i]
+      if fire {
+        occupied#[i] = 0
+      }
+    }
+    if active#[i] != 0 {
+      if busy#[waiting[i]] == 0 {
+        available#[i] = 1
+      }
+    } elif insert != 0 {
+      probes[i]     = req
+      waiting[i]    = id
+      occupied#[i]  = 1
+      available#[i] = 1 ^ conflict
+      insert        = 0
+    }
+  }
+  active   = occupied
+  eligible = available
+  opcode   = out.opcode
+  param    = out.param
+  address  = (out.tag << (setBits + C.offsetBits)) | (out.index << C.offsetBits)
+  data     = out.alias << 1
+}
