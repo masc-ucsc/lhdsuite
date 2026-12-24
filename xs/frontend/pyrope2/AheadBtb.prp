@@ -1,0 +1,157 @@
+const cfg   = import("../../common/pyrope2/XSConfig")
+const b     = import("Bpu")
+const micro = import("MicroBtb")
+const pd    = import("PreDecode")
+
+type Entry<C> = (tag:Unsigned(bits=C.abtbTag), position:b.Position<C>, attr:U4, low:Unsigned(bits=C.abtbTarget), carry:U2)
+
+type Way<C>   = Unsigned(bits=std.clog2(C.abtbWays))
+type Write<C> = (entry:Entry<C>, row:b.AheadIndex<C>, way:Way<C>, init:U1)
+
+// WriteBuffer.scala. Coalesce pending writes by set and tag, prefer
+// clean slots, then PLRU. A read owns the single port for this cycle.
+mod Buffer<C>(busy:U1, clock:Clock, request:Write<C>, reset:Reset, send:U1) -> (out:Write<C>@[], valid:U1@[]) {
+  comptime const n = C.abtbBuffer
+  reg slots:[n]Write<C>                           = nil
+  reg dirty:Unsigned(bits=n):[reset_pin=reset]    = 0
+  reg tree:Unsigned(bits=n - 1):[reset_pin=reset] = 0
+  mut dest                              = b.victim<n>(tree)
+  mut first:Unsigned(bits=std.clog2(n)) = 0
+  mut found                             = false
+  for j in 0..<n {
+    comptime const i = n - 1 - j
+    const saved = slots[i]
+    if dirty#[i] == 0 {
+      if !found {
+        dest = i
+      }
+    } else {
+      first = i
+      if saved.row == request.row and saved.entry.tag == request.entry.tag {
+        dest  = i
+        found = true
+      }
+    }
+  }
+  const drain = busy == 0 and dirty != 0
+  valid = U1(drain)
+  out   = slots[first]
+  if drain {
+    dirty#[first] = 0
+  }
+  if send != 0 {
+    dirty#[dest] = 1
+    slots[dest]  = request
+    tree         = b.touch<n>(tree, way=dest)
+  }
+}
+
+// The predecessor chooses the bank and set. Only the successor supplies
+// the tag. An override reuses the predecessor index with the corrected PC.
+pub mod AheadBtb<C=cfg.standard>(
+  clock:Clock,
+  enable:U1,
+  fast:micro.Update<C>,
+  index:b.AheadIndex<C>,
+  read:U1,
+  readIndex:b.AheadIndex<C>,
+  reset:Reset,
+  start:U64,
+  update:b.AheadIndex<C>,
+) -> (prediction:b.Candidate<C>@[]) {
+  comptime const w = C.abtbWays
+  comptime const n = C.abtbEntries/w
+  comptime const k = C.abtbCounter
+  reg entries:[C.abtbEntries]Entry<C>                           = nil
+  reg counters:Unsigned(bits=C.abtbEntries*k):[reset_pin=reset] = 0
+  reg t2:Write<C>                                               = nil
+  reg send:U1:[reset_pin=reset]                                 = 0
+  reg trees:[n]Unsigned(bits=w - 1)                             = nil
+  reg live:Unsigned(bits=C.abtbEntries):[reset_pin=reset]       = 0
+  reg train:micro.Update<C>                                     = nil
+  reg active:U1:[reset_pin=reset]                               = 0
+  reg set:b.AheadIndex<C>                                       = nil
+  mut prev:[w]Entry<C> = nil
+  for i in 0..<w {
+    prev[i] = entries[set*w + i]
+  }
+  const present = live#[set*w..+w]
+  mut tree:Unsigned(bits=w - 1) = if present == 0 { 0 } else { trees[set] }
+  mut dest                      = b.victim<w>(tree)
+  mut found                     = false
+  mut result:b.Candidate<C>     = (attr=0, hit=0, position=0, strong=0, taken=0, target=0)
+  for j in 0..<w {
+    comptime const i = w - 1 - j
+    const e       = entries[index*w + i]
+    const matched = C.abtb and enable != 0 and live#[index*w + i] != 0 and e.tag == start#[1..+C.abtbTag]
+    const taken   = e.attr#[0..+2] != pd.conditional or counters#[(index*w + i)*k + k - 1] != 0
+    if matched {
+      result.hit = 1
+      if taken and (result.taken == 0 or e.position <= result.position) {
+        result = (
+          hit=1,
+          taken=1,
+          position=e.position,
+          attr=e.attr,
+          strong=0,
+          target=b.expand<C.abtbTarget>(pc=start, low=e.low, carry=e.carry),
+        )
+      }
+    }
+    const old = prev[i]
+    if present#[i] == 0 and !found {
+      dest = i
+    }
+    if present#[i] != 0 and old.tag == train.start#[1..+C.abtbTag] and old.position == train.position and old.attr == train.attr {
+      dest  = i
+      found = true
+    }
+  }
+  prediction = result
+  mut counts = counters
+  for i in 0..<w {
+    const e    = prev[i]
+    const cond = present#[i] != 0 and e.tag == train.start#[1..+C.abtbTag] and e.attr#[0..+2] == pd.conditional
+    const slot = (set*w + i)*k
+    if active != 0 and cond and (train.taken == 0 or e.position <= train.position) {
+      counts#[slot..+k] = b.adjust<k>(value=counters#[slot..+k], up=U1(train.taken != 0 and train.position == e.position))
+    }
+  }
+  if active != 0 and found and train.taken != 0 {
+    trees[set] = b.touch<w>(tree, way=dest)
+  }
+  for i in 0..<C.abtbBanks {
+    const busy  = read != 0 and readIndex%C.abtbBanks == i
+    const drain = Buffer<C>(busy=U1(busy), clock, request=t2, reset, send=U1(send != 0 and t2.row%C.abtbBanks == i))
+    const wr    = drain.out
+    const slot  = wr.row*w + wr.way
+    const prior = if live#[wr.row*w..+w] == 0 { 0 } else { trees[wr.row] }
+    if drain.valid != 0 {
+      entries[slot] = wr.entry
+      live#[slot]   = 1
+      trees[wr.row] = b.touch<w>(tree=prior, way=wr.way)
+      if wr.init != 0 {
+        counts#[slot*k..+k] = 1 << (k - 1)
+      }
+    }
+  }
+  counters = counts
+  const low     = train.target#[1..+C.abtbTarget]
+  const correct = train.attr#[0..+2] == pd.indirect and prev[dest].low != low
+  send   = U1(active != 0 and train.taken != 0 and (!found or correct))
+  t2     = (
+    row=set,
+    way=dest,
+    init=U1(!found),
+    entry=(
+      tag=train.start#[1..+C.abtbTag],
+      position=train.position,
+      attr=train.attr,
+      low=low,
+      carry=if C.abtbFix { b.carry<C.abtbTarget>(pc=train.start, target=train.target) } else { 0 },
+    ),
+  )
+  active = U1(C.abtb and fast.valid != 0)
+  train  = fast
+  set    = update
+}

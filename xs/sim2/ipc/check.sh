@@ -55,6 +55,7 @@ python3 -B prepare.py "${options[@]}" "$work" "$@"
 failed=0
 for name in "$@"; do
   case "$name" in
+    pattern) cycles=8829 ;;
     calls) cycles=8449 ;;
     nested) cycles=8498 ;;
     recurse) cycles=8687 ;;
@@ -86,10 +87,12 @@ for name in "$@"; do
   echo "Running $name" >&2
   if ! (cd "$NOOP_HOME" && "$emu" --diff "$ref" -i "$work/$name.bin" \
         --dump-difftrace="$work/$name" -C "${CYCLES:-$cycles}" --ram-size=128MB) \
-        >"$work/$name.log" 2>&1; then
-    grep -E 'stuck|ABORT|CROB-STUCK|different at pc' "$work/$name.log" >&2 || tail -8 "$work/$name.log" >&2
+        >"$work/$name.out" 2>"$work/$name.log"; then
+    grep -hE 'stuck|ABORT|CROB-STUCK|different at pc' "$work/$name".{log,out} >&2 || tail -n 8 "$work/$name".{log,out} >&2
     failed=1
   fi
+  # Append stdout after capture so it cannot split a FETCH record on stderr.
+  cat "$work/$name.out" >>"$work/$name.log"
   mapfile -t traces < <(find "$work/$name" -name '*.bin' | sort -V)
   "$work/read" "${traces[@]}" >"$work/$name.txt" || failed=1
 done

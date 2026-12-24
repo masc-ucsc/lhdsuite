@@ -1,0 +1,134 @@
+const cfg = import("../common/pyrope2/XSConfig")
+const ft  = import("../frontend/pyrope2/Ftq")
+const btb = import("../frontend/pyrope2/MicroBtb")
+const u   = import("../backend/pyrope2/IntUop")
+
+pub mod ftq(
+  clock:Clock,
+  reset:Reset,
+  push:U1,
+  ready:U1,
+  flush:U1,
+  hold:U1,
+  pc:U64,
+  retire:U1,
+  cursor:U3,
+  end:U3,
+  redirect:U1,
+  taken:U1,
+) -> (
+  direction:U1@[],
+  headPC:U64@[],
+  restore:U16@[],
+  space:U1@[],
+  tag:U3@[],
+  target:U64@[],
+  training:U1@[],
+  used:U3@[],
+  valid:U1@[],
+  where:U3@[],
+) {
+  const C                     = cfg.params(ftqSize=4, fetchBlockSize=16, decodeWidth=2)
+  const progress:u.Cursor<C>  = (valid=retire, tag=cursor, offset=end, taken=taken)
+  const branch:btb.Update<C>  = (attr=1, position=3, start=pc, taken=1, target=64, valid=1)
+  const resolve:btb.Update<C> = (valid=redirect, start=pc, position=end, attr=1, target=256, taken=taken)
+  const meta:ft.Meta<C>       = (history=5, branch=branch, matches=10, conditional=10, base=8, strong=0, miss=0, endOffset=3)
+  const packet:ft.Packet<C>   = (data=0, faults=0, size=2, start=pc, taken=1, target=64)
+  const q                     = ft.Ftq<C>(
+    clock,
+    reset,
+    push,
+    reserve=push,
+    override2=0,
+    at2=0,
+    override3=0,
+    at3=0,
+    ready,
+    flush,
+    hold,
+    progress,
+    resolve,
+    meta,
+    packet,
+  )
+  valid     = q.valid
+  headPC    = q.out.start
+  tag       = q.tag
+  used      = q.occupancy
+  space     = q.space
+  training  = q.train.branch.valid
+  where     = q.train.branch.position
+  direction = q.train.branch.taken
+  target    = q.train.branch.target
+  restore   = q.restore#[0..+16]
+}
+
+test ftq.recover {
+  mut d = ftq
+  d.reset    = true
+  d.push     = 0
+  d.ready    = 0
+  d.hold     = 0
+  d.flush    = 0
+  d.retire   = 0
+  d.cursor   = 0
+  d.end      = 3
+  d.redirect = 0
+  d.taken    = 0
+  d.pc       = 32
+  step
+  d.reset = false
+  d.push  = 1
+  step
+  d.pc = 48
+  step
+  assert(d.used == 2 and d.headPC == 32 and d.valid == 1 and d.tag == 0)
+  d.ready = 1
+  d.pc    = 80
+  step
+  assert(d.tag == 1 and d.headPC == 48)
+  d.pc = 96
+  step
+  assert(d.space == 0 and d.used == 4)
+  d.push   = 0
+  d.retire = 1
+  d.cursor = 0
+  d.hold   = 1
+  step
+  assert(d.training == 1 and d.where == 1 and d.direction == 0)
+  // Trap out of the next packet after its first branch. Younger packets die.
+  d.cursor = 1
+  d.end    = 1
+  step
+  d.retire = 0
+  d.flush  = 1
+  step
+  assert(d.used == 2 and d.valid == 0 and d.restore == 5)
+  d.flush = 0
+  d.hold  = 0
+  step
+  assert(d.training == 1 and d.where == 3 and d.direction == 1 and d.target == 64)
+  step
+  assert(d.training == 1 and d.where == 1 and d.direction == 0)
+  step
+  assert(d.used == 0 and d.tag == 2 and d.training == 0)
+  d.pc   = 32
+  d.push = 1
+  step
+  d.push     = 0
+  d.ready    = 0
+  d.flush    = 1
+  d.retire   = 1
+  d.cursor   = 2
+  d.redirect = 1
+  d.taken    = 1
+  // Prior history 5, final parcel at 34, actual target 256.
+  step
+  assert(d.restore == ((5 << 2) ^ (17 << 4) ^ 64))
+  d.flush    = 0
+  d.retire   = 0
+  d.redirect = 0
+  assert(d.training == 1 and d.where == 1 and d.direction == 1 and d.target == 256)
+  step
+  assert(d.used == 0 and d.tag == 3)
+}

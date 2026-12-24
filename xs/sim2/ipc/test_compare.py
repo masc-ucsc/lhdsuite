@@ -27,8 +27,9 @@ FETCH 102 1 4000000f 1e 1 3 1 40000003 1 40000004 0 0 0"""
                 list(predictions(bad, 40))
 
     def test_fetch_events(self):
-        self.assertEqual(list(port_events([(5, 15 << 15)])),
-                         [(5, 'btbHit'), (5, 'microRas'), (5, 'fetchRedirect'), (5, 'rasReturn')])
+        self.assertEqual(list(port_events([(5, 511 << 15)])),
+                         [(5, 'btbHit'), (5, 'microRas'), (5, 'fetchRedirect'), (5, 'rasReturn'),
+                          (5, 'aheadTaken'), (5, 'mainHit'), (5, 'tageHit'), (5, 's2Override'), (5, 'trainConflict')])
 
 
 class ForwardTest(unittest.TestCase):

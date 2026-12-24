@@ -119,7 +119,8 @@ def check_reference(status, trace):
 # transaction identifiers or an attribution to the retiring instruction.
 SIGNALS = ('iMiss', 'dMiss', 'l2Miss', 'l2Hit', 'iFill', 'dFill',
            'bankConflict', 'sliceConflict', 'flush', 'replay', 'forwarded', 'prefetch',
-           'vectorFull', 'vectorPartial', 'vectorRead', 'btbHit', 'microRas', 'fetchRedirect', 'rasReturn')
+           'vectorFull', 'vectorPartial', 'vectorRead', 'btbHit', 'microRas', 'fetchRedirect', 'rasReturn',
+           'aheadTaken', 'mainHit', 'tageHit', 's2Override', 'trainConflict')
 
 
 def reference_events(trace):

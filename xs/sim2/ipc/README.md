@@ -14,11 +14,11 @@ make -C "$NOOP_HOME" -j48 emu CONFIG=DefaultConfig DISABLE_PERF=1 DISABLE_ALWAYS
 python3 programs/assemble.py --qemu
 sim2/ipc/check.sh dependent hot conflict throughput integer replay vmove vquot
 sim2/ipc/check.sh s2s s2v v2s v2v mixed partial lowpart warm
-sim2/ipc/check.sh calls nested recurse
+sim2/ipc/check.sh calls nested recurse pattern
 sim2/ipc/check.sh vindex vector divide vmask vscalar
 ```
 
-The last command group exercises the outstanding vector issue. With no names the script runs all 24 and returns failure if any are incomplete. Each emulator run starts from reset. The cycle caps end the 19 completed stock runs just after the first breakpoint, before unhandled traps enter the empty machine trap vector. Set CYCLES to investigate changes to those bounds. A timeout, a missing signature byte or an unexpected trap fails the test. The script prints the work directory with binaries, raw DiffTest streams, text events and per-instruction CSVs. The independent QEMU runs use a user-mode exit wrapper and check the same signature at both VLEN settings.
+The last command group exercises the outstanding vector issue. With no names the script runs all 25 and returns failure if any are incomplete. Each emulator run starts from reset. The cycle caps end the 20 completed stock runs just after the first breakpoint, before unhandled traps enter the empty machine trap vector. Set CYCLES to investigate changes to those bounds. A timeout, a missing signature byte or an unexpected trap fails the test. The script prints the work directory with binaries, raw DiffTest streams, text events and per-instruction CSVs. The independent QEMU runs use a user-mode exit wrapper and check the same signature at both VLEN settings.
 
 ### Experimental vector build
 
@@ -38,7 +38,7 @@ The patch attaches the Yunsuan mask unit, routes scalar and vector operands, app
 
 ### Results with the experimental patch
 
-All 24 programs, including the [seven original vector programs](vector-results.csv), passed with NEMU enabled. The six scalar programs produced byte-identical decoded traces and per-instruction CSVs on both reference builds. The initial long runs continued past the expected breakpoint to an unhandled trap. The reported runs stop one cycle after the first breakpoint, at 8,351 cycles for `vector` and 8,353 for `divide`.
+All 25 programs, including the [seven original vector programs](vector-results.csv), passed with NEMU enabled. The six original scalar programs produced byte-identical decoded traces and per-instruction CSVs on both reference builds. The initial long runs continued past the expected breakpoint to an unhandled trap. The reported runs stop one cycle after the first breakpoint, at 8,351 cycles for `vector` and 8,353 for `divide`.
 
 The largest gaps initially occurred at the same PC, 0x8000002c, just after a store. The instructions differ.
 
@@ -51,12 +51,15 @@ Run identical images on the stock emulator and Pyrope. The RAS switch affects on
 
 | Program | Retired | Stock cycles | Pyrope RAS off | Pyrope RAS on | Flushes off / on |
 |---|---:|---:|---:|---:|---:|
-| Two callers sharing one leaf | 125 | 181 | 243 | 109 | 19 / 3 |
-| Mixed-length nested calls with x1 and x5 | 141 | 230 | 244 | 227 | 16 / 14 |
-| Twelve recursive levels | 450 | 419 | 500 | 423 | 24 / 17 |
-| Dependent loop without calls | 325 | 271 | 283 | 283 | 4 / 4 |
+| Two callers sharing one leaf | 125 | 181 | 214 | 113 | 16 / 3 |
+| Mixed-length nested calls with x1 and x5 | 141 | 230 | 198 | 190 | 11 / 9 |
+| Twelve recursive levels | 450 | 419 | 359 | 316 | 14 / 8 |
+| Dependent loop without calls | 325 | 271 | 275 | 275 | 3 / 3 |
+| Repeating branch pattern | 834 | 565 | 436 | 436 | 16 / 16 |
 
-In `calls`, the first two intervals between retirements of the call at 0x80000010 account for 55 of the 72 cycles of difference. They take 83 and 23 cycles upstream versus 43 and eight in Pyrope. The last six intervals total 30 cycles in each. The stock S1 probe shows a return in the block starting at 0x8000001c at edges 8348, 8372, 8395 and 8401. At 8407 it selects the earlier loop branch instead. The port defers fast training when a conditional precedes a jump in a packet. It still lacks the ahead and main BTBs and the history predictors that arbitrate those branches in XiangShan.
+In `calls`, the first two intervals between retirements of the call at 0x80000010 account for 54 of the 68 cycles of difference. They take 83 and 23 cycles on XiangShan and 45 and seven cycles on Pyrope. The last six intervals total 30 cycles on each. The stock S1 probe shows a return in the block starting at 0x8000001c at edges 8348, 8372, 8395 and 8401. At 8407 it selects the earlier loop branch instead.
+
+[`pattern`](../../programs/ipc/pattern.S) rotates 0xd3 through an eight-bit register value for 96 iterations. Both the conditional skip and loop branch fit in the same cache line. The signature is 156. Pyrope reports 139 packets with a tagged provider, 56 S2 overrides, seven S3 corrections and 24 training conflicts. The largest retirement gap difference occurs at instruction 24, PC 0x80000014, with 18 cycles on XiangShan and three on Pyrope. The same gap persists with the return predictors off. A high-priority next comparison is the interval from branch resolution to correct-path fetch and retirement. The current port reads bytes before choosing a packet boundary and resolves redirects at retirement.
 
 ### Reproduce fetch observations
 
@@ -65,16 +68,16 @@ Use the stock checkout from [Reproduce](#reproduce). The probe relinks the gener
 ```bash
 work=$(mktemp -d)
 python3 -B sim2/ipc/fetch_probe.py "$NOOP_HOME/build/verilator-compile" "$work/probe"
-EMU="$work/probe/emu" sim2/ipc/check.sh calls nested recurse dependent
+EMU="$work/probe/emu" sim2/ipc/check.sh calls nested recurse dependent pattern
 # Set traces to the directory printed by the preceding command.
-python3 -B sim2/ipc/fetch_trace.py "$traces" calls nested recurse dependent
+python3 -B sim2/ipc/fetch_trace.py "$traces" calls nested recurse dependent pattern
 awk -F, '$2=="0x80000010" {if (a) print $3-a,$4-b; a=$3; b=$4}' "$traces/calls.csv"
-RAS=0 sim2/ipc/check.sh calls nested recurse dependent
+RAS=0 sim2/ipc/check.sh calls nested recurse dependent pattern
 ```
 
 The [prediction counts](fetch-results.csv) include speculative work. Count stock S1 transfers with both start PC and final branch halfword in the image. `xs_ahead` counts taken predictions when the ahead BTB is valid. `xs_micro` counts predicted returns with a usable micro stack and verifies the selected target against that stack. `xs_redirect` counts FTQ redirects into the image independently of S1 acceptance. For the shared leaf, 31 of 37 predicted returns used the micro stack. Its targets were 0x80000014 and 0x8000001c.
 
-The port records S1 BTB hits and micro stack uses, S3 returns and corrections, and backend flushes through the breakpoint. A flush can also reflect a memory replay or trap. The stages and sampling windows differ. These counts are unsuitable for computing a branch misprediction rate. The direct RTL tests in `sim2/reference` compare the two standalone stack modules on the same inputs each cycle.
+Pyrope counts accepted S1 taken predictions, micro stack uses and taken predictions from the ahead BTB. `mainHit` counts accepted windows with any matching main or victim entry. `tageHit` requires a matching conditional with a tagged provider. Both can include candidates after the first taken branch. `s2Override` and `fetchRedirect` count S2 and S3 corrections respectively. `trainConflict` counts cycles held by a TAGE bank conflict. A backend flush can also reflect a memory replay or trap. The sampling windows and stages differ. These counts cannot give a branch misprediction rate. [Paired RTL tests](../../README.md) drive the same inputs to individual blocks.
 
 ## Load and store forwarding
 
@@ -125,8 +128,8 @@ The last two columns of each instruction CSV list events in the interval after t
 ## Observations on the stock build, December 23, 2026
 
 1. **Vector retirement.** In `vindex`, `vector` and `divide`, both systems reach the configuration instruction at 0x80000010. XiangShan's ROB head remains at 0x80000014 (`vid.v`) until the 15,000-cycle stuck check at cycle 23,285. Its diagnostic advances NEMU one instruction after the timeout. The printed register differences therefore do not establish an arithmetic fault. The otherwise identical `vmove` control writes and stores the expected vector. Initializing v0 or v2 with a move before the index instruction also left it unretired through cycle 8,700. The decoder selects `vmpu`, but none of the configured vector execution units accepts it. The dependent store waits for physical register 47. In `vscalar` a separate `vmv.v.x` reads zero where NEMU expects eight copies of 0x80. The stock backend ties the integer operand bus to zero. Pyrope still serializes vector instructions at the ROB head.
-2. **Memory traffic.** The hot and conflict programs have the same 262 dynamic instructions and 40 dependent loads. Cycling through five lines in one four-way set instead of one line adds 719 cycles upstream and 458 in Pyrope. Pyrope records 2 versus 40 demand D-cache allocations including the signature store. Its L1 writes through to L2. The port retries when every replacement way is reserved. XSCache has additional ownership state, MSHR dependencies, grant and release traffic, prefetchers and a 32 MiB outer cache in this system. The miss path into host SRAM cannot reproduce those interactions. Trace request acceptance, grant beats and replay before changing latencies.
-3. **Retirement and scheduling.** Instruction two retires with instruction one upstream and a cycle later in Pyrope on the original seven completed images. The Pyrope ROB lacks XiangShan's compression and paired slots. Track readiness, dispatch, bypass and commit separately. The dependent chain has similar total IPC but a gap of 18 versus one cycle at retirement 205.
+2. **Memory traffic.** The hot and conflict programs have the same 262 dynamic instructions and 40 dependent loads. Cycling through five lines in one four-way set instead of one line adds 719 cycles upstream and 456 in Pyrope. Pyrope records 2 versus 40 demand D-cache allocations including the signature store. Its L1 writes through to L2. The port retries when every replacement way is reserved. XSCache has additional ownership state, MSHR dependencies, grant and release traffic, prefetchers and a 32 MiB outer cache in this system. The miss path into host SRAM cannot reproduce those interactions. Trace request acceptance, grant beats and replay before changing latencies.
+3. **Retirement and scheduling.** Instruction two retires with instruction one upstream and a cycle later in Pyrope on the original seven completed images. The Pyrope ROB lacks XiangShan's compression and paired slots. Track readiness, dispatch, bypass and commit separately. The dependent chain has similar total IPC but a gap of 19 versus two cycles at retirement 25.
 4. **Division and replay.** At retirement 15 in `throughput` the Pyrope gap fell from 65 to nine cycles with the SRT16 unit. The upstream group has zero gap there. The refill pipeline lengthened the full window from 180 to 192 cycles. The fetch changes brought it to 195 versus 143 upstream. On `replay` a divide by one now takes the special path, so an additional long dependency chain exercises speculative load recovery under stalls. Keep the original program for cross-core measurements.
 
 ### Isolating the divider

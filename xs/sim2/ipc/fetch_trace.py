@@ -54,7 +54,8 @@ def main():
     run = (args.work / 'run').read_text()
     out = csv.writer(sys.stdout, lineterminator='\n')
     keys = ('taken', 'ahead', 'return', 'micro', 'redirect')
-    signals = ('btbHit', 'microRas', 'rasReturn', 'fetchRedirect', 'flush')
+    signals = ('btbHit', 'microRas', 'rasReturn', 'fetchRedirect', 'flush',
+               'aheadTaken', 'mainHit', 'tageHit', 's2Override', 'trainConflict')
     out.writerow(['program', *('xs_'+key for key in keys), *('port_'+key for key in signals)])
     for name in args.programs:
         log = (args.work / f'{name}.log').read_text(errors='replace')

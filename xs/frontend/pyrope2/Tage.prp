@@ -1,0 +1,221 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const b   = import("Bpu")
+const tk  = import("TageKey")
+const pd  = import("PreDecode")
+
+type Counter<C>      = Unsigned(bits=C.tageCounter)
+type Entry<C>        = (tag:Unsigned(bits=C.tageTag), counter:Counter<C>)
+type Hit<C>          = (valid:U1, counter:Counter<C>, table:U3)
+type Choices<C>      = (provider:Hit<C>, alternate:Hit<C>)
+pub type Decision<C> = (fast:U1, finalTaken:U1, provider:U1, used:U1, table:U3, alternate:U1, index:U4)
+
+comb weak<C>(counter:Counter<C>) -> (yes:U1) {
+  comptime const mid = 1 << (C.tageCounter - 1)
+  yes = U1(counter == mid or counter == mid - 1)
+}
+
+// One tagged table. All ways share a bank/set address. Position only
+// changes the tag, so every main BTB candidate uses the same read.
+mod Table<C>(
+  allocate:U1,
+  clear:U1,
+  clock:Clock,
+  key:tk.Key<C>,
+  reset:Reset,
+  reward:U1,
+  train:b.Train<C>,
+  update:tk.Key<C>,
+  ways:[2*(C.mbtbWays + 1)]b.Candidate<C>,
+  write:U1,
+) -> (canAllocate:U1@[], hits:[2*(C.mbtbWays + 1)]Hit<C>@[], old:Hit<C>@[]) {
+  comptime const w   = C.tageWays
+  comptime const n   = C.tageEntries
+  comptime const k   = C.tageCounter
+  comptime const mid = 1 << (k - 1)
+  comptime const u   = C.tageUseful
+  reg data:[n]Entry<C>                            = nil
+  reg live:Unsigned(bits=n):[reset_pin=reset]     = 0
+  reg useful:Unsigned(bits=n*u):[reset_pin=reset] = 0
+  const x   = train.branch
+  const tag = (update.tag ^ x.position)#[0..<C.tageTag]
+  mut row:[w]Entry<C>                    = nil
+  mut found:Hit<C>                       = (counter=0, table=0, valid=0)
+  mut dest:Unsigned(bits=std.clog2(w))   = 0
+  mut choice:Unsigned(bits=std.clog2(w)) = 0
+  mut best:U2                            = 0
+  for j in 0..<w {
+    comptime const i = w - 1 - j
+    const addr = update.index*w + i
+    const e    = data[addr]
+    const rank = if live#[addr] == 0 { 3 } elif useful#[addr*u..+u] != 0 { 0 } elif weak<C>(counter=e.counter) != 0 { 2 } else { 1 }
+    if rank >= best {
+      best   = rank
+      choice = i
+    }
+    if live#[addr] != 0 and e.tag == tag {
+      found = (counter=e.counter, table=0, valid=1)
+      dest  = i
+    }
+    row[i] = data[key.index*w + i]
+  }
+  old         = found
+  canAllocate = U1(best != 0)
+  for j in 0..<(2*(C.mbtbWays + 1)) {
+    const expected = (key.tag ^ ways[j].position)#[0..<C.tageTag]
+    hits[j] = (counter=0, table=0, valid=0)
+    for r in 0..<w {
+      comptime const i = w - 1 - r
+      if live#[key.index*w + i] != 0 and row[i].tag == expected {
+        hits[j] = (counter=row[i].counter, table=0, valid=1)
+      }
+    }
+  }
+  const id    = update.index*w + (if allocate != 0 { choice } else { dest })
+  const cnt   = if allocate != 0 { if x.taken != 0 { mid } else { mid - 1 } } else { b.adjust<k>(value=found.counter, up=x.taken) }
+  const prior = useful#[id*u..+u]
+  if clear != 0 {
+    useful = 0
+  } elif allocate != 0 {
+    useful#[id*u..+u] = 0
+  } elif reward != 0 {
+    useful#[id*u..+u] = b.adjust<u>(value=prior, up=1)
+  }
+  if allocate != 0 or write != 0 {
+    live#[id] = 1
+    data[id]  = (tag=tag, counter=cnt)
+  }
+}
+
+comb select<C>(base:U1, pair:Choices<C>, policy:Unsigned(bits=16*C.tageAlt), strong:U1) -> (d:Decision<C>) {
+  comptime const k = C.tageCounter - 1
+  const p         = pair.provider
+  const a         = pair.alternate
+  const other     = if a.valid != 0 { a.counter#[k] } else { base }
+  const confident = if a.valid != 0 { weak<C>(counter=a.counter) ^ 1 } else { strong }
+  const index:U4  = (p.table << 1) | confident
+  // Invert the policy sign bit so reset zero encodes WeakPositive.
+  const used = C.tage and p.valid != 0 and (weak<C>(counter=p.counter) == 0 or policy#[index*C.tageAlt + C.tageAlt - 1] != 0)
+  d = (
+    fast=if C.tage and p.valid != 0 { p.counter#[k] } else { base },
+    finalTaken=if used { p.counter#[k] } elif C.tage { other } else { base },
+    provider=p.valid,
+    used=U1(used),
+    table=p.table,
+    alternate=other,
+    index=index,
+  )
+}
+
+pub mod Tage<C=cfg.standard>(
+  clock:Clock,
+  history:b.History<C>,
+  lookup:U1,
+  reset:Reset,
+  start:U64,
+  train:b.Train<C>,
+  ways:[2*(C.mbtbWays + 1)]b.Candidate<C>,
+) -> (conflict:U1@[], decisions:[2*(C.mbtbWays + 1)]Decision<C>@[]) {
+  comptime const m    = 2*(C.mbtbWays + 1)
+  comptime const a    = C.tageAlt
+  comptime const sign = 1 << (a - 1)
+  reg policy:Unsigned(bits=16*a):[reset_pin=reset]          = 0
+  reg random:U15:[reset_pin=reset]                          = 1
+  reg failures:Unsigned(bits=C.tageReset):[reset_pin=reset] = 0
+  wire writes:U8  = nil
+  wire rewards:U8 = nil
+  wire alloc:U8   = nil
+  reg t1:b.Train<C>              = nil
+  reg t2:b.Train<C>              = nil
+  reg t3:b.Train<C>              = nil
+  reg valid:U3:[reset_pin=reset] = 0
+  const x      = t3.branch
+  const query  = tk.TageKey<C>(pc=start, history)
+  const update = tk.TageKey<C>(pc=x.start, history=t3.history)
+  // A misprediction re-reads the tables. A simultaneous lookup has
+  // priority at every bank. Hold the FTQ head until all reads can issue.
+  const incoming = tk.TageKey<C>(pc=train.branch.start, history=train.history)
+  mut collision = false
+  for i in 0..<C.tageTables {
+    if incoming.keys[i].index%C.tageBanks == query.keys[i].index%C.tageBanks {
+      collision = true
+    }
+  }
+  const request = C.tage and train.branch.valid != 0 and train.hit != 0 and train.branch.attr#[0..+2] == pd.conditional
+  conflict = U1(lookup != 0 and request and train.miss != 0 and collision)
+  const clear       = failures == (1 << C.tageReset) - 1
+  const none:Hit<C> = (counter=0, table=0, valid=0)
+  mut pairs:[m]Choices<C> = nil
+  for j in 0..<m {
+    pairs[j] = (alternate=none, provider=none)
+  }
+  mut prior:Choices<C> = (alternate=none, provider=none)
+  mut available:U8     = 0
+  for i in 0..<C.tageTables {
+    const row = Table<C>(
+      allocate=alloc#[i],
+      clear=U1(clear),
+      clock,
+      key=query.keys[i],
+      reset,
+      reward=rewards#[i],
+      train=t3,
+      update=update.keys[i],
+      ways,
+      write=writes#[i],
+    )
+    available#[i] = row.canAllocate
+    if row.old.valid != 0 {
+      prior.alternate = prior.provider
+      prior.provider  = (counter=row.old.counter, table=i, valid=1)
+    }
+    for j in 0..<m {
+      if row.hits[j].valid != 0 {
+        pairs[j].alternate = pairs[j].provider
+        pairs[j].provider  = (counter=row.hits[j].counter, table=i, valid=1)
+      }
+    }
+  }
+  for j in 0..<m {
+    decisions[j] = select<C>(base=ways[j].taken, pair=pairs[j], policy, strong=ways[j].strong)
+  }
+  const d        = select<C>(base=t3.base, pair=prior, policy, strong=t3.strong)
+  const active   = valid#[2] != 0
+  const p        = prior.provider
+  const correct  = d.fast == x.taken
+  const differs  = d.fast != d.alternate
+  const fresh    = weak<C>(counter=p.counter) != 0
+  const trainAlt = active and p.valid != 0 and fresh and differs
+  const need     = active
+    and t3.miss != 0
+    and d.finalTaken != x.taken
+    and (p.valid == 0 or (p.table != C.tageTables - 1 and !(d.used == 0 and correct and fresh)))
+  mut eligible:U8   = 0
+  mut writeMask:U8  = 0
+  mut rewardMask:U8 = 0
+  for i in 0..<C.tageTables {
+    const provider = active and p.valid != 0 and p.table == i
+    const alt      = active and d.used == 0 and prior.alternate.valid != 0 and prior.alternate.table == i
+    writeMask#[i]  = U1(provider or alt)
+    rewardMask#[i] = U1(provider and correct and differs)
+    eligible#[i]   = U1(need and available#[i] != 0 and (p.valid == 0 or i > p.table))
+  }
+  writes  = writeMask
+  rewards = rewardMask
+  const filtered = eligible & random#[0..+8]
+  const pool     = if filtered != 0 { filtered } else { eligible }
+  alloc  = pool & (0 - pool)#[0..+8]
+  random = ((random << 1) | (random#[14] ^ random#[13]))#[0..+15]
+  if clear {
+    failures = 0
+  } elif need and eligible == 0 {
+    wrap failures += 1
+  }
+  if trainAlt {
+    const before = policy#[d.index*a..+a] ^ sign
+    policy#[d.index*a..+a] = b.adjust<a>(value=before, up=U1(d.alternate == x.taken)) ^ sign
+  }
+  t3    = t2
+  t2    = t1
+  t1    = train
+  valid = ((valid << 1) | U1(request and conflict == 0))#[0..+3]
+}

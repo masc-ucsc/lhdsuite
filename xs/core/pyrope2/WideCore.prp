@@ -30,7 +30,7 @@ pub mod WideCore<C=cfg.standard>(
   release:[2]line.Query,
 ) -> (
   fetchPC:U64@[],
-  prediction:U4@[],
+  prediction:U9@[],
   reads:[C.loads]line.Read@[],
   memory:order.Events@[],
   pc:U64@[],
@@ -56,8 +56,21 @@ pub mod WideCore<C=cfg.standard>(
   wire ready:U1                          = nil
   wire restart:U64                       = nil
   wire commit:[C.commitWidth]u.Retire<C> = nil
+  wire progress:u.Cursor<C>              = nil
   wire resolve:btb.Update<C>             = nil
-  const front = pipeFetch<C>(clock, reset, ready, fetchReady, packet, available, arch=commit, flush=clear, restart, resolve)
+  const front = pipeFetch<C>(
+    clock,
+    reset,
+    ready,
+    fetchReady,
+    packet,
+    available,
+    arch=commit,
+    flush=clear,
+    restart,
+    resolve,
+    progress,
+  )
   fetchPC    = front.pc
   prediction = front.events
   const control:vt.Control = (commit=0, committed=0, fromVl=0, setVl=0, toArch=0, walk=0, walked=0)
@@ -90,6 +103,8 @@ pub mod WideCore<C=cfg.standard>(
       rvc=e.rvc,
       fault=U1(q.lanes[i].fault.kind != 0),
       offset=e.endOffset,
+      ftq=e.ftq,
+      predTaken=e.predTaken,
       predicted=if e.predTaken != 0 { e.predTarget } else { sequential },
     )
   }
@@ -125,6 +140,7 @@ pub mod WideCore<C=cfg.standard>(
     next=unit.next,
     redirect=unit.restart,
     slot=op.slot,
+    taken=0,
     trap=unit.trap,
     tval=unit.tval,
     valid=unit.commit | unit.trap,
@@ -138,13 +154,14 @@ pub mod WideCore<C=cfg.standard>(
   const where  = (start%C.halfwords)/2 + branch.offset
   const kind   = pd.decode<C>(inst=branch.x, rvc=0, valid=1)
   resolve    = (
-    valid=U1(back.flush != 0 and back.trap == 0 and kind.kind != 0 and where < C.halfwords),
+    valid=U1(back.flush != 0 and back.trap == 0 and back.progress.valid != 0 and kind.kind != 0 and where < C.halfwords),
     start=start,
     target=back.next,
     position=where#[0..<std.clog2(C.halfwords)],
     attr=(kind.ras << 2) | kind.kind,
-    taken=U1(back.next != (endPC + 2)#[0..+64]),
+    taken=back.progress.taken,
   )
+  progress   = back.progress
   commit     = back.arch
   restart    = if back.trap != 0 { unit.handler } else { back.next }
   pc         = back.headPC

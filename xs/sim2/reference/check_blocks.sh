@@ -13,7 +13,7 @@ if [[ $(git -C "$NOOP_HOME" rev-parse HEAD) != d42c05513be1dc1dee9e1541bbcc8bbf8
   exit 1
 fi
 if (($# == 0)); then
-  set -- Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorReduce VectorDivide SSIT LFST LoadQueueRAR Forward StoreData MicroRas RasStack
+  set -- Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorReduce VectorDivide SSIT LFST LoadQueueRAR Forward StoreData MicroRas RasStack PathKeys AheadBtb BranchTables FtqControl
 fi
 for top in "$@"; do
   flags=()
@@ -24,7 +24,7 @@ for top in "$@"; do
         flags+=(-DVECTOR_PATCH)
       fi
       area=backend ;;
-    Forward) area=sim2 ;;
+    BranchTables|PathKeys|Forward) area=sim2 ;;
     StoreData)
       if [[ ${VECTOR_PATCH:-0} == 1 ]]; then
         grep -q out_ex_0_bits_data_vstd_activeBytes "$RTL/VStdWrapper.sv" ||
@@ -39,7 +39,7 @@ for top in "$@"; do
       area=cache ;;
     VTypeGen|RenameTable|StdFreeList|VectorMove|VectorDivide) area=backend ;;
     SSIT|LFST|LoadQueueRAR) area=mem ;;
-    MicroRas|RasStack) area=frontend ;;
+    MicroRas|RasStack|AheadBtb|FtqControl) area=frontend ;;
     *) echo "Unknown block $top" >&2; exit 2 ;;
   esac
   src=$area/pyrope2/$top.prp
@@ -50,6 +50,9 @@ for top in "$@"; do
     StdFreeList) pins=freelist ;;
     LFST) pins=lfst ;;
     LoadQueueRAR) pins=rar ;;
+    BranchTables) pins=; flags+=(-Wno-PINMISSING); python3 -B sim2/reference/branch_tables_pair.py "$RTL" >"$work/branch_table_pins.svh" ;;
+    FtqControl|AheadBtb) pins=; flags+=(-Wno-PINMISSING) ;;
+    PathKeys) pins=pathkeys; flags+=(-Wno-PINMISSING) ;;
     Forward) pins=forward ;;
     *) pins= ;;
   esac

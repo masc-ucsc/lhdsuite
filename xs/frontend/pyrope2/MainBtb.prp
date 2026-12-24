@@ -1,0 +1,180 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const b   = import("Bpu")
+const pd  = import("PreDecode")
+
+type Entry<C> = (
+  tag:Unsigned(bits=C.mbtbTag),
+  offset:Unsigned(bits=std.clog2(C.halfwords/2)),
+  attr:U4,
+  low:Unsigned(bits=C.mbtbTarget),
+  carry:U2,
+  counter:Unsigned(bits=C.mbtbCounter),
+)
+type Index<C> = Unsigned(bits=std.clog2(C.mbtbEntries/(2*C.mbtbWays)))
+type Spill<C> = (entry:Entry<C>, index:Index<C>)
+
+comb decode<C>(e:Entry<C>, pc:U64, second:U1, valid:U1) -> (choice:b.Candidate<C>) {
+  comptime const k = C.mbtbCounter
+  const hit = valid != 0 and e.offset >= (pc%C.halfwords)/2
+  choice = (
+    hit=U1(hit),
+    position=second*(C.halfwords/2) + e.offset,
+    attr=e.attr,
+    target=b.expand<C.mbtbTarget>(pc, low=e.low, carry=e.carry),
+    taken=e.counter#[k - 1],
+    strong=U1(e.counter == 0 or e.counter == (1 << k) - 1),
+  )
+}
+
+// The low bits of each row address select the internal bank. A victim
+// lookup exposes one additional candidate per physical alignment bank.
+mod AlignBank<C>(
+  clock:Clock,
+  enable:U1,
+  pc:U64,
+  reset:Reset,
+  second:U1,
+  source:U64,
+  train:b.Train<C>,
+  write:U1,
+) -> (ways:[C.mbtbWays + 1]b.Candidate<C>@[]) {
+  comptime const w = C.mbtbWays
+  comptime const v = C.mbtbVictims/2
+  comptime const n = C.mbtbEntries/(2*w)
+  comptime const l = std.clog2(C.halfwords) + 1
+  comptime const h = l + std.clog2(n)
+  comptime const k = C.mbtbCounter
+  comptime const a = std.clog2(C.halfwords/2)
+  reg data:[n*w]Entry<C>                                     = nil
+  reg live:Unsigned(bits=n*w):[reset_pin=reset]              = 0
+  reg order:[n/C.mbtbBanks]Unsigned(bits=w*w)                = nil
+  reg touched:Unsigned(bits=n/C.mbtbBanks):[reset_pin=reset] = 0
+  reg spill:[v]Spill<C>                                      = nil
+  reg present:Unsigned(bits=v):[reset_pin=reset]             = 0
+  reg tree:Unsigned(bits=v - 1):[reset_pin=reset]            = 0
+  const rd                          = pc#[l..<h]
+  const wr                          = source#[l..<h]
+  const tag                         = source#[h..+C.mbtbTag]
+  const x                           = train.branch
+  const offset                      = x.position#[0..<a]
+  const mask                        = live#[wr*w..+w]
+  const replace                     = wr%(n/C.mbtbBanks)
+  const oldOrder:Unsigned(bits=w*w) = if touched#[replace] == 0 { 0 } else { order[replace] }
+  mut age:Unsigned(bits=w*w)           = oldOrder
+  mut dest:Unsigned(bits=std.clog2(w)) = 0
+  if C.mbtbPlru {
+    dest = b.victim<w>(tree=age#[0..<(w - 1)])
+  }
+  mut found = false
+  for j in 0..<w {
+    comptime const i = w - 1 - j
+    const e   = data[rd*w + i]
+    const hit = enable != 0 and live#[rd*w + i] != 0 and e.tag == pc#[h..+C.mbtbTag]
+    ways[i] = decode<C>(e, pc, second, valid=U1(hit))
+    const old = data[wr*w + i]
+    if !found and ((!C.mbtbPlru and age#[i*w..+w] == 0) or mask#[i] == 0) {
+      dest = i
+    }
+    if mask#[i] != 0 and old.tag == tag and old.offset == offset {
+      found = true
+      dest  = i
+    }
+  }
+  mut extra:b.Candidate<C> = (attr=0, hit=0, position=0, strong=0, taken=0, target=0)
+  mut victim               = b.victim<v>(tree)
+  mut resident             = false
+  for j in 0..<v {
+    comptime const i = v - 1 - j
+    const slot      = spill[i]
+    const hit       = enable != 0 and present#[i] != 0 and slot.index == rd and slot.entry.tag == pc#[h..+C.mbtbTag]
+    const candidate = decode<C>(e=slot.entry, pc, second, valid=U1(hit))
+    if candidate.hit != 0 and (extra.hit == 0 or candidate.position <= extra.position) {
+      extra = candidate
+    }
+    if !resident and present#[i] == 0 {
+      victim = i
+    }
+    if present#[i] != 0 and slot.index == wr and slot.entry.tag == tag and slot.entry.offset == offset {
+      resident = true
+      victim   = i
+    }
+  }
+  ways[w] = extra
+  const previous = data[wr*w + dest]
+  const inPlace  = resident and !found
+  const old      = if inPlace { spill[victim].entry } else { previous }
+  const allocate = train.miss != 0 and x.taken != 0 and (!(found or inPlace) or old.attr != x.attr or x.attr == pd.indirect)
+  mut next:Entry<C> = old
+  if allocate {
+    next = (
+      tag=tag,
+      offset=offset,
+      attr=x.attr,
+      low=x.target#[1..+C.mbtbTarget],
+      carry=if C.mbtbFix { b.carry<C.mbtbTarget>(pc=source, target=x.target) } else { 0 },
+      counter=1 << (k - 1),
+    )
+  } elif x.attr#[0..+2] == pd.conditional {
+    next.counter = b.adjust<k>(value=old.counter, up=x.taken)
+  }
+  if write != 0 and (allocate or found or inPlace) {
+    if inPlace {
+      spill[victim] = (entry=next, index=wr)
+      tree          = b.touch<v>(tree, way=victim)
+    } else {
+      if !found and mask#[dest] != 0 {
+        spill[victim]    = (entry=previous, index=wr)
+        present#[victim] = 1
+        tree             = b.touch<v>(tree, way=victim)
+      }
+      data[wr*w + dest]  = next
+      live#[wr*w + dest] = 1
+      if x.taken != 0 {
+        for i in 0..<w {
+          age#[i*w + dest] = 0
+          age#[dest*w + i] = U1(dest != i)
+        }
+        if C.mbtbPlru {
+          age#[0..<(w - 1)] = b.touch<w>(tree=oldOrder#[0..<(w - 1)], way=dest)
+        }
+        order[replace]    = age
+        touched#[replace] = 1
+      }
+    }
+  }
+}
+
+pub mod MainBtb<C=cfg.standard>(
+  clock:Clock,
+  hold:U1,
+  reset:Reset,
+  start:U64,
+  train:b.Train<C>,
+) -> (ways:[2*(C.mbtbWays + 1)]b.Candidate<C>@[]) {
+  comptime const l = std.clog2(C.halfwords)
+  const next = (start - start%C.halfwords + C.halfwords)#[0..+64]
+  reg pending:b.Train<C>         = nil
+  reg valid:U1:[reset_pin=reset] = 0
+  const x      = pending.branch
+  const source = if x.position >= C.halfwords/2 { (x.start - x.start%C.halfwords + C.halfwords)#[0..+64] } else { x.start }
+  for i in 0..<2 {
+    const second = start#[l] ^ i
+    const pc     = if second != 0 { next } else { start }
+    const enable = C.mbtb and pc >> 12 == start >> 12
+    const bank   = AlignBank<C>(
+      clock,
+      enable=U1(enable),
+      pc,
+      reset,
+      second,
+      source,
+      train=pending,
+      write=U1(C.mbtb and valid != 0 and source#[l] == i),
+    )
+    for j in 0..<(C.mbtbWays + 1) {
+      ways[i*(C.mbtbWays + 1) + j] = bank.ways[j]
+    }
+  }
+  pending = train
+  valid   = train.branch.valid & (hold ^ 1)
+}
