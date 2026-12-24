@@ -139,7 +139,8 @@ SIGNALS = ('iMiss', 'dMiss', 'l2Miss', 'l2Hit', 'iFill', 'dFill',
            'vectorFull', 'vectorPartial', 'vectorRead', 'btbHit', 'microRas', 'fetchRedirect', 'rasReturn',
            'aheadTaken', 'mainHit', 'tageHit', 's2Override', 'trainConflict',
            'predict', 'ic0', 'ic1', 'ic2', 'ifu', 'decode', 'rename', 'dispatch',
-           'loadIssue', 'loadRetry', 'loadBlocked', 'orderingViolation', 'merged')
+           'loadIssue', 'loadRetry', 'loadBlocked', 'orderingViolation', 'merged',
+           'vectorIssue', 'vectorRetry', 'vectorConflict', 'storeAccepted')
 
 
 def reference_events(trace):
@@ -157,6 +158,8 @@ def port_events(events):
         for bit, name in enumerate(SIGNALS):
             if flags >> bit & 1:
                 yield cycle, name
+        if flags >> 41 & 1:
+            yield cycle, f'vectorMask@{(flags >> 42) & 0xffff:#06x}'
 
 
 def annotate(stream, events, timeline, design):

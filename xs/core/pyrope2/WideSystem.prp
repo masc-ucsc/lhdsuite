@@ -34,8 +34,14 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   snoop:line.Block@[],
   combined:U1@[],
   vectorFull:U1@[],
+  vectorChecked:U1@[],
+  vectorMask:U16@[],
+  storeAccepted:U1@[],
   vectorPartial:U1@[],
   vectorRead:U1@[],
+  vectorIssue:U1@[],
+  vectorRetry:U1@[],
+  vectorConflict:U1@[],
   pcs:Unsigned(bits=64*C.retireWidth)@[],
   values:Unsigned(bits=64*C.retireWidth)@[],
   dest:Unsigned(bits=5*C.retireWidth)@[],
@@ -65,10 +71,12 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   wire bankRetry:Unsigned(bits=C.loads)                = nil
   wire handled:Unsigned(bits=C.loads)                  = nil
   wire wake:[C.l2Banks + 1]line.Query                  = nil
+  wire sharedBeat:U1                                   = nil
   wire drained:U1                                      = nil
   reg done:U1:[reset_pin=reset] = 0
   wire fromCache:[C.loads]line.Reply = nil
   const cpu        = core<C>(
+    sharedBeat,
     drained,
     wake,
     bankRetry,
@@ -86,9 +94,18 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     faultByte,
   )
   const loadVector = U1(cpu.request != 0 and cpu.mem.command == 0)
-  wire merged:[C.loads]line.Reply = nil
-  wire covered:[C.loads]line.Read = nil
+  wire merged:[C.loads]line.Reply      = nil
+  wire covered:[C.loads]line.Read      = nil
+  wire accepted:Unsigned(bits=C.loads) = nil
   const vlane = vload<C>(
+    ahead=cpu.ahead,
+    owner=cpu.owner,
+    handled=accepted,
+    wake,
+    release,
+    scalarLookup=cpu.lookupWords,
+    store=cpu.request & cpu.mem.store,
+    flush=cpu.flush,
     clock,
     reset,
     valid=loadVector,
@@ -111,6 +128,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     mem=cpu.mem,
     fragment=cpu.fragment,
     done,
+    lookup=vlane.lookup,
     reads=vlane.reads,
     reply=fromCache,
   )
@@ -136,22 +154,30 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     reads=sb.request,
     probe=(key=probeKey, valid=probe),
   )
-  packet = cache.packet
+  accepted = cache.handled
+  packet   = cache.packet
   mut selected:Unsigned(bits=C.loads) = 0
   for i in 0..<C.loads {
     // Vector accesses can borrow a scalar lane. Never park the
     // displaced scalar instruction behind a different line's fill.
     selected#[i] = U1(cpu.reads[i].address == vlane.reads[i].address)
   }
-  handled       = selected & cache.handled
-  bankRetry     = selected & cache.bankRetry
-  fromCache     = cache.reply
-  covered       = sb.request
-  merged        = sb.result
-  reply         = vlane.reply
-  vectorFull    = vlane.full
-  vectorPartial = vlane.partial
-  vectorRead    = loadVector & vlane.ready
+  handled        = selected & cache.handled
+  bankRetry      = selected & cache.bankRetry
+  fromCache      = cache.reply
+  covered        = sb.request
+  merged         = sb.result
+  reply          = vlane.reply
+  sharedBeat     = vlane.paired & cpu.finalBeat
+  vectorChecked  = vlane.checked
+  vectorMask     = vlane.forwarded
+  storeAccepted  = cpu.request & cpu.plainStore & sb.accept.ready & (sb.accept.bad ^ 1)
+  vectorFull     = vlane.full
+  vectorPartial  = vlane.partial
+  vectorIssue    = vlane.launched
+  vectorRetry    = vlane.retry
+  vectorConflict = vlane.conflict
+  vectorRead     = loadVector & vlane.ready
   // Match the drain acknowledgement to the pending line before reuse.
   done          = cache.commit.ready & sb.draining & (done ^ 1)
   snoop         = cache.snoop

@@ -1,0 +1,141 @@
+const cfg  = import("../common/pyrope2/XSConfig")
+const line = import("../cache/pyrope2/Line")
+const load = import("../mem/pyrope2/VectorLoad.VectorLoad")
+
+pub mod vectorIssue(
+  clock:Clock,
+  reset:Reset,
+  ahead:U1,
+  head:U1,
+  store:U1,
+  address:U64,
+  flush:U1,
+  hit:U1,
+  data:U64,
+  wakeKey:U58,
+  inject:U16,
+) -> (consumed:U1@[], failed:U1@[], high:U64@[], low:U64@[], offset:U4@[], read:U1@[], word:U61@[]) {
+  mut scalar:[2]line.Read   = nil
+  mut reply:[2]line.Reply   = nil
+  mut lookup:[2]U61         = nil
+  mut wake:[2]line.Query    = nil
+  mut release:[2]line.Query = nil
+  for i in 0..<2 {
+    scalar[i]  = (address=0, age=1, covered=0, size=3, valid=0)
+    lookup[i]  = 0
+    reply[i]   = (ready=hit, data=data ^ i, bad=0)
+    wake[i]    = (key=wakeKey, valid=U1(wakeKey != 0))
+    release[i] = line.idle
+  }
+  const v = load<C=cfg.small>(
+    clock,
+    reset,
+    scalar,
+    flush,
+    store,
+    wake,
+    release,
+    inject,
+    handled=3,
+    ahead=(address=64, mask=65535, size=0, slot=3, valid=ahead),
+    owner=3,
+    fragment=(bits=0, mask=if store != 0 { 1 } else { 65535 }, valid=1),
+    mem=(address=address, store=store, command=store, data=0, size=0),
+    valid=head,
+    result=reply,
+    covered=scalar,
+    scalarLookup=lookup,
+  )
+  reg retired:U1:[reset_pin=reset] = 0
+  reg checked:U1:[reset_pin=reset] = 0
+  reg bits:U128                    = nil
+  reg bad:U1                       = nil
+  reg pos:U4                       = nil
+  reg selected:U61                 = nil
+  word     = selected
+  selected = v.lookup[0]
+  read     = checked
+  consumed = retired
+  low      = bits#[0..+64]
+  high     = bits#[64..+64]
+  failed   = bad
+  offset   = pos
+  retired  = v.ready
+  checked  = v.reads[0].valid
+  bits     = v.data
+  bad      = v.bad
+  pos      = v.faultByte
+}
+
+test vectorIssue.waitForLine {
+  mut d = vectorIssue
+  tick 12 {
+    d.reset   = clock == 0
+    d.ahead   = U1(clock >= 1 and clock < 5)
+    d.head    = U1(clock >= 5 and clock <= 10)
+    d.address = 64
+    d.store   = 0
+    d.flush   = 0
+    d.hit     = U1(clock >= 4)
+    d.data    = 0x1234
+    d.inject  = 0x1200
+    d.wakeKey = if clock == 4 { 2 } elif clock == 6 { 1 } else { 0 }
+    step
+    assert(d.read == U1(clock == 3 or clock == 9))
+    assert(d.consumed == U1(clock == 10))
+    if clock == 10 {
+      assert(d.low == 0x1234 and d.high == 0x1235 and d.failed == 1 and d.offset == 9)
+    }
+  }
+}
+
+test vectorIssue.lateStore {
+  mut d = vectorIssue
+  tick 30 {
+    const phase = clock%10
+    d.reset   = clock == 0
+    d.ahead   = U1(phase >= 1 and phase < 5)
+    d.head    = U1(phase >= 5 and phase <= (if clock < 10 { 5 } else { 8 }))
+    d.store   = U1(phase == 4 and clock < 20)
+    d.address = if clock == 4 { 80 } elif clock == 14 { 79 } else { 64 }
+    d.flush   = U1(clock == 24)
+    d.hit     = 1
+    d.data    = if phase < 5 { 1 } else { 2 }
+    d.inject  = 0
+    d.wakeKey = 0
+    step
+    assert(d.read == U1(phase == 3 or (phase == 7 and clock > 10)))
+    assert(d.consumed == U1(clock == 5 or clock == 18 or clock == 28))
+    if d.consumed != 0 {
+      assert(d.low == (if clock == 5 { 1 } else { 2 }))
+    }
+  }
+}
+
+test vectorIssue.wrongAddress {
+  mut d = vectorIssue
+  tick 8 {
+    d.reset   = clock == 0
+    d.ahead   = U1(clock == 1)
+    d.head    = U1(clock >= 2 and clock <= 6)
+    d.address = 128
+    d.store   = 0
+    d.flush   = 0
+    d.hit     = 1
+    d.data    = clock
+    d.inject  = 0
+    d.wakeKey = 0
+    step
+    if clock == 2 {
+      assert(d.word == 0)
+    }
+    if clock == 4 {
+      assert(d.word == 16)
+    }
+    assert(d.read == U1(clock == 5))
+    assert(d.consumed == U1(clock == 6))
+    if d.consumed != 0 {
+      assert(d.low == 5)
+    }
+  }
+}

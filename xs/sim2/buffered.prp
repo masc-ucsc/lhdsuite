@@ -8,6 +8,7 @@ pub mod buffered(
   reset:Reset,
   push:U1,
   done:U1,
+  draining:U1,
   address:U64,
   value:U64,
   size:U2,
@@ -15,9 +16,11 @@ pub mod buffered(
   const mem:scalar.Request = (address=address, store=1, size=size, data=value, command=1)
   mut reads:[2]line.Read  = nil
   mut reply:[2]line.Reply = nil
+  mut lookup:[2]U61       = nil
   for j in 0..<2 {
-    reads[j] = (address=0x80000400 + 8*j, age=j, covered=0, size=3, valid=1)
-    reply[j] = (bad=0, data=0x12345678, ready=1)
+    lookup[j] = (0x80000400 >> 3) + j
+    reads[j]  = (address=0x80000400 + 8*j, age=j, covered=0, size=3, valid=1)
+    reply[j]  = (bad=0, data=0x12345678, ready=1)
   }
   const sb = buffer<C=cfg.small>(
     clock,
@@ -25,11 +28,12 @@ pub mod buffered(
     run=1,
     enable=1,
     fault=0,
-    drainAll=done,
+    drainAll=done | draining,
     valid=push,
     mem,
     fragment=line.noFragment,
     done,
+    lookup,
     reads,
     reply,
   )
@@ -43,17 +47,20 @@ pub mod buffered(
 test buffered.masked {
   mut d = buffered
   tick 10 {
-    d.reset   = clock == 0
-    d.push    = U1(clock >= 1 and clock <= 7)
-    d.done    = U1(clock >= 8)
-    d.address = if clock == 1 { 0x80000402 } elif clock == 2 { 0x80000403 } elif clock == 3 { 0 } else { 0x80000440 + (clock - 4)*64 }
-    d.value   = if clock == 1 { 0xabcd } else { 0xff }
-    d.size    = U2(clock == 1)
+    d.reset    = clock == 0
+    d.draining = 0
+    d.push     = U1(clock >= 1 and clock <= 7)
+    d.done     = U1(clock >= 8)
+    d.address  = if clock == 1 { 0x80000402 } elif clock == 2 { 0x80000403 } elif clock == 3 { 0 } else { 0x80000440 + (clock - 4)*64 }
+    d.value    = if clock == 1 { 0xabcd } else { 0xff }
+    d.size     = U2(clock == 1)
     step
     if clock == 1 {
+      assert(d.result == 0x12345678)
+    } elif clock == 2 {
       assert(d.result == 0xabcd5678)
     }
-    if clock >= 2 and clock <= 7 {
+    if clock >= 3 and clock <= 7 {
       assert(d.result == 0xffcd5678 and d.mask == 0xffff0000 and d.oldest == 0x80000400)
     }
     if clock == 3 {
@@ -64,6 +71,29 @@ test buffered.masked {
     }
     if clock == 8 {
       assert(d.oldest == 0x80000440)
+    }
+  }
+}
+
+// A younger line can accept bytes while the earlier drain is stalled.
+// The lookup samples both masks, including on the acknowledgement edge.
+test buffered.inflight {
+  mut d = buffered
+  tick 8 {
+    d.reset    = clock == 0
+    d.push     = U1(clock == 1 or clock == 3)
+    d.draining = U1(clock == 2)
+    d.done     = U1(clock == 5)
+    d.address  = if clock == 3 { 0x80000403 } else { 0x80000402 }
+    d.value    = if clock == 1 { 0xabcd } else { 0xfe }
+    d.size     = U2(clock == 1)
+    step
+    if clock == 2 or clock == 3 {
+      assert(d.result == 0xabcd5678)
+    } elif clock == 4 or clock == 5 {
+      assert(d.result == 0xfecd5678)
+    } elif clock >= 6 {
+      assert(d.result == 0xfe345678)
     }
   }
 }

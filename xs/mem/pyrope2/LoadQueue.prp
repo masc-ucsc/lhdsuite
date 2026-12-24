@@ -13,16 +13,25 @@ type Entry<C> = (
   base:u.Tag<C>,
   dst:u.Tag<C>,
   x:U32,
+  vector:Unsigned(bits=C.opBits + 1),
   barrier:Unsigned(bits=C.opBits + 1),
   strict:U1,
   store:Unsigned(bits=std.clog2(C.storeQueue)),
 )
+
+// Vector execution can overlap scalar address generation. An older
+// vector memory operation must complete before a scalar result is used.
+comb overlap<C>(x:U32) -> (allowed:Bool) {
+  const op = x#[0..+7]
+  allowed = C.hasVPU and C.loadSpeculation and (op == 7 or op == 0x27 or (op == 0x57 and x#[12..+3] != 7))
+}
 
 // The virtual LQ retains loads through retirement. Each pipe selects its
 // oldest ready load. A response consumes the original slot at S2, even
 // when the next address issued on that pipe belongs to a different load.
 pub mod LoadQueue<C=cfg.standard>(
   arch:[C.retireWidth]u.Retire<C>,
+  sharedBeat:U1,
   barrierDone:U1,
   bankRetry:Unsigned(bits=C.loads),
   handled:Unsigned(bits=C.loads),
@@ -81,7 +90,17 @@ pub mod LoadQueue<C=cfg.standard>(
   // of preceding serial operations instead. At most opSlots are live.
   reg served:Unsigned(bits=C.opBits + 1):[reset_pin=reset]   = 0
   reg barriers:Unsigned(bits=C.opBits + 1):[reset_pin=reset] = 0
-  space = U1(used + C.renameWidth <= n)
+  reg vectors:Unsigned(bits=C.opBits + 1):[reset_pin=reset]  = 0
+  reg retired:Unsigned(bits=C.opBits + 1):[reset_pin=reset]  = 0
+  reg visible:Unsigned(bits=C.opBits + 1):[reset_pin=reset]  = 0
+  const retiredBefore = retired
+  const current       = visible
+  visible = if flush != 0 { 0 } else { retired }
+  const retiring      = arch[0].x
+  const orderedVector = overlap<C>(x=retiring)
+  const vectorDone    = U1(orderedVector and retiring#[0..+7] != 0x57) & barrierDone
+  retired = if flush != 0 { 0 } else { (retired + vectorDone)#[0..+(C.opBits + 1)] }
+  space   = U1(used + C.renameWidth <= n)
   const pred = predict<C>(clock, reset, decode, enable, fire, flush, ops, pc, retry, train, tail=storeTail, resolved)
   wire defer:Unsigned(bits=n) = nil
   // Include in-flight loads in the writeback frontier until S2 succeeds.
@@ -163,7 +182,13 @@ pub mod LoadQueue<C=cfg.standard>(
     // Remove resolving indices before allocating a RAW watch.
     const remaining = f.unknown & unresolved & (resolving ^ ((1 << C.storeQueue) - 1))
     const deps      = remaining != 0
-    mut nuke = f.nuke
+    // S1 sampled the committed buffer before this edge. A vector
+    // store that has not reached it yet must force another lookup.
+    // When the final vector load beat and a scalar word return
+    // together they can complete in parallel. A previous store must
+    // already have been visible at the S1 lookup.
+    const together = sharedBeat != 0 and current == retiredBefore and op.vector == (current + 1)#[0..+(C.opBits + 1)]
+    mut nuke = f.nuke | U1(op.vector != current and !together)
     for k in 0..<C.storePipes {
       const st = resolved[k]
       if st.valid != 0 and f.unknown#[st.idx] != 0 {
@@ -295,8 +320,9 @@ pub mod LoadQueue<C=cfg.standard>(
       wrap count -= 1
     }
   }
-  mut ordered = barriers
-  mut end     = tail
+  mut preceding = vectors
+  mut ordered   = barriers
+  mut end       = tail
   for i in 0..<C.renameWidth {
     const op = ops[i]
     if fire#[i] != 0 {
@@ -308,6 +334,7 @@ pub mod LoadQueue<C=cfg.standard>(
           slot=op.slot,
           store=pred.prediction[i].store,
           strict=pred.prediction[i].strict,
+          vector=preceding,
           x=op.inst.x,
         )
         pending#[end]     = 1
@@ -316,7 +343,11 @@ pub mod LoadQueue<C=cfg.standard>(
         end               = (end + 1)%n
         wrap count += 1
       } elif op.unit == u.ordered and op.inst.x#[0..+7] != 0x23 {
-        wrap ordered += 1
+        if !overlap<C>(x=op.inst.x) {
+          wrap ordered += 1
+        } elif op.inst.x#[0..+7] != 0x57 {
+          wrap preceding += 1
+        }
       }
     }
   }
@@ -326,6 +357,7 @@ pub mod LoadQueue<C=cfg.standard>(
   tail       = if flush != 0 { 0 } else { end }
   first      = if flush != 0 { 0 } else { begin }
   used       = if flush != 0 { 0 } else { count }
-  served     = if flush != 0 { 0 } else { (served + barrierDone)#[0..+(C.opBits + 1)] }
+  vectors    = if flush != 0 { 0 } else { preceding }
+  served     = if flush != 0 { 0 } else { (served + (barrierDone & U1(!orderedVector)))#[0..+(C.opBits + 1)] }
   barriers   = if flush != 0 { 0 } else { ordered }
 }

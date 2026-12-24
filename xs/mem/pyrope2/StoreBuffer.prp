@@ -13,6 +13,7 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
   enable:U1,
   fault:U1,
   fragment:line.Fragment,
+  lookup:[C.loads]U61,
   mem:lsu.Request,
   reads:[C.loads]line.Read,
   reply:[C.loads]line.Reply,
@@ -67,32 +68,45 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
   mut pos = tail
   mut hit = false
   for i in 0..<n {
-    if live#[i] != 0 and keys[i] == key {
+    if live#[i] != 0 and keys[i] == key and !(send and i == first) {
       pos = i
       hit = true
     }
   }
+  // Sbuffer.forward samples both the active and draining line in S1.
+  // A younger store may allocate the same key while the drain is stalled.
+  // The active line wins only the bytes it has actually written.
   forwarded = 0
   for j in 0..<C.loads {
-    const addr  = reads[j].address
-    const shift = addr#[0..+6] << 3
-    mut lookup = reads[j]
-    mut value  = reply[j].data
+    const word   = lookup[j]
+    const offset = word#[0..+3] << 3
+    mut lanes:U8 = 0
+    mut bits:U64 = 0
     for i in 0..<n {
-      if live#[i] != 0 and keys[i] == addr#[6..+58] {
-        const mask = (masks[i] >> addr#[0..+6])#[0..+8]
-        const bits = (data[i] >> shift)#[0..+64]
-        const need = ((1 << (1 << reads[j].size)) - 1)#[0..+8] & (reads[j].covered ^ 255)
-        lookup.covered |= mask
-        forwarded      |= U1(reads[j].valid != 0 and reply[j].ready != 0 and reply[j].bad == 0 and (mask & need) != 0)
-        value          = line.overlay(prior=value, value=bits, lanes=mask)
+      if live#[i] != 0 and keys[i] == word#[3..+58] and !(send and i == first) {
+        lanes = (masks[i] >> offset)#[0..+8]
+        bits  = (data[i] >> (offset << 3))#[0..+64]
       }
     }
-    request[j] = lookup
-    result[j]  = (bad=reply[j].bad, data=value, ready=reply[j].ready)
+    const older        = send and keys[first] == word#[3..+58]
+    const prior        = (data[first] >> (offset << 3))#[0..+64]
+    const drainingMask = if older { (masks[first] >> offset)#[0..+8] } else { 0 }
+    reg saved:U64                     = nil
+    reg coverage:U8:[reset_pin=reset] = 0
+    const read  = reads[j]
+    const low   = read.address#[0..+3]
+    const mask  = coverage >> low
+    const value = saved >> (low << 3)
+    const need  = ((1 << (1 << read.size)) - 1)#[0..+8] & (read.covered ^ 255)
+    request[j]         = read
+    request[j].covered |= mask
+    forwarded          |= U1(read.valid != 0 and reply[j].ready != 0 and reply[j].bad == 0 and (mask & need) != 0)
+    result[j]          = (bad=reply[j].bad, data=line.overlay(prior=reply[j].data, value, lanes=mask), ready=reply[j].ready)
+    coverage           = lanes | drainingMask
+    saved              = line.overlay(prior, value=bits, lanes)
   }
   const bad  = fault != 0 or (mem.address - C.resetVector)#[0..+64] >= words*8
-  const room = if hit { !(pos == first and send) } else { live#[tail] == 0 }
+  const room = hit or live#[tail] == 0
   const take = valid != 0 and run != 0 and enable != 0 and (room or bad)
   accept = (bad=U1(bad), ready=U1(take), data=0)
   merged = U1(take and !bad and hit)

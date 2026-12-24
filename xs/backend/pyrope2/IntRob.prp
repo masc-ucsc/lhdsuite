@@ -19,6 +19,7 @@ pub mod IntRob<C=cfg.standard>(
   tail:u.Index<C>@[],
   space:U1@[],
   ordered:u.Issue<C>@[],
+  ahead:u.Issue<C>@[],
   arch:[C.retireWidth]u.Retire<C>@[],
   count:Unsigned(bits=std.clog2(C.retireWidth + 1))@[],
   flush:U1@[],
@@ -52,9 +53,7 @@ pub mod IntRob<C=cfg.standard>(
     const op   = ops[i]
     const code = op.inst.x#[0..+7]
     solo#[i]   = U1(op.inst.fault != 0 or (op.unit == u.ordered and code != 0x23))
-    simple#[i] = U1(
-      C.highDensityRobCompression and ((op.unit == u.alu and code != 0x17) or op.unit == u.multiply or op.unit == u.divide)
-    )
+    simple#[i] = U1(C.highDensityRobCompression and ((op.unit == u.alu and code != 0x17) or op.unit == u.multiply or op.unit == u.divide))
   }
   const layout = compress<C>(valid=fire, actual=fire, simple, solo, forceSingle=U1(!C.robCompression))
   // Read each retire position once for readiness, store selection and commit.
@@ -64,6 +63,22 @@ pub mod IntRob<C=cfg.standard>(
     const slot = (start + i)%n
     window[i]       = entries[slot]
     statusWindow[i] = results[slot]
+  }
+  // Look through independent work and stores to the oldest vector load.
+  // A preceding VSET, CSR, fence or another load of vector state must
+  // resolve first. Store bytes are checked again before consuming data.
+  mut permit = C.hasVPU and C.loadSpeculation
+  ahead = (op=window[0], valid=0)
+  for i in 0..<r {
+    const candidate = window[i]
+    const x         = candidate.inst.x
+    const op        = x#[0..+7]
+    if permit and i > 0 and i < used and op == 7 and candidate.inst.fault == 0 {
+      ahead = (op=candidate, valid=1)
+    }
+    if candidate.unit == u.ordered and op != 0x23 and op != 0x27 and !(op == 0x57 and x#[12..+3] != 7) {
+      permit = false
+    }
   }
   const first   = window[0]
   const special = used != 0 and first.unit == u.ordered

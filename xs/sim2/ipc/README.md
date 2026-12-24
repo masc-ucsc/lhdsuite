@@ -2,15 +2,61 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
-## LSU, CSR and vector setup, December 24
+## Speculative vector loads and store forwarding, December 24
 
-[Current spans](results.csv) and [retirement groups](retirement.csv) cover
-22 guest images. The earlier sections below record previous checkpoints.
-Each span includes the first and last guest retirement. All 22 ordered PC
+[Retirement spans](results.csv) and [retirement groups](retirement.csv)
+compare the new WideCore run with the archived unmodified DefaultConfig
+traces. All 22 comparisons agree on ordered PCs, breakpoints and requested
+signature bytes. Five other vector images lack complete stock results.
+The vmove and vquot store enables outside the requested bytes remain open.
+
+| Program | Stock cycles | Prior WideCore | Current WideCore |
+|---|---:|---:|---:|
+| s2s | 56 | 55 | 54 |
+| s2v | 75 | 50 | 90 |
+| v2s | 72 | 52 | 92 |
+| v2v | 75 | 50 | 90 |
+| mixed | 76 | 57 | 92 |
+| partial | 83 | 100 | 92 |
+| lowpart | 66 | 100 | 92 |
+| warm | 106 | 109 | 101 |
+
+The [vector replay trace](vector-replay.csv) compares pipe 0 on six
+single-beat vector loads. Each offset starts at the first S2 attempt.
+Stock combines the SQ and store buffer masks. WideCore samples its
+committed buffer one cycle before S2. The final masks match on all six.
+A mask says which bytes the stores supply. It does not check the values.
+
+In mixed, WideCore issues at cycle 100 and sees no buffered bytes at 102.
+The stores enter at 106 and 107. The retry sees all 16 bytes at 149 and
+the ROB consumes them at 150. Stock retries after 30 cycles. For partial,
+stock sees mask 00c0 at offsets 30 and 38. WideCore first sees it at 47.
+In warm, WideCore samples the store in time for the first lookup. Stock
+retries after three cycles. Matching final bytes leaves the miss, wakeup
+and store visibility timing unresolved.
+
+Run from the xs directory using the stock setup below. Set traces to the
+output directory printed by the first command. The comparison uses the
+[archived stock probe](forward-stock.csv) by default. Pass an alternate
+probe CSV with the --stock option.
+
+```bash
+sim2/ipc/check.sh s2v v2v mixed partial lowpart warm
+python3 -B sim2/ipc/vector_replay.py "$traces"
+```
+
+The [conflict chain](replay-timing.csv) keeps the previous stock probe
+and updates the Pyrope attempts. Early L2 refill hints reduce the
+whole-program span from 1,096 to 1,094 cycles against 1,018 in stock.
+
+## Earlier LSU, CSR and vector setup, December 24
+
+
+This earlier checkpoint covered 22 guest images. Each span includes the first and last guest retirement. All 22 ordered PC
 streams, breakpoints and requested signature bytes agree. Only two programs
 match at every retirement interval. Both have a store mask discrepancy.
 
-| Program | Stock cycles | Prior WideCore | Current WideCore |
+| Program | Stock cycles | Prior WideCore | LSU checkpoint |
 |---|---:|---:|---:|
 | replay | 75 | 35 | 64 |
 | s2s | 56 | 9 | 55 |

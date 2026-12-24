@@ -205,9 +205,13 @@ pub mod L2Slice<C=cfg.standard, words=512>(
   // This is a scheduling hint only. The load still checks the data tag.
   reg hintValid:U1:[reset_pin=reset] = 0
   reg hintKey:line.Key               = nil
-  wake      = (key=hintKey, valid=hintValid)
-  hintValid = hit & dest[s3%m]#[0]
-  hintKey   = tagKey
+  wake = (key=hintKey, valid=hintValid)
+  // A refill accepted by the directory also schedules a D grant.
+  // Wake its replay before the last beat. If two hints compete the
+  // other request still wakes from the corresponding L1 grant.
+  const refilling = fill & dest[f3%m]#[0]
+  hintValid = (hit & dest[s3%m]#[0]) | refilling
+  hintKey   = if refilling != 0 { refill } else { tagKey }
   miss      = query[0].valid & (hit ^ 1)
   missed    = miss
   snoop     = (bits=resident.bits, corrupt=resident.corrupt, key=resident.key, valid=resident.valid & probe.valid)
@@ -248,9 +252,7 @@ pub mod L2Slice<C=cfg.standard, words=512>(
   mut invalid = stale
   for i in 0..<m {
     const key = keys[i]
-    if (probe.valid != 0 and probe.key == key) or (store.valid != 0 and store.key == key) or (
-        victim.valid != 0 and victim.key == key
-      ) {
+    if (probe.valid != 0 and probe.key == key) or (store.valid != 0 and store.key == key) or (victim.valid != 0 and victim.key == key) {
       invalid#[i] = 1
     }
   }
@@ -306,8 +308,7 @@ pub mod L2Slice<C=cfg.standard, words=512>(
   const row       = request.key/C.l2Banks
   const bank      = row%C.dirSetSplit
   const hazard    = prev.valid != 0 and (prev.key/C.l2Banks)%C.dataSetSplit == row%C.dataSetSplit
-  const writeBusy = (put.valid != 0 and (put.key/C.l2Banks)%C.dirSetSplit == bank)
-    or (hit != 0 and (tagKey/C.l2Banks)%C.dirSetSplit == bank)
+  const writeBusy = (put.valid != 0 and (put.key/C.l2Banks)%C.dirSetSplit == bank) or (hit != 0 and (tagKey/C.l2Banks)%C.dirSetSplit == bank)
   const want      = request.valid != 0 and !duplicate and free < m
   bankBusy  = U1(want and (hazard or writeBusy))
   accepted  = U1(want and !hazard and !writeBusy and probe.valid == 0 and start == 0)

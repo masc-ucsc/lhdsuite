@@ -1,3 +1,4 @@
+const vec         = import("../../mem/pyrope2/VectorAccess")
 const serialIssue = import("../../backend/pyrope2/SerialIssue.SerialIssue")
 const order       = import("../../mem/pyrope2/Order")
 const line        = import("../../cache/pyrope2/Line")
@@ -27,6 +28,7 @@ pub mod WideCore<C=cfg.standard>(
   memReady:U1,
   memFault:U1,
   reply:[C.loads]line.Reply,
+  sharedBeat:U1,
   drained:U1,
   release:[2]line.Query,
   bankRetry:Unsigned(bits=C.loads),
@@ -37,12 +39,16 @@ pub mod WideCore<C=cfg.standard>(
   hints:[2]line.Query@[],
   prediction:U9@[],
   stages:U8@[],
+  lookupWords:[C.loads]U61@[],
+  ahead:vec.Preview<C>@[],
+  owner:u.Index<C>@[],
   reads:[C.loads]line.Read@[],
   memory:order.Events@[],
   pc:U64@[],
   request:U1@[],
   plainStore:U1@[],
   drainAll:U1@[],
+  finalBeat:U1@[],
   fragment:line.Fragment@[],
   mem:lsu.Request@[],
   arch:[C.retireWidth]u.Retire<C>@[],
@@ -107,7 +113,7 @@ pub mod WideCore<C=cfg.standard>(
     )
   }
   wire serial:u.Result<C> = nil
-  const back = engine<C>(drained, release, wake, handled, bankRetry, reply, clock, reset, inst, serial, valid=q.valid)
+  const back = engine<C>(sharedBeat, drained, release, wake, handled, bankRetry, reply, clock, reset, inst, serial, valid=q.valid)
   stages = (back.dispatched << 7) | (back.renamed << 6) | ((q.valid#[0] & back.accept) << 5) | front.stages
   accept = back.accept
   const op = back.ordered.op
@@ -177,23 +183,34 @@ pub mod WideCore<C=cfg.standard>(
   if modeChange != 0 {
     resumePC = back.next
   }
-  recovery   = (pending#[0] << 1) | modeChange
-  pc         = back.headPC
-  reads      = back.reads
-  memory     = back.memory
-  request    = unit.request
-  fragment   = unit.fragment
-  drainAll   = back.drainAll
-  plainStore = U1(op.inst.x#[0..+7] == 0x23) | (unit.fragment.valid & unit.mem.store)
-  mem        = unit.mem
-  vl         = unit.vl
-  vstart     = unit.vstart
-  arch       = back.arch
-  retired    = back.retired
-  issued     = back.issued
-  occupancy  = back.occupancy
-  flush      = back.flush
-  trap       = back.trap
-  cause      = back.cause
-  tval       = back.tval
+  recovery    = (pending#[0] << 1) | modeChange
+  pc          = back.headPC
+  ahead       = vec.preview<C>(
+    candidate=back.ahead,
+    base=back.vectorBase,
+    length=unit.vl,
+    kind=unit.kind,
+    start=unit.vstart,
+    enabled=unit.vectorEnabled,
+  )
+  lookupWords = back.lookupWords
+  owner       = op.slot
+  reads       = back.reads
+  memory      = back.memory
+  request     = unit.request
+  finalBeat   = unit.finalBeat
+  fragment    = unit.fragment
+  drainAll    = back.drainAll
+  plainStore  = U1(op.inst.x#[0..+7] == 0x23) | (unit.fragment.valid & unit.mem.store)
+  mem         = unit.mem
+  vl          = unit.vl
+  vstart      = unit.vstart
+  arch        = back.arch
+  retired     = back.retired
+  issued      = back.issued
+  occupancy   = back.occupancy
+  flush       = back.flush
+  trap        = back.trap
+  cause       = back.cause
+  tval        = back.tval
 }

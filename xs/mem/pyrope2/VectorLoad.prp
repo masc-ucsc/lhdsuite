@@ -1,56 +1,96 @@
+const vec  = import("VectorAccess")
+const u    = import("../../backend/pyrope2/IntUop")
 const cfg  = import("../../common/pyrope2/XSConfig")
 const line = import("../../cache/pyrope2/Line")
 const lsu  = import("ScalarAccess")
 
-// The ROB head owns the oldest load. At S2, borrow one or two load
-// ports for the active halves of its 16-byte access. Both halves use
-// the same store-buffer lookup and bank arbiter as ordinary loads.
+// The oldest vector load can launch its first beat before retirement.
+// Only a matching request at the head may consume the S3 data or fault.
 pub mod VectorLoad<C=cfg.standard>(
+  ahead:vec.Preview<C>,
   clock:Clock,
   covered:[C.loads]line.Read,
+  flush:U1,
   fragment:line.Fragment,
+  handled:Unsigned(bits=C.loads),
   inject:U16,
   mem:lsu.Request,
+  owner:u.Index<C>,
+  release:[2]line.Query,
   reset:Reset,
   result:[C.loads]line.Reply,
   scalar:[C.loads]line.Read,
+  scalarLookup:[C.loads]U61,
+  store:U1,
   valid:U1,
+  wake:[C.l2Banks + 1]line.Query,
 ) -> (
   bad:U1@[],
+  checked:U1@[],
+  conflict:U1@[],
   data:U128@[],
   faultByte:U4@[],
+  forwarded:U16@[],
   full:U1@[],
+  launched:U1@[],
+  lookup:[C.loads]U61@[],
+  paired:U1@[],
   partial:U1@[],
   reads:[C.loads]line.Read@[],
   ready:U1@[],
   reply:[C.loads]line.Reply@[],
+  retry:U1@[],
 ) {
   comptime const ports = if C.loads > 1 { 2 } else { 1 }
   comptime const width = 8*ports
-  const offset = mem.address#[0..<std.clog2(width)]
-  const base   = mem.address ^ offset
-  const packed = fragment.valid != 0
-  const mask   = (fragment.mask << offset)#[0..<width]
-  const active = if packed { mask } else { ((1 << (1 << mem.size)) - 1)#[0..<width] }
-  // Address and mask stay stable through a replay. Consecutive accesses
-  // to the same address each pay the S0 to S2 latency.
   reg age:Unsigned(bits=std.clog2(C.dCycles + 1)):[reset_pin=reset] = 0
-  const check = valid != 0 and age == C.dCycles
+  reg live:U1:[reset_pin=reset]                                     = 0
+  reg waiting:U1:[reset_pin=reset]                                  = 0
+  reg pending:vec.Preview<C>                                        = nil
+  reg wide:U1                                                       = nil
+  reg stale:U1:[reset_pin=reset]                                    = 0
+  const idle                = age == 0 and live == 0 and waiting == 0
+  const enable              = valid != 0 or ahead.valid != 0
+  const mask                = if fragment.valid != 0 { fragment.mask } else { ((1 << (1 << mem.size)) - 1)#[0..+16] }
+  const head:vec.Preview<C> = (valid=valid, slot=owner, address=mem.address, size=mem.size, mask=mask)
+  const next                = if valid != 0 { head } else { ahead }
+  const beat                = if idle { next } else { pending }
+  const packed              = if idle { valid == 0 or fragment.valid != 0 } else { wide != 0 }
+  const matches             = owner == beat.slot and mem.address == beat.address and mask == beat.mask and mem.size == beat.size and (fragment.valid != 0)
+      == packed
+  const wrong               = valid != 0 and !matches
+  const offset              = beat.address#[0..<std.clog2(width)]
+  const base                = beat.address ^ offset
+  const shift               = if packed { offset } else { 0 }
+  const active              = (beat.mask << shift)#[0..<width]
+  const check               = age == C.dCycles
+  const sample              = age == C.dCycles - 1 and live == 0 and waiting == 0 and (!idle or enable)
+  launched = U1(idle and ahead.valid != 0 and valid == 0)
+  mut sleeping                      = false
   mut complete                      = U1(check)
   mut failed:Unsigned(bits=width)   = 0
   mut bytes:Unsigned(bits=8*width)  = 0
   mut supplied:Unsigned(bits=width) = 0
-  reads = scalar
-  reply = result
+  lookup = scalarLookup
+  reads  = scalar
+  reply  = result
   for i in 0..<ports {
     const need = active#[8*i..+8]
+    const addr = if packed { (base + 8*i)#[0..+64] } else { beat.address }
+    // A canceled S1 lookup must leave the scalar word selected for S2.
+    if sample and !wrong and need != 0 {
+      lookup[i] = addr#[3..+61]
+    }
     if check and need != 0 {
-      reads[i] = if packed {
-        (address=(base + 8*i)#[0..+64], age=0, covered=need ^ 255, size=3, valid=1)
-      } else {
-        (address=mem.address, age=0, covered=0, size=mem.size, valid=1)
-      }
-      reply[i] = (bad=0, data=0, ready=0)
+      reads[i] = (address=addr, age=0, covered=if packed { need ^ 255 } else { 0 }, size=if packed { 3 } else { beat.size }, valid=1)
+      sleeping = sleeping or (result[i].ready == 0 and handled#[i] != 0)
+      // An aligned scalar read of these same bytes can share the
+      // returning word. An uncovered or displaced request retries.
+      const other     = scalar[i]
+      const same      = packed and other.address == addr and other.valid != 0
+      const requested = ((1 << (1 << other.size)) - 1)#[0..+8]
+      const share     = same and (requested & need) == requested
+      reply[i] = if share { result[i] } else { (bad=0, data=0, ready=0) }
       complete &= result[i].ready
       if result[i].bad != 0 {
         failed#[8*i..+8] = need
@@ -61,33 +101,69 @@ pub mod VectorLoad<C=cfg.standard>(
   }
   // LoadUnitDataPath shifts the registered S2 payload at S3. Carry
   // faults with the data even if a drain removes the source entry.
-  const shift  = if packed { offset } else { 0 }
-  const errors = (failed >> shift) | ((active >> shift) & inject)
-  reg live:U1:[reset_pin=reset] = 0
-  reg payload:U128              = nil
-  reg start:U4                  = nil
-  reg failures:U16              = nil
-  data      = payload >> (8*start)
-  ready     = live & valid
-  bad       = U1(failures != 0)
+  const key = beat.address#[6..+58]
+  // The S1 snapshot excludes writes on the sampling edge. A late
+  // overlapping store or coherence release invalidates the saved bytes.
+  const overlap = ((mask << mem.address#[0..+6]) & (beat.mask << beat.address#[0..+6])) != 0
+  mut invalidate = store != 0 and key == mem.address#[6..+58] and overlap
+  for i in 0..<2 {
+    invalidate = invalidate or (release[i].valid != 0 and release[i].key == key)
+  }
+  conflict = U1((sample or check or live != 0) and invalidate)
+  const revoked = stale != 0 or conflict != 0
+  mut arrived = false
+  for i in 0..<(C.l2Banks + 1) {
+    arrived = arrived or (wake[i].valid != 0 and wake[i].key == key)
+  }
+  reg payload:U128 = nil
+  reg failures:U16 = nil
+  const errors = failures | (beat.mask & inject)
+  data      = payload
+  ready     = live & valid & U1(matches)
+  bad       = U1(errors != 0)
   faultByte = 0
   for j in 0..<16 {
     comptime const k = 15 - j
-    if failures#[k] != 0 {
+    if errors#[k] != 0 {
       faultByte = k
     }
   }
-  live = complete
-  if complete != 0 {
-    payload  = bytes
-    start    = shift
-    failures = errors
+  paired    = U1(valid != 0 and matches and complete != 0 and !revoked and failed == 0 and inject == 0)
+  checked   = U1(check)
+  forwarded = supplied
+  full      = U1(check and supplied == active)
+  partial   = U1(check and supplied != 0 and supplied != active)
+  retry     = U1((check and (complete == 0 or revoked)) or (live != 0 and invalidate and valid == 0))
+  if sample {
+    stale = conflict
   }
-  full    = U1(check and supplied == active)
-  partial = U1(check and supplied != 0 and supplied != active)
-  if valid == 0 or complete != 0 or ready != 0 {
-    age = 0
-  } elif age < C.dCycles {
+  if flush != 0 or wrong or ready != 0 {
+    age     = 0
+    live    = 0
+    waiting = 0
+  } elif idle {
+    if enable {
+      pending = next
+      wide    = U1(packed)
+      age     = 1
+    }
+  } elif live != 0 {
+    if invalidate {
+      live = 0
+    }
+  } elif waiting != 0 {
+    if arrived {
+      waiting = 0
+    }
+  } elif check {
+    age     = 0
+    waiting = U1(sleeping and !arrived)
+    if complete != 0 and !revoked {
+      live     = 1
+      payload  = bytes >> (8*shift)
+      failures = failed >> shift
+    }
+  } else {
     wrap age += 1
   }
 }

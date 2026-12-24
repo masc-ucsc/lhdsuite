@@ -1,6 +1,8 @@
 """Exercise trace rejection without an emulator or compiler build."""
 import unittest
 
+import vector_replay as vector
+
 from forward_trace import decisions
 from retirement import groups
 from fetch_trace import predictions
@@ -65,6 +67,31 @@ FETCH 102 1 4000000f 1e 1 3 1 40000003 1 40000004 0 0 0"""
         self.assertEqual(list(port_events([(5, 511 << 15)])),
                          [(5, 'btbHit'), (5, 'microRas'), (5, 'fetchRedirect'), (5, 'rasReturn'),
                           (5, 'aheadTaken'), (5, 'mainHit'), (5, 'tageHit'), (5, 's2Override'), (5, 'trainConflict')])
+
+
+class VectorReplayTest(unittest.TestCase):
+    def test_registered_masks(self):
+        flags = (1 << 41) | (0xa55a << 42)
+        self.assertEqual(list(port_events([(10, flags)])), [(10, 'vectorMask@0xa55a')])
+        self.assertEqual(list(port_events([(10, flags & ~(1 << 41))])), [])
+        events = ['vectorIssue', 'storeAccepted', 'vectorMask@0x0000', 'vectorRetry',
+                  'vectorMask@0xa55a', 'vectorRead', 'storeAccepted']
+        rows = [dict(cycle=i, event=event, design='port') for i, event in enumerate(events)]
+        attempts, first, last, read = vector.port(rows, 'mixed')
+        self.assertEqual((first, last, read), (0, 1, 5))
+        self.assertEqual(vector.offsets(attempts), '0|2')
+        self.assertEqual(vector.masks(attempts), '0000|a55a')
+        for incomplete in (rows[1:], rows[:5], rows[:1] + rows[2:]):
+            with self.assertRaises(ValueError):
+                vector.port(incomplete, 'mixed')
+
+    def test_skip_scalar_keep_residual(self):
+        rows = [dict(program='warm', pipe='0', s2_edge=i, request=request,
+                     sq='0001', buffer='0002', replay=str(int(i == 1)))
+                for i, request in enumerate(['00ff', 'ffff', '0001'])]
+        self.assertEqual(vector.upstream(rows, 'warm'), [(1, 3), (2, 3)])
+        with self.assertRaises(ValueError):
+            vector.upstream(rows[:2], 'warm')
 
 
 class ForwardTest(unittest.TestCase):
