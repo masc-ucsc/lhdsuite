@@ -84,12 +84,8 @@ pub mod DCache<C=cfg.standard, words=512>(
   mut age:U17                            = 65536
   for i in 0..<p {
     for j in 0..<p {
-      if access#[i] != 0
-        and access#[j] != 0
-        and bad#[i] == 0
-        and bad#[j] == 0
-        and setsRead[i] != setsRead[j]
-        and (row[i] & row[j]) != 0 {
+      if access#[i] != 0 and access#[j] != 0 and bad#[i] == 0 and bad#[j] == 0 and setsRead[i] != setsRead[j] and (row[i] & row[j])
+          != 0 {
         clash#[i] = 1
       }
     }
@@ -123,14 +119,23 @@ pub mod DCache<C=cfg.standard, words=512>(
     put,
     hint=0,
     refillHint=0,
+    refillWay=0,
     occupied=0,
     dirty=0,
     drop,
   )
+  // Forward an accepted refill to a returning S2 load. A same-cycle
+  // store, probe, or rejected fill must not expose a speculative payload.
+  wire installed:U1 = nil
   mut misses:[p]line.Query    = nil
   mut responses:[p]line.Reply = nil
   for i in 0..<p {
-    const hit   = tags.result[i]
+    mut hit = tags.result[i]
+    if i > 0 {
+      if read[i].valid != 0 and installed != 0 and read[i].key == fill.key and hit.valid == 0 {
+        hit = fill
+      }
+    }
     const ready = U1(access#[i] != 0 and enable != 0 and (full#[i] != 0 or bad#[i] != 0 or hit.valid != 0))
     const data  = (hit.bits >> (port[i].address#[0..+6] << 3))#[0..+64]
     responses[i] = (ready=ready, bad=bad#[i] | injectFault | hit.corrupt, data=data)
@@ -166,8 +171,9 @@ pub mod DCache<C=cfg.standard, words=512>(
     or (tags.victim.valid != 0 and lrAddr#[6..+58] == tags.victim.key) {
     reserved = 0
   }
-  grant   = U1(fill.valid != 0 and !modify and !(drop.valid != 0 and drop.key == fill.key))
-  release = (key=tags.victim.key, valid=tags.victim.valid)
+  grant     = U1(fill.valid != 0 and !modify and !(drop.valid != 0 and drop.key == fill.key))
+  installed = grant
+  release   = (key=tags.victim.key, valid=tags.victim.valid)
   const fetched:line.Block = (bits=fill.bits, corrupt=fill.corrupt, key=fill.key, valid=grant)
   put = if modify { write } else { fetched }
   const ack:line.Query  = (key=fill.key, valid=grant)

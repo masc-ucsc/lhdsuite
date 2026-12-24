@@ -1,0 +1,45 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const q   = import("Ftq")
+const ib  = import("IBuffer")
+
+// A confirmed block crosses the request register, I-cache S0/S1/S2
+// and the IFU output boundary. Keep data and FTQ tag together on stalls.
+// The current integration supplies the bytes alongside the prediction.
+pub mod IfuPipe<C=cfg.standard>(
+  clock:Clock,
+  flush:U1,
+  packet:q.Packet<C>,
+  ready:U1,
+  reset:Reset,
+  tag:q.Ptr<C>,
+  valid:U1,
+) -> (accept:U1@[], index:q.Ptr<C>@[], out:q.Packet<C>@[], present:U1@[], prior:ib.Size<C>@[], stages:U4@[]) {
+  reg slots:[4]q.Packet<C>      = nil
+  reg tags:[4]q.Ptr<C>          = nil
+  reg live:U4:[reset_pin=reset] = 0
+  out     = slots[3]
+  index   = tags[3]
+  present = live#[3] & (flush ^ 1)
+  prior   = if ready == 0 and live#[3] != 0 { slots[3].size } elif live#[2] != 0 { slots[2].size } else { 0 }
+  mut advance = ready
+  mut next    = live
+  stages = 0
+  for i in 0..<4 {
+    comptime const j = 3 - i
+    stages#[j] = advance & live#[j] & (flush ^ 1)
+    advance    |= live#[j] ^ 1
+    if advance != 0 {
+      if j == 0 {
+        slots[j] = packet
+        tags[j]  = tag
+        next#[j] = valid
+      } else {
+        slots[j] = slots[j - 1]
+        tags[j]  = tags[j - 1]
+        next#[j] = live#[j - 1]
+      }
+    }
+  }
+  accept = advance & (flush ^ 1)
+  live   = if flush != 0 { 0 } else { next }
+}

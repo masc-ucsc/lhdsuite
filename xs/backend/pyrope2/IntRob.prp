@@ -3,8 +3,8 @@ const rob = import("RobPtr")
 const u   = import("IntUop")
 
 // Uncompressed integer ROB. Completion is indexed by the allocated slot.
-// Retirement takes a ready prefix of one ROB line. Only the oldest entry
-// can take an exception or perform an externally visible transaction.
+// Retire a ready prefix of one ROB line. A single SQ transfer may
+// occur anywhere in that prefix. Trap and CSR handling stay at the head.
 pub mod IntRob<C=cfg.standard>(
   clock:Clock,
   fire:Unsigned(bits=C.renameWidth),
@@ -40,7 +40,24 @@ pub mod IntRob<C=cfg.standard>(
   reg used:Unsigned(bits=std.clog2(n + 1)):[reset_pin=reset] = 0
   const first   = entries[firstPtr.value%n]
   const special = used != 0 and first.unit == u.ordered
-  ordered = (op=first, valid=U1(special))
+  // Select before consulting the store response. Poison, exception and
+  // redirect boundaries must never expose a younger store to the buffer.
+  const pos = firstPtr.value%C.commitWidth
+  mut select = first
+  mut active = special
+  mut prefix = true
+  for i in 0..<C.commitWidth {
+    const slot     = (firstPtr.value + i)%n
+    const entry    = entries[slot]
+    const result   = results[slot]
+    const eligible = prefix and i < used and pos + i < C.commitWidth and poison#[slot] == 0
+    if eligible and entry.unit == u.ordered and entry.inst.x#[0..+7] == 0x23 {
+      select = entry
+      active = true
+    }
+    prefix = eligible and entry.unit != u.ordered and completed#[slot] != 0 and result.trap == 0 and result.redirect == 0
+  }
+  ordered = (op=select, valid=U1(active))
   headPC  = first.inst.pc
   head    = firstPtr.value
   const redo = used != 0 and poison#[firstPtr.value] != 0
@@ -55,7 +72,6 @@ pub mod IntRob<C=cfg.standard>(
   mut target:U64                                       = 0
   correction = first.inst
   progress   = (offset=0, tag=0, taken=0, valid=0)
-  const pos    = firstPtr.value%C.commitWidth
   const oldest = if special { serial } else { results[firstPtr.value%n] }
   cause = oldest.cause
   tval  = oldest.tval
@@ -63,8 +79,8 @@ pub mod IntRob<C=cfg.standard>(
     const slot      = (firstPtr.value + i)%n
     const entry     = entries[slot]
     const slow      = entry.unit == u.ordered
-    const status    = if i == 0 { oldest } else { results[slot] }
-    const ready     = if slow { i == 0 and serial.valid != 0 } else { completed#[slot] != 0 }
+    const status    = if slow { serial } else { results[slot] }
+    const ready     = if slow { active and slot == select.slot and serial.valid != 0 } else { completed#[slot] != 0 }
     const available = !stop and i < used and pos + i < C.commitWidth and ready and poison#[slot] == 0
     const take      = available and status.trap == 0
     arch[i] = (dst=entry.dst, pc=entry.inst.pc, rd=entry.rd, valid=U1(take), value=status.value, x=entry.inst.x)
@@ -79,7 +95,7 @@ pub mod IntRob<C=cfg.standard>(
       target     = status.next
       correction = entry.inst
     }
-    stop = !take or redirect or slow
+    stop = !take or redirect or (slow and entry.inst.x#[0..+7] != 0x23)
     done += U1(take)
   }
   trap  = U1(exception)

@@ -13,7 +13,7 @@ if [[ $(git -C "$NOOP_HOME" rev-parse HEAD) != d42c05513be1dc1dee9e1541bbcc8bbf8
   exit 1
 fi
 if (($# == 0)); then
-  set -- Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorReduce VectorDivide SSIT LFST LoadQueueRAR Forward StoreData MicroRas RasStack PathKeys AheadBtb BranchTables FtqControl
+  set -- Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorReduce VectorDivide SSIT LFST LoadQueueRAR Forward StoreData MicroRas RasStack PathKeys AheadBtb BranchTables FtqControl FetchBuffer ICacheReplacer
 fi
 for top in "$@"; do
   flags=()
@@ -24,7 +24,7 @@ for top in "$@"; do
         flags+=(-DVECTOR_PATCH)
       fi
       area=backend ;;
-    BranchTables|PathKeys|Forward) area=sim2 ;;
+    BranchTables|PathKeys|Forward|FetchBuffer) area=sim2 ;;
     StoreData)
       if [[ ${VECTOR_PATCH:-0} == 1 ]]; then
         grep -q out_ex_0_bits_data_vstd_activeBytes "$RTL/VStdWrapper.sv" ||
@@ -32,6 +32,7 @@ for top in "$@"; do
         flags+=(-DVECTOR_PATCH)
       fi
       area=sim2 ;;
+    ICacheReplacer) area=cache ;;
     Refill) WORK="$work/refill" sim2/reference/check_refill.sh; continue ;;
     L2Slice)
       python3 sim2/reference/refill_pair.py "$RTL/Directory.sv" lookup >"$work/lookup_pins.svh"
@@ -53,6 +54,7 @@ for top in "$@"; do
     BranchTables) pins=; flags+=(-Wno-PINMISSING); python3 -B sim2/reference/branch_tables_pair.py "$RTL" >"$work/branch_table_pins.svh" ;;
     FtqControl|AheadBtb) pins=; flags+=(-Wno-PINMISSING) ;;
     PathKeys) pins=pathkeys; flags+=(-Wno-PINMISSING) ;;
+    FetchBuffer) pins=fetchbuffer; flags+=(-Wno-PINMISSING) ;;
     Forward) pins=forward ;;
     *) pins= ;;
   esac

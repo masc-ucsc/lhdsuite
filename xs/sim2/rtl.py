@@ -2,7 +2,7 @@
 import argparse
 from pathlib import Path
 
-from ipc.prepare import BRANCH, FORWARD, source
+from ipc.prepare import BRANCH, FORWARD, REGULAR, source
 
 ROOT = Path(__file__).resolve().parents[1] / 'programs'
 
@@ -66,7 +66,7 @@ TRACE
   initial begin'''.replace('MODULE', module)
     .replace('FAULTWIDTH', '[15:0]' if args.wide else '')
     .replace('FAULTMASK', "(16'h0100 >> (4*vstart))" if args.wide else "(vstart==2)").replace('PROBE', ".probe(1'b0),.probeKey(58'b0)," if args.wide else '').replace('PRESENT', present).replace('TRACE', trace))
-for path in [*sorted(ROOT.glob('*.hex')), *(source(name) for name in (*FORWARD, *BRANCH))]:
+for path in [*sorted(ROOT.glob('*.hex')), *(source(name) for name in (*FORWARD, *BRANCH, *REGULAR))]:
     name = path.stem
     if name == 'machineBase':
         continue

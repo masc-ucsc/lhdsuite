@@ -7,8 +7,9 @@ XS = Path(__file__).resolve().parents[2]
 IMAGES = XS / 'programs'
 FORWARD = ['s2s', 's2v', 'v2s', 'v2v', 'mixed', 'partial', 'lowpart', 'warm']
 BRANCH = ['calls', 'nested', 'recurse', 'pattern']
+REGULAR = ['counter', 'copy']
 DEFAULT = ['dependent', 'hot', 'conflict', 'throughput', 'divide', 'integer', 'replay', 'vector', 'vindex', 'vmove',
-           'vscalar', 'vmask', 'vquot', *FORWARD, *BRANCH]
+           'vscalar', 'vmask', 'vquot', *FORWARD, *BRANCH, *REGULAR]
 
 
 def source(name):

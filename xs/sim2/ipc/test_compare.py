@@ -3,6 +3,7 @@ import unittest
 
 from forward_trace import decisions
 from fetch_trace import predictions
+from stage_trace import FIELDS, stock, windows
 from compare import BASE, annotate, check_reference, port_events, reference_events, upstream
 
 # addi, compressed nop, ebreak
@@ -12,6 +13,22 @@ STORE 12 {BASE+1024} 65280 0 2
 STORE 13 {BASE+1024} 255 1 0
 TRAP 14 {BASE+6} 3 0
 END 15 2'''
+
+
+class StageTest(unittest.TestCase):
+    def test_recovery_boundaries(self):
+        def sample(cycle, **signals):
+            values = ' '.join(f'{signals.get(field, 0):x}' for field in FIELDS)
+            return f'STAGE {cycle} {values}'
+
+        target = (BASE + 4) // 2
+        lines = [sample(1, redirect=1, target=BASE // 2),
+                 sample(5, redirect=1, target=target, s1=1),
+                 sample(6, s1=1), sample(7, s1=1),
+                 sample(9, lanes=2), sample(10, redirect=1, target=target, rob=1),
+                 sample(12, rob=1)]
+        self.assertEqual(windows(stock(lines, BASE + 8)),
+                         [{'predict': 1, 'decode': 4}, {'dispatch': 2}])
 
 
 class FetchTest(unittest.TestCase):

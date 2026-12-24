@@ -10,12 +10,16 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
   miss:[P]line.Query,
   reset:Reset,
 ) -> (
+  candidate:Unsigned(bits=std.clog2(N))@[],
+  filling:Unsigned(bits=std.clog2(N))@[],
+  firstIssue:U1@[],
   hints:Unsigned(bits=ports)@[],
   issue:[ports]line.Query@[],
   allocated:U1@[],
   merged:U1@[],
   pending:Unsigned(bits=std.clog2(N + 1))@[],
   prefetched:U1@[],
+  duplicateHint:U1@[],
 ) {
   cassert(N >= 2 and delay > 0 and ports >= 1 and pf < N)
   comptime const n = std.clog2(N)
@@ -24,6 +28,9 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
   reg speculative:Unsigned(bits=N):[reset_pin=reset] = 0
   reg keys:[N]line.Key                               = nil
   reg rotate:Unsigned(bits=n):[reset_pin=reset]      = 0
+  reg offered:Unsigned(bits=N):[reset_pin=reset]     = 0
+  candidate = 0
+  filling   = 0
   mut used:Unsigned(bits=n + 1)            = 0
   mut extra:Unsigned(bits=n + 1)           = 0
   mut duplicates:Unsigned(bits=P + 1)      = 0
@@ -55,10 +62,14 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
       }
       if grant.valid != 0 and key == grant.key {
         next#[i] = 0
+        filling  = i
       }
       const rank = (if i >= rotate { i - rotate } else { i + N - rotate })#[0..<n]
       for p in 0..<ports {
         if wait == 0 and key%ports == p and rank < priority[p] {
+          if separate and p == 0 {
+            candidate = i
+          }
           hints#[p]   = speculative#[i]
           priority[p] = rank
           issue[p]    = (key=key, valid=1)
@@ -69,6 +80,17 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
       wait = delay - 1
     } elif wait != 0 {
       wrap wait -= 1
+    }
+  }
+  firstIssue = 0
+  if separate {
+    cassert(ports == 1)
+    if issue[0].valid != 0 {
+      firstIssue            = offered#[candidate%N] ^ 1
+      offered#[candidate%N] = 1
+    }
+    if grant.valid != 0 {
+      offered#[filling%N] = 0
     }
   }
   mut keyIn:line.Key = 0
@@ -93,10 +115,11 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
     next#[free]        = 1
     speculative#[free] = U1(pre)
   }
-  rotate     = (rotate + 1)%N
-  valid      = next
-  pending    = used#[0..<std.clog2(N + 1)]
-  allocated  = add
-  merged     = U1(mergedAny)
-  prefetched = U1(pre)
+  rotate        = (rotate + 1)%N
+  valid         = next
+  pending       = used#[0..<std.clog2(N + 1)]
+  allocated     = add
+  merged        = U1(mergedAny)
+  duplicateHint = duplicates#[P]
+  prefetched    = U1(pre)
 }

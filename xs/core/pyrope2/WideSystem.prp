@@ -28,6 +28,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
   flush:U1@[],
   prediction:U9@[],
+  stages:U8@[],
   events:memory.Events@[],
   lsq:order.Events@[],
   snoop:line.Block@[],
@@ -61,11 +62,13 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   wire fetched:U1                                      = nil
   wire reply:[C.loads]line.Reply                       = nil
   wire release:[2]line.Query                           = nil
+  wire wake:[C.l2Banks + 1]line.Query                  = nil
   wire drained:U1                                      = nil
-  wire done:U1                                         = nil
-  wire fromCache:[C.loads]line.Reply                   = nil
+  reg done:U1:[reset_pin=reset] = 0
+  wire fromCache:[C.loads]line.Reply = nil
   const cpu        = core<C>(
     drained,
+    wake,
     reply,
     release,
     clock,
@@ -92,12 +95,14 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     covered,
     result=merged,
   )
-  const sb    = buffer<C=C, words=words>(
+  reg drainAll:U1:[reset_pin=reset] = 0
+  const sb = buffer<C=C, words=words>(
     clock,
     reset,
     run,
     enable=dataEnable,
     fault=injectFault#[0],
+    drainAll,
     valid=cpu.request & cpu.plainStore,
     mem=cpu.mem,
     fragment=cpu.fragment,
@@ -106,6 +111,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     reply=fromCache,
   )
   drained  = sb.empty
+  drainAll = cpu.drainAll | probe
   combined = sb.merged
   const direct          = cpu.request & (cpu.plainStore ^ 1) & (loadVector ^ 1)
   const req:lsu.Request = if sb.empty != 0 { cpu.mem } else { sb.drain }
@@ -118,10 +124,11 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     word,
     enable=dataEnable,
     injectFault=injectFault#[0] & sb.empty & (loadVector ^ 1),
-    serial=direct | (sb.empty ^ 1),
+    serial=if sb.empty != 0 { direct } else { sb.draining & (done ^ 1) },
     mem=req,
     update=sb.update,
     pc=cpu.fetchPC,
+    predicted=cpu.hints,
     reads=sb.request,
     probe=(key=probeKey, valid=probe),
   )
@@ -133,9 +140,11 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   vectorFull    = vlane.full
   vectorPartial = vlane.partial
   vectorRead    = loadVector & vlane.ready
-  done          = cache.commit.ready
+  // Match the drain acknowledgement to the pending line before reuse.
+  done          = cache.commit.ready & sb.draining & (done ^ 1)
   snoop         = cache.snoop
   release       = cache.release
+  wake          = cache.wake
   lsq           = cpu.memory
   lsq.forwarded = cpu.memory.forwarded | sb.forwarded
   available     = cache.available
@@ -167,6 +176,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   issued     = cpu.issued
   occupancy  = cpu.occupancy
   prediction = cpu.prediction
+  stages     = cpu.stages
   flush      = cpu.flush
   for i in 0..<C.commitWidth {
     pcs#[i*64..+64]    = cpu.arch[i].pc

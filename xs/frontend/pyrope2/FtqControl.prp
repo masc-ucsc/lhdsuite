@@ -1,7 +1,7 @@
 const cfg = import("../../common/pyrope2/XSConfig")
 pub type Ptr<C> = Unsigned(bits=C.ftqBits)
 
-// Three independent pointers, including the wrap bit. Backend retirement
+// Independent prediction, prefetch, fetch and commit pointers, including the wrap bit. Backend retirement
 // reports the last committed block and may repeat it or jump several ahead.
 pub mod FtqControl<C=cfg.standard>(
   at2:Ptr<C>,
@@ -9,6 +9,10 @@ pub mod FtqControl<C=cfg.standard>(
   clock:Clock,
   flush:U1,
   hold:U1,
+  start:U64,
+  position:Unsigned(bits=std.clog2(C.halfwords)),
+  confirm:U1,
+  pfReady:U1,
   last:Ptr<C>,
   override2:U1,
   override3:U1,
@@ -18,7 +22,20 @@ pub mod FtqControl<C=cfg.standard>(
   restart:Ptr<C>,
   retired:U1,
   two:U1,
-) -> (commit:U1@[], head:Ptr<C>@[], next:Ptr<C>@[], space:U1@[], tag:Ptr<C>@[], valid:U1@[]) {
+) -> (
+  commit:U1@[],
+  crosses:U2@[],
+  head:Ptr<C>@[],
+  next:Ptr<C>@[],
+  pairing:U4@[],
+  pfNext:U64@[],
+  pfPC:U64@[],
+  pfTag:Ptr<C>@[],
+  pfValid:U1@[],
+  space:U1@[],
+  tag:Ptr<C>@[],
+  valid:U1@[],
+) {
   comptime const n = C.ftqSize
   comptime const w = C.ftqBits
   reg tail:Ptr<C>:[reset_pin=reset]                                               = 0
@@ -31,12 +48,58 @@ pub mod FtqControl<C=cfg.standard>(
   const used  = (fetch - first)#[0..<w]
   const upto  = if retired != 0 { last } else { end }
   const index = if override3 != 0 { at3 } else { at2 }
+  // Only the first FDIP request may still be overridden. Bundle a second
+  // confirmed block when the two line ports can serve it on the same page.
+  reg pf:Ptr<C>:[reset_pin=reset]   = 0
+  reg safe:Ptr<C>:[reset_pin=reset] = 0
+  reg starts:[n]U64                 = nil
+  reg spans:[n]U1                   = nil
+  const ahead  = (tail - pf)#[0..<w]
+  const stable = (safe - pf)#[0..<w]
+  const second = (pf + 1)%n
+  const a      = starts[pf%n]
+  const b      = starts[second]
+  const x      = spans[pf%n]
+  const y      = spans[second]
+  const left   = a#[6..+6]
+  const right  = b#[6..+6]
+  pfPC    = a
+  pfNext  = b
+  pfTag   = pf
+  pfValid = U1(flush == 0 and ahead != 0 and ahead <= n)
+  crosses = (y << 1) | x
+  pairing = 0
+  if pfValid != 0 and stable >= 2 and stable <= n and (a >> 12) == (b >> 12) {
+    pairing#[0] = U1(left == right)
+    pairing#[1] = U1(x != 0 and y == 0 and left + 1 == right)
+    pairing#[2] = U1(y != 0 and x == 0 and right + 1 == left)
+    pairing#[3] = U1(x == 0 and y == 0 and a#[6] != b#[6])
+  }
   next   = tail
   tag    = fetch
   head   = first
   commit = U1((upto - first)#[0..<w] < n)
   valid  = U1(depth != 0 and depth <= n and used < n - 1 and flush == 0)
   space  = U1(count < n and depth < C.ftqPrefetchDepth and stalled < C.bpTrainStallLimit)
+  const override = override2 != 0 or override3 != 0
+  if override or (reserve != 0 and space != 0) {
+    const dest = if override { index%n } else { tail%n }
+    starts[dest] = start
+    spans[dest]  = U1((start - start%C.halfwords)%64 + 2*position >= 64)
+  }
+  if flush != 0 {
+    pf   = restart
+    safe = restart
+  } else {
+    if confirm != 0 {
+      safe = (at3 + 1)#[0..<w]
+    }
+    if override and (pf - index)#[0..<w] < n {
+      pf = index
+    } elif pfReady != 0 and pfValid != 0 {
+      wrap pf += 1 + U1(pairing != 0)
+    }
+  }
   if hold != 0 {
     wrap stalled += 1
   } else {

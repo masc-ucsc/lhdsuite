@@ -15,10 +15,11 @@ python3 programs/assemble.py --qemu
 sim2/ipc/check.sh dependent hot conflict throughput integer replay vmove vquot
 sim2/ipc/check.sh s2s s2v v2s v2v mixed partial lowpart warm
 sim2/ipc/check.sh calls nested recurse pattern
+sim2/ipc/check.sh counter copy
 sim2/ipc/check.sh vindex vector divide vmask vscalar
 ```
 
-The last command group exercises the outstanding vector issue. With no names the script runs all 25 and returns failure if any are incomplete. Each emulator run starts from reset. The cycle caps end the 20 completed stock runs just after the first breakpoint, before unhandled traps enter the empty machine trap vector. Set CYCLES to investigate changes to those bounds. A timeout, a missing signature byte or an unexpected trap fails the test. The script prints the work directory with binaries, raw DiffTest streams, text events and per-instruction CSVs. The independent QEMU runs use a user-mode exit wrapper and check the same signature at both VLEN settings.
+The last command group exercises the outstanding vector issue. With no names the script runs all 27 and returns failure if any are incomplete. Each emulator run starts from reset. The cycle caps end the 22 completed stock runs just after the first breakpoint, before unhandled traps enter the empty machine trap vector. Set CYCLES to investigate changes to those bounds. A timeout, a missing signature byte or an unexpected trap fails the test. The script prints the work directory with binaries, raw DiffTest streams, text events and per-instruction CSVs. The independent QEMU runs use a user-mode exit wrapper and check the same signature at both VLEN settings.
 
 ### Experimental vector build
 
@@ -38,12 +39,39 @@ The patch attaches the Yunsuan mask unit, routes scalar and vector operands, app
 
 ### Results with the experimental patch
 
-All 25 programs, including the [seven original vector programs](vector-results.csv), passed with NEMU enabled. The six original scalar programs produced byte-identical decoded traces and per-instruction CSVs on both reference builds. The initial long runs continued past the expected breakpoint to an unhandled trap. The reported runs stop one cycle after the first breakpoint, at 8,351 cycles for `vector` and 8,353 for `divide`.
+The original 25 programs, including the [seven original vector programs](vector-results.csv), passed with NEMU enabled. The six original scalar programs produced byte-identical decoded traces and per-instruction CSVs on both reference builds. The initial long runs continued past the expected breakpoint to an unhandled trap. The reported runs stop one cycle after the first breakpoint, at 8,351 cycles for `vector` and 8,353 for `divide`.
 
 The largest gaps initially occurred at the same PC, 0x8000002c, just after a store. The instructions differ.
 
 * In `divide`, `vrem.vv` needs only registers. Waiting for store drain took the interval from ten cycles to 38. Allowing register-only vector operations to proceed restored ten cycles on both cores. The full spans are 88 cycles in the experimental build and 70 in Pyrope. The first configuration instruction alone still takes 19 versus one.
 * In `vector`, `vle32.v` reads the 32 bytes just stored. The port previously waited for the store buffer to drain, then loaded each element. Two 16-byte requests now take eight cycles in total, down from 49. The experimental reference takes 21. The full spans are 86 cycles in the experimental build and 71 in Pyrope.
+
+## Regular loops
+
+[Counter](../../programs/ipc/counter.S) increments one register 128 times, then stores the result. [Copy](../../programs/ipc/copy.S) copies 32 distinct 64-bit words across four cache lines. The signature covers every destination byte. Both start from reset with no warm-up and use the [measurement window](#measurement) below.
+
+| Program | Retired | Stock cycles | Pyrope before | Pyrope now | Stock IPC | Pyrope IPC |
+|---|---:|---:|---:|---:|---:|---:|
+| Counter | 261 | 177 | 156 | 175 | 1.475 | 1.491 |
+| Copy | 165 | 78 | 181 | 79 | 2.115 | 2.089 |
+
+The baseline uses the 356fdea0 design with these same two images. With store merging and retirement past a ready store, copy took 114 cycles. Registering the IFU path took it to 122. Fetching subsequent lines during misses brought it to 92. Waking replays by line on an L2 response and forwarding returning data brought it to 79. The final measurements also include a registered dispatch boundary, redirect restart and pipelined store completion. These are successive measurements on the same workloads used for debugging.
+
+[Stage offsets](stages.csv) count cycles from each design's redirect to its first activity at each stage. In both programs, the first two loop-back redirects reach rename after 9 and 10 cycles and dispatch after 10 and 11 cycles on both designs. Stock uses FTQ redirect, BPU and cache transfers, IFU valid, buffered decode lanes, rename valid and the ROB request. Pyrope uses retirement recovery and the corresponding activity in the wide pipeline. Held valid outputs can count. These samples do not identify a particular instruction or prove equal occupancy.
+
+The counter's last increment retires five cycles after the preceding branch on stock and together with it on Pyrope. Copy retirement 96 has an eleven-cycle gap on stock and zero on Pyrope. Different grouping, cache responses and speculation can cancel in the total. The conflicting-load and recursive-call programs still have large differences.
+
+To collect stage data, use the stock build from [Reproduce](#reproduce). The separate probe and uninstrumented emulator produced identical decoded DiffTest traces for both programs.
+
+```bash
+work=$(mktemp -d)
+python3 -B sim2/ipc/stage_probe.py "$NOOP_HOME/build/verilator-compile" "$work/probe"
+EMU="$work/probe/emu" sim2/ipc/check.sh counter copy
+# Set traces to the directory printed by check.sh.
+python3 -B sim2/ipc/stage_trace.py "$traces"
+```
+
+The tables below record earlier experiments through 356fdea0. Use [results.csv](results.csv) and [fetch-results.csv](fetch-results.csv) for current stock comparisons.
 
 ## Call and return prediction
 

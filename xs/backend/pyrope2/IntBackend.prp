@@ -12,7 +12,7 @@ const execute   = import("IntDatapath.IntDatapath")
 const rob       = import("IntRob.IntRob")
 
 // The decode interface transfers an ordered prefix. The ROB owns side
-// effects. Ordered operations receive operands only at the retirement head.
+// effects. Stores transfer only within a retiring prefix.
 pub mod IntBackend<C=cfg.standard>(
   clock:Clock,
   drained:U1,
@@ -22,12 +22,16 @@ pub mod IntBackend<C=cfg.standard>(
   reset:Reset,
   serial:u.Result<C>,
   valid:Unsigned(bits=C.renameWidth),
+  wake:[C.l2Banks + 1]line.Query,
 ) -> (
   reads:[C.loads]line.Read@[],
   memory:order.Events@[],
   accept:U1@[],
+  renamed:U1@[],
+  dispatched:U1@[],
   arch:[C.commitWidth]u.Retire<C>@[],
   ordered:u.Issue<C>@[],
+  drainAll:U1@[],
   a:U64@[],
   b:U64@[],
   flush:U1@[],
@@ -81,19 +85,18 @@ pub mod IntBackend<C=cfg.standard>(
     head=ring.head,
     flush=ring.flush,
     loads=matches,
-    retire=U1(st and ring.arch[0].valid != 0),
+    retire=U1(st and ring.ordered.valid != 0 and serial.valid != 0 and serial.trap == 0),
   )
   const raw      = track<C>(clock, reset, flush=ring.flush, watch, resolved=sq.resolved)
   wire oldest:Unsigned(bits=C.robBits + 1) = nil
   wire query:Unsigned(bits=C.loads)        = nil
   const rar = rarQ<C>(clock, reset, flush=ring.flush, head=ring.head, oldest, loads=matches, query, release)
-  mut decode:[C.decodeWidth]Unsigned(bits=std.clog2(C.waitTableSize)) = nil
-  for i in 0..<C.decodeWidth {
-    decode[i] = order.folded<C>(pc=inst[i].pc)
-  }
+  // The SSIT read for a renamed group arrives alongside its dispatch.
+  reg decode:[C.decodeWidth]Unsigned(bits=std.clog2(C.waitTableSize)) = nil
   wire enable:Unsigned(bits=C.decodeWidth) = nil
   const lq = loads<C>(
     decode,
+    wake,
     enable,
     clock,
     reset,
@@ -147,22 +150,47 @@ pub mod IntBackend<C=cfg.standard>(
   ldTags = bases
   wb     = complete
   const queues = scheduler<C>(clock, reset, ops, fire, busy=dp.busy, block=dp.block, reserve=dp.reserve, flush=ring.flush)
-  const rat    = rename<C>(
+  // CtrlBlock.renamePipeDispatch holds a complete renamed group until
+  // all destination queues can accept it. Replay and redirect discard it.
+  reg dispatch:[C.renameWidth]u.Op<C>                        = nil
+  reg pending:Unsigned(bits=C.renameWidth):[reset_pin=reset] = 0
+  const space   = ring.space & queues.accept & sq.space & lq.space
+  const advance = U1(pending == 0 or space != 0)
+  const issue   = if space != 0 and ring.flush == 0 { pending } else { 0 }
+  mut count:Unsigned(bits=std.clog2(C.renameWidth + 1)) = 0
+  for i in 0..<C.renameWidth {
+    count += issue#[i]
+  }
+  const rat = rename<C>(
     clock,
     reset,
     inst,
     valid,
     arch=ring.arch,
-    tail=ring.tail,
+    tail=(ring.tail + count)%C.robSize,
     flush=ring.flush,
-    space=ring.space & queues.accept & sq.space & lq.space,
+    space=advance,
   )
-  fire       = rat.fire
-  ops        = rat.ops
+  fire       = issue
+  dispatched = issue#[0]
+  ops        = dispatch
+  if ring.flush != 0 {
+    pending = 0
+  } elif advance != 0 {
+    pending  = rat.fire
+    dispatch = rat.ops
+  }
+  if rat.accept != 0 {
+    for i in 0..<C.decodeWidth {
+      decode[i] = order.folded<C>(pc=inst[i].pc)
+    }
+  }
   grant      = queues.issue
+  renamed    = rat.fire#[0]
   accept     = rat.accept
-  enable     = if rat.accept != 0 { valid } else { 0 }
+  enable     = rat.fire
   arch       = ring.arch
+  drainAll   = U1(ring.ordered.valid != 0 and !st and opcode != 7 and opcode != 0x27 and opcode != 0x57)
   ordered    = (op=ring.ordered.op, valid=U1(ring.ordered.valid != 0 and ((st and sq.headReady != 0) or (!st and canOrder))))
   a          = dp.orderedA
   b          = dp.orderedB

@@ -1,6 +1,7 @@
 const cfg       = import("../../common/pyrope2/XSConfig")
 const line      = import("Line")
 const directory = import("Directory.Directory")
+const policy    = import("ICacheReplacer.ICacheReplacer")
 const file      = import("MissFile.MissFile")
 
 // Two consecutive line ports supply the unaligned instruction window.
@@ -11,6 +12,7 @@ pub mod ICache<C=cfg.standard, words=512>(
   drop:line.Query,
   fill:line.Block,
   pc:U64,
+  predicted:[2]line.Query,
   reset:Reset,
   run:U1,
 ) -> (
@@ -52,14 +54,38 @@ pub mod ICache<C=cfg.standard, words=512>(
   mut read:[3]line.Query = nil
   read[0] = (valid=U1(valid and lookup != 0), key=key)
   read[1] = (valid=U1(valid and cross and lookup != 0), key=other)
-  const next = (other + U1(cross))#[0..+58]
-  read[2] = (valid=U1(C.prefetch and valid and next < limit), key=next)
+  // Demand ports cover the current window. Prefer an uncovered FTQ
+  // line over the sequential hint and ignore out-of-range speculation.
+  // On a cold fetch, the BPU can keep offering fall-through blocks
+  // before the original bytes arrive. Bound the speculative stream by
+  // the way-lookup depth and discard its cursor on a change of path.
+  reg cursor:line.Key:[reset_pin=reset]    = base + 1
+  reg priorLine:line.Key:[reset_pin=reset] = base
+  const advance    = key != priorLine and key != priorLine + 1
+  const sequential = if advance or cursor <= key { other } else { cursor }
+  mut next     = sequential
+  mut directed = false
+  for i in 0..<2 {
+    const q = predicted[1 - i]
+    if q.valid != 0 and q.key >= base and q.key < limit and q.key != key and (!cross or q.key != other) {
+      next     = q.key
+      directed = true
+    }
+  }
+  const room = directed or next - key <= C.ftqPrefetchDepth
+  read[2]   = (valid=U1(C.prefetch and run != 0 and valid and next < limit and room), key=next)
+  priorLine = key
   const same = drop.valid != 0 and fill.key == drop.key
   grant = U1(fill.valid != 0 and !same)
   const put:line.Block = (bits=fill.bits, corrupt=fill.corrupt, key=fill.key, valid=grant)
   mut masks:[3]U64 = 0
   masks[0] = ((1 << C.iBanks) - 1) & (0xffffffffffffffff << (pc#[0..+6]/(64/C.iBanks)))
   masks[1] = masks[0] ^ ((1 << C.iBanks) - 1)
+  comptime const depth = C.iMisses + C.iPrefetch
+  comptime const s     = std.clog2(C.iSets)
+  comptime const w     = std.clog2(C.iWays)
+  reg victim:[depth]Unsigned(bits=w) = nil
+  wire refillWay:Unsigned(bits=w) = nil
   const tags = directory<C=C, P=3, S=C.iSets, W=C.iWays>(
     clock,
     reset,
@@ -70,6 +96,7 @@ pub mod ICache<C=cfg.standard, words=512>(
     hint=0,
     refillHint=0,
     occupied=0,
+    refillWay,
     dirty=0,
   )
   mut misses:[2]line.Query = nil
@@ -77,16 +104,24 @@ pub mod ICache<C=cfg.standard, words=512>(
     misses[i] = (key=read[i].key, valid=read[i].valid & (tags.result[i].valid ^ 1))
   }
   const ok              = misses[0].valid == 0 and misses[1].valid == 0
-  const hint:line.Query = (key=next, valid=U1(lookup != 0 and ok and read[2].valid != 0 and tags.result[2].valid == 0))
+  const hint:line.Query = (key=next, valid=U1(read[2].valid != 0 and tags.result[2].valid == 0))
   const ack:line.Query  = (key=fill.key, valid=grant)
-  comptime const depth = C.iMisses + C.iPrefetch
-  const mq = file<N=depth, P=2, delay=1, pf=C.iPrefetch, ports=1, separate=true>(
+  const mq              = file<N=depth, P=2, delay=1, pf=C.iPrefetch, ports=1, separate=true>(clock, reset, grant=ack, hint, miss=misses)
+  const consumed        = tags.result[2].valid != 0 or mq.prefetched != 0 or mq.duplicateHint != 0
+  cursor = if !directed and consumed { (sequential + 1)#[0..+58] } else { sequential }
+  const replacement = policy<C>(
     clock,
     reset,
-    grant=ack,
-    hint,
-    miss=misses,
+    allocate=mq.firstIssue,
+    row=mq.issue[0].key#[0..<s],
+    valid=if ok { (tags.result[1].valid << 1) | tags.result[0].valid } else { 0 },
+    sets=(other#[0..<s] << s) | key#[0..<s],
+    ways=(tags.otherWay << w) | tags.hitWay,
   )
+  refillWay = victim[mq.filling%depth]
+  if mq.firstIssue != 0 {
+    victim[mq.candidate%depth] = replacement.victim
+  }
   hints    = mq.hints
   request  = mq.issue[0]
   miss     = mq.allocated & (mq.prefetched ^ 1)

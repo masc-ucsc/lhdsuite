@@ -1,10 +1,13 @@
-const cfg = import("../../common/pyrope2/XSConfig")
+const line = import("../../cache/pyrope2/Line")
+const cfg  = import("../../common/pyrope2/XSConfig")
 
 // A blocked S2 request relinquishes its pipe. Revisit it after a short
 // dependency or bank delay, or after the L2 lookup on a miss. If its
 // partition is full leave the original LQ entry eligible for reissue.
 pub mod LoadQueueReplay<C=cfg.standard>(
   clock:Clock,
+  wake:[C.l2Banks + 1]line.Query,
+  keys:[C.loads]line.Key,
   reset:Reset,
   flush:U1,
   again:Unsigned(bits=C.loads),
@@ -22,6 +25,12 @@ pub mod LoadQueueReplay<C=cfg.standard>(
   mut pending                            = again
   for i in 0..<n {
     comptime const j = i%C.loads
+    reg key:line.Key = nil
+    reg waiting:U1   = nil
+    mut returning = false
+    for k in 0..<(C.l2Banks + 1) {
+      returning = returning or (wake[k].valid != 0 and wake[k].key == key)
+    }
     reg rar:U1                                                     = nil
     reg left:Unsigned(bits=std.clog2(delay + 1)):[reset_pin=reset] = 0
     if flush != 0 {
@@ -29,10 +38,16 @@ pub mod LoadQueueReplay<C=cfg.standard>(
     } elif left != 0 {
       blocked#[saved[i]] = 1
       // C_RAR wakes on capacity or when no earlier load remains.
-      if rar == 0 or rarFull == 0 or firstPending == saved[i] {
+      // Wake only an outstanding miss on the same physical line.
+      // Retain the timer for replays that lost arbitration before MSHR allocation.
+      if waiting != 0 and returning {
+        left = 0
+      } elif rar == 0 or rarFull == 0 or firstPending == saved[i] {
         wrap left -= 1
       }
     } elif pending#[j] != 0 {
+      key         = keys[j]
+      waiting     = miss#[j] & (rejected#[j] ^ 1)
       rar         = rejected#[j]
       saved[i]    = index#[j*std.clog2(C.loadQueue)..+std.clog2(C.loadQueue)]
       left        = if miss#[j] != 0 { delay } else { 1 }

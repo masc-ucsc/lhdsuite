@@ -9,6 +9,7 @@ const cmd  = import("../../cache/pyrope2/MemoryOp")
 pub mod StoreBuffer<C=cfg.standard, words=512>(
   clock:Clock,
   done:U1,
+  drainAll:U1,
   enable:U1,
   fault:U1,
   fragment:line.Fragment,
@@ -21,6 +22,7 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
 ) -> (
   accept:line.Reply@[],
   drain:lsu.Request@[],
+  draining:U1@[],
   empty:U1@[],
   forwarded:U1@[],
   merged:U1@[],
@@ -38,10 +40,30 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
   reg first:Unsigned(bits=b):[reset_pin=reset] = 0
   reg tail:Unsigned(bits=b):[reset_pin=reset]  = 0
   const key = mem.address#[6..+58]
-  const pop = live != 0 and done != 0
-  empty  = U1(live == 0)
-  drain  = (address=keys[first] << 6, command=cmd.store, data=0, size=3, store=1)
-  update = (bits=data[first], mask=line.enables<N=64>(lanes=masks[first]), valid=U1(live != 0))
+  // Sbuffer selects replacement on pressure, a coherence timeout or a
+  // serializing operation. A selected request stays live across retries.
+  comptime const limit   = if C.storeThreshold < n { C.storeThreshold } else { n - 1 }
+  comptime const ageBits = std.clog2(C.storeTimeout + 1)
+  cassert(limit >= 1 and C.storeTimeout > 0)
+  reg age:[n]Unsigned(bits=ageBits) = nil
+  reg inFlight:U1:[reset_pin=reset] = 0
+  reg pressure:U1:[reset_pin=reset] = 0
+  const expired = age[first] >= C.storeTimeout
+  mut used:Unsigned(bits=b + 1) = 0
+  for i in 0..<n {
+    used += live#[i]
+    if live#[i] != 0 and age[i] < C.storeTimeout {
+      age[i] = (age[i] + 1)#[0..<ageBits]
+    }
+  }
+  pressure = U1(used >= limit)
+  const send = live != 0 and (inFlight != 0 or drainAll != 0 or pressure != 0 or expired)
+  draining = U1(send)
+  const pop = send and done != 0
+  inFlight = U1(send and !pop)
+  empty    = U1(live == 0)
+  drain    = (address=keys[first] << 6, command=cmd.store, data=0, size=3, store=1)
+  update   = (bits=data[first], mask=line.enables<N=64>(lanes=masks[first]), valid=U1(send))
   mut pos = tail
   mut hit = false
   for i in 0..<n {
@@ -70,7 +92,7 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
     result[j]  = (bad=reply[j].bad, data=value, ready=reply[j].ready)
   }
   const bad  = fault != 0 or (mem.address - C.resetVector)#[0..+64] >= words*8
-  const room = if hit { !(pos == first and pop) } else { live#[tail] == 0 }
+  const room = if hit { !(pos == first and send) } else { live#[tail] == 0 }
   const take = valid != 0 and run != 0 and enable != 0 and (room or bad)
   accept = (bad=U1(bad), ready=U1(take), data=0)
   merged = U1(take and !bad and hit)
@@ -86,6 +108,7 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
     const mask    = (enabled << mem.address#[0..+6])#[0..+64]
     const bits    = (value << shift)#[0..+512]
     const old     = if hit { data[pos] } else { 0 }
+    age[pos]   = 0
     keys[pos]  = key
     data[pos]  = line.overlay<N=64>(prior=old, value=bits, lanes=mask)
     masks[pos] = if hit { masks[pos] | mask } else { mask }

@@ -37,7 +37,15 @@ test releaseOrder.robWrap {
 
 pub mod retryOrder(clock:Clock, reset:Reset, full:U1, first:U3, send:U2, flush:U1) -> (defer:U8@[]) {
   // Simultaneous C_RAR rejects on load queue indices 3 and 5.
+  mut wake:[2]line.Query = nil
+  wake[0] = line.idle
+  wake[1] = line.idle
+  mut keys:[2]line.Key = nil
+  keys[0] = 10
+  keys[1] = 11
   const q = replay<C=cfg.small>(
+    wake,
+    keys,
     clock,
     reset,
     flush,
@@ -62,6 +70,48 @@ test retryOrder.wakeup {
     if (clock >= 1 and clock < 4) or (clock >= 8 and clock < 10) {
       assert(d.defer == 40)
     } elif clock == 4 or clock == 5 {
+      assert(d.defer == 32)
+    } else {
+      assert(d.defer == 0)
+    }
+  }
+}
+
+// Both loads miss. A hint can release only the matching physical line.
+// The other load remains blocked until the actual refill or retry timeout.
+pub mod replayLine(clock:Clock, reset:Reset, hint:U1, fill:U1, send:U2) -> (defer:U8@[]) {
+  mut wake:[2]line.Query = nil
+  wake[0] = (key=10, valid=hint)
+  wake[1] = (key=11, valid=fill)
+  mut keys:[2]line.Key = nil
+  keys[0] = 10
+  keys[1] = 11
+  const q = replay<C=cfg.small>(
+    clock,
+    reset,
+    wake,
+    keys,
+    again=send,
+    miss=send,
+    flush=0,
+    rarFull=0,
+    firstPending=0,
+    rejected=0,
+    index=43,
+  )
+  defer = q.defer
+}
+test replayLine.matchingKey {
+  mut d = replayLine
+  tick 7 {
+    d.reset = clock == 0
+    d.send  = if clock == 1 { 3 } else { 0 }
+    d.hint  = U1(clock == 3)
+    d.fill  = U1(clock == 5)
+    step
+    if clock >= 1 and clock < 3 {
+      assert(d.defer == 40)
+    } elif clock >= 3 and clock < 5 {
       assert(d.defer == 32)
     } else {
       assert(d.defer == 0)

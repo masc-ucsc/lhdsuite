@@ -1,3 +1,5 @@
+const ifu   = import("IfuPipe.IfuPipe")
+const line  = import("../../cache/pyrope2/Line")
 const cfg   = import("../../common/pyrope2/XSConfig")
 const btb   = import("MicroBtb")
 const micro = import("MicroRas")
@@ -83,7 +85,16 @@ pub mod FetchPipeline<C=cfg.standard>(
   restart:U64,
   resolve:btb.Update<C>,
   progress:u.Cursor<C>,
-) -> (entries:[C.fetchWidth]ib.Entry<C>@[], events:U9@[], faults:Unsigned(bits=C.halfwords)@[], pc:U64@[], size:ib.Size<C>@[]) {
+) -> (
+  entries:[C.fetchWidth]ib.Entry<C>@[],
+  events:U9@[],
+  faults:Unsigned(bits=C.halfwords)@[],
+  hints:[2]line.Query@[],
+  pc:U64@[],
+  prior:ib.Size<C>@[],
+  size:ib.Size<C>@[],
+  stages:U5@[],
+) {
   comptime const w    = C.decodeWidth
   comptime const bits = std.clog2(C.halfwords)
   reg ip:U64:[reset_pin=reset]                = C.resetVector
@@ -102,26 +113,13 @@ pub mod FetchPipeline<C=cfg.standard>(
   wire override2:U1              = nil
   wire override3:U1              = nil
   wire first:micro.Prediction<C> = nil
-  const late:Prediction<C>   = s3.late
-  const ret                  = ras<C>(
-    clock,
-    reset,
-    arch,
-    flush,
-    first,
-    second=second.cfi,
-    third=late.cfi,
-    fire1,
-    fire2,
-    fire3,
-    override2,
-    override3,
-  )
-  const returning            = C.ras and late.cfi.action == micro.pop
-  const actual               = if returning { ret.late } else { late.target }
-  const start                = (late.cfi.start#sext[0..<C.vaBits] << 1)#[0..+64]
-  const taken3               = U1(returning or late.taken != 0)
-  const fast:btb.Update<C>   = (
+  const late:Prediction<C> = s3.late
+  const ret = ras<C>(clock, reset, arch, flush, first, second=second.cfi, third=late.cfi, fire1, fire2, fire3, override2, override3)
+  const returning = C.ras and late.cfi.action == micro.pop
+  const actual = if returning { ret.late } else { late.target }
+  const start = (late.cfi.start#sext[0..<C.vaBits] << 1)#[0..+64]
+  const taken3 = U1(returning or late.taken != 0)
+  const fast:btb.Update<C> = (
     attr=(late.cfi.action << 2) | late.kind,
     position=late.cfi.position,
     start=start,
@@ -129,7 +127,7 @@ pub mod FetchPipeline<C=cfg.standard>(
     target=actual,
     valid=fire3,
   )
-  const meta:q.Meta<C>       = (
+  const meta:q.Meta<C> = (
     base=s3.base,
     branch=fast,
     conditional=s3.conditional,
@@ -140,15 +138,20 @@ pub mod FetchPipeline<C=cfg.standard>(
     strong=s3.strong,
   )
   const response:q.Packet<C> = (start=start, data=s3.data, faults=s3.faults, size=late.size, taken=taken3, target=actual)
-  wire hold:U1 = nil
-  const queue   = q.Ftq<C>(
+  wire hold:U1                = nil
+  wire availableSlot:U1       = nil
+  wire position:b.Position<C> = nil
+  const source = if override3 != 0 { start } elif override2 != 0 { (second.cfi.start << 1)#[0..+64] } else { ip }
+  const queue  = q.Ftq<C>(
     clock,
     reset,
     flush,
-    ready,
+    ready=availableSlot,
     hold,
     push=fire3,
     reserve=fire1,
+    start=source,
+    position,
     override2,
     at2=s2.ptr,
     override3,
@@ -158,15 +161,20 @@ pub mod FetchPipeline<C=cfg.standard>(
     meta,
     packet=response,
   )
+  hints = queue.hints
   const advance = flush == 0 and (valid3 == 0 or (ret.ready != 0 and queue.space != 0))
   fire3     = U1(advance and valid3 != 0)
   override3 = U1(fire3 != 0 and (s3.override != 0 or actual != s3.previous))
   fire2     = U1(advance and valid2 != 0 and override3 == 0)
   override2 = fire2 & s2.override
   fire1     = U1(advance and queue.predictReady != 0 and fetchReady != 0 and override3 == 0 and override2 == 0)
-  const delivered = queue.out
-  size   = if queue.valid != 0 { delivered.size } else { 0 }
-  faults = if queue.valid != 0 { delivered.faults } else { 0 }
+  const responsePipe = ifu<C>(clock, reset, flush, ready, valid=queue.valid, packet=queue.out, tag=queue.tag)
+  const delivered    = responsePipe.out
+  availableSlot = responsePipe.accept
+  stages        = (responsePipe.stages << 1) | fire1
+  prior         = responsePipe.prior
+  size          = if responsePipe.present != 0 { delivered.size } else { 0 }
+  faults        = if responsePipe.present != 0 { delivered.faults } else { 0 }
   mut bytes:Unsigned(bits=std.clog2(w*4 + 1)) = 0
   mut unpacked:[w]ib.Entry<C>                 = nil
   for i in 0..<w {
@@ -176,7 +184,7 @@ pub mod FetchPipeline<C=cfg.standard>(
     unpacked[i] = (
       endOffset=((bytes >> 1) + U1(!short))#[0..<bits],
       foldpc=0,
-      ftq=queue.tag,
+      ftq=responsePipe.index,
       inst=x,
       last=U1(last),
       pc=(delivered.start + bytes)#[0..<C.vaBits],
@@ -279,7 +287,9 @@ pub mod FetchPipeline<C=cfg.standard>(
   const changed             = different<C>(a=one, other=two)
   const endPos              = ((ip%C.halfwords)/2 + three.endOffset)#[0..<bits]
   const selected            = if changed != 0 { two.target } else { one.target }
-  const group:Block<C>      = (
+  const length              = if override3 != 0 { late.endOffset } elif override2 != 0 { second.endOffset } else { one.endOffset }
+  position = ((source%C.halfwords)/2 + length)#[0..<bits]
+  const group:Block<C> = (
     ptr=queue.next,
     late=three,
     history=history,
@@ -308,12 +318,11 @@ pub mod FetchPipeline<C=cfg.standard>(
     | (hold << 8)
   if lookup != 0 {
     const old   = if override3 != 0 { s3.history } elif override2 != 0 { s2.history } else { history }
-    const from  = if override3 != 0 { start } elif override2 != 0 { (second.cfi.start << 1)#[0..+64] } else { ip }
     const pos   = if override3 != 0 { late.cfi.position } elif override2 != 0 { second.cfi.position } else { one.cfi.position }
     const taken = if override3 != 0 { taken3 } elif override2 != 0 { second.taken } else { one.taken }
-    index   = b.ahead<C>(pc=from, history=old)
+    index   = b.ahead<C>(pc=source, history=old)
     linked  = flush ^ 1
-    history = if flush != 0 { queue.restore } else { b.advance<C>(history=old, start=from, position=pos, taken, target=upcoming) }
+    history = if flush != 0 { queue.restore } else { b.advance<C>(history=old, start=source, position=pos, taken, target=upcoming) }
     ip      = upcoming
   }
   if advance or flush != 0 {

@@ -43,7 +43,15 @@ pub mod StoreQueue<C=cfg.standard>(
   space      = U1(used + C.renameWidth <= n)
   tailIndex  = tail
   unresolved = live & (known ^ ((1 << n) - 1))
-  headReady  = live#[first] & known#[first] & filled#[first]
+  // NewStoreUnit forwards the address before the S3 writeback. The ROB
+  // also waits for the rollback selector tree (RAWTotalDelayCycles).
+  cassert(C.rollbackGroupSize >= 2)
+  comptime const group  = std.clog2(C.rollbackGroupSize)
+  comptime const levels = (std.clog2(C.rawEntries) + group - 1)/group
+  comptime const delay  = 3 + (if levels > 0 { levels - 1 } else { 0 })
+  reg complete:Unsigned(bits=n):[reset_pin=reset] = 0
+  mut wb = complete
+  headReady = live#[first] & complete#[first] & filled#[first]
   mut issueA:[p]Unsigned(bits=b)    = 0
   mut issueD:[p]Unsigned(bits=b)    = 0
   mut bestA:[p]Unsigned(bits=b + 1) = nil
@@ -117,6 +125,20 @@ pub mod StoreQueue<C=cfg.standard>(
       slot=op.slot,
     )
     resolved[j] = (entry=matchAddr, idx=a, valid=U1(bestA[j] < n))
+    reg pipeline:Unsigned(bits=delay):[reset_pin=reset] = 0
+    reg slots:[delay]Unsigned(bits=b)                   = nil
+    if pipeline#[delay - 1] != 0 {
+      wb#[slots[delay - 1]] = 1
+    }
+    pipeline = if flush != 0 { 0 } else { ((pipeline << 1) | U1(bestA[j] < n))#[0..<delay] }
+    for k in 0..<delay {
+      comptime const level = delay - 1 - k
+      if level == 0 {
+        slots[level] = a
+      } else {
+        slots[level] = slots[level - 1]
+      }
+    }
     if bestA[j] < n {
       pos[a]        = request.req.address#[0..+3]
       addr[a]       = matchAddr
@@ -129,6 +151,7 @@ pub mod StoreQueue<C=cfg.standard>(
   }
   if retire != 0 {
     nextLive#[first] = 0
+    wb#[first]       = 0
   }
   mut end   = tail
   mut count = used
@@ -142,10 +165,11 @@ pub mod StoreQueue<C=cfg.standard>(
       wrap count += 1
     }
   }
-  known  = nextKnown
-  filled = nextFilled
-  live   = if flush != 0 { 0 } else { nextLive }
-  tail   = if flush != 0 { 0 } else { end }
-  first  = if flush != 0 { 0 } else { (first + retire)%n }
-  used   = if flush != 0 { 0 } else { (count - retire)#[0..+(b + 1)] }
+  complete = if flush != 0 { 0 } else { wb }
+  known    = nextKnown
+  filled   = nextFilled
+  live     = if flush != 0 { 0 } else { nextLive }
+  tail     = if flush != 0 { 0 } else { end }
+  first    = if flush != 0 { 0 } else { (first + retire)%n }
+  used     = if flush != 0 { 0 } else { (count - retire)#[0..+(b + 1)] }
 }

@@ -57,6 +57,8 @@ python3 -B prepare.py "${options[@]}" "$work" "$@"
 failed=0
 for name in "$@"; do
   case "$name" in
+    counter) cycles=8445 ;;
+    copy) cycles=8353 ;;
     pattern) cycles=8829 ;;
     calls) cycles=8449 ;;
     nested) cycles=8498 ;;

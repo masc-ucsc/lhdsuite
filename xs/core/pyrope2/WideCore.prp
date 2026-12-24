@@ -28,14 +28,18 @@ pub mod WideCore<C=cfg.standard>(
   reply:[C.loads]line.Reply,
   drained:U1,
   release:[2]line.Query,
+  wake:[C.l2Banks + 1]line.Query,
 ) -> (
   fetchPC:U64@[],
+  hints:[2]line.Query@[],
   prediction:U9@[],
+  stages:U8@[],
   reads:[C.loads]line.Read@[],
   memory:order.Events@[],
   pc:U64@[],
   request:U1@[],
   plainStore:U1@[],
+  drainAll:U1@[],
   fragment:line.Fragment@[],
   mem:lsu.Request@[],
   arch:[C.commitWidth]u.Retire<C>@[],
@@ -71,7 +75,9 @@ pub mod WideCore<C=cfg.standard>(
     resolve,
     progress,
   )
-  fetchPC    = front.pc
+  hints = front.hints
+  // The redirect target drives the metadata lookup on the recovery edge.
+  fetchPC    = if clear != 0 { restart } else { front.pc }
   prediction = front.events
   const control:vt.Control = (commit=0, committed=0, fromVl=0, setVl=0, toArch=0, walk=0, walked=0)
   const fault:ib.Fault     = (backend=0, crossPage=0, kind=if front.faults != 0 { 1 } else { 0 }, satpFlush=0)
@@ -86,7 +92,7 @@ pub mod WideCore<C=cfg.standard>(
     faultMask=front.faults,
     offset=0,
     resuming=0,
-    prevInstrCount=w,
+    prevInstrCount=front.prior,
     size=front.size,
   )
   ready = q.ready
@@ -109,7 +115,8 @@ pub mod WideCore<C=cfg.standard>(
     )
   }
   wire serial:u.Result<C> = nil
-  const back = engine<C>(drained, release, reply, clock, reset, inst, serial, valid=q.valid)
+  const back = engine<C>(drained, release, wake, reply, clock, reset, inst, serial, valid=q.valid)
+  stages = (back.dispatched << 7) | (back.renamed << 6) | ((q.valid#[0] & back.accept) << 5) | front.stages
   accept = back.accept
   clear  = back.flush
   const op   = back.ordered.op
@@ -169,6 +176,7 @@ pub mod WideCore<C=cfg.standard>(
   memory     = back.memory
   request    = unit.request
   fragment   = unit.fragment
+  drainAll   = back.drainAll
   plainStore = U1(op.inst.x#[0..+7] == 0x23) | (unit.fragment.valid & unit.mem.store)
   mem        = unit.mem
   vl         = unit.vl

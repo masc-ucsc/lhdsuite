@@ -2,7 +2,7 @@
 import sys
 from pathlib import Path
 
-from ipc.prepare import BRANCH, FORWARD, source
+from ipc.prepare import BRANCH, FORWARD, REGULAR, source
 
 ROOT = Path(__file__).resolve().parents[1] / 'programs'
 
@@ -139,7 +139,7 @@ pub mod Boot(clock:Clock,reset:Reset,run:U1,load:U1,slot:U9,word:U64,fetchEnable
        .replace('RETIRED', 'cpu.retired' if ooo else 'cpu.commit'))
     images = sorted(ROOT.glob('*.hex'))
     if profile not in ('base', 'oooBase', 'oooWait'):
-        images.extend(source(name) for name in (*FORWARD, *BRANCH))
+        images.extend(source(name) for name in (*FORWARD, *BRANCH, *REGULAR))
     for path in images:
         if (path.stem == 'machineBase') != (profile in ('base', 'oooBase')):
             continue

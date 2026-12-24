@@ -1,0 +1,50 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const plru = import("../../common/pyrope2/TreePLRU")
+
+// The two fetch requests each touch up to two consecutive lines. Set
+// parity routes touches to banks. A victim becomes MRU one cycle later,
+// after both demand touches, even when all three update the same set.
+pub mod ICacheReplacer<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  valid:U4,
+  sets:Unsigned(bits=4*std.clog2(C.iSets)),
+  ways:Unsigned(bits=4*std.clog2(C.iWays)),
+  allocate:U1,
+  row:Unsigned(bits=std.clog2(C.iSets)),
+) -> (victim:Unsigned(bits=std.clog2(C.iWays))@[]) {
+  comptime const s = std.clog2(C.iSets)
+  comptime const w = std.clog2(C.iWays)
+  comptime const n = C.iWays - 1
+  reg trees:[C.iSets]Unsigned(bits=n)                      = nil
+  reg initialized:Unsigned(bits=C.iSets):[reset_pin=reset] = 0
+  reg pending:U1:[reset_pin=reset]                         = 0
+  reg saved:Unsigned(bits=s)                               = nil
+  reg dest:Unsigned(bits=w)                                = nil
+  const state = if initialized#[row] != 0 { trees[row] } else { 0 }
+  victim = plru.victim<C.iWays>(tree=state)
+  const enable  = (pending << 4) | valid
+  const indices = (saved << (4*s)) | sets
+  const access  = (dest << (4*w)) | ways
+  mut updated:[5]Unsigned(bits=n) = nil
+  for i in 0..<5 {
+    const index = indices#[s*i..+s]
+    mut tree:Unsigned(bits=n) = if initialized#[index] != 0 { trees[index] } else { 0 }
+    for j in 0..<i {
+      if enable#[j] != 0 and indices#[s*j..+s] == index {
+        tree = updated[j]
+      }
+    }
+    updated[i] = plru.touch<C.iWays>(tree, way=access#[w*i..+w])
+  }
+  for i in 0..<5 {
+    if enable#[i] != 0 {
+      const index = indices#[s*i..+s]
+      trees[index]        = updated[i]
+      initialized#[index] = 1
+    }
+  }
+  pending = allocate
+  saved   = row
+  dest    = victim
+}
