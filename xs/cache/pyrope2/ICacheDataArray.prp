@@ -1,0 +1,65 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+
+// The bank boundary carries a complete data word including its code.
+// Per-way addresses let two fetches use different ways in the same bank.
+pub type Way<C>   = Unsigned(bits=C.iWays)
+pub type Set<C>   = Unsigned(bits=std.clog2(C.iSets))
+pub type Banks<C> = Unsigned(bits=C.iBanks)
+pub type Word<C>  = Unsigned(bits=((8 << C.offsetBits)/C.iBanks) + 1)
+pub mod ICacheDataArray<C=cfg.standard>(
+  banks:[4]Banks<C>,
+  clock:Clock,
+  entries:[C.iBanks*C.iWays]Word<C>,
+  read:U1,
+  readReady:Banks<C>,
+  second:U1,
+  sets:[4]Set<C>,
+  ways:[4]Way<C>,
+  writeReady:Banks<C>,
+) -> (
+  accept:U1@[],
+  enable:Banks<C>@[],
+  index:[C.iBanks*C.iWays]Set<C>@[],
+  mask:[C.iBanks]Way<C>@[],
+  ready:U1@[],
+  response:[2*C.iBanks]Word<C>@[],
+) {
+  accept = readReady#&[..]
+  ready  = writeReady#&[..]
+  enable = 0
+  for b in 0..<C.iBanks {
+    mut owner:[2]Way<C>
+    mut address:[2]Set<C>
+    for i in 0..<2 {
+      mut selected:Way<C> = 0
+      mut at:Set<C>       = 0
+      for k in 0..<2 {
+        comptime const line = i*2 + k
+        if banks[line]#[b] != 0 {
+          at = at | sets[line]
+          if i == 0 or second != 0 {
+            selected   = selected | ways[line]
+            enable#[b] = read
+          }
+        }
+      }
+      owner[i]   = selected
+      address[i] = at
+      reg prior:Way<C> = nil
+      mut word:Word<C> = 0
+      for w in 0..<C.iWays {
+        if prior#[w] != 0 {
+          word = word | entries[b*C.iWays + w]
+        }
+      }
+      response[i*C.iBanks + b] = word
+      if read != 0 and accept != 0 {
+        prior = selected
+      }
+    }
+    mask[b] = owner[0] | owner[1]
+    for w in 0..<C.iWays {
+      index[b*C.iWays + w] = if owner[0]#[w] != 0 { address[0] } else { address[1] }
+    }
+  }
+}

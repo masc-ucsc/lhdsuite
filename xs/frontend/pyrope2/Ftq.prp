@@ -1,206 +1,389 @@
-const line  = import("../../cache/pyrope2/Line")
-const ctrl  = import("FtqControl.FtqControl")
-const cfg   = import("../../common/pyrope2/XSConfig")
-const b     = import("Bpu")
-const micro = import("MicroBtb")
-const pd    = import("PreDecode")
-const u     = import("../../backend/pyrope2/IntUop")
-const ib    = import("IBuffer")
-
-pub type Ptr<C>    = Unsigned(bits=C.ftqBits)
-pub type Mask<C>   = Unsigned(bits=C.halfwords)
-pub type Meta<C>   = (
-  history:b.History<C>,
-  branch:micro.Update<C>,
-  conditional:Mask<C>,
-  matches:Mask<C>,
-  base:Mask<C>,
-  strong:Mask<C>,
-  miss:U1,
-  endOffset:b.Position<C>,
+const cfg  = import("../../common/pyrope2/XSConfig")
+const rq   = import("ResolveQueue")
+const pq   = import("PrefetchQueue")
+const perf = import("FtqPerf")
+pub type Entry<C>    = (pc:pq.Address<C>, taken:U1, position:rq.Position<C>)
+pub type Redirect<C> = (
+  valid:U1,
+  tag:rq.Tag<C>,
+  pc:pq.Address<C>,
+  target:pq.Address<C>,
+  offset:rq.Position<C>,
+  taken:U1,
+  rvc:U1,
+  kind:U2,
+  ras:U2,
 )
-pub type Packet<C> = (start:U64, data:Unsigned(bits=32*C.decodeWidth), faults:Mask<C>, size:ib.Size<C>, taken:U1, target:U64)
+pub type Fetch<C>    = (tag:rq.Tag<C>, block:Entry<C>, nextLine:pq.Address<C>, index:pq.Set<C>, second:pq.Set<C>, banks:Unsigned(bits=2*C.iBanks))
+pub type Recovery<C> = Unsigned(bits=C.ftqRedirectBits)
+pub type History<C>  = Unsigned(bits=C.ftqResolveBits)
+pub type Commit<C>   = Unsigned(bits=C.ftqCommitBits)
 
-// Tail publishes a confirmed S3 packet. The IFU can bypass an empty queue
-// or consume a saved response after a stall. Retain prediction metadata
-// until the entire retiring prefix has trained, one CFI per cycle.
+comb later<C>(a:rq.Tag<C>, b:rq.Tag<C>) -> (yes:U1) {
+  comptime const w = C.ftqBits - 1
+  yes = a#[w] ^ b#[w] ^ U1(a%C.ftqSize > b%C.ftqSize)
+}
+
+comb gap<C>(a:rq.Tag<C>, b:rq.Tag<C>) -> (count:rq.Tag<C>) {
+  comptime const w = C.ftqBits - 1
+  count = if a#[w] == b#[w] { (a - b)#[0..<w] } else { (a - b)#[0..+C.ftqBits] }
+}
+
+// One prediction block per cycle. Fetch, prefetch and training can all
+// stall independently. Keep predictor payloads opaque across the FTQ.
 pub mod Ftq<C=cfg.standard>(
-  at2:Ptr<C>,
-  at3:Ptr<C>,
+  addr:[C.loads]pq.Address<C>,
+  ahead:rq.Tag<C>,
+  aheadValid:U1,
+  block:Entry<C>,
+  canTrain:U1,
   clock:Clock,
-  flush:U1,
-  hold:U1,
-  meta:Meta<C>,
+  commitValid:U1,
+  committed:rq.Tag<C>,
+  history:History<C>,
+  iaf:U1,
+  igpf:U1,
+  ipf:U1,
+  level:U1,
+  mainReady:U1,
+  metaValid:U1,
+  missed:U1,
   override2:U1,
   override3:U1,
-  packet:Packet<C>,
-  position:b.Position<C>,
-  progress:u.Cursor<C>,
-  push:U1,
-  ready:U1,
-  reserve:U1,
+  pfReady:U1,
+  predict:U1,
+  raw:Redirect<C>,
+  recovery:Recovery<C>,
   reset:Reset,
-  resolve:micro.Update<C>,
-  start:U64,
+  resolve:[C.branches]rq.Resolve<C>,
+  retirement:Commit<C>,
+  s2:rq.Tag<C>,
+  s3:rq.Tag<C>,
+  satpFlush:U1,
+  stats:perf.Stats<C>,
+  sw:Unsigned(bits=C.loads),
+  top:pq.Address<C>,
+  trainReady:U1,
+  two:U1,
+  wb:Redirect<C>,
 ) -> (
-  hints:[2]line.Query@[],
-  next:Ptr<C>@[],
-  occupancy:Ptr<C>@[],
-  out:Packet<C>@[],
-  predictReady:U1@[],
-  restore:b.History<C>@[],
-  space:U1@[],
-  tag:Ptr<C>@[],
-  train:b.Train<C>@[],
-  valid:U1@[],
+  aligned:rq.Pc<C>@[],
+  backValid:U1@[],
+  branches:[C.resolveSlots]rq.Branch<C>@[],
+  cfi:pq.Address<C>@[],
+  checks:U13@[],
+  commit:U1@[],
+  dest:Unsigned(bits=C.ftqBits - 1)@[],
+  dual:U1@[],
+  exception:U1@[],
+  fault:U3@[],
+  fetchReq:[2]Fetch<C>@[],
+  kind:U2@[],
+  mainValid:U1@[],
+  pairing:U4@[],
+  pfReq:[2]pq.Request<C>@[],
+  pfTag:[2]rq.Tag<C>@[],
+  pfValid:U1@[],
+  pointer:rq.Tag<C>@[],
+  put:U1@[],
+  ras:U2@[],
+  ready:U1@[],
+  recovered:Recovery<C>@[],
+  redirect:U1@[],
+  retired:Commit<C>@[],
+  satp:U1@[],
+  start:rq.Pc<C>@[],
+  taken:U1@[],
+  target:pq.Address<C>@[],
+  train:U1@[],
+  trained:History<C>@[],
 ) {
-  comptime const n = C.ftqSize
-  comptime const k = std.clog2(C.halfwords)
-  reg entries:[n]Meta<C>                     = nil
-  reg responses:[n]Packet<C>                 = nil
-  reg tail:Ptr<C>:[reset_pin=reset]          = 0
-  reg committed:Ptr<C>:[reset_pin=reset]     = 0
-  reg head:Ptr<C>:[reset_pin=reset]          = 0
-  reg partial:U1:[reset_pin=reset]           = 0
-  reg limit:b.Position<C>:[reset_pin=reset]  = 0
-  reg skip:Mask<C>:[reset_pin=reset]         = 0
-  reg history:b.History<C>:[reset_pin=reset] = 0
-  const used = (tail - head)#[0..<C.ftqBits]
-  space     = U1(used < n)
-  occupancy = used
-  const item    = entries[head%n]
-  const last    = item.branch
-  const pending = item.conditional & (~skip)#[0..<C.halfwords]
-  mut pos = last.position
-  for i in 0..<C.halfwords {
-    comptime const j = C.halfwords - 1 - i
-    if pending#[j] != 0 {
-      pos = j
-    }
+  comptime const n    = C.ftqSize
+  comptime const f    = C.ftqBits
+  comptime const half = C.halfwords/2
+  comptime const line = 1 << (C.offsetBits - 1)
+  comptime const bank = line/C.iBanks
+  cassert(C.halfwords <= line and bank > 0)
+  reg tail:rq.Tag<C>:[reset_pin=reset]                                            = 0
+  reg first:rq.Tag<C>:[reset_pin=reset]                                           = 0
+  reg fetch:rq.Tag<C>:[reset_pin=reset]                                           = 0
+  reg pf:rq.Tag<C>:[reset_pin=reset]                                              = 0
+  reg pnr:rq.Tag<C>:[reset_pin=reset]                                             = 0
+  reg last:rq.Tag<C>:[reset_pin=reset]                                            = 2*n - 1
+  reg stalled:Unsigned(bits=std.clog2(C.bpTrainStallLimit) + 1):[reset_pin=reset] = 0
+  reg entries:[n]Entry<C>                                                         = nil
+  reg redirects:[n]Recovery<C>                                                    = nil
+  reg returns:[n]pq.Address<C>                                                    = nil
+  reg histories:[n]History<C>                                                     = nil
+  reg commits:[n]Commit<C>                                                        = nil
+  reg actions:[n]U2                                                               = nil
+  reg live:Unsigned(bits=n):[reset_pin=reset]                                     = 0
+
+  // A matching lookahead has already launched the metadata read. Otherwise
+  // hold the backend redirect for one cycle. It takes priority over IFU.
+  reg anticipated:U1      = nil
+  reg look:rq.Tag<C>      = nil
+  reg delayed:Redirect<C> = nil
+  reg savedFlags:U5       = nil
+  reg ifu:Redirect<C>     = nil
+  reg resolveIfu:U1       = nil
+  reg missIfu:U1          = nil
+  reg meta:Recovery<C>    = nil
+  const bypass  = anticipated != 0 and look == raw.tag
+  const back    = if bypass { raw } else { delayed }
+  const flags   = level | (ipf << 1) | (igpf << 2) | (iaf << 3) | (satpFlush << 4)
+  const status  = if bypass { flags } else { savedFlags }
+  const r       = if back.valid != 0 { back } else { ifu }
+  const restart = back.valid != 0 and status#[0] != 0 and (r.offset == 0 or (r.offset == 1 and r.rvc == 0))
+  const resume  = (r.tag + U1(!restart))#[0..<f]
+  backValid = back.valid
+  redirect  = r.valid
+  cfi       = (r.pc + r.offset)#[0..+C.vaBits]
+  target    = r.target
+  taken     = r.taken
+  kind      = r.kind
+  ras       = r.ras
+  recovered = meta
+  const advance = if raw.valid != 0 and !bypass { raw.tag } elif raw.valid == 0 and aheadValid != 0 { ahead } else { wb.tag }
+  meta          = redirects[advance%n]
+  anticipated   = aheadValid & U1(raw.valid == 0)
+  look          = ahead
+  delayed       = raw
+  delayed.valid = raw.valid & U1(!bypass)
+  savedFlags    = flags
+  mut group:[C.branches + 1]rq.Resolve<C> = nil
+  for i in 0..<C.branches {
+    group[i] = resolve[i]
   }
-  const isTaken                = last.taken != 0 and pos == last.position
-  const active                 = head != committed
-  const more                   = (pending >> (pos + 1)) != 0 or (last.taken != 0 and !isTaken)
-  const branch:micro.Update<C> = (
-    attr=if isTaken { last.attr } else { pd.conditional },
-    position=pos,
-    start=last.start,
-    taken=U1(isTaken),
-    target=last.target,
-    valid=U1(active and (pending != 0 or isTaken)),
+  group[C.branches] = (
+    kind=ifu.kind,
+    miss=missIfu,
+    offset=ifu.offset,
+    pc=ifu.pc#[0..+(C.vaBits - 1)],
+    ras=ifu.ras,
+    tag=ifu.tag,
+    taken=ifu.taken,
+    target=ifu.target#[0..+(C.vaBits - 1)],
+    valid=ifu.valid & resolveIfu,
   )
-  train = (
-    branch=branch,
-    history=item.history,
-    hit=item.matches#[pos],
-    miss=U1(item.miss != 0 and last.position == pos),
-    base=item.base#[pos],
-    strong=item.strong#[pos],
+  ifu               = wb
+  ifu.valid         = wb.valid & U1(back.valid == 0)
+  ifu.target        = if wb.ras == 1 { returns[wb.tag%n] } else { wb.target }
+  resolveIfu        = canTrain
+  missIfu           = missed
+
+  const upto = if commitValid != 0 { committed } else { last }
+  commit          = U1(later<C>(a=first, b=upto) == 0)
+  retired         = commits[first%n]
+  retired#[0..+2] = actions[first%n]
+  ready           = U1(gap<C>(a=tail, b=first) < n and gap<C>(a=tail, b=fetch) < C.ftqPrefetchDepth and stalled < C.bpTrainStallLimit)
+  pointer         = tail
+  const writeTag = if override3 != 0 { s3 } elif override2 != 0 { s2 } else { tail }
+  dest = writeTag%n
+  const enqueue = predict & ready & U1(r.valid == 0)
+  put        = predict & (ready | override2 | override3) & U1(r.valid == 0)
+  checks#[0] = later<C>(a=fetch, b=tail) & U1(fetch%n != tail%n)
+  checks#[1] = later<C>(a=pf, b=tail) & U1(pf%n != tail%n)
+  checks#[2] = later<C>(a=pnr, b=tail) & U1(pnr%n != tail%n)
+  checks#[3] = metaValid & later<C>(a=pnr, b=s3)
+  const log = perf.FtqPerf<C>(
+    clock=clock,
+    reset=reset,
+    stats=stats,
+    write=metaValid,
+    slot=s3%n,
+    resolve=resolve,
+    back=back.valid,
+    index=back.tag#[0..<(f - 1)],
+    position=(back.offset + back.pc%half)#[0..+std.clog2(C.halfwords)],
+    kind=back.kind,
+    ras=back.ras,
+    commit=commit & live#[first%n],
+    head=first%n,
   )
-  if active and hold == 0 {
-    if more {
-      skip#[pos] = 1
-    } else {
-      skip = 0
-      wrap head += 1
+  checks#[7..+6] = log.faults
+
+  // A redirect marks the first new fetch. Keep the exception visible until
+  // fetch has advanced beyond both candidates.
+  reg mark:rq.Tag<C>:[reset_pin=reset] = 0
+  reg cause:U3:[reset_pin=reset]       = 0
+  reg translated:U1:[reset_pin=reset]  = 0
+  const flagged   = cause != 0 or translated != 0
+  const nextFetch = (fetch + 1)#[0..<f]
+  const nextPf    = (pf + 1)#[0..<f]
+  exception = U1(mark == fetch and cause != 0)
+  satp      = U1(mark == fetch) & translated
+  fault     = if mark == pf { cause } else { 0 }
+  mainValid = U1(later<C>(a=tail, b=fetch) != 0 and r.valid == 0 and gap<C>(a=fetch, b=first) < n - 1)
+  mut sizes:[2]Unsigned(bits=std.clog2(C.halfwords) + 1)
+  mut pcs:[2]pq.Address<C>
+  mut starts:[2]pq.Address<C>
+  mut positions:[2]rq.Position<C>
+  for i in 0..<2 {
+    const tag   = (fetch + i)#[0..<f]
+    const e     = entries[tag%n]
+    const index = e.pc#[(C.offsetBits - 1)..+std.clog2(C.iSets)]
+    const low   = e.pc%line/bank
+    const high  = (e.pc%line - e.pc%half + e.position)/bank
+    mut banks:Unsigned(bits=2*C.iBanks) = 0
+    for j in 0..<(2*C.iBanks) {
+      banks#[j] = U1(low <= j and j <= high)
     }
+    fetchReq[i] = (
+      tag=tag,
+      block=e,
+      nextLine=(e.pc + line)#[0..+C.vaBits],
+      index=index,
+      second=(index + 1)#[0..+std.clog2(C.iSets)],
+      banks=banks,
+    )
+    pcs[i]      = e.pc
+    sizes[i]    = (e.position + 1 - e.pc%half)#[0..+(std.clog2(C.halfwords) + 1)]
+    const p  = (pf + i)#[0..<f]
+    const pe = entries[p%n]
+    pfTag[i]     = p
+    starts[i]    = pe.pc
+    positions[i] = pe.position
+  }
+  dual = U1(
+    later<C>(
+      a=pnr,
+      b=nextFetch,
+    ) != 0 and sizes[0] + sizes[1] <= C.halfwords and pcs[0] >> 11 == pcs[1] >> 11 and !(flagged and (mark == fetch or mark == nextFetch))
+  )
+  mut predicted:U2 = 0
+  predicted#[0] = U1(later<C>(a=tail, b=pf) != 0 and r.valid == 0)
+  predicted#[1] = U1(predicted#[0] != 0 and later<C>(a=pnr, b=nextPf) != 0 and !(flagged and (mark == pf or mark == nextPf)))
+  const pre = pq.PrefetchQueue<C>(
+    clock=clock,
+    reset=reset,
+    valid=sw,
+    addr=addr,
+    predicted=predicted,
+    start=starts,
+    position=positions,
+    distance=(pf - fetch)#[0..<(f - 1)],
+    accept=pfReady,
+  )
+  checks#[6] = pre.fault
+  pfValid    = pre.offer
+  pfReq      = pre.req
+  pairing    = pre.pairing
+  if back.valid != 0 {
+    const code = if status#[1] != 0 { 1 } elif status#[2] != 0 { 2 } elif status#[3] != 0 { 3 } else { 0 }
+    cause      = code
+    translated = status#[4]
+    if code != 0 or status#[4] != 0 {
+      mark = resume
+    }
+  } elif gap<C>(a=fetch, b=mark) >= 3 {
+    cause      = 0
+    translated = 0
   }
 
-  // A redirect can retire a partial packet, or follow an earlier partial
-  // retirement (trap/replay). Remove all unretired branches in that packet.
-  const retired                     = progress.valid != 0
-  const cursor                      = if retired { progress.tag } else { committed }
-  const saved:Meta<C>               = entries[cursor%n]
-  const end                         = if retired { progress.offset#[0..<k] } else { limit }
-  const complete                    = end == saved.endOffset
-  const keep                        = retired or partial != 0
-  const after                       = (cursor + 1)#[0..<C.ftqBits]
-  const cutoff                      = ((saved.branch.start%C.halfwords)/2 + end)#[0..<k]
-  const override                    = resolve.valid != 0 and retired
-  const finalBranch:micro.Update<C> = if override { resolve } else { saved.branch }
-  const path                        = b.advance<C>(
-    history=saved.history,
-    start=finalBranch.start,
-    position=finalBranch.position,
-    target=finalBranch.target,
-    taken=U1(finalBranch.taken != 0 and (override or complete)),
+  // Train through a one-entry elastic buffer. Both this and last cycle's
+  // backend redirects can squash an incoming resolve group.
+  reg full:U1:[reset_pin=reset]                                   = 0
+  reg heldTag:rq.Tag<C>:[reset_pin=reset]                         = 0
+  reg heldStart:rq.Pc<C>:[reset_pin=reset]                        = 0
+  reg heldAligned:rq.Pc<C>:[reset_pin=reset]                      = 0
+  reg heldHistory:History<C>:[reset_pin=reset]                    = 0
+  reg heldBranches:[C.resolveSlots]rq.Branch<C>:[reset_pin=reset] = 0
+  reg previous:U1                                                 = nil
+  reg cut:rq.Tag<C>                                               = nil
+  const squash = back.valid & full & later<C>(a=heldTag, b=back.tag)
+  train = full & U1(squash == 0)
+  const accept = U1(full == 0 or (train != 0 and trainReady != 0))
+  const q      = rq.ResolveQueue<C>(
+    clock=clock,
+    reset=reset,
+    accept=accept,
+    at=back.tag,
+    enqueue=enqueue,
+    redirect=back.valid,
+    resolve=group,
+    reused=dest,
   )
-  const recovered                   = if retired { path } else { history }
-  restore = recovered
-  history = recovered
-  const restart  = if keep { after } else { cursor }
-  const finished = (retired and complete) or (flush != 0 and keep)
-  wire consume:U1 = nil
-  const pointers = ctrl<C>(
-    clock,
-    reset,
-    hold,
-    reserve,
-    start,
-    position,
-    confirm=push,
-    pfReady=1,
-    override2,
-    at2,
-    override3,
-    at3,
-    ready=consume,
-    two=0,
-    retired=U1(finished),
-    last=cursor,
-    flush,
-    restart,
-  )
-  // The L1 has one speculative allocation port. Present up to two
-  // distinct lines, including the far half of a crossing request.
-  const pair = pointers.pairing != 0
-  const far  = if pointers.crosses#[0] != 0 or pointers.pairing == 1 {
-    (pointers.pfPC + 64)#[6..+58]
-  } else {
-    pointers.pfNext#[6..+58]
-  }
-  hints[0]     = (key=pointers.pfPC#[6..+58], valid=pointers.pfValid)
-  hints[1]     = (
-    key=far,
-    valid=U1(
-      pointers.pfValid != 0 and (pointers.crosses#[0] != 0 or (pair and (pointers.pairing != 1 or pointers.crosses#[1] != 0)))
-    ),
-  )
-  next         = pointers.next
-  predictReady = pointers.space
-  tag          = pointers.tag
-  const bypass = tail == pointers.tag
-  // A rewound prefetch pointer invalidates the matching way lookup.
-  // Save the packet until the replacement request has crossed that port.
-  const issued = pointers.pfTag != pointers.tag
-  const send   = pointers.valid != 0 and (!bypass or (issued and push != 0 and override3 == 0))
-  out     = if bypass { packet } else { responses[pointers.tag%n] }
-  valid   = U1(send)
-  consume = U1(send and ready != 0)
-  if retired {
-    limit     = end
-    committed = if complete { after } else { cursor }
-    partial   = U1(!complete)
-  }
-  if flush != 0 {
-    committed = restart
-    tail      = restart
-    partial   = 0
-    if keep and (!complete or override) {
-      mut repaired:Meta<C> = saved
-      repaired.conditional  = saved.conditional & ((1 << (cutoff + 1)) - 1)#[0..<C.halfwords]
-      repaired.branch       = finalBranch
-      repaired.branch.taken = U1(override and resolve.taken != 0)
-      repaired.miss         = U1(override)
-      entries[cursor%n]     = repaired
-    }
-  } else {
-    if push != 0 {
-      entries[tail%n] = meta
-      if !bypass or consume == 0 {
-        responses[tail%n] = packet
+  checks#[4..+2] = q.checks
+  trained        = heldHistory
+  branches       = heldBranches
+  start          = heldStart
+  aligned        = heldAligned
+  if squash != 0 {
+    full = 0
+  } elif q.offer != 0 and accept != 0 {
+    full        = U1(!(back.valid != 0 and later<C>(a=q.tag, b=back.tag) != 0) and !(previous != 0 and later<C>(a=q.tag, b=cut) != 0))
+    heldTag     = q.tag
+    heldStart   = q.start
+    heldAligned = ((q.start/half + 1)*half)#[0..+(C.vaBits - 1)]
+    heldHistory = histories[q.tag%n]
+    for i in 0..<C.resolveSlots {
+      mut b = q.branches[i]
+      for j in 0..<C.resolveSlots {
+        const other = q.branches[j]
+        if other.valid != 0 and other.miss != 0 and (other.position < b.position or (j > i and other.position == b.position)) {
+          b.valid = 0
+        }
       }
-      wrap tail += 1
+      heldBranches[i] = b
+    }
+  } elif train != 0 and trainReady != 0 {
+    full = 0
+  }
+  previous = back.valid
+  cut      = back.tag
+  if train != 0 and trainReady == 0 {
+    wrap stalled += 1
+  } else {
+    stalled = 0
+  }
+
+  if commitValid != 0 {
+    last = committed
+  }
+  if commit != 0 {
+    wrap first += 1
+  }
+  mut metaPresent:Unsigned(bits=n) = live
+  if put != 0 {
+    entries[dest]      = block
+    metaPresent#[dest] = 0
+  }
+  if metaValid != 0 {
+    redirects[s3%n]    = recovery
+    returns[s3%n]      = top
+    histories[s3%n]    = history
+    commits[s3%n]      = retirement
+    actions[s3%n]      = retirement#[0..+2]
+    metaPresent#[s3%n] = 1
+  }
+  live = metaPresent
+  if r.valid != 0 {
+    actions[r.tag#[0..<(f - 1)]] = r.ras
+    tail                         = resume
+    fetch                        = resume
+    pf                           = resume
+    pnr                          = resume
+  } else {
+    if metaValid != 0 {
+      pnr = (s3 + 1)#[0..<f]
+    }
+    if override3 != 0 or override2 != 0 or enqueue != 0 {
+      tail = (writeTag + 1)#[0..<f]
+    }
+    if override3 != 0 and later<C>(a=s3, b=fetch) == 0 {
+      fetch = s3
+    } elif override2 != 0 and later<C>(a=s2, b=fetch) == 0 {
+      fetch = s2
+    } elif mainValid != 0 and mainReady != 0 {
+      fetch = (fetch + 1 + two)#[0..<f]
+    }
+    if override3 != 0 and later<C>(a=s3, b=pf) == 0 {
+      pf = s3
+    } elif override2 != 0 and later<C>(a=s2, b=pf) == 0 {
+      pf = s2
+    } elif pre.offer != 0 and pfReady != 0 {
+      pf = (pf + pre.numFdip)#[0..<f]
     }
   }
 }

@@ -1,0 +1,114 @@
+const cfg     = import("../common/pyrope2/XSConfig")
+const miss    = import("../cache/pyrope2/ICacheMissUnit")
+const storage = import("../cache/pyrope2/L2DataPipe")
+const ecc     = import("../cache/pyrope2/DCacheEccDetect")
+
+pub mod cacheSwap(
+  clock:Clock,
+  reset:Reset,
+  request:U1,
+  prefetch:U1,
+  accept:U1,
+  beat:U1,
+  flush:U1,
+  poison:U1,
+  data:U16,
+  encoded:U22,
+  read:U1,
+  bank:U1,
+) -> (
+  acquire:U1@[],
+  double:U1@[],
+  error:U1@[],
+  hi:U16@[],
+  id:U3@[],
+  launch:U2@[],
+  lo:U16@[],
+  mask:U16@[],
+  rd:U2@[],
+  reply:U1@[],
+  result:U16@[],
+  safe:U1@[],
+  single:U1@[],
+  ways:U4@[],
+  write:U1@[],
+) {
+  const C = cfg.params(iMisses=2, iPrefetch=3)
+  const m = miss.ICacheMissUnit<C>(
+    clock,
+    reset,
+    flush,
+    fence=0,
+    sleep=0,
+    fetch=(block=123, index=4),
+    fetchValid=request,
+    prefetch=(block=123, index=4),
+    prefetchValid=prefetch,
+    ready=accept,
+    victim=2,
+    grant=(valid=beat, source=0, data=data, opcode=1, corrupt=poison, denied=0),
+  )
+  acquire = m.acquire
+  id      = m.source
+  safe    = m.safe
+  reply   = m.response
+  write   = m.write
+  ways    = m.ways
+  lo      = m.data#[0..+16]
+  hi      = m.data#[256..+16]
+  const e = ecc.DCacheEccDetect<H=5, N=16>(encoded=encoded, valid=1)
+  mask   = e.errorMask
+  single = e.correctable
+  double = e.uncorrectable
+  mut returned:[2]storage.Word<C> = 0
+  returned[1] = 1 << 411
+  const l = storage.L2DataPipe<C>(clock, reset, enable=read, valid=read, write=0, index=bank, way=0, data=0, returned=returned)
+  launch = l.launch
+  rd     = l.rd
+  error  = l.error
+  result = l.read#[0..+16]
+}
+
+test cacheSwap.refill {
+  mut d = cacheSwap
+  d.reset    = true
+  d.request  = 0
+  d.prefetch = 0
+  d.accept   = 0
+  d.flush    = 0
+  d.beat     = 0
+  d.poison   = 0
+  d.data     = 0
+  d.encoded  = 0
+  d.read     = 0
+  d.bank     = 1
+  step
+  d.reset    = false
+  d.request  = 1
+  d.prefetch = 1
+  d.read     = 1
+  d.encoded  = 1
+  step
+  assert(d.acquire == 1 and d.id == 0 and d.safe == 1)
+  assert(d.mask == 1 and d.single == 1 and d.double == 0)
+  d.read     = 0
+  d.accept   = 1
+  d.request  = 0
+  d.prefetch = 0
+  d.encoded  = 3
+  step
+  assert(d.single == 0 and d.double == 1 and d.mask == 0)
+  assert(d.result == 1 and d.error == 1)
+  assert(d.acquire == 0 and d.safe == 0)
+  d.data = 0x1234
+  d.beat = 1
+  step
+  assert(d.reply == 0 and d.result == 0 and d.error == 0)
+  d.data = 0x5678
+  step
+  assert(d.reply == 1 and d.write == 1 and d.ways == 4)
+  assert(d.lo == 0x1234 and d.hi == 0x5678)
+  d.beat = 0
+  step
+  assert(d.reply == 0 and d.safe == 1)
+}

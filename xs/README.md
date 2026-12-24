@@ -30,7 +30,7 @@ Start with [XSConfig](common/pyrope2/XSConfig.prp). The `standard` profile uses 
 * S2 checks both half-blocks in [MainBtb](frontend/pyrope2/MainBtb.prp) and applies the longest matching TAGE history to each conditional. The default has 8,192 entries, four ways, four internal banks per alignment bank and 32 victim entries. The address includes the internal bank. The storage uses logical rows with independent update access. S2 can change the selected branch or direction.
 * S3 checks the final direction and target, including the alternate provider, direct jumps and return stack. [Tage](frontend/pyrope2/Tage.prp) defaults to eight two-way tables with 4,096 entries each and 4, 9, 17, 29, 56, 109, 211 and 397 bits of path history. Training requires a conditional main BTB hit. A conflicting prediction read holds misprediction training. [XSConfig](common/pyrope2/XSConfig.prp) exposes table geometry, tag and target widths, history lengths, counter widths, replacement and enable settings. Each enabled TAGE table uses the same geometry.
 
-[FtqControl](frontend/pyrope2/FtqControl.prp) reserves S1 slots and rewinds younger reservations on S2 and S3 overrides. The defaults allow 64 slots, 32 ahead of fetch and eight consecutive training stalls. [Ftq](frontend/pyrope2/Ftq.prp) retains packet responses during backpressure and saves prediction-time history and branch positions. The IBuffer and ROB carry a wrapping tag. At retirement a redirect repairs the last packet, drops its unretired suffix and restores history. Training drains the committed conditional branches and terminating jump in order. [The directed test](sim2/ftq.prp) exercises backpressure, full capacity, recovery following partial retirement, and an earlier taken branch.
+[FtqControl](frontend/pyrope2/FtqControl.prp) reserves S1 slots and rewinds younger reservations on S2 and S3 overrides. The defaults allow 64 slots, 32 ahead of fetch and eight consecutive training stalls. [Ftq](frontend/pyrope2/WideFtq.prp) retains packet responses during backpressure and saves prediction-time history and branch positions. The IBuffer and ROB carry a wrapping tag. At retirement a redirect repairs the last packet, drops its unretired suffix and restores history. Training drains the committed conditional branches and terminating jump in order. [The directed test](sim2/ftq.prp) exercises backpressure, full capacity, recovery following partial retirement, and an earlier taken branch.
 
 The FTQ advances its prefetch pointer independently and checks confirmed neighbors for same-line, overlapping and interleaved requests. In the integrated path, one speculative allocation can issue per cycle. A bounded sequential cursor keeps fetching while demand misses wait for bytes. This still differs from XiangShan's decoupled predictor and software prefetch queue. [IfuPipe](frontend/pyrope2/IfuPipe.prp) holds confirmed blocks and tags through the request and three I-cache stages, then feeds the IBuffer. A redirect invalidates younger packets. [The stage probe](sim2/ipc/README.md#regular-loops) tracks recovery up to dispatch.
 
@@ -208,6 +208,29 @@ for block in IBuffer FetchPath PrefetchQueue ResolveQueue FtqQueues; do
 done
 ```
 
+
+### FTQ and cache substitutions
+
+[Ftq](frontend/pyrope2/Ftq.prp) replaces the whole DefaultConfig queue including both children. It keeps the speculative tail, fetch, prefetch, commit and confirmed pointers separate. It selects the backend lookahead or delayed redirect, carries the IFU return address and exception state, and holds training data under backpressure. [FtqPerf](frontend/pyrope2/FtqPerf.prp) supplies the predictor checks consumed by SimTop. The adapter pairs metadata by field name. The default metadata widths describe this RTL revision and the parent assumes one prediction block and up to two fetches. [WideFtq](frontend/pyrope2/WideFtq.prp) still serves the separate WideSystem model.
+
+[ICacheMissUnit](cache/pyrope2/ICacheMissUnit.prp) has four demand slots and ten prefetch slots by default. Issue follows index priority for demand and FIFO order for prefetch. An outstanding slot killed by a fence retains its ID through the final refill. The test responder accepts overlapping requests, returns complete lines out of order across sources, and injects denied and corrupt beats.
+
+[ICacheDataArray](cache/pyrope2/ICacheDataArray.prp) and [ICacheMetaArray](cache/pyrope2/ICacheMetaArray.prp) control the eight data banks and two interleaved tag banks. [L2DataPipe](cache/pyrope2/L2DataPipe.prp) controls the two multicycle set banks of the coupled L2 DataStorage. These three tests instantiate the same Chisel SRAM banks and memory-test wiring on both sides and compare internal commands in addition to public outputs. Memory-test pins are idle. The D-cache tests cover both SECDED detectors and the registered tag and combinational data correction paths.
+
+Run these targets with the environment above. Each default run compares 16,380 cycles after four reset cycles. To repeat the extended check, pass each additional seed to the driver with 16,388 cycles. The seven runs compare 114,684 cycles for each target.
+
+```bash
+targets=(Ftq ICacheMissUnit ICacheDataArray ICacheMetaArray DataStorage DCacheEccDetect DCacheEccDetect_160 DCacheEccCorrect)
+sim2/reference/check_blocks.sh "${targets[@]}"
+for block in "${targets[@]}"; do
+  for seed in 1 7 123 987 12345 98765; do
+    python3 -B sim2/reference/ifu_swap.py "$RTL" "$WORK/$block-$seed" \
+      --block "$block" --livehd "$LIVEHD" --cycles 16388 --seed "$seed"
+  done
+done
+```
+
+The [mixed emulator](sim2/ipc/README.md#checking-the-ifu-in-the-upstream-core) replaces Ftq and ICacheMissUnit together. The other array and ECC tests run at the block boundary.
 
 ### Comparing individual blocks to XiangShan
 

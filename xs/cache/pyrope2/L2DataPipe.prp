@@ -1,0 +1,80 @@
+const cfg    = import("../../common/pyrope2/XSConfig")
+const encode = import("DataECC.encode")
+pub type Word<C>  = Unsigned(bits=if C.enableDataECC { 548 } else { 512 })
+pub type Row<C>   = Unsigned(bits=std.clog2(C.l2Sets*C.l2Ways/C.dataSetSplit))
+pub type Banks<C> = Unsigned(bits=C.dataSetSplit)
+
+// XSCache DataStorage, between S3 and S5. Each gated SRAM sees the
+// same command and write data for both cycles of the multicycle path.
+// Adjacent cycles can launch accesses to different banks.
+pub mod L2DataPipe<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  enable:U1,
+  valid:U1,
+  write:U1,
+  way:Unsigned(bits=std.clog2(C.l2Ways)),
+  index:Unsigned(bits=std.clog2(C.l2Sets)),
+  data:U512,
+  returned:[C.dataSetSplit]Word<C>,
+) -> (
+  address:[C.dataSetSplit]Row<C>@[],
+  error:U1@[],
+  launch:Banks<C>@[],
+  payload:[C.dataSetSplit]Word<C>@[],
+  rd:Banks<C>@[],
+  read:U512@[],
+  wr:Banks<C>@[],
+) {
+  comptime const banks = C.dataSetSplit
+  comptime const lane  = if C.enableDataECC { 137 } else { 128 }
+  reg s4:Banks<C>:[reset_pin=reset] = 0
+  reg s5:Banks<C>:[reset_pin=reset] = 0
+  const row = (way*C.l2Sets + index)/banks
+  mut encoded:Word<C> = 0
+  for i in 0..<4 {
+    if C.enableDataECC {
+      encoded#[(3 - i)*lane..+lane] = encode<H=8, N=128>(data=data#[i*128..+128])
+    } else {
+      encoded#[i*lane..+lane] = data#[i*128..+128]
+    }
+  }
+  launch = 0
+  rd     = 0
+  wr     = 0
+  mut line:Word<C> = 0
+  for i in 0..<banks {
+    reg hold:U1:[reset_pin=reset]      = 0
+    reg writing:U1:[reset_pin=reset]   = 0
+    reg saved:Row<C>:[reset_pin=reset] = 0
+    reg bits:Word<C>:[reset_pin=reset] = 0
+    const start = enable != 0 and valid != 0 and index%banks == i
+    const store = if start { write } else { writing }
+    launch#[i] = U1(start)
+    rd#[i]     = U1((start or hold != 0) and store == 0)
+    wr#[i]     = U1((start or hold != 0) and store != 0)
+    address[i] = if start { row } else { saved }
+    payload[i] = if start { encoded } else { bits }
+    if s5#[i] != 0 {
+      line = returned[i]
+    }
+    hold = U1(start)
+    if start {
+      saved   = row
+      bits    = encoded
+      writing = write
+    }
+  }
+  read  = 0
+  error = 0
+  for i in 0..<4 {
+    const offset = if C.enableDataECC { (3 - i)*lane } else { i*lane }
+    const value  = line#[offset..+128]
+    read#[i*128..+128] = value
+    if C.enableDataECC {
+      error |= U1(encode<H=8, N=128>(data=value) != line#[offset..+lane])
+    }
+  }
+  s5 = s4
+  s4 = if write != 0 { 0 } else { launch }
+}

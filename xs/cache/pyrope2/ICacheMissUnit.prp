@@ -1,0 +1,204 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+pub type Id<C>      = Unsigned(bits=std.clog2(C.iMisses + C.iPrefetch))
+pub type Set<C>     = Unsigned(bits=std.clog2(C.iSets))
+pub type Way<C>     = Unsigned(bits=std.clog2(C.iWays))
+pub type Block<C>   = Unsigned(bits=C.paBits - C.offsetBits)
+pub type Request<C> = (block:Block<C>, index:Set<C>)
+pub type Grant<C>   = (valid:U1, opcode:U4, source:Id<C>, denied:U1, corrupt:U1, data:Unsigned(bits=8*C.beatBytes))
+pub type Line<C>    = Unsigned(bits=8 << C.offsetBits)
+pub type Mapping<C> = Unsigned(bits=1 << (C.offsetBits - 1))
+
+// Demand slots issue in index order, before prefetch slots. Prefetch
+// issue follows allocation order even if responses arrive out of order.
+pub mod ICacheMissUnit<C=cfg.standard>(
+  clock:Clock,
+  fence:U1,
+  fetch:Request<C>,
+  fetchValid:U1,
+  flush:U1,
+  grant:Grant<C>,
+  prefetch:Request<C>,
+  prefetchValid:U1,
+  ready:U1,
+  reset:Reset,
+  sleep:U1,
+  victim:Way<C>,
+) -> (
+  acquire:U1@[],
+  address:Unsigned(bits=C.paBits)@[],
+  corrupt:U1@[],
+  data:Line<C>@[],
+  dataCode:Unsigned(bits=C.iBanks)@[],
+  denied:U1@[],
+  fetchReady:U1@[],
+  index:Set<C>@[],
+  maybe:Mapping<C>@[],
+  metaCode:U1@[],
+  prefetchReady:U1@[],
+  refill:Request<C>@[],
+  response:U1@[],
+  safe:U1@[],
+  selectWay:U1@[],
+  source:Id<C>@[],
+  ways:Unsigned(bits=C.iWays)@[],
+  write:U1@[],
+) {
+  comptime const d     = C.iMisses
+  comptime const p     = C.iPrefetch
+  comptime const n     = d + p
+  comptime const line  = 1 << C.offsetBits
+  comptime const beats = line/C.beatBytes
+  comptime const width = C.beatBytes*8
+  comptime const bank  = (line*8)/C.iBanks
+  comptime const depth = if p > 1 { p } else { 2 }
+  comptime const slots = std.clog2(depth)
+  cassert(line >= C.beatBytes and C.iBanks <= line and C.offsetBits < 12)
+  reg valid:Unsigned(bits=n):[reset_pin=reset]                    = 0
+  reg issued:Unsigned(bits=n):[reset_pin=reset]                   = 0
+  reg killed:Unsigned(bits=n):[reset_pin=reset]                   = 0
+  reg rows:[n]Request<C>:[reset_pin=reset]                        = 0
+  reg victims:[n]Way<C>:[reset_pin=reset]                         = 0
+  reg fifo:[depth]Unsigned(bits=slots):[reset_pin=reset]          = 0
+  reg head:Unsigned(bits=slots):[reset_pin=reset]                 = 0
+  reg tail:Unsigned(bits=slots):[reset_pin=reset]                 = 0
+  reg count:Unsigned(bits=std.clog2(depth + 1)):[reset_pin=reset] = 0
+  reg done:U1                                                     = nil
+  reg id:Id<C>                                                    = nil
+  reg info:Request<C>:[reset_pin=reset]                           = 0
+  reg way:Way<C>:[reset_pin=reset]                                = 0
+  reg poison:U1:[reset_pin=reset]                                 = 0
+  reg reject:U1:[reset_pin=reset]                                 = 0
+  reg buffer:Line<C>:[reset_pin=reset]                            = 0
+  reg beat:Unsigned(bits=std.clog2(beats + 1)):[reset_pin=reset]  = 0
+
+  const clear  = flush | fence
+  const active = valid & ~killed
+  safe = U1((valid & issued) == 0)
+  mut fetchHit:U1       = 0
+  mut pfHit             = U1(fetchValid != 0 and fetch.index == prefetch.index and fetch.block == prefetch.block)
+  mut freeDemand:U1     = 0
+  mut freePrefetch:U1   = 0
+  mut demand:Id<C>      = 0
+  mut speculative:Id<C> = 0
+  mut chosen:Id<C>      = 0
+  if p > 0 {
+    chosen = (d + fifo[head%depth])#[0..+std.clog2(n)]
+  }
+  for k in 0..<n {
+    comptime const i = n - 1 - k
+    const r = rows[i]
+    if active#[i] != 0 {
+      if fetch.block == r.block and fetch.index == r.index {
+        fetchHit = 1
+      }
+      if prefetch.block == r.block and prefetch.index == r.index {
+        pfHit = 1
+      }
+    }
+    if i < d {
+      if valid#[i] == 0 and fence == 0 {
+        freeDemand = 1
+        demand     = i
+      }
+      if valid#[i] != 0 and issued#[i] == 0 and fence == 0 and sleep == 0 {
+        chosen = i
+      }
+    } elif valid#[i] == 0 and clear == 0 {
+      freePrefetch = 1
+      speculative  = i
+    }
+  }
+  fetchReady    = freeDemand | fetchHit
+  prefetchReady = freePrefetch | pfHit
+  const push = prefetchValid & freePrefetch & U1(pfHit == 0)
+  const take = fetchValid & freeDemand & U1(fetchHit == 0)
+  const req  = rows[chosen%n]
+  source    = chosen
+  address   = req.block << C.offsetBits
+  index     = req.index
+  acquire   = U1(valid#[chosen] != 0 and issued#[chosen] == 0 and fence == 0 and sleep == 0 and (chosen < d or flush == 0))
+  selectWay = acquire & ready
+  const pop = selectWay != 0 and chosen >= d and count != 0
+  if clear != 0 {
+    head  = 0
+    tail  = 0
+    count = 0
+  } elif p > 0 {
+    if push != 0 and count < p {
+      fifo[tail%depth] = (speculative - d)#[0..<slots]
+      tail             = if tail == p - 1 { 0 } else { (tail + 1)#[0..<slots] }
+    }
+    if pop {
+      head = if head == p - 1 { 0 } else { (head + 1)#[0..<slots] }
+    }
+    count = (count + U1(push != 0 and count < p) - U1(pop))#[0..+std.clog2(depth + 1)]
+  }
+
+  // The final grant snapshots the selected row. Report and release it
+  // one cycle later. Flush kills an issued slot but cannot free its ID.
+  const from      = if grant.source < n { grant.source } else { 0 }
+  const last      = if id < n { id } else { 0 }
+  const fire      = grant.valid & grant.opcode#[0]
+  const finalBeat = U1(fire != 0 and beat == beats - 1)
+  response = done & active#[last]
+  refill   = info
+  ways     = (1 << way)#[0..+C.iWays]
+  data     = buffer
+  corrupt  = poison
+  denied   = reject
+  write    = U1(response != 0 and poison == 0 and clear == 0)
+  mut map:Mapping<C> = 0
+  for j in 0..<(line/2) {
+    map#[j] = U1(buffer#[j*16..+2] != 3)
+  }
+  maybe    = map
+  metaCode = 0
+  if C.iMetaParity {
+    metaCode = info.block#^[(12 - C.offsetBits)..<(C.paBits - C.offsetBits)] ^ map#^[0..<(line/2)]
+  }
+  dataCode = 0
+  if C.iDataParity {
+    for j in 0..<C.iBanks {
+      dataCode#[j] = buffer#^[j*bank..+bank]
+    }
+  }
+  if finalBeat != 0 {
+    info = rows[from%n]
+    way  = victims[from%n]
+  }
+  poison = (fire & grant.corrupt) | (poison & U1(done == 0))
+  reject = (fire & grant.denied) | (reject & U1(done == 0))
+  if fire != 0 {
+    buffer#[beat*width..+width] = grant.data
+    beat                        = if finalBeat != 0 { 0 } else { (beat + 1)#[0..+std.clog2(beats + 1)] }
+  }
+  mut occupied = valid
+  mut pending  = issued
+  mut discard  = killed
+  for i in 0..<n {
+    if fence != 0 or (i >= d and flush != 0) {
+      discard#[i] = 1
+      if issued#[i] == 0 {
+        occupied#[i] = 0
+      }
+    }
+    if (take != 0 and demand == i) or (push != 0 and speculative == i) {
+      occupied#[i] = 1
+      discard#[i]  = 0
+      pending#[i]  = 0
+      rows[i]      = if i < d { fetch } else { prefetch }
+    }
+    if selectWay != 0 and chosen == i {
+      pending#[i] = 1
+      victims[i]  = victim
+    }
+    if done != 0 and id == i {
+      occupied#[i] = 0
+    }
+  }
+  valid  = occupied
+  issued = pending
+  killed = discard
+  done   = finalBeat
+  id     = grant.source
+}

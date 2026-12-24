@@ -1,0 +1,85 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const rq  = import("ResolveQueue")
+pub type Slot<C>  = Unsigned(bits=C.ftqBits - 1)
+pub type Match<C> = (position:rq.Position<C>, kind:U2, ras:U2)
+pub type Stats<C> = (
+  prediction:[3]rq.Position<C>,
+  use2:U1,
+  use3:U1,
+  source:U3,
+  enabled:U1,
+  hits:Unsigned(bits=C.ftqPerfWays),
+  entries:[C.ftqPerfWays]Match<C>,
+)
+
+type Prediction<C> = (position:rq.Position<C>, source:U3, enabled:U1)
+comb blame<C>(actual:Match<C>, enable:U1, hit:U1, pred:Prediction<C>) -> (errors:U2) {
+  errors = 0
+  if enable != 0 and hit != 0 {
+    errors#[0] = U1((pred.source == 0 or pred.source == 1 or pred.source == 4) and actual.position > pred.position)
+    errors#[1] = U1(pred.source == 4 and pred.enabled != 0 and actual.kind != 1 and actual.ras == 1 and actual.position == pred.position)
+  }
+}
+
+// Preserve the checks consumed by the SimTop BPU performance logger.
+// S3 replaces an entire row before backend lanes update it in port order.
+pub mod FtqPerf<C=cfg.standard>(
+  back:U1,
+  clock:Clock,
+  commit:U1,
+  head:Slot<C>,
+  index:Slot<C>,
+  kind:U2,
+  position:rq.Position<C>,
+  ras:U2,
+  reset:Reset,
+  resolve:[C.branches]rq.Resolve<C>,
+  slot:Slot<C>,
+  stats:Stats<C>,
+  write:U1,
+) -> (faults:U6@[]) {
+  comptime const n = C.ftqSize
+  reg rows:[n]Prediction<C>                    = nil
+  reg misses:[n]Match<C>                       = nil
+  reg known:Unsigned(bits=n):[reset_pin=reset] = 0
+  const m       = misses[head]
+  const enabled = commit & known#[head]
+  mut hitBack:U1   = 0
+  mut hitCommit:U1 = 0
+  for i in 0..<C.ftqPerfWays {
+    reg matches:[n]Match<C> = nil
+    reg hits:[n]U1          = nil
+    const a = matches[index]
+    const b = matches[head]
+    if a.position == position and a.kind == kind and a.ras == ras {
+      hitBack = hitBack | hits[index]
+    }
+    if b.position == m.position and b.kind == m.kind and b.ras == m.ras {
+      hitCommit = hitCommit | hits[head]
+    }
+    if write != 0 {
+      matches[slot] = stats.entries[i]
+      hits[slot]    = stats.hits#[i]
+    }
+  }
+  const check = blame<C>(actual=m, enable=enabled, hit=hitCommit, pred=rows[head])
+  faults         = blame<C>(actual=(position=position, kind=kind, ras=ras), enable=back, hit=hitBack, pred=rows[index])
+  faults#[2..+2] = check
+  faults#[4..+2] = if m.kind == 1 { check } else { 0 }
+  mut next = known
+  if write != 0 {
+    const choice = if stats.use3 != 0 { stats.prediction[2] } elif stats.use2 != 0 { stats.prediction[1] } else { stats.prediction[0] }
+    rows[slot]  = (enabled=stats.enabled, position=choice, source=stats.source)
+    next#[slot] = 0
+  }
+  for i in 0..<C.branches {
+    const r   = resolve[i]
+    const at  = r.tag#[0..<(C.ftqBits - 1)]
+    const pos = (r.pc%(C.halfwords/2) + r.offset)#[0..+std.clog2(C.halfwords)]
+    if r.valid != 0 and r.miss != 0 and (next#[at] == 0 or pos < misses[at].position) {
+      next#[at]  = 1
+      misses[at] = (kind=r.kind, position=pos, ras=r.ras)
+    }
+  }
+  known = next
+}

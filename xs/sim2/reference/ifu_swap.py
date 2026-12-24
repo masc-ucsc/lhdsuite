@@ -7,6 +7,10 @@ import re
 import subprocess
 
 import ibuffer_swap
+import ftq_swap
+import icache_swap
+import icache_arrays
+import l2_storage_swap
 import prefetch_swap
 import resolve_swap
 
@@ -99,6 +103,8 @@ def adapter(stock, generated, block="Ifu"):
             bind(prefix+key, root+suffix)
 
     for key in ('clock', 'reset'):
+        if key not in orig_in or (block in icache_arrays.ARRAYS and key == 'reset'):
+            continue
         bind(key, key)
     if block in ("Ifu", "IfuUncacheUnit"):
         bind('beat.valid', 'io_fromUncache_resp_valid')
@@ -112,7 +118,22 @@ def adapter(stock, generated, block="Ifu"):
         bind('csr.data.mode', join("2'b0", data+'matchType'))
         bind('csr.data.timing', "1'b0")
         fields('csr.data.', data, dict(chain='chain', select='select', action='action'))
-    if block == "ResolveQueue":
+    if block.startswith('DCacheEccDetect'):
+        fields('', 'io_', {key: key for key in ('encoded', 'valid', 'correctable', 'uncorrectable', 'errorMask')})
+    elif block == 'DCacheEccCorrect':
+        bind('tagEnable', 'io_tagEnable')
+        for key in ('tag', 'tagErrorMask', 'correctedTag', 'data', 'dataErrorMask', 'correctedData'):
+            lanes = 4 if 'tag' in key.lower() else 32
+            bind(key, join(*(f'io_{key}_{i}' for i in reversed(range(lanes)))))
+    elif block == "DataStorage":
+        l2_storage_swap.connect(stock, bind, fields, wires, used)
+    elif block in icache_arrays.ARRAYS:
+        icache_arrays.connect(block, stock, bind, fields, join, wires, used)
+    elif block == "ICacheMissUnit":
+        icache_swap.connect(bind, fields, join, wires, used)
+    elif block == "Ftq":
+        ftq_swap.connect(bind, fields, join, pair, wires, used, orig_out)
+    elif block == "ResolveQueue":
         resolve_swap.connect(bind, fields, join, pair, wires)
     elif block == "PrefetchQueue":
         prefetch_swap.connect(bind, fields, join, wires)
@@ -207,7 +228,10 @@ def driver(inputs, outputs, block="Ifu"):
         ports.append(f'    .{name}({value})')
     taps = []
     for name, pin in outputs.items():
-        if name.startswith(("instrBoundary.", "_GEN", "prefetchQueue.", "resolveQueue.")):
+        if name.startswith(("banks_", "arrays_")):
+            taps.append(f"  assign result[{pin.offset}+: {pin.width}] = dut.{name};")
+            continue
+        if name.startswith(("instrBoundary.", "_perf_", "_GEN", "prefetchQueue.", "resolveQueue.")):
             path = ""
             if block == "FetchPath":
                 path = "fetch." if name.startswith("instrBoundary.") else "queue."
@@ -304,6 +328,9 @@ def compare(outputs, reference, actual, block="Ifu"):
         if block == 'Ftq':
             metrics['training'] += outputs['io_toBpu_train_valid'].get(expected)
             metrics['prefetch'] += outputs['io_toICache_toPrefetch_valid'].get(expected)
+        if block == "ICacheMissUnit":
+            for name in ("resp_valid", "victim_req_valid", "metaWrite_req_valid", "resp_bits_corrupt"):
+                metrics[name] += outputs["io_"+name].get(expected)
         diff = (expected ^ got) & mask
         if diff:
             mismatch = [f'{name} {p.get(expected):#x} vs {p.get(got):#x}' for name, p in outputs.items() if p.get(diff)]
@@ -397,10 +424,25 @@ def run(ref, inputs, outputs, cycles, seed, stimulus, golden, block="Ifu"):
     corruption = {}
     if block == "IBuffer":
         traffic = ibuffer_swap.Traffic(rng, inputs)
+    if block == "ICacheMissUnit":
+        traffic = icache_swap.Traffic(rng)
+    if block == "DataStorage":
+        traffic = l2_storage_swap.Traffic(rng)
     for cycle in range(cycles):
         values = {}
         if cycle < 4:
-            values['reset'] = 1
+            if 'reset' in inputs:
+                values['reset'] = 1
+        elif block.startswith('DCacheEcc'):
+            values = {n: rng.getrandbits(p.width) for n, p in inputs.items() if n not in ('clock', 'reset')}
+            if block.startswith('DCacheEccDetect') and cycle % 2:
+                # All single-bit positions plus pairs spanning parity and payload.
+                width = inputs['io_encoded'].width
+                bit = (cycle//2) % width
+                values['io_valid'] = 1
+                values['io_encoded'] = 1 << bit
+                if (cycle//(2*width)) % 2:
+                    values['io_encoded'] ^= 1 << rng.randrange(width)
         elif block in ("Ifu", "FetchPath"):
             if held is None and rng.randrange(6):
                 held = fetch(rng, tag, cycle)
@@ -429,6 +471,12 @@ def run(ref, inputs, outputs, cycles, seed, stimulus, golden, block="Ifu"):
                     values[RESP+'data'] |= 3
                 due = None
             triggers(rng, cycle, values)
+        elif block == "DataStorage":
+            values = traffic.drive()
+        elif block in icache_arrays.ARRAYS:
+            values = icache_arrays.traffic(rng, inputs, block)
+        elif block == "ICacheMissUnit":
+            values = traffic.drive(cycle)
         elif block == "Ftq":
             # Independent port stress, including speculative overrides,
             # rather than a model of the surrounding CPU.
@@ -461,6 +509,8 @@ def run(ref, inputs, outputs, cycles, seed, stimulus, golden, block="Ifu"):
         result = int.from_bytes(reply, 'little')
         stimulus.write(data)
         golden.write(reply)
+        if block == "ICacheMissUnit":
+            traffic.advance(values, outputs, result)
         if block == "IBuffer":
             traffic.advance(values, outputs["io_in_ready"].get(result))
         if block not in ("Ifu", "FetchPath"):
@@ -537,11 +587,15 @@ def fetch_path(rtl):
 
 
 def emit(block, work, rtl, livehd, lhd):
-    src = Path(__file__).resolve().parents[2] / f"frontend/pyrope2/{block}.prp"
+    area = "cache" if block.startswith(("ICache", "DCache")) or block == "DataStorage" else "frontend"
+    source = {"DataStorage": "L2DataPipe", "DCacheEccDetect_160": "DCacheTagDetect"}.get(block, block)
+    src = Path(__file__).resolve().parents[2] / f"{area}/pyrope2/{source}.prp"
     verilog = work / f"{block}.v"
     subprocess.run([lhd, "compile", src, "--workdir", work/f"compile_{block}", "--emit", verilog, "--diag-fmt", "pretty"], check=True)
     stock = (rtl/f"{block}.sv").read_text()
     generated = verilog.read_text()
+    if source != block:
+        generated = generated.replace(f"module {source}(", f"module {block}(", 1)
     swap = work / f"{block}.sv"
     if swap.is_symlink() or (swap.exists() and swap.samefile(rtl/swap.name)):
         raise ValueError("the output must be separate from stock RTL")
@@ -560,7 +614,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("-j", type=int, default=8)
     parser.add_argument("--emit-only", action="store_true")
-    parser.add_argument("--block", choices=("Ifu", "IfuUncacheUnit", "FrontendTrigger", "IBuffer", "FetchPath", "PrefetchQueue", "ResolveQueue", "FtqQueues"), default="Ifu")
+    parser.add_argument("--block", choices=("Ifu", "IfuUncacheUnit", "FrontendTrigger", "IBuffer", "FetchPath", "PrefetchQueue", "ResolveQueue", "FtqQueues", "Ftq", "ICacheMissUnit", "DataStorage", "DCacheEccCorrect", "DCacheEccDetect", "DCacheEccDetect_160", *icache_arrays.ARRAYS), default="Ifu")
     args = parser.parse_args()
     block = args.block
     rtl, work, livehd = (p.resolve() for p in (args.rtl, args.work, args.livehd))
@@ -607,9 +661,18 @@ def main():
     if block == "ResolveQueue":
         for name in ("_GEN_0", "_GEN_64"):
             outputs[name] = Pin(1, sum(pin.width for pin in outputs.values()))
+    if block == "DataStorage":
+        for name, width in l2_storage_swap.controls():
+            outputs[name] = Pin(width, sum(pin.width for pin in outputs.values()))
+    if block in icache_arrays.ARRAYS:
+        for name, width in icache_arrays.controls(block):
+            outputs[name] = Pin(width, sum(pin.width for pin in outputs.values()))
+    if args.block == "Ftq":
+        for name in ftq_swap.CHECKS:
+            outputs[name] = Pin(1, sum(pin.width for pin in outputs.values()))
     (work/"Replay.sv").write_text(driver(inputs, outputs, block))
     build(work/"reference", stock, rtl, args.j, livehd)
-    build(work/"candidate", swap, rtl if block == "Ftq" else livehd/"tech/rtl", args.j, livehd, extra)
+    build(work/"candidate", swap, rtl if args.block in ("FtqQueues", "DataStorage") or block in icache_arrays.ARRAYS else livehd/"tech/rtl", args.j, livehd, extra)
     replay(work, inputs, outputs, block, args.cycles, args.seed)
 
 
