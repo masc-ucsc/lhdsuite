@@ -1,0 +1,55 @@
+const file = import("../cache/pyrope2/MissFile.MissFile")
+const line = import("../cache/pyrope2/Line")
+
+// Two S2 clients share one downstream issue port. Sample the transfer
+// before the edge changes the MSHR status and arbitration priority.
+pub mod missSchedule(clock:Clock, reset:Reset, send:U2, early:U2, grant:U1) -> (accepted:U2@[], issued:U58@[]) {
+  mut miss:[2]line.Query = nil
+  miss[0] = (key=10, valid=send#[0])
+  miss[1] = (key=11, valid=send#[1])
+  const m = file<N=2, P=2, delay=2, ports=1>(clock, reset, miss, hint=line.idle, grant=(key=10, valid=grant), bypass=early)
+  reg key:line.Key = nil
+  reg handled:U2   = nil
+  issued   = key
+  accepted = handled
+  key      = if m.issue[0].valid != 0 { m.issue[0].key } else { 0 }
+  handled  = m.handled
+}
+
+test missSchedule.conflict {
+  mut d = missSchedule
+  tick 6 {
+    d.reset = clock == 0
+    d.send  = if clock == 1 or clock == 3 { 3 } else { 0 }
+    d.early = 2
+    d.grant = U1(clock == 3)
+    step
+    if clock == 1 {
+      // Only client zero won allocation. Client one's bypass cannot
+      // accelerate an unrelated demand.
+      assert(d.accepted == 1 and d.issued == 0)
+    } elif clock == 3 {
+      assert(d.accepted == 3 and d.issued == 10)
+    } elif clock == 5 {
+      assert(d.accepted == 0 and d.issued == 11)
+    } elif clock != 0 {
+      assert(d.issued == 0 and d.accepted == 0)
+    }
+  }
+}
+
+test missSchedule.bypass {
+  mut d = missSchedule
+  tick 4 {
+    d.reset = clock == 0
+    d.send  = if clock == 1 { 2 } else { 0 }
+    d.early = 2
+    d.grant = 0
+    step
+    if clock == 1 or clock == 3 {
+      assert(d.issued == 11)
+    } elif clock == 2 {
+      assert(d.issued == 0)
+    }
+  }
+}

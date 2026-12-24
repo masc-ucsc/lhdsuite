@@ -2,7 +2,73 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
-## Speculative vector loads and store forwarding, December 24
+## Cache misses and load replay, December 24
+
+[Retirement spans](results.csv) and [retirement groups](retirement.csv)
+use the same 22 completed DefaultConfig runs as the preceding checkpoint.
+Ordered guest PCs, breakpoints and requested signature bytes agree across
+3,446 retirements. Five additional vector images still lack a complete
+unmodified reference. The extra store enables in vmove and vquot remain open.
+
+| Guest | Stock cycles | Before | Now |
+|---|---:|---:|---:|
+| conflict | 1018 | 1094 | 1032 |
+| hot | 299 | 326 | 330 |
+| replay | 75 | 64 | 66 |
+| s2s | 56 | 54 | 62 |
+| s2v | 75 | 90 | 70 |
+| v2s | 72 | 92 | 72 |
+| v2v | 75 | 90 | 70 |
+| mixed | 76 | 92 | 71 |
+| partial | 83 | 92 | 72 |
+| lowpart | 66 | 92 | 63 |
+| warm | 106 | 101 | 76 |
+
+The [first miss trace](miss-timing.csv) follows the first guest load in
+11 probes. The new stock observer reproduced the previous decoded guest
+traces byte for byte. Stock offsets start at the first S2 attempt. The
+instruction and data request columns measure L2 S3 on the same physical
+line. A blank instruction column means no preceding matching request was
+observed. The hint and both grants must match the D-cache channel and
+MSHR. The decoder checks the registered grant flags as well.
+
+WideCore offsets start at the first D-cache miss event. Its instruction
+column records the refill, which is later in the pipeline than the stock
+request. The port matches hints and fills by line within the test SRAM.
+Its model merges requests for a line and cannot distinguish independent
+source IDs or reproduce all beat reordering and CHI stalls.
+
+* For s2v the instruction request reaches stock L2 24 cycles before the
+  load. Data hits at +24, the hint arrives at +26 and the load retries
+  at +30 before the last grant at +33. WideCore refills the instruction
+  line at +18, sees a hint at +23 and retries at +27.
+* The [vector attempts](vector-replay.csv) match the six final store
+  masks. Cold retries moved from +47 to +18 through +27. The partial
+  case still lacks the second attempt at +38. Warm sees the store on
+  the first lookup and skips the stock retry at +3.
+* In the [conflict chain](replay-timing.csv), 22 of 40 loads have
+  identical S2 attempt offsets. Stock rejects the sixth load twice while
+  WideCore retries once. The last load finishes at +1010 and +1009
+  respectively relative to each system's first S2. Entry, retirement
+  and individual replay differences remain.
+
+Use the unmodified build and environment below. Run from the xs directory.
+Set traces to the log directory printed by check.sh.
+
+```bash
+work=$(mktemp -d)
+python3 -B sim2/ipc/miss_probe.py "$NOOP_HOME/build/verilator-compile" "$work/miss"
+EMU="$work/miss/emu" sim2/ipc/check.sh s2v v2v v2s mixed partial lowpart warm s2s conflict hot replay
+python3 -B sim2/ipc/miss_trace.py "$traces"
+python3 -B sim2/ipc/replay_trace.py "$traces"
+python3 -B sim2/ipc/vector_replay.py "$traces"
+```
+
+## Previous speculative vector loads and store forwarding, December 24
+
+The following measurements describe lhdsuite 265366de. The linked CSV
+files track the latest checkpoint.
+
 
 [Retirement spans](results.csv) and [retirement groups](retirement.csv)
 compare the new WideCore run with the archived unmodified DefaultConfig
@@ -10,7 +76,7 @@ traces. All 22 comparisons agree on ordered PCs, breakpoints and requested
 signature bytes. Five other vector images lack complete stock results.
 The vmove and vquot store enables outside the requested bytes remain open.
 
-| Program | Stock cycles | Prior WideCore | Current WideCore |
+| Program | Stock cycles | Prior WideCore | 265366de |
 |---|---:|---:|---:|
 | s2s | 56 | 55 | 54 |
 | s2v | 75 | 50 | 90 |

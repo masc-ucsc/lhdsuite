@@ -35,9 +35,9 @@ pub mod SharedL2<C=cfg.standard, words=512>(
   comptime const n     = C.l2Banks
   comptime const bits  = if n == 1 { 1 } else { std.clog2(n) }
   comptime const beats = 64/C.beatBytes
-  reg turn:U1:[reset_pin=reset]                                      = 0
-  reg cursor:Unsigned(bits=bits):[reset_pin=reset]                   = 0
-  reg occupied:Unsigned(bits=std.clog2(beats + 1)):[reset_pin=reset] = 0
+  reg turn:U1:[reset_pin=reset]                                                        = 0
+  reg cursor:Unsigned(bits=bits):[reset_pin=reset]                                     = 0
+  reg occupied:Unsigned(bits=std.clog2(beats + C.ramTurnaround + 1)):[reset_pin=reset] = 0
   wire allow:Unsigned(bits=n) = nil
   mut pending:Unsigned(bits=n) = 0
   wire ack:Unsigned(bits=2*n) = nil
@@ -72,17 +72,12 @@ pub mod SharedL2<C=cfg.standard, words=512>(
       hint = if wantD and !clash { hint & iHint } else { iHint }
       req  = fetch
     }
-    const replace:line.Block = (
-      bits=store.bits,
-      corrupt=store.corrupt,
-      key=store.key,
-      valid=U1(store.valid != 0 and store.key%n == bank),
-    )
+    const replace:line.Block = (bits=store.bits, corrupt=store.corrupt, key=store.key, valid=U1(store.valid != 0 and store.key%n == bank))
     const drop:line.Query    = (key=probe.key, valid=U1(probe.valid != 0 and probe.key%n == bank))
     if drop.valid != 0 {
       req.valid = 0
     }
-    const part = slice<C=C, words=words>(
+    const part = slice<C=C, linked=true, words=words>(
       clock,
       reset,
       host,
@@ -148,12 +143,24 @@ pub mod SharedL2<C=cfg.standard, words=512>(
   const take = occupied == 0 and probe.valid == 0 and store.valid == 0 and choose != 0
   allow = if take { choose } else { 0 }
   if take {
-    occupied = beats - 1
+    // Stock CHI memory sustains one two-beat line per three edges
+    // under a full queue. The gap is independent of request latency.
+    occupied = beats + C.ramTurnaround - 1
   } elif occupied != 0 {
     wrap occupied -= 1
   }
-  cursor = (cursor + 1)%n
-  turn   = turn ^ 1
-  iFill  = i
-  dFill  = d
+  // Arbitration advances on service. Host loading and idle clocks
+  // must not set the priority of the first guest transaction.
+  if take {
+    for bank in 0..<n {
+      if choose#[bank] != 0 {
+        cursor = (bank + 1)%n
+      }
+    }
+  }
+  if conflict != 0 {
+    turn = turn ^ 1
+  }
+  iFill = i
+  dFill = d
 }

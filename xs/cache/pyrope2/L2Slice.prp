@@ -6,7 +6,7 @@ const directory   = import("Directory.Directory")
 // S1 schedules one local set. S3 resolves tags and starts the two-cycle
 // data access. S5 queues a hit. GrantBuffer sends one beat per cycle.
 // Each occupied slot remembers its original L1 clients through arbitration.
-pub mod L2Slice<C=cfg.standard, words=512>(
+pub mod L2Slice<C=cfg.standard, words=512, linked=false>(
   ack:U2,
   allow:U1,
   clients:U2,
@@ -203,18 +203,16 @@ pub mod L2Slice<C=cfg.standard, words=512>(
   hit = resolved.valid
   // A directory hit on a demand or prefetch precedes the data beat.
   // This is a scheduling hint only. The load still checks the data tag.
-  reg hintValid:U1:[reset_pin=reset] = 0
-  reg hintKey:line.Key               = nil
-  wake = (key=hintKey, valid=hintValid)
-  // A refill accepted by the directory also schedules a D grant.
-  // Wake its replay before the last beat. If two hints compete the
-  // other request still wakes from the corresponding L1 grant.
-  const refilling = fill & dest[f3%m]#[0]
-  hintValid = (hit & dest[s3%m]#[0]) | refilling
-  hintKey   = if refilling != 0 { refill } else { tagKey }
-  miss      = query[0].valid & (hit ^ 1)
-  missed    = miss
-  snoop     = (bits=resident.bits, corrupt=resident.corrupt, key=resident.key, valid=resident.valid & probe.valid)
+  // On an L2 hit, the hint leaves with the data array response.
+  // On a successful MSHR refill, the payload is already buffered at
+  // S3. Competing requests can still wake from the actual grant.
+  const responseSlot = index[stages - 1]%m
+  const returning    = valid#[stages - 1] & dest[responseSlot]#[0] & (stale#[responseSlot] ^ 1)
+  const refilling    = fill & dest[f3%m]#[0]
+  wake   = (key=if refilling != 0 { refill } else { keys[responseSlot] }, valid=returning | refilling)
+  miss   = query[0].valid & (hit ^ 1)
+  missed = miss
+  snoop  = (bits=resident.bits, corrupt=resident.corrupt, key=resident.key, valid=resident.valid & probe.valid)
   const hostRow = (host/C.l2Banks)%n
   const prior   = ram[hostRow]
   const view    = if resident.valid != 0 { resident.bits } else { prior }
@@ -280,9 +278,10 @@ pub mod L2Slice<C=cfg.standard, words=512>(
       }
     }
   }
+  mut outgoing:Unsigned(bits=m) = 0
   if fill != 0 {
-    poison[f3%m]   = fetched.corrupt
-    available#[f3] = 1
+    poison[f3%m]  = fetched.corrupt
+    outgoing#[f3] = 1
   }
   // The SRAM data and the S3 slot take two edges to S5. Store them
   // before the first beat is visible at the output of the grant queue.
@@ -291,7 +290,20 @@ pub mod L2Slice<C=cfg.standard, words=512>(
     poison[index[1]%m]  = resolved.corrupt
   }
   if valid#[stages - 1] != 0 {
-    available#[index[stages - 1]] = 1
+    outgoing#[index[stages - 1]] = 1
+  }
+  if linked {
+    // Keep data in its slot until the return path can deliver it.
+    // Both clients cross the D buffer. Instructions also cross the
+    // two ICacheBuffer queues and MissUnit's lastFireNext register.
+    for k in 0..<m {
+      reg transfer:U4:[reset_pin=reset] = 0
+      const depth = if dest[k] == 2 { 3 } else { 0 }
+      available#[k] |= transfer#[depth]
+      transfer      = if depth == 0 { outgoing#[k] } else { ((transfer << 1) | outgoing#[k])#[0..+4] }
+    }
+  } else {
+    available |= outgoing
   }
   valid = ((valid << 1) | hit)#[0..<stages]
   for i in 0..<stages {

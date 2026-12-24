@@ -2,6 +2,7 @@
 import unittest
 
 import vector_replay as vector
+import miss_trace as miss
 
 from forward_trace import decisions
 from retirement import groups
@@ -67,6 +68,40 @@ FETCH 102 1 4000000f 1e 1 3 1 40000003 1 40000004 0 0 0"""
         self.assertEqual(list(port_events([(5, 511 << 15)])),
                          [(5, 'btbHit'), (5, 'microRas'), (5, 'fetchRedirect'), (5, 'rasReturn'),
                           (5, 'aheadTaken'), (5, 'mainHit'), (5, 'tageHit'), (5, 's2Override'), (5, 'trainConflict')])
+
+
+class MissTest(unittest.TestCase):
+    def test_independent_banks(self):
+        flags = (1 << 4) | (1 << 5) | (14 << 58) | (17 << 69)
+        flags |= (35 << 92) | (29 << 104)
+        events = list(port_events([(7, flags)]))
+        self.assertEqual(events[-4:], [(7, 'iRefill@0x80000380'), (7, 'dRefill@0x80000440'),
+                                       (7, 'l2Hint@0x80000440'), (7, 'l2Hint@0x80000380')])
+        rows = [dict(design='port', event=e, cycle=t) for t, e in [(1, 'dMiss'), *events]]
+        self.assertEqual(miss.port(rows, '0x80000440'), ['', 6, 6])
+        with self.assertRaises(ValueError):
+            miss.port(rows[:-2], '0x80000440')
+
+    def test_matching_slot(self):
+        trace = """L2S3 1 5 2000 4 1 4 97 0 1 0 1 0
+FORWARD2 10 0 80000440 ffff 0 0 0 0 0 1 0 0 0
+FORWARD3 11 0 80000440 ffff 1 1 1
+DMISS 1 12 80000440 1 0 0 0
+L2S3 1 14 2000 4 1 6 1 0 2 1 0 1
+HINT 0 15 1 0
+HINT 1 15 0 0
+HINT 1 16 1 0
+GRANT 1 18 1 5
+GRANT 1 19 1 5
+DMISS 1 19 80000440 1 1 1 0
+DMISS 1 20 80000440 1 1 1 1
+FORWARD2 20 0 80000440 1 0 ffff 0 0 1 0 0 0 0
+FORWARD3 21 0 80000440 1 0 0 0"""
+        self.assertEqual(miss.stock(trace), ['0x80000440', -5, 4, 1, 6, 9, '0|10'])
+        with self.assertRaises(ValueError):
+            miss.stock(trace.replace('1 1 1 1\nFORWARD2', '1 1 1 0\nFORWARD2'))
+        with self.assertRaises(ValueError):
+            miss.stock(trace.replace('GRANT 1 19 1 5', 'GRANT 1 19 0 5'))
 
 
 class VectorReplayTest(unittest.TestCase):
@@ -152,8 +187,8 @@ class TraceTest(unittest.TestCase):
         stream = [(11, BASE), (11, BASE+4), (14, BASE+6)]
         notes = annotate(stream, port_events([(5, 1), (11, 6), (13, 32), (15, 256)]),
                          Timeline(), 'port')
-        self.assertEqual(notes, ['11:dMiss|11:l2Miss', '', '13:dFill'])
-        self.assertEqual([r[3] for r in rows], ['', 1, 1, 3, ''])
+        self.assertEqual(notes, ['11:dMiss|11:l2Miss', '', '13:dFill|13:dRefill@0x80000000'])
+        self.assertEqual([r[3] for r in rows], ['', 1, 1, 3, 3, ''])
         self.assertEqual(rows[-1], ['port', 15, 4, '', 'flush'])
 
     def test_reject_partial(self):

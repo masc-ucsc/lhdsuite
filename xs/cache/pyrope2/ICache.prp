@@ -13,6 +13,7 @@ pub mod ICache<C=cfg.standard, words=512>(
   fill:line.Block,
   pc:U64,
   predicted:[2]line.Query,
+  predictedTaken:U1=0,
   reset:Reset,
   run:U1,
 ) -> (
@@ -77,10 +78,10 @@ pub mod ICache<C=cfg.standard, words=512>(
   // On a cold fetch, the BPU can keep offering fall-through blocks
   // before the original bytes arrive. Bound the speculative stream by
   // the way-lookup depth and discard its cursor on a change of path.
-  reg cursor:line.Key:[reset_pin=reset]    = base + 1
+  reg cursor:line.Key:[reset_pin=reset]    = base
   reg priorLine:line.Key:[reset_pin=reset] = base
   const advance    = key != priorLine and key != priorLine + 1
-  const sequential = if advance or cursor <= key { other } else { cursor }
+  const sequential = if active == 0 { key } elif advance or cursor < key { other } else { cursor }
   mut next     = sequential
   mut directed = false
   for i in 0..<2 {
@@ -90,11 +91,13 @@ pub mod ICache<C=cfg.standard, words=512>(
       directed = true
     }
   }
-  // Fall through only while the BPU is starved for instruction bytes.
-  // Once fetching, an FTQ prediction to this line is a real prediction,
-  // not a request to continue refilling past a taken loop.
-  reg starved:U1:[reset_pin=reset] = 1
-  const room = directed or (starved != 0 and next - key <= C.ftqPrefetchDepth)
+  // The prefetch pipe runs independently of demand hits. A full
+  // prefetch MSHR pool holds the next line until a credit returns.
+  // Stop generating fall-throughs once a predicted taken branch
+  // closes the stream. Explicit FTQ targets still have priority.
+  reg stop:U1:[reset_pin=reset] = 0
+  const room = directed or (stop == 0 and next - key <= C.ftqPrefetchDepth)
+  stop      = if predictedTaken != 0 { 1 } elif key != priorLine { 0 } else { stop }
   read[2]   = (valid=U1(C.prefetch and run != 0 and valid and next < limit and room), key=next)
   priorLine = key
   const put:line.Block = (bits=fill.bits, corrupt=fill.corrupt, key=fill.key, valid=grant)
@@ -124,14 +127,15 @@ pub mod ICache<C=cfg.standard, words=512>(
   for i in 0..<2 {
     misses[i] = (key=read[i].key, valid=read[i].valid & tags.accepted#[i] & (tags.result[i].valid ^ 1))
   }
-  starved = U1(waiting or misses[0].valid != 0 or misses[1].valid != 0)
   const clash           = grant != 0
     and ((tags.result[0].valid != 0 and tags.hitWay == tags.writeWay) or (tags.result[1].valid != 0 and tags.otherWay == tags.writeWay))
   const stalled         = (read[0].valid != 0 and tags.accepted#[0] == 0) or (read[1].valid != 0 and tags.accepted#[1] == 0)
   const ok              = !waiting and !stalled and !clash and misses[0].valid == 0 and misses[1].valid == 0
   const hint:line.Query = (key=next, valid=U1(drop.valid == 0 and read[2].valid != 0 and tags.accepted#[2] != 0 and tags.result[2].valid == 0))
   const ack:line.Query  = (key=fill.key, valid=grant)
-  const mq              = file<N=depth, P=2, delay=1, pf=C.iPrefetch, ports=1, separate=true>(clock, reset, grant=ack, hint, miss=misses)
+  // MissUnit issues on the next edge. MemBlock.ICacheBuffer adds
+  // two A stages and the per-slice fabric contributes one more.
+  const mq = file<N=depth, P=2, delay=4, pf=C.iPrefetch, ports=1, separate=true>(clock, reset, grant=ack, hint, miss=misses)
   taken = mq.handled
   const consumed = tags.result[2].valid != 0 or mq.prefetched != 0 or mq.duplicateHint != 0
   cursor = if !directed and consumed { (sequential + 1)#[0..+58] } else { sequential }

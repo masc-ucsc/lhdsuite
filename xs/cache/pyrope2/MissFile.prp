@@ -4,6 +4,7 @@ const line = import("Line")
 // miss yields the port to another ready entry rather than blocking hits.
 // Retrying clients retain the load or fetch until the installed line hits.
 pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
+  bypass:Unsigned(bits=P)=0,
   clock:Clock,
   grant:line.Query,
   hint:line.Query,
@@ -41,7 +42,7 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
   hints = 0
   for p in 0..<ports {
     issue[p]    = line.idle
-    priority[p] = N + 1
+    priority[p] = N + 2
   }
   wire add:U1               = nil
   wire idx:Unsigned(bits=n) = nil
@@ -65,7 +66,10 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
         next#[i] = 0
         filling  = i
       }
-      const rank = (if i >= rotate { i - rotate } else { i + N - rotate })#[0..<n]
+      const age = (if i >= rotate { i - rotate } else { i + N - rotate })#[0..<n]
+      // The I-cache prioritizes fetch over prefetch and issues a new
+      // acquire before revisiting a request stalled by the shared link.
+      const rank = if separate and offered#[i] == 0 { speculative#[i] } elif separate { age + 2 } else { age }
       for p in 0..<ports {
         if wait == 0 and key%ports == p and rank < priority[p] {
           if separate and p == 0 {
@@ -94,6 +98,7 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
       offered#[filling%N] = 0
     }
   }
+  mut early          = false
   mut keyIn:line.Key = 0
   mut found          = false
   mut mergedAny      = false
@@ -102,6 +107,7 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
       if duplicates#[j] != 0 {
         mergedAny = true
       } elif !found {
+        early = bypass#[j] != 0
         keyIn = miss[j].key
         found = true
       }
@@ -111,6 +117,14 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
   const pre    = !found and hint.valid != 0 and duplicates#[P] == 0 and extra < pf and used + 1 < N
   idx = free
   add = U1(used < N and (demand or pre))
+  // The confirmed speculative acquire may use the same cycle as
+  // allocation. The reserved slot retries normally under backpressure.
+  for j in 0..<ports {
+    if early and demand and add != 0 and keyIn%ports == j and issue[j].valid == 0 {
+      issue[j]  = (key=keyIn, valid=1)
+      hints#[j] = 0
+    }
+  }
   if add != 0 {
     keys[free]         = if pre { hint.key } else { keyIn }
     next#[free]        = 1
@@ -122,7 +136,9 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
     const joins = add != 0 and !pre and keyIn == miss[j].key
     handled#[j] = miss[j].valid & (duplicates#[j] | U1(joins))
   }
-  rotate        = (rotate + 1)%N
+  if used != 0 {
+    rotate = (rotate + 1)%N
+  }
   valid         = next
   pending       = used#[0..<std.clog2(N + 1)]
   allocated     = add

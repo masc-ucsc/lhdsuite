@@ -49,7 +49,8 @@ pub mod VectorLoad<C=cfg.standard>(
   reg pending:vec.Preview<C>                                        = nil
   reg wide:U1                                                       = nil
   reg stale:U1:[reset_pin=reset]                                    = 0
-  const idle                = age == 0 and live == 0 and waiting == 0
+  reg selection:U2:[reset_pin=reset]                                = 0
+  const idle                = age == 0 and live == 0 and waiting == 0 and selection == 0
   const enable              = valid != 0 or ahead.valid != 0
   const mask                = if fragment.valid != 0 { fragment.mask } else { ((1 << (1 << mem.size)) - 1)#[0..+16] }
   const head:vec.Preview<C> = (valid=valid, slot=owner, address=mem.address, size=mem.size, mask=mask)
@@ -64,7 +65,7 @@ pub mod VectorLoad<C=cfg.standard>(
   const shift               = if packed { offset } else { 0 }
   const active              = (beat.mask << shift)#[0..<width]
   const check               = age == C.dCycles
-  const sample              = age == C.dCycles - 1 and live == 0 and waiting == 0 and (!idle or enable)
+  const sample              = age == C.dCycles - 1 and live == 0 and waiting == 0 and selection == 0 and (!idle or enable)
   launched = U1(idle and ahead.valid != 0 and valid == 0)
   mut sleeping                      = false
   mut complete                      = U1(check)
@@ -115,6 +116,9 @@ pub mod VectorLoad<C=cfg.standard>(
   for i in 0..<(C.l2Banks + 1) {
     arrived = arrived or (wake[i].valid != 0 and wake[i].key == key)
   }
+  const grant  = wake[C.l2Banks]
+  const filled = grant.valid != 0 and grant.key == key
+  const late   = beat.address#[0..+6] >= C.beatBytes
   reg payload:U128 = nil
   reg failures:U16 = nil
   const errors = failures | (beat.mask & inject)
@@ -138,9 +142,10 @@ pub mod VectorLoad<C=cfg.standard>(
     stale = conflict
   }
   if flush != 0 or wrong or ready != 0 {
-    age     = 0
-    live    = 0
-    waiting = 0
+    age       = 0
+    live      = 0
+    waiting   = 0
+    selection = 0
   } elif idle {
     if enable {
       pending = next
@@ -153,8 +158,11 @@ pub mod VectorLoad<C=cfg.standard>(
     }
   } elif waiting != 0 {
     if arrived {
-      waiting = 0
+      waiting   = 0
+      selection = if filled or late { 2 } else { 1 }
     }
+  } elif selection != 0 {
+    wrap selection -= 1
   } elif check {
     age     = 0
     waiting = U1(sleeping and !arrived)

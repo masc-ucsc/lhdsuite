@@ -161,6 +161,16 @@ def port_events(events):
         if flags >> 41 & 1:
             yield cycle, f'vectorMask@{(flags >> 42) & 0xffff:#06x}'
 
+        # The Monitor SRAM contains 2048 cache lines. Each index is
+        # relative to its aligned base, with one fill per client.
+        for bit, start, label in [(4, 58, 'iRefill'), (5, 69, 'dRefill')]:
+            if flags >> bit & 1:
+                yield cycle, f'{label}@{BASE + ((flags >> start) & 2047) * 64:#x}'
+
+        for bit in range(80, 128, 12):
+            if flags >> bit & 1:
+                yield cycle, f'l2Hint@{BASE + ((flags >> (bit + 1)) & 2047) * 64:#x}'
+
 
 def annotate(stream, events, timeline, design):
     """Assign each observation once to the first retirement at or after it."""

@@ -4,6 +4,8 @@ auipc s0, 0
 addi s0, s0, 1024
 li t0, 1
 .ifdef TRAIN
+# Keep every iteration speculative even with a hot instruction line.
+.set LONG, 1
 li s1, 4
 repeat_pair:
 .endif

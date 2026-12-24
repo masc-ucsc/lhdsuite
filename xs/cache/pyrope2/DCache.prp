@@ -1,3 +1,4 @@
+const mt        = import("MissTrack")
 const wbq       = import("WritebackQueue.WritebackQueue")
 const l1        = import("L1Cache")
 const cfg       = import("../../common/pyrope2/XSConfig")
@@ -17,6 +18,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   enable:U1,
   fill:line.Block,
   injectFault:U1,
+  lookup:[C.loads]U61=0,
   mem:lsu.Request,
   offer:U1,
   probe:U1,
@@ -187,9 +189,10 @@ pub mod DCache<C=cfg.standard, words=512>(
   }
   // The refill pipeline enqueues the victim after the returning beat.
   // Keep the incoming transfer blocked through the enqueue register too.
-  reg victim:line.Query            = nil
-  reg sending:U1:[reset_pin=reset] = 0
-  const wb   = wbq<C=C, P=p>(clock, reset, release=(key=victim.key, valid=sending), request=misses)
+  reg replacing:line.Query:[reset_pin=reset] = (key=0, valid=0)
+  reg victim:line.Query                      = nil
+  reg sending:U1:[reset_pin=reset]           = 0
+  const wb   = wbq<C=C, P=p>(clock, reset, reserved=replacing.valid, release=(key=victim.key, valid=sending), request=misses)
   const room = wb.available != 0
 
   grant     = U1(room and fill.valid != 0 and offer != 0 and drop.valid == 0 and snoop.valid == 0)
@@ -198,17 +201,44 @@ pub mod DCache<C=cfg.standard, words=512>(
   mut requests = misses
   for i in 0..<p {
     const enqueue = sending != 0 and misses[i].key == victim.key
-    if wb.blocked#[i] != 0 or enqueue {
+    const replace = replacing.valid != 0 and misses[i].key == replacing.key
+    if wb.blocked#[i] != 0 or enqueue or replace {
       requests[i].valid = 0
     }
   }
-  sending = release.valid
-  victim  = release
+  sending   = replacing.valid
+  victim    = replacing
+  replacing = release
   const fetched:line.Block = (bits=fill.bits, corrupt=fill.corrupt, key=fill.key, valid=grant)
   put = if reservedPort != 0 { fetched } else { write }
   const ack:line.Query  = (key=fill.key, valid=grant)
   const hint:line.Query = (key=want.key, valid=want.valid & tags.accepted#[p] & (read[0].valid ^ 1) & (tags.result[p].valid ^ 1))
-  const mq              = file<N=C.misses, P=p, delay=2, pf=reserve, ports=C.channels>(clock, reset, grant=ack, hint, miss=requests)
+  // MissTrack samples the address one edge before S2. Only a real
+  // tag miss that won allocation can use its speculative fabric slot.
+  mut probes:[C.loads]mt.Query<C> = nil
+  mut bypass:Unsigned(bits=p)     = 0
+  for j in 0..<C.loads {
+    const h = tags.result[j + 1]
+    probes[j] = (
+      hit=(va=(h.key << 6)#[0..<C.vaBits], valid=h.valid, way=1 << tags.readWays[j + 1]),
+      va=(lookup[j] << 3)#[0..<C.vaBits],
+      valid=run,
+    )
+  }
+  const track = mt.MissTrack<C>(
+    clock,
+    reset,
+    loads=probes,
+    clear=0,
+    install=(va=(fill.key << 6)#[0..<C.vaBits], valid=grant, way=1 << tags.writeWay),
+    invalidate=(index=l1.index<C>(va=(snoop.key << 6)#[0..<C.vaBits]), way=tags.invalidated),
+  )
+  for j in 0..<C.loads {
+    reg sampledKey:line.Key = nil
+    bypass#[j + 1] = track.spec#[j] & U1(sampledKey == requests[j + 1].key)
+    sampledKey     = lookup[j]#[3..+58]
+  }
+  const mq = file<N=C.misses, P=p, delay=2, pf=reserve, ports=C.channels>(clock, reset, grant=ack, hint, miss=requests, bypass)
   handled  = mq.handled#[1..+C.loads]
   hints    = mq.hints
   request  = mq.issue

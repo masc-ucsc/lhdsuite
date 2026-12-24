@@ -65,6 +65,8 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
 ) -> (
   accepted:Unsigned(bits=P)@[],
   otherWay:Unsigned(bits=std.clog2(W))@[],
+  readWays:[P]Unsigned(bits=std.clog2(W))@[],
+  invalidated:Unsigned(bits=W)@[],
   hitWay:Unsigned(bits=std.clog2(W))@[],
   writeWay:Unsigned(bits=std.clog2(W))@[],
   modified:U1@[],
@@ -77,6 +79,7 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   const dst        = index<C=C, S=S, hashed=hashed, sliced=rrip>(key=put.key)
   const invalidate = index<C=C, S=S, hashed=hashed, sliced=rrip>(key=drop.key)
   mut rows:[P]Unsigned(bits=s) = 0
+  invalidated = 0
   mut ways:[P]Unsigned(bits=b) = 0
   mut touched                  = false
   mut access:Unsigned(bits=s)  = 0
@@ -113,6 +116,19 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   wire changePolicy:U1               = nil
   wire nextPolicy:Unsigned(bits=2*W) = nil
   wire policySet:Unsigned(bits=s)    = nil
+  // A fetch window may consume several packets from one way result.
+  // Keep the decoded metadata, never the instruction data. A repeated
+  // read can then leave the metadata bank to the prefetch pipe.
+  reg seen:Unsigned(bits=P):[reset_pin=reset] = 0
+  reg savedKey:Unsigned(bits=58*P)            = nil
+  reg savedWay:Unsigned(bits=b*P)             = nil
+  reg error:Unsigned(bits=P)                  = nil
+  mut knownWay:Unsigned(bits=P) = 0
+  if instruction {
+    for j in 0..<(P - 1) {
+      knownWay#[j] = U1(seen#[j] != 0 and read[j].key == savedKey#[j*58..+58] and drop.valid == 0 and (put.valid == 0 or dst != rows[j]))
+    }
+  }
   mut served:Unsigned(bits=P)              = (1 << P) - 1
   mut state:Unsigned(bits=2*W)             = 0
   mut policyValue:Unsigned(bits=2*W)       = 0
@@ -187,7 +203,7 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
         const reload = reloading != 0 and dst/depth == bank
         mut row = rows[P - 1]
         for j in 0..<(P - 1) {
-          if (!hashed or port == j) and read[j].valid != 0 and rows[j]/depth == bank {
+          if (!hashed or port == j) and knownWay#[j] == 0 and read[j].valid != 0 and rows[j]/depth == bank {
             row = rows[j]
           }
         }
@@ -223,7 +239,7 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
       }
     }
   }
-  accepted = served
+  accepted = served | knownWay
   mut replace:Unsigned(bits=b) = 0
   if rrip {
     replace = repl.victim<W=W>(state)
@@ -257,7 +273,8 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
       }
     }
     if drop.valid != 0 and valid#[inv] != 0 and dropTags#[i*width..+n] == drop.key#[lo..+n] {
-      next#[inv] = 0
+      invalidated#[i] = 1
+      next#[inv]      = 0
     }
     for j in 0..<P {
       const a = rows[j]*W + i
@@ -275,6 +292,17 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
     }
   }
   for j in 0..<P {
+    if instruction and j < P - 1 {
+      if knownWay#[j] != 0 {
+        ways[j]           = savedWay#[j*b..+b]
+        result[j].valid   = read[j].valid
+        result[j].corrupt = error#[j]
+      }
+      savedKey#[j*58..+58] = read[j].key
+      savedWay#[j*b..+b]   = ways[j]
+      error#[j]            = result[j].corrupt
+      seen#[j]             = U1(result[j].valid != 0 and (put.valid == 0 or dst != rows[j]) and drop.valid == 0)
+    }
     if !touched and result[j].valid != 0 and (!rrip or j == 0) {
       touched = true
       access  = rows[j]
@@ -286,6 +314,7 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   }
   // The I-cache captures its way on acquisition, before the refill.
   const pick = if hit { selected } elif !hashed and !rrip { refillWay } else { replace }
+  readWays = ways
   otherWay = ways[1]
   const loc = dst*W + pick
   hitWay   = ways[0]
