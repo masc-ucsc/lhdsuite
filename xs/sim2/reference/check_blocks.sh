@@ -13,12 +13,12 @@ if [[ $(git -C "$NOOP_HOME" rev-parse HEAD) != d42c05513be1dc1dee9e1541bbcc8bbf8
   exit 1
 fi
 if (($# == 0)); then
-  set -- Ifu IfuUncacheUnit FrontendTrigger Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorReduce VectorDivide SSIT LFST LoadQueueRAR Forward StoreData MicroRas RasStack PathKeys AheadBtb BranchTables FtqControl FetchBuffer ICacheReplacer CompressUnit
+  set -- Ifu IBuffer PrefetchQueue ResolveQueue IfuUncacheUnit FrontendTrigger Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorReduce VectorDivide SSIT LFST LoadQueueRAR Forward StoreData MicroRas RasStack PathKeys AheadBtb BranchTables FtqControl FetchBuffer ICacheReplacer CompressUnit
 fi
 for top in "$@"; do
   flags=()
   case "$top" in
-    Ifu|IfuUncacheUnit|FrontendTrigger)
+    Ifu|IBuffer|FetchPath|PrefetchQueue|ResolveQueue|FtqQueues|IfuUncacheUnit|FrontendTrigger)
       python3 -B sim2/reference/ifu_swap.py "$RTL" "$work/$top" --block "$top" \
         --livehd "${LIVEHD:?Set LIVEHD to the LiveHD source directory}" \
         --lhd "$(command -v "${LHD:-lhd}")" -j "${JOBS:-8}"
@@ -82,4 +82,8 @@ for top in "$@"; do
     }
   "$work/obj_$unit/V$pair" | tee "$work/$unit.results"
   grep -q '^PASS ' "$work/$unit.results"
+  if [[ $top == VTypeGen ]]; then
+    "$work/obj_$unit/V$pair" +reserved_chain | tee "$work/$unit-reserved.results"
+    grep -q '^PASS ' "$work/$unit-reserved.results"
+  fi
 done

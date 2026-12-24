@@ -1,10 +1,14 @@
-"""Build and replay the DefaultConfig IFU interface, without changing the stock sources."""
+"""Build and replay the DefaultConfig frontend interfaces, without changing the stock sources."""
 import argparse
 import random
 from dataclasses import dataclass
 from pathlib import Path
 import re
 import subprocess
+
+import ibuffer_swap
+import prefetch_swap
+import resolve_swap
 
 
 @dataclass(frozen=True)
@@ -108,7 +112,13 @@ def adapter(stock, generated, block="Ifu"):
         bind('csr.data.mode', join("2'b0", data+'matchType'))
         bind('csr.data.timing', "1'b0")
         fields('csr.data.', data, dict(chain='chain', select='select', action='action'))
-    if block == "FrontendTrigger":
+    if block == "ResolveQueue":
+        resolve_swap.connect(bind, fields, join, pair, wires)
+    elif block == "PrefetchQueue":
+        prefetch_swap.connect(bind, fields, join, wires)
+    elif block == "IBuffer":
+        ibuffer_swap.connect(bind, fields, join, pair, wires, used)
+    elif block == "FrontendTrigger":
         bind("pc", join(*(join(f"io_pc_{i}_addr", "1'b0") for i in reversed(range(36)))))
         bind("actions", join(*(f"io_triggered_{i}" for i in reversed(range(36)))))
     elif block == "IfuUncacheUnit":
@@ -169,8 +179,8 @@ def adapter(stock, generated, block="Ifu"):
             bind(key+'taken', IB+f'instrEndOffset_{i}_predTaken' if i < 35 else '')
     # The second size is retained solely by dontTouch. Slot 35 is padding.
     missing = (orig_in.keys() | orig_out.keys()) - used - {REQ+'info_1_size'}
-    if missing or new_in or new_out:
-        raise ValueError((missing, new_in.keys(), new_out.keys()))
+    if missing or new_in or new_out or used - orig_in.keys() - orig_out.keys():
+        raise ValueError((missing, used - orig_in.keys() - orig_out.keys(), new_in.keys(), new_out.keys()))
     debug = probes() if block == "Ifu" else []
     return '\n'.join([header, *wires, f'  XsPrp{block}_{block} impl(', ',\n'.join(conns), '  );', *debug, 'endmodule', ''])
 
@@ -197,8 +207,11 @@ def driver(inputs, outputs, block="Ifu"):
         ports.append(f'    .{name}({value})')
     taps = []
     for name, pin in outputs.items():
-        if name.startswith("instrBoundary."):
-            taps.append(f"  assign result[{pin.offset}] = dut.{name};")
+        if name.startswith(("instrBoundary.", "_GEN", "prefetchQueue.", "resolveQueue.")):
+            path = ""
+            if block == "FetchPath":
+                path = "fetch." if name.startswith("instrBoundary.") else "queue."
+            taps.append(f"  assign result[{pin.offset}] = dut.{path}{name};")
             continue
         ports.append(f'    .{name}(result[{pin.offset}+: {pin.width}])')
     return f'''module Replay(input logic clock, input logic [{32*word_count(inputs)-1}:0] stim,
@@ -207,14 +220,14 @@ def driver(inputs, outputs, block="Ifu"):
 ''' + ',\n'.join(ports) + '\n  );\n' + '\n'.join(taps) + '\nendmodule\n'
 
 
-def build(folder, source, rtl, jobs, livehd):
+def build(folder, source, rtl, jobs, livehd, extra=()):
     folder.mkdir(parents=True, exist_ok=True)
     work = folder.parent
     with (folder/'build.log').open('w') as log:
         subprocess.run(['verilator', '--cc', '--exe', '--build', '--top-module', 'Replay',
                         '--Mdir', str(folder), '-j', str(jobs), '-DSYNTHESIS',
                         '-Wno-fatal', '-I'+str(livehd/'tech/rtl'), '-y', str(rtl),
-                        str(source), str(work/'Replay.sv'), str(Path(__file__).with_name('ifu_replay.cpp').resolve())],
+                        str(source), *map(str, extra), str(work/'Replay.sv'), str(Path(__file__).with_name('ifu_replay.cpp').resolve())],
                        check=True, stdout=log, stderr=subprocess.STDOUT)
 
 
@@ -234,7 +247,7 @@ def compare(outputs, reference, actual, block="Ifu"):
     lane_re = re.compile(IB+r'(?:instrs|isRvc|foldpc|instrEndOffset|triggered|pc|ftqPtr)_(\d+)')
     for name, pin in outputs.items():
         bits = ((1 << pin.width)-1) << pin.offset
-        if block == "Ifu":
+        if block in ("Ifu", "FetchPath"):
             if name.startswith(IB) and name != IB+'prevInstrCount':
                 lane = lane_re.match(name)
                 if lane:
@@ -251,6 +264,11 @@ def compare(outputs, reference, actual, block="Ifu"):
             if name.startswith(BUS+'bits_'):
                 groups[BUS+'valid'] |= bits
                 continue
+        if block in ("IBuffer", "FetchPath"):
+            lane = re.match(r'io_out_([0-9]+)_bits_', name)
+            if lane:
+                groups[f'io_out_{lane[1]}_valid'] |= bits
+                continue
         unconditional |= bits
 
     for cycle, ((a,), (b,)) in enumerate(zip(fmt.iter_unpack(reference), fmt.iter_unpack(actual))):
@@ -259,10 +277,12 @@ def compare(outputs, reference, actual, block="Ifu"):
         expected, got = int.from_bytes(a, 'little'), int.from_bytes(b, 'little')
         metrics['cycles'] += 1
         mask = unconditional
-        if block == "Ifu":
-            for valid, fields in groups.items():
-                if outputs[valid].get(expected):
-                    mask |= fields
+        for valid, fields in groups.items():
+            if outputs[valid].get(expected):
+                mask |= fields
+                if valid.startswith("io_out_"):
+                    metrics['valid_lane_cycles'] += 1
+        if block in ("Ifu", "FetchPath"):
             metrics['redirects'] += outputs['io_toFtq_wbRedirect_valid'].get(expected)
             metrics['requests'] += outputs[BUS+'valid'].get(expected)
             if outputs['io_toIBuffer_valid'].get(expected):
@@ -272,6 +292,18 @@ def compare(outputs, reference, actual, block="Ifu"):
                 while active:
                     mask |= lanes[active.bit_length()-1]
                     active &= ~(1 << (active.bit_length()-1))
+        if block == "PrefetchQueue" and outputs['io_deq_valid'].get(expected):
+            count = outputs['io_deq_bits_numFdip'].get(expected)
+            paired = outputs['io_deq_bits_twoPrefetchCase_value'].get(expected)
+            key = 'software' if count == 0 else 'mixed' if paired and count == 1 else 'predicted'
+            metrics[key] += 1
+            metrics['pairs'] += bool(paired)
+        if block == "ResolveQueue" and outputs['io_bpuTrain_valid'].get(expected):
+            metrics['valid'] += 1
+            metrics['branches'] += sum(outputs[resolve_swap.TRAIN+f'branches_{i}_valid'].get(expected) for i in range(8))
+        if block == 'Ftq':
+            metrics['training'] += outputs['io_toBpu_train_valid'].get(expected)
+            metrics['prefetch'] += outputs['io_toICache_toPrefetch_valid'].get(expected)
         diff = (expected ^ got) & mask
         if diff:
             mismatch = [f'{name} {p.get(expected):#x} vs {p.get(got):#x}' for name, p in outputs.items() if p.get(diff)]
@@ -363,11 +395,13 @@ def run(ref, inputs, outputs, cycles, seed, stimulus, golden, block="Ifu"):
     due = None
     tag = 0
     corruption = {}
+    if block == "IBuffer":
+        traffic = ibuffer_swap.Traffic(rng, inputs)
     for cycle in range(cycles):
         values = {}
         if cycle < 4:
             values['reset'] = 1
-        elif block == "Ifu":
+        elif block in ("Ifu", "FetchPath"):
             if held is None and rng.randrange(6):
                 held = fetch(rng, tag, cycle)
             values.update(held or {})
@@ -379,6 +413,10 @@ def run(ref, inputs, outputs, cycles, seed, stimulus, golden, block="Ifu"):
             values[FT+'bits_flag'] = rng.randrange(2)
             values['io_csrFsIsOff'] = rng.randrange(2)
             values['io_pipelineEmpty'] = rng.randrange(2)
+            if block == "FetchPath":
+                values.pop('io_toIBuffer_ready')
+                values['backendEmpty'] = values.pop('io_pipelineEmpty')
+                ibuffer_swap.backend(rng, values, inputs)
             values[BUS+'ready'] = rng.randrange(2)
             if due == cycle:
                 values['io_fromUncache_resp_valid'] = 1
@@ -391,6 +429,19 @@ def run(ref, inputs, outputs, cycles, seed, stimulus, golden, block="Ifu"):
                     values[RESP+'data'] |= 3
                 due = None
             triggers(rng, cycle, values)
+        elif block == "Ftq":
+            # Independent port stress, including speculative overrides,
+            # rather than a model of the surrounding CPU.
+            values = {n: rng.getrandbits(p.width) for n, p in inputs.items() if n not in ('clock', 'reset')}
+            for n, period in [('io_fromIfu_wbRedirect_valid', 29), ('io_fromBackend_redirect_valid', 17),
+                              ('io_fromBpu_prediction_bits_s2Override', 13), ('io_fromBpu_prediction_bits_s3Override', 19)]:
+                values[n] = int(not rng.randrange(period))
+        elif block == "ResolveQueue":
+            values = resolve_swap.traffic(rng, cycle, inputs)
+        elif block == "PrefetchQueue":
+            values = prefetch_swap.traffic(rng, cycle)
+        elif block == "IBuffer":
+            values = traffic.drive()
         elif block == "FrontendTrigger":
             triggers(rng, cycle, values)
             base = rng.choice((0x40000000 + rng.randrange(128), rng.getrandbits(49), (1 << 49)-8))
@@ -406,11 +457,13 @@ def run(ref, inputs, outputs, cycles, seed, stimulus, golden, block="Ifu"):
         size = 4*word_count(outputs)
         reply = ref.stdout.read(size)
         if len(reply) != size:
-            raise RuntimeError(f'stock IFU stopped at {cycle}')
+            raise RuntimeError(f'stock {block} stopped at {cycle}')
         result = int.from_bytes(reply, 'little')
         stimulus.write(data)
         golden.write(reply)
-        if block != "Ifu":
+        if block == "IBuffer":
+            traffic.advance(values, outputs["io_in_ready"].get(result))
+        if block not in ("Ifu", "FetchPath"):
             continue
         if held and outputs[IC+'req_ready'].get(result):
             tag += 1 + held[REQ+'info_1_valid']
@@ -430,6 +483,73 @@ def standalone(generated, block, livehd):
     return re.sub(pattern, include, namespace(generated, block), flags=re.M)
 
 
+def fetch_path(rtl):
+    """Close the IFU/IBuffer handshake in hardware, observing both interfaces."""
+    _, fi, fo = interface((rtl/'Ifu.sv').read_text())
+    _, bi, bo = interface((rtl/'IBuffer.sv').read_text(), 'IBuffer')
+    ports, nets, instances = [], [], []
+    inputs, outputs = {}, {}
+
+    def expose(name, pin, direction):
+        table = inputs if direction == 'input' else outputs
+        assert name not in inputs and name not in outputs
+        table[name] = Pin(pin.width, sum(p.width for p in table.values()))
+        width = f'[{pin.width-1}:0] ' if pin.width > 1 else ''
+        ports.append(f'  {direction} {width}{name}')
+        return name
+
+    def add(block, name, conns):
+        instances.append(f'  {block} {name}(\n    ' + ',\n    '.join(
+            f'.{port}({expr})' for port, expr in conns.items()) + '\n  );')
+
+    fetch_pins = {}
+    for name, pin in fi.items():
+        if name == 'io_toIBuffer_ready':
+            fetch_pins[name] = 'io_in_ready'
+        elif name == 'io_pipelineEmpty':
+            expose('backendEmpty', pin, 'input')
+            fetch_pins[name] = 'io_empty & priorEmpty & backendEmpty'
+        else:
+            fetch_pins[name] = expose(name, pin, 'input')
+    for name, pin in fo.items():
+        fetch_pins[name] = expose(name, pin, 'output')
+    add('Ifu', 'fetch', fetch_pins)
+    buffer_pins = {}
+    for name, pin in bi.items():
+        if name in ('clock', 'reset'):
+            buffer_pins[name] = name
+        elif name == 'io_flush':
+            buffer_pins[name] = 'io_fromFtq_redirect_valid'
+        elif name.startswith('io_in_'):
+            wire = name.replace('io_in_', 'io_toIBuffer_', 1)
+            if fo[wire].width != pin.width:
+                raise ValueError(f'Incompatible IFU and IBuffer port {wire}')
+            buffer_pins[name] = wire
+        else:
+            buffer_pins[name] = expose(name, pin, 'input')
+    for name, pin in bo.items():
+        alias = 'buffer_'+name if name in fo else name
+        buffer_pins[name] = expose(alias, pin, 'output')
+    add('IBuffer', 'queue', buffer_pins)
+    nets.extend(['  reg priorEmpty;', '  always @(posedge clock) priorEmpty <= io_empty;'])
+    wrapper = 'module FetchPath(\n' + ',\n'.join(ports) + '\n);\n'
+    return wrapper + '\n'.join(nets+instances) + '\nendmodule\n', inputs, outputs
+
+
+def emit(block, work, rtl, livehd, lhd):
+    src = Path(__file__).resolve().parents[2] / f"frontend/pyrope2/{block}.prp"
+    verilog = work / f"{block}.v"
+    subprocess.run([lhd, "compile", src, "--workdir", work/f"compile_{block}", "--emit", verilog, "--diag-fmt", "pretty"], check=True)
+    stock = (rtl/f"{block}.sv").read_text()
+    generated = verilog.read_text()
+    swap = work / f"{block}.sv"
+    if swap.is_symlink() or (swap.exists() and swap.samefile(rtl/swap.name)):
+        raise ValueError("the output must be separate from stock RTL")
+    swap.write_text(standalone(generated, block, livehd) + "\n" + adapter(stock, generated, block))
+    return swap
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rtl", type=Path, help="directory containing DefaultConfig Ifu.sv and its dependencies")
@@ -440,7 +560,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("-j", type=int, default=8)
     parser.add_argument("--emit-only", action="store_true")
-    parser.add_argument("--block", choices=("Ifu", "IfuUncacheUnit", "FrontendTrigger"), default="Ifu")
+    parser.add_argument("--block", choices=("Ifu", "IfuUncacheUnit", "FrontendTrigger", "IBuffer", "FetchPath", "PrefetchQueue", "ResolveQueue", "FtqQueues"), default="Ifu")
     args = parser.parse_args()
     block = args.block
     rtl, work, livehd = (p.resolve() for p in (args.rtl, args.work, args.livehd))
@@ -448,28 +568,48 @@ def main():
         parser.error("use a separate work directory and at least five cycles and one job")
     work.mkdir(parents=True, exist_ok=True)
     lhd = args.lhd or livehd / "bazel-bin/lhd/lhd"
-    src = Path(__file__).resolve().parents[2] / f"frontend/pyrope2/{block}.prp"
-    verilog = work / f"{block}.v"
-    subprocess.run([lhd, "compile", src, "--workdir", work/"compile", "--emit", verilog, "--diag-fmt", "pretty"], check=True)
-    stock = (rtl/f"{block}.sv").read_text()
-    generated = verilog.read_text()
-    swap = work / f"{block}.sv"
-    if swap.is_symlink() or (swap.exists() and swap.samefile(rtl/swap.name)):
-        parser.error("the output must be separate from stock RTL")
-    swap.write_text(standalone(generated, block, livehd) + "\n" + adapter(stock, generated, block))
+    extra = []
+    if block == "FtqQueues":
+        # Keep the entire stock FTQ parent. Explicit files take precedence
+        # over the generated children found by Verilator's library search.
+        block = "Ftq"
+        extra = [emit(name, work, rtl, livehd, lhd) for name in ("ResolveQueue", "PrefetchQueue")]
+        stock = swap = rtl/"Ftq.sv"
+        _, inputs, outputs = interface(stock.read_text(), block)
+        for name in ("prefetchQueue._GEN_8", "resolveQueue._GEN_0", "resolveQueue._GEN_64"):
+            outputs[name] = Pin(1, sum(pin.width for pin in outputs.values()))
+    elif block == "FetchPath":
+        # Use the same wiring for both simulations. Each candidate has
+        # its own complete modules, with no stock IFU or buffer children.
+        extra = [emit(name, work, rtl, livehd, lhd) for name in ("Ifu", "IBuffer")]
+        path, inputs, outputs = fetch_path(rtl)
+        swap = stock = work/"FetchPath.sv"
+        swap.write_text(path)
+    else:
+        swap = emit(block, work, rtl, livehd, lhd)
+        stock = rtl/f"{block}.sv"
+        _, inputs, outputs = interface(stock.read_text(), block)
     if args.emit_only:
         return
-    _, inputs, outputs = interface(stock, block)
-    if block == "Ifu":
+    if block in ("Ifu", "FetchPath"):
         # Compare every hierarchical signal used by SimTop's boundary logger.
         offset = sum(pin.width for pin in outputs.values())
         for line in probes():
             if line.strip().startswith("wire "):
                 outputs["instrBoundary." + line.split()[1]] = Pin(1, offset)
                 offset += 1
+    if block in ("IBuffer", "FetchPath"):
+        offset = sum(pin.width for pin in outputs.values())
+        for index, name in enumerate(ibuffer_swap.CHECKS):
+            outputs[name] = Pin(1, offset+index)
+    if block == "PrefetchQueue":
+        outputs['_GEN_8'] = Pin(1, sum(pin.width for pin in outputs.values()))
+    if block == "ResolveQueue":
+        for name in ("_GEN_0", "_GEN_64"):
+            outputs[name] = Pin(1, sum(pin.width for pin in outputs.values()))
     (work/"Replay.sv").write_text(driver(inputs, outputs, block))
-    build(work/"reference", rtl/f"{block}.sv", rtl, args.j, livehd)
-    build(work/"candidate", swap, livehd/"tech/rtl", args.j, livehd)
+    build(work/"reference", stock, rtl, args.j, livehd)
+    build(work/"candidate", swap, rtl if block == "Ftq" else livehd/"tech/rtl", args.j, livehd, extra)
     replay(work, inputs, outputs, block, args.cycles, args.seed)
 
 

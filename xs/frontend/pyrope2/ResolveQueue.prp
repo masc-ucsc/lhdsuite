@@ -1,0 +1,161 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+pub type Tag<C>      = Unsigned(bits=C.ftqBits)
+pub type Pc<C>       = Unsigned(bits=C.vaBits - 1)
+pub type Position<C> = Unsigned(bits=std.clog2(C.halfwords))
+pub type Resolve<C>  = (valid:U1, tag:Tag<C>, offset:Position<C>, pc:Pc<C>, target:Pc<C>, taken:U1, miss:U1, kind:U2, ras:U2)
+pub type Branch<C>   = (valid:U1, target:Pc<C>, taken:U1, miss:U1, position:Position<C>, kind:U2, ras:U2)
+
+comb younger<C>(a:Tag<C>, b:Tag<C>) -> (yes:U1) {
+  comptime const f = C.ftqBits - 1
+  yes = a#[f] ^ b#[f] ^ U1(a#[0..<f] > b#[0..<f])
+}
+
+// One resolve group per FTQ pointer. Backend ports precede the IFU
+// port. Entries already sent to the predictor cannot be reopened.
+pub mod ResolveQueue<C=cfg.standard>(
+  accept:U1,
+  at:Tag<C>,
+  clock:Clock,
+  enqueue:U1,
+  redirect:U1,
+  reset:Reset,
+  resolve:[C.branches + 1]Resolve<C>,
+  reused:Unsigned(bits=C.ftqBits - 1),
+) -> (branches:[C.resolveSlots]Branch<C>@[], checks:U2@[], offer:U1@[], start:Pc<C>@[], tag:Tag<C>@[]) {
+  comptime const n     = C.resolveEntries
+  comptime const m     = C.resolveSlots
+  comptime const ports = C.branches + 1
+  comptime const w     = std.clog2(n)
+  comptime const b     = std.clog2(m)
+  comptime const f     = C.ftqBits
+  comptime const k     = std.clog2(C.halfwords)
+  reg head:Unsigned(bits=w + 1):[reset_pin=reset] = 0
+  reg tail:Unsigned(bits=w + 1):[reset_pin=reset] = 0
+  reg live:Unsigned(bits=n):[reset_pin=reset]     = 0
+  reg flushed:Unsigned(bits=n):[reset_pin=reset]  = 0
+  reg tags:Unsigned(bits=n*f):[reset_pin=reset]   = 0
+  reg recent:U3:[reset_pin=reset]                 = 0
+  reg saved:Tag<C>:[reset_pin=reset]              = 0
+  const rd         = head#[0..<w]
+  const wr         = tail#[0..<w]
+  const count      = if head#[w] == tail#[w] { wr - rd } else { wr + n - rd }
+  const full       = count >= n - 4
+  const cut        = if redirect != 0 { at } else { saved }
+  const recovering = redirect != 0 or recent#[0..+2] != 0
+  const front      = tags#[rd*f..+f]
+  mut busy                                             = false
+  mut late                                             = false
+  mut adds:Unsigned(bits=std.clog2(ports + 1))         = 0
+  mut valid:Unsigned(bits=ports)                       = 0
+  mut dest:[ports]Unsigned(bits=w)                     = nil
+  mut prior:[ports]Unsigned(bits=std.clog2(ports + 1)) = nil
+  for i in 0..<ports {
+    const r = resolve[i]
+    if i < C.branches and r.valid != 0 and younger<C>(a=r.tag, b=cut) != 0 {
+      late = true
+    }
+    valid#[i] = r.valid & U1(i == C.branches or (r.ras != 1 and (r.kind != 2 or r.miss != 0)))
+    if valid#[i] != 0 and r.tag == front {
+      busy = true
+    }
+
+    // First look for an existing row, then fold same-cycle duplicates
+    // into the row selected by the first matching port.
+    mut hit = false
+    dest[i] = (wr + adds)%n
+    mut previous:Unsigned(bits=std.clog2(ports + 1)) = 0
+    for j in 0..<n {
+      if live#[j] != 0 and flushed#[j] == 0 and tags#[j*f..+f] == r.tag {
+        dest[i] = j
+        hit     = true
+      }
+    }
+    for j in 0..<i {
+      if valid#[j] != 0 and resolve[j].tag == r.tag {
+        dest[i]  = dest[j]
+        previous += 1
+        hit      = true
+      }
+    }
+    prior[i] = previous
+    if valid#[i] != 0 and !hit {
+      adds += 1
+    }
+  }
+
+  checks = (U1(count < 0 or count >= n) << 1) | U1(recent#[2] != 0 and !recovering and late)
+  tag    = front
+  offer  = live#[rd] & U1(!busy and flushed#[rd] == 0)
+  const pop = live#[rd] != 0 and (flushed#[rd] != 0 or (offer != 0 and accept != 0))
+  mut nextLive  = live
+  mut nextFlush = flushed
+  mut nextTags  = tags
+  for row in 0..<n {
+    comptime const lo = row*f
+    const old = tags#[lo..+f]
+    reg pc:Pc<C>:[reset_pin=reset]              = 0
+    reg used:Unsigned(bits=m):[reset_pin=reset] = 0
+    if rd == row {
+      start = pc
+    }
+    mut slot:Unsigned(bits=b) = m - 1
+    for j in 0..<m {
+      if used#[m - j - 1] == 0 {
+        slot = m - j - 1
+      }
+    }
+    mut fill = used
+    for i in 0..<ports {
+      if !full and valid#[i] != 0 and dest[i] == row {
+        nextLive#[row]             = 1
+        nextTags#[lo..+f]          = resolve[i].tag
+        pc                         = resolve[i].pc
+        fill#[(slot + prior[i])%m] = 1
+      }
+    }
+    for j in 0..<m {
+      reg branch:Branch<C>:[reset_pin=reset] = (kind=0, miss=0, position=0, ras=0, taken=0, target=0, valid=0)
+      if rd == row {
+        branches[j]       = branch
+        branches[j].valid = used#[j]
+      }
+      for i in 0..<ports {
+        if !full and valid#[i] != 0 and dest[i] == row and (slot + prior[i])%m == j {
+          const r = resolve[i]
+          branch = (
+            kind=r.kind,
+            miss=r.miss,
+            position=(r.offset + r.pc%(C.halfwords/2))#[0..<k],
+            ras=r.ras,
+            taken=r.taken,
+            target=r.target,
+            valid=1,
+          )
+        }
+      }
+    }
+    // Redirects cover three cycles. Reuse of an FTQ slot ignores
+    // the wrap bit. Both decisions see the previous row contents.
+    if pop and rd == row {
+      nextLive#[row]  = 0
+      nextFlush#[row] = 0
+      fill            = 0
+    } elif live#[row] != 0 and ((recovering and younger<C>(a=old, b=cut) != 0) or (enqueue != 0 and old%C.ftqSize == reused)) {
+      nextFlush#[row] = 1
+    }
+    used = fill
+  }
+  live    = nextLive
+  flushed = nextFlush
+  tags    = nextTags
+  recent  = ((recent << 1) | redirect)#[0..+3]
+  if redirect != 0 {
+    saved = at
+  }
+  if pop {
+    head = ((head#[w] ^ U1(rd + 1 >= n)) << w) | ((rd + 1)%n)
+  }
+  if !full {
+    tail = ((tail#[w] ^ U1(wr + adds >= n)) << w) | ((wr + adds)%n)
+  }
+}

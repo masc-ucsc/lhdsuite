@@ -10,7 +10,7 @@ module VTypeGenPair;
   bit [31:0] word;
   // A reserved SEW or LMUL has no VlmaxField entry in XiangShan.
   // Its arbitrary intermediate value can affect a subsequent keep-vl.
-  // +reserved_chain replays that difference in the pinned netlist.
+  // +reserved_chain exercises the minimized decode in the pinned netlist.
   bit reserved_chain;
   function automatic bit [8:0] savedType();
     bit [8:0] kind;

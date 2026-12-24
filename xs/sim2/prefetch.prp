@@ -1,0 +1,69 @@
+const cfg = import("../common/pyrope2/XSConfig")
+const pq  = import("../frontend/pyrope2/PrefetchQueue")
+
+// A four-entry queue with two enqueue ports. Encoded PC values count halfwords.
+pub mod prefetch(
+  clock:Clock,
+  reset:Reset,
+  accept:U1,
+  valid:U2,
+  first:U16,
+  second:U16,
+  predicted:U2,
+  distance:U6,
+) -> (a:U16@[], b:U16@[], fault:U1@[], num:U2@[], offer:U1@[], pairing:U4@[], ready:U2@[]) {
+  const C = cfg.params(softPrefetchEntries=4, loadPipelineWidth=2, preferFdipDistance=1)
+  mut addr:[2]pq.Address<C>  = nil
+  mut start:[2]pq.Address<C> = nil
+  mut position:[2]U5         = 0
+  addr[0]     = first
+  addr[1]     = second
+  start[0]    = 0x1010
+  start[1]    = 0x1020
+  position[0] = 20
+  const q = pq.PrefetchQueue<C>(clock, reset, accept, valid, addr, predicted, start, position, distance)
+  a       = q.req[0].pc#[0..+16]
+  b       = q.req[1].pc#[0..+16]
+  num     = q.numFdip
+  ready   = q.ready
+  pairing = q.pairing
+  offer   = q.offer
+  fault   = q.fault
+}
+
+test prefetch.arbitration {
+  mut d = prefetch
+  d.reset     = true
+  d.valid     = 0
+  d.accept    = 0
+  d.predicted = 0
+  d.first     = 0x1020
+  d.second    = 0x2000
+  d.distance  = 1
+  step
+  assert(d.ready == 3 and d.offer == 0)
+  d.reset = false
+  d.valid = 3
+  step
+  assert(d.ready == 1 and d.a == 0x1020 and d.pairing == 0)
+  d.first     = 0x2020
+  d.second    = 0x3000
+  d.predicted = 3
+  step
+  assert(d.ready == 0 and d.pairing == 2 and d.num == 2)
+  d.accept = 1
+  step
+  assert(d.ready == 0 and d.num == 2)
+  d.valid     = 0
+  d.predicted = 1
+  step
+  assert(d.a == 0x1010 and d.num == 1 and d.pairing == 0 and d.ready == 3)
+  d.distance = 2
+  d.accept   = 0
+  step
+  assert(d.num == 0 and d.a == 0x2000 and d.b == 0x2020 and d.pairing == 8)
+  d.accept    = 1
+  d.predicted = 0
+  step
+  assert(d.offer == 0 and d.ready == 3 and d.fault == 0)
+}

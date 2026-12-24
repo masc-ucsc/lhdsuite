@@ -18,9 +18,234 @@ pub type Fault    = (kind:U3, crossPage:U1, backend:U1, satpFlush:U1)
 pub type Lane<C>  = (entry:Entry<C>, fault:Fault, before:U9, after:U9)
 pub type Size<C>  = Unsigned(bits=std.clog2(C.halfwords + 1))
 
-// The IFU provides a contiguous group of size entries starting at offset.
-// Model the banked storage as one logical ring, separate from the held lanes.
+pub type Pointer<C> = Unsigned(bits=std.clog2(C.ibufSize) + 1)
+pub type Mask<C>    = Unsigned(bits=C.fetchWidth)
+
+comb advance<C>(count:Size<C>, ptr:Pointer<C>) -> (result:Pointer<C>) {
+  comptime const p = std.clog2(C.ibufSize)
+  const sum   = ptr#[0..<p] + count
+  const wraps = U1(sum >= C.ibufSize)
+  result = ((ptr#[p] ^ wraps) << p) | (sum%C.ibufSize)
+}
+
+// The IFU pre-aligns the first enabled lane to the tail's write bank.
+// Dequeue reads one row per read bank, then rotates the window to decode.
+// A partially occupied output group can refill even under backpressure.
 pub mod IBuffer<C=cfg.standard>(
+  accept:U1,
+  clock:Clock,
+  control:vt.Control,
+  enq:Mask<C>,
+  fault:Fault,
+  faultMask:Mask<C>,
+  fetch:[C.fetchWidth]Entry<C>,
+  flush:U1,
+  mask:Mask<C>,
+  present:U1,
+  prior:Size<C>,
+  ptr:Pointer<C>,
+  reset:Reset,
+  resuming:U1,
+) -> (
+  empty:U1@[],
+  lanes:[C.decodeWidth]Lane<C>@[],
+  ready:U1@[],
+  valid:Unsigned(bits=C.decodeWidth)@[],
+  perf:Unsigned(bits=8 + std.clog2(C.decodeWidth + 1))@[],
+  checks:Unsigned(bits=C.ibufSize + 7)@[],
+) {
+  comptime const n     = C.ibufSize
+  comptime const w     = C.decodeWidth
+  comptime const p     = std.clog2(n)
+  comptime const b     = std.clog2(w + 1)
+  comptime const r     = C.ibufReadBanks
+  comptime const banks = C.fetchWidth - C.halfwords
+  comptime const depth = n/r
+  cassert(w <= C.halfwords and w <= r and n%r == 0 and C.fetchWidth%banks == 0)
+  const clear:Fault = (backend=0, crossPage=0, kind=0, satpFlush=0)
+  reg head:Pointer<C>:[reset_pin=reset]         = 0
+  reg tail:Pointer<C>:[reset_pin=reset]         = 0
+  reg allow:U1:[reset_pin=reset]                = 1
+  reg filled:Unsigned(bits=b):[reset_pin=reset] = 0
+  reg pending:U1:[reset_pin=reset]              = 0
+  reg location:Pointer<C>                       = nil
+  reg saved:Fault                               = nil
+  const rd     = head#[0..<p]
+  const wr     = tail#[0..<p]
+  const shift  = wr%banks
+  const base   = wr - shift
+  const count  = if head#[p] == tail#[p] { wr - rd } else { wr + n - rd }
+  const fire   = allow & present
+  const active = enq & mask
+  ready = allow
+  empty = U1(count == 0 and filled == 0)
+  mut size:Size<C>                                       = 0
+  mut shortCount:Unsigned(bits=std.clog2(w + banks + 1)) = 0
+  mut vset                                               = false
+  mut errorLane:Unsigned(bits=std.clog2(C.fetchWidth))   = 0
+  for i in 0..<C.fetchWidth {
+    size += enq#[i]
+    if i < w + banks {
+      shortCount += enq#[i]
+    }
+    if active#[i] != 0 and vt.isVSet(inst=fetch[i].inst) != 0 {
+      vset = true
+    }
+    if faultMask#[C.fetchWidth - 1 - i] != 0 {
+      errorLane = C.fetchWidth - 1 - i
+    }
+  }
+  const bypass                = count == 0 and accept != 0 and resuming == 0 and !(present != 0 and vset)
+  const keep                  = if accept != 0 and resuming == 0 { 0 } else { filled }
+  const available             = if resuming != 0 { 0 } elif bypass { if present != 0 { shortCount } else { 0 } } else { count }
+  const take:Unsigned(bits=b) = if available + keep > w { (w - keep)#[0..<b] } else { available#[0..<b] }
+  const left                  = count + (if fire != 0 { size } else { 0 }) - take
+
+  // Each slot selects only among lanes in its write bank. Bypassed
+  // entries advance both pointers without writing the array.
+  mut reads:[r]Entry<C>                            = nil
+  mut firstRow:Unsigned(bits=std.clog2(depth + 1)) = 0
+  reg start:Unsigned(bits=std.clog2(r + 1)):[reset_pin=reset] = 0
+  for bank in 0..<r {
+    reg line:Unsigned(bits=std.clog2(depth + 1)):[reset_pin=reset] = 0
+    if start == bank {
+      firstRow = line
+    }
+    for row in 0..<depth {
+      comptime const slot = bank + row*r
+      reg entry:Entry<C> = nil
+      if line == row {
+        reads[bank] = entry
+      }
+      mut matches  = false
+      mut conflict = false
+      for j in 0..<(C.fetchWidth/banks) {
+        comptime const i = slot%banks + j*banks
+        if active#[i] != 0 and (base + i)%n == slot {
+          if matches {
+            conflict = true
+          }
+          matches = true
+          if fire != 0 and flush == 0 and (!bypass or (slot + n - wr)%n >= w) {
+            entry = fetch[i]
+          }
+        }
+      }
+      checks#[2 + (slot%banks)*(n/banks) + slot/banks] = present & U1(conflict)
+    }
+    if flush != 0 {
+      line = 0
+    } elif (bank + r - start)%r < take {
+      line = (line + 1)%depth
+    }
+  }
+
+  // Only the first queued exception is retained. Bypass handles all
+  // selected exception bits immediately and does not consume that slot.
+  mut incoming:[w]Entry<C>   = nil
+  mut faults:[w]Fault        = nil
+  mut fresh:Unsigned(bits=w) = 0
+  mut inst:[w]U32            = nil
+  mut delivered              = false
+  mut hits:Unsigned(bits=b)  = 0
+  for i in 0..<w {
+    const add   = i >= keep and i < keep + take
+    const error = advance<C>(count=i, ptr=head).result == location and pending != 0 and i < take
+    if error {
+      hits += 1
+    }
+    const index = (start + i + r - keep)%r
+    incoming[i] = reads[index]
+    faults[i]   = clear
+    if bypass {
+      for j in 0..<banks {
+        if shift == j {
+          incoming[i] = fetch[i + j]
+          if faultMask#[i + j] != 0 and active#[i + j] != 0 {
+            faults[i] = fault
+            delivered = true
+          }
+        }
+      }
+    } elif add and pending != 0 and (rd + i + n - keep)%n == location#[0..<p] {
+      faults[i] = saved
+    }
+    inst[i]   = incoming[i].inst
+    fresh#[i] = U1(add and !bypass)
+  }
+  const types = vt.VTypeGen<C>(clock, reset, control, inst, valid=fresh, update=U1(resuming == 0 and keep < w))
+  for i in 0..<w {
+    reg held:Lane<C> = nil
+    lanes[i]  = held
+    valid#[i] = U1(i < filled)
+    if i >= keep and i < keep + take {
+      held = (after=types.after[i], before=types.before[i], entry=incoming[i], fault=faults[i])
+    }
+  }
+
+  // Mirror the checks consumed by the SimTop performance logger.
+  checks#[0]     = U1(valid#[0] == 0 and valid != 0)
+  checks#[1]     = present & U1(ptr != tail)
+  checks#[n + 2] = U1(keep + take > w)
+  checks#[n + 3] = U1(hits != 0 and bypass)
+  checks#[n + 4] = U1(hits > 1)
+  checks#[n + 5] = U1(rd != firstRow*r + start)
+  checks#[n + 6] = U1(count < 0 or count > n)
+
+  reg initialized:U1:[reset_pin=reset] = 0
+  reg bubble:U1:[reset_pin=reset]      = 0
+  reg events:Unsigned(bits=8 + b)      = nil
+  reg delayed:Unsigned(bits=8 + b)     = nil
+  const demand = accept != 0 and resuming == 0 and bubble == 0
+  mut now:Unsigned(bits=8 + b) = 0
+  now#[0] = flush
+  now#[1] = initialized & U1(count == 0 and bubble == 0)
+  for j in 0..<4 {
+    now#[2 + j] = U1(count != 0 and count >= j*(n/4) and count < (j + 1)*(n/4))
+  }
+  now#[6]     = U1(count == (1 << p) - 1)
+  now#[7..+b] = if demand { (w - take)#[0..<b] } else { 0 }
+  now#[7 + b] = U1(demand and take == 0)
+  perf        = delayed
+  delayed     = events
+  events      = now
+  if fire != 0 {
+    initialized = 1
+  }
+  if flush != 0 {
+    bubble = 1
+  } elif count != 0 {
+    bubble = 0
+  }
+
+  if flush != 0 {
+    allow   = 1
+    head    = 0
+    tail    = 0
+    start   = 0
+    pending = 0
+    filled  = 0
+  } else {
+    allow  = U1(prior < n - left)
+    filled = (keep + take)#[0..<b]
+    start  = (start + take)%r
+    head   = advance<C>(count=take, ptr=head).result
+    if hits != 0 {
+      pending = 0
+    } elif pending == 0 and fire != 0 and fault.kind != 0 and (faultMask & enq) != 0 and !delivered {
+      pending  = 1
+      location = advance<C>(ptr=tail, count=(errorLane - shift)#[0..<std.clog2(C.halfwords + 1)]).result
+      saved    = fault
+    }
+    if fire != 0 {
+      tail = advance<C>(count=size, ptr=tail).result
+    }
+  }
+}
+
+// Clients that supply a dense packet at an arbitrary offset use this
+// adapter. The actual IFU performs the bank alignment before S2.
+pub mod Packed<C>(
   clock:Clock,
   reset:Reset,
   flush:U1,
@@ -34,98 +259,48 @@ pub mod IBuffer<C=cfg.standard>(
   fault:Fault,
   faultMask:Unsigned(bits=C.halfwords),
 ) -> (empty:U1@[], lanes:[C.decodeWidth]Lane<C>@[], ready:U1@[], valid:Unsigned(bits=C.decodeWidth)@[]) {
-  comptime const n = C.ibufSize
-  comptime const w = C.decodeWidth
-  comptime const p = std.clog2(n)
-  comptime const b = std.clog2(w + 1)
-  cassert(w <= C.halfwords)
-  const clear:Fault = (backend=0, crossPage=0, kind=0, satpFlush=0)
-  reg rows:[n]Entry<C>                          = nil
-  reg head:Unsigned(bits=p):[reset_pin=reset]   = 0
-  reg count:Unsigned(bits=p):[reset_pin=reset]  = 0
-  reg allow:U1:[reset_pin=reset]                = 1
-  reg pending:U1:[reset_pin=reset]              = 0
-  reg location:Unsigned(bits=p)                 = nil
-  reg saved:Fault                               = nil
-  reg held:[w]Lane<C>                           = nil
-  reg filled:Unsigned(bits=b):[reset_pin=reset] = 0
-  ready = allow
-  empty = U1(count == 0 and filled == 0)
-  const added = if allow != 0 { size } else { 0 }
-  mut direct = count == 0 and accept != 0 and resuming == 0
+  comptime const banks = C.fetchWidth - C.halfwords
+  reg ptr:Pointer<C>:[reset_pin=reset] = 0
+  const shift = ptr#[0..<std.clog2(C.ibufSize)]%banks
+  mut packet:[C.fetchWidth]Entry<C> = nil
+  mut mask:Mask<C>                  = 0
   for i in 0..<C.fetchWidth {
-    if i >= offset and i < offset + added and vt.isVSet(inst=fetch[i].inst) != 0 {
-      direct = false
-    }
-  }
-  const keep                  = if accept != 0 and resuming == 0 { 0 } else { filled }
-  const available             = if resuming != 0 { 0 } elif direct { added } else { count }
-  const take:Unsigned(bits=b) = if available + keep > w { (w - keep)#[0..<b] } else { available#[0..<b] }
-  const left                  = count + added - take
-  const tail                  = (head + count)%n
-  mut faultIndex:Size<C> = C.halfwords
-  for i in 0..<C.halfwords {
-    if faultMask#[i] != 0 and i < faultIndex {
-      faultIndex = i
-    }
-  }
-  const errorAt = (tail + faultIndex)%n
-
-  // Only newly occupied lanes advance speculative vector state. Instructions
-  // that bypass the ring cannot change VType.
-  mut fresh:Unsigned(bits=w) = 0
-  mut inst:[w]U32            = nil
-  mut incoming:[w]Entry<C>   = nil
-  mut faults:[w]Fault        = nil
-  mut consumed               = false
-  const first = (head + n - keep)%n
-  for i in 0..<w {
-    lanes[i]  = held[i]
-    valid#[i] = U1(i < filled)
-    const index  = (first + i)%n
-    const active = i >= keep and i < keep + take
-    incoming[i] = rows[index]
-    faults[i]   = clear
-    if direct {
-      incoming[i] = fetch[(offset + i)%C.fetchWidth]
-      if faultMask#[i] != 0 and fault.kind != 0 {
-        faults[i] = fault
+    mask#[i] = U1(i >= shift and i < shift + size)
+    // A legal packet starts within the leading padding. Only nearby
+    // lanes can move here, including when the core always uses offset 0.
+    packet[i] = fetch[i]
+    for j in 1..<(banks + 1) {
+      if i >= j and offset + j == shift {
+        packet[i] = fetch[(i + C.fetchWidth - j)%C.fetchWidth]
       }
-    } elif pending != 0 and index == location and active {
-      faults[i] = saved
-      consumed  = true
-    }
-    inst[i]   = incoming[i].inst
-    fresh#[i] = U1(active and !direct)
-  }
-  const types = vt.VTypeGen<C>(clock, reset, control, inst, valid=fresh, update=U1(resuming == 0 and keep < w))
-  for i in 0..<w {
-    if i >= keep and i < keep + take {
-      held[i] = (after=types.after[i], before=types.before[i], entry=incoming[i], fault=faults[i])
+      if i + j < C.fetchWidth and shift + j == offset {
+        packet[i] = fetch[(i + j)%C.fetchWidth]
+      }
     }
   }
-  for i in 0..<C.fetchWidth {
-    if i >= offset and i < offset + added and (!direct or i >= offset + take) {
-      rows[(tail + i + n - offset)%n] = fetch[i]
-    }
-  }
+  const q = IBuffer<C>(
+    accept,
+    clock,
+    control,
+    enq=mask,
+    fault,
+    faultMask=(faultMask << shift)#[0..<C.fetchWidth],
+    fetch=packet,
+    flush,
+    mask,
+    present=U1(size != 0),
+    prior=prevInstrCount,
+    ptr,
+    reset,
+    resuming,
+  )
+  ready = q.ready
+  valid = q.valid
+  lanes = q.lanes
+  empty = q.empty
   if flush != 0 {
-    allow   = 1
-    count   = 0
-    head    = 0
-    pending = 0
-    filled  = 0
-  } else {
-    allow  = U1(prevInstrCount < n - left)
-    filled = (keep + take)#[0..<b]
-    count  = left#[0..<p]
-    head   = (head + take)%n
-    if consumed {
-      pending = 0
-    } elif pending == 0 and fault.kind != 0 and faultIndex < added and (!direct or faultIndex >= take) {
-      pending  = 1
-      location = errorAt
-      saved    = fault
-    }
+    ptr = 0
+  } elif ready != 0 {
+    ptr = advance<C>(count=size, ptr).result
   }
 }

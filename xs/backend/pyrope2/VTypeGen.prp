@@ -52,6 +52,23 @@ pub comb set<C>(
     else { limit }
 }
 
+// VlmaxField marks reserved encodings as don't-care. Their physical
+// decode still feeds the next lane's keep-VL test, even when VILL is
+// set. DefaultConfig's minimized PLA ignores SEW[2] and asserts several
+// product terms for LMUL=4. Keep this separate from architectural legality.
+comb decodedMask<C>(kind:U8) -> (mask:Unsigned(bits=std.clog2(C.vlen + 1))) {
+  if C.vlen == 128 and C.elen == 64 {
+    const sew = kind#[3..+2]
+    if kind#[0..+3] == 4 {
+      mask = if sew == 0 { 0x16 } elif sew == 1 { 0x0a } else { 16 >> sew }
+    } else {
+      mask = maximum<C>(kind=kind & 0xdf)
+    }
+  } else {
+    mask = maximum<C>(kind)
+  }
+}
+
 pub mod VTypeGen<C=cfg.standard>(
   clock:Clock,
   control:Control,
@@ -63,7 +80,7 @@ pub mod VTypeGen<C=cfg.standard>(
   reg speculative:U9:[reset_pin=reset] = 256
   reg arch:U9:[reset_pin=reset]        = 256
   mut running  = speculative
-  mut capacity = maximum<C>(kind=speculative#[0..+8])
+  mut capacity = decodedMask<C>(kind=speculative#[0..+8])
   for i in 0..<C.decodeWidth {
     const x = inst[i]
     before[i] = running
@@ -72,10 +89,11 @@ pub mod VTypeGen<C=cfg.standard>(
       const limit  = maximum<C>(kind=kind#[0..+8])
       const retain = x#[7..+5] == 0 and x#[15..+5] == 0
       running = if limit == 0 or kind >= 256 { 256 } else { kind#[0..+8] }
-      if retain and (capacity & limit) == 0 {
+      const decoded = decodedMask<C>(kind=kind#[0..+8])
+      if retain and (capacity & decoded) == 0 {
         running#[8] = 1
       }
-      capacity = limit
+      capacity = decoded
     }
     after[i] = running
   }

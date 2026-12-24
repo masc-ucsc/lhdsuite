@@ -1,0 +1,111 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+
+// The encoded PC includes the sign guard and omits the zero low bit.
+pub type Address<C> = Unsigned(bits=C.vaBits)
+pub type Set<C>     = Unsigned(bits=std.clog2(C.iSets))
+pub type Request<C> = (pc:Address<C>, nextLine:Address<C>, crosses:U1, index:Set<C>, second:Set<C>, software:U1)
+
+comb pair<C>(a:Request<C>, b:Request<C>, enable:U1) -> (kind:U4) {
+  kind = 0
+  if enable != 0 and (a.pc >> 11) == (b.pc >> 11) {
+    kind#[0] = U1(a.index == b.index)
+    kind#[1] = U1(a.crosses != 0 and b.crosses == 0 and a.second == b.index)
+    kind#[2] = U1(a.crosses == 0 and b.crosses != 0 and b.second == a.index)
+    kind#[3] = U1(a.crosses == 0 and b.crosses == 0 and a.index#[0] != b.index#[0])
+  }
+}
+
+// The software queue leaves one slot free. A dequeue releases space
+// for the following cycle, never for an enqueue in this cycle.
+pub mod PrefetchQueue<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  valid:Unsigned(bits=C.loads),
+  addr:[C.loads]Address<C>,
+  predicted:U2,
+  start:[2]Address<C>,
+  position:[2]Unsigned(bits=std.clog2(C.halfwords)),
+  distance:Unsigned(bits=C.ftqBits - 1),
+  accept:U1,
+) -> (fault:U1@[], numFdip:U2@[], offer:U1@[], pairing:U4@[], ready:Unsigned(bits=C.loads)@[], req:[2]Request<C>@[]) {
+  comptime const n    = C.softPrefetchEntries
+  comptime const s    = std.clog2(C.iSets)
+  comptime const w    = std.clog2(n)
+  comptime const line = C.offsetBits - 1
+  cassert(C.halfwords <= (1 << line))
+  reg head:Unsigned(bits=w + 1):[reset_pin=reset] = 0
+  reg tail:Unsigned(bits=w + 1):[reset_pin=reset] = 0
+  const rd    = head#[0..<w]
+  const wr    = tail#[0..<w]
+  const count = if head#[w] == tail#[w] { wr - rd } else { wr + n - rd }
+  fault = U1(count < 0 or count >= n)
+  mut added:Unsigned(bits=std.clog2(C.loads + 1)) = 0
+  mut dest:[C.loads]Unsigned(bits=w)              = nil
+  for i in 0..<C.loads {
+    dest[i]   = (wr + added)%n
+    ready#[i] = U1(added < n - 1 - count)
+    added     += valid#[i] & ready#[i]
+  }
+
+  mut queued:[2]Request<C> = nil
+  mut fdip:[2]Request<C>   = nil
+  for row in 0..<n {
+    reg pc:Address<C>:[reset_pin=reset] = 0
+    reg seen:U1:[reset_pin=reset]       = 0
+    for i in 0..<2 {
+      if (rd + i)%n == row {
+        queued[i] = (pc=pc, index=pc#[line..+s], crosses=0, nextLine=0, second=0, software=seen)
+      }
+    }
+    for j in 0..<C.loads {
+      if valid#[j] != 0 and ready#[j] != 0 and dest[j] == row {
+        pc   = addr[j]
+        seen = 1
+      }
+    }
+  }
+  for i in 0..<2 {
+    const index = start[i]#[line..+s]
+    // The common half-line alignment only needs two high bits.
+    // For smaller fetch blocks, recover the offset from the aligned PC.
+    const crosses = if C.halfwords == (1 << line) {
+      start[i]#[line - 1] != 0 and position[i] >= (1 << (line - 1))
+    } else {
+      const delta = (position[i] - start[i]%(C.halfwords/2))#[0..<std.clog2(C.halfwords)]
+      start[i]#[0..<line] + delta >= (1 << line)
+    }
+    fdip[i] = (
+      pc=start[i],
+      index=index,
+      second=(index + 1)%C.iSets,
+      software=0,
+      nextLine=(start[i] + (1 << line))#[0..<C.vaBits],
+      crosses=U1(crosses),
+    )
+  }
+
+  const both  = pair<C>(a=fdip[0], b=fdip[1], enable=U1(predicted == 3)).kind
+  const mixed = pair<C>(a=fdip[0], b=queued[0], enable=U1(predicted#[0] != 0 and count > 0)).kind
+  const soft  = pair<C>(a=queued[0], b=queued[1], enable=U1(count > 1)).kind
+  mut removed:U2 = 0
+  offer   = U1(predicted#[0] != 0 or count > 0)
+  req     = fdip
+  pairing = both
+  numFdip = 1
+  if both != 0 {
+    numFdip = 2
+  } elif mixed != 0 {
+    req[1]  = queued[0]
+    pairing = mixed
+    removed = 1
+  } elif count > 0 and (predicted#[0] == 0 or distance > C.preferFdipDistance) {
+    req     = queued
+    pairing = soft
+    removed = if soft != 0 { 2 } else { 1 }
+    numFdip = 0
+  }
+  if accept != 0 and offer != 0 {
+    head = ((head#[w] ^ U1(rd + removed >= n)) << w) | ((rd + removed)%n)
+  }
+  tail = ((tail#[w] ^ U1(wr + added >= n)) << w) | ((wr + added)%n)
+}
