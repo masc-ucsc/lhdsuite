@@ -1,73 +1,109 @@
+const alloc = import("BitMapFreeList.BitMapFreeList")
 const cfg   = import("../../common/pyrope2/XSConfig")
 const u     = import("../../backend/pyrope2/IntUop")
 const order = import("Order")
 const line  = import("../../cache/pyrope2/Line")
 
-// A younger load may have seen an earlier coherence epoch. Remember
-// releases until retirement and replay that younger load if an older
-// load subsequently completes to the same bytes.
+// XiangShan folds physical bits 6..15 in mirrored pairs and XORs
+// four groups at stride eleven. Distinct lines can alias in the CAM.
+comb partial<C>(key:line.Key) -> (tag:U16) {
+  for i in 0..<5 {
+    tag#[i] = key#[i] ^ key#[9 - i]
+  }
+  const addr = key#[0..+(C.paBits - 6)]
+  tag#[5..+11] = (addr ^ (addr >> 11) ^ (addr >> 22) ^ (addr >> 33))#[0..+11]
+}
+
+type Entry<C> = (slot:u.Index<C>, tag:U16)
+
+// Track loads that bypass an older unfinished load. A CAM release takes
+// an extra cycle. Bypass the current and previous full line on enqueue.
 pub mod LoadQueueRAR<C=cfg.standard>(
   clock:Clock,
-  reset:Reset,
   flush:U1,
   head:u.Index<C>,
-  count:Unsigned(bits=std.clog2(C.commitWidth + 1)),
   loads:[C.loads]order.Match<C>,
-  complete:Unsigned(bits=C.loads),
+  oldest:Unsigned(bits=C.robBits + 1),
+  query:Unsigned(bits=C.loads),
   release:[2]line.Query,
-) -> (poison:Unsigned(bits=C.robSize)@[], space:Unsigned(bits=C.loads)@[], violation:U1@[]) {
+  reset:Reset,
+) -> (
+  full:U1@[],
+  nuke:Unsigned(bits=C.loads)@[],
+  poison:Unsigned(bits=C.robSize)@[],
+  space:Unsigned(bits=C.loads)@[],
+  violation:U1@[],
+) {
   comptime const n = C.rarEntries
-  cassert(n >= C.loads)
-  reg entries:[n]order.Match<C>                         = nil
+  cassert(n >= 2*C.loads)
+  reg entries:[n]Entry<C>                               = nil
   reg live:Unsigned(bits=n):[reset_pin=reset]           = 0
   reg released:Unsigned(bits=n):[reset_pin=reset]       = 0
+  reg pending:Unsigned(bits=n):[reset_pin=reset]        = 0
+  reg previous:[2]line.Query                            = nil
+  reg response:Unsigned(bits=C.loads):[reset_pin=reset] = 0
   reg failed:Unsigned(bits=C.robSize):[reset_pin=reset] = 0
-  poison = failed
-  mut bad                          = failed
-  mut next                         = live
-  mut stale                        = released
-  mut found:Unsigned(bits=C.loads) = 0
-  mut rank:[C.loads]u.Index<C>     = nil
-  mut lost:Unsigned(bits=C.loads)  = 0
-  violation = 0
+  poison    = failed
+  nuke      = response
+  violation = U1(response != 0)
+  mut bad                         = failed
+  mut next                        = live
+  mut stale                       = released | pending
+  mut mark:Unsigned(bits=n)       = 0
+  mut hit:Unsigned(bits=C.loads)  = 0
+  mut rank:[C.loads]u.Index<C>    = nil
+  mut tags:[C.loads]U16           = nil
+  mut dropped:[2]U16              = nil
+  mut lost:Unsigned(bits=C.loads) = 0
+  mut need:Unsigned(bits=C.loads) = 0
+  for k in 0..<2 {
+    dropped[k] = partial<C>(key=release[k].key)
+  }
   for j in 0..<C.loads {
+    const key = loads[j].word#[3..+58]
+    tags[j] = partial<C>(key)
     rank[j] = order.distance<C>(head, slot=loads[j].slot)
     for k in 0..<2 {
-      lost#[j] |= U1(release[k].valid != 0 and release[k].key == loads[j].word#[3..+58])
+      lost#[j] |= U1((release[k].valid != 0 and release[k].key == key) or (previous[k].valid != 0 and previous[k].key == key))
     }
+    need#[j] = U1(query#[j] != 0 and rank[j] > oldest and flush == 0)
   }
+  const free = alloc<N=n, W=C.loads>(clock, reset, live, request=need)
+  space = free.ready
+  mut occupied:Unsigned(bits=std.clog2(n + 1)) = 0
   for i in 0..<n {
-    comptime const lane = i%C.loads
+    occupied += live#[i]
     if live#[i] != 0 {
       const prior = entries[i]
       const age   = order.distance<C>(head, slot=prior.slot)
-      if age < count {
-        next#[i] = 0
-      }
+      next#[i] = U1(age > oldest)
       for k in 0..<2 {
-        if release[k].valid != 0 and release[k].key == prior.word#[3..+58] {
-          stale#[i] = 1
+        mark#[i] |= U1(release[k].valid != 0 and dropped[k] == prior.tag)
+      }
+      for j in 0..<C.loads {
+        if query#[j] != 0 and rank[j] < age and tags[j] == prior.tag and released#[i] != 0 {
+          bad#[prior.slot] = 1
+          hit#[j]          = 1
         }
       }
-      if released#[i] != 0 {
-        for j in 0..<C.loads {
-          if complete#[j] != 0 and rank[j] < age and loads[j].word == prior.word and (loads[j].mask & prior.mask) != 0 {
-            bad#[prior.slot] = 1
-            violation        = 1
-          }
+    } else {
+      for j in 0..<C.loads {
+        if need#[j] != 0 and free.ready#[j] != 0 and free.slot[j] == i {
+          entries[i] = (slot=loads[j].slot, tag=tags[j])
+          next#[i]   = 1
+          stale#[i]  = lost#[j]
         }
-      }
-    } elif found#[lane] == 0 {
-      found#[lane] = 1
-      if complete#[lane] != 0 and rank[lane] != 0 {
-        entries[i] = loads[lane]
-        next#[i]   = 1
-        stale#[i]  = lost#[lane]
       }
     }
   }
-  space    = found
+  for k in 0..<2 {
+    previous[k] = if reset or flush != 0 { line.idle } else { release[k] }
+  }
+  // Reserve room for both halves of a split access before waking retries.
+  full     = U1(occupied + 2*C.loads > n)
   live     = if flush != 0 { 0 } else { next }
   failed   = if flush != 0 { 0 } else { bad }
+  response = if flush != 0 { 0 } else { hit }
+  pending  = if flush != 0 { 0 } else { mark }
   released = stale
 }

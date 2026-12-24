@@ -32,6 +32,7 @@ pub mod LoadQueue<C=cfg.standard>(
   head:u.Index<C>,
   ops:[C.renameWidth]u.Op<C>,
   pc:U64,
+  rarFull:U1,
   rarSpace:Unsigned(bits=C.loads),
   reply:[C.loads]line.Reply,
   reset:Reset,
@@ -46,10 +47,11 @@ pub mod LoadQueue<C=cfg.standard>(
 ) -> (
   again:U1@[],
   blocked:U1@[],
-  complete:Unsigned(bits=C.loads)@[],
   forwarded:U1@[],
   issued:U1@[],
   loads:[C.loads]order.Match<C>@[],
+  oldest:Unsigned(bits=C.robBits + 1)@[],
+  query:Unsigned(bits=C.loads)@[],
   reads:[C.loads]line.Read@[],
   space:U1@[],
   speculative:U1@[],
@@ -71,30 +73,48 @@ pub mod LoadQueue<C=cfg.standard>(
   reg barriers:Unsigned(bits=C.robBits + 1):[reset_pin=reset] = 0
   space = U1(used + C.renameWidth <= n)
   const pred = predict<C>(clock, reset, decode, enable, fire, flush, ops, pc, retry, train, tail=storeTail, resolved)
-  wire retryMask:Unsigned(bits=p) = nil
-  wire miss:Unsigned(bits=p)      = nil
-  wire indices:Unsigned(bits=p*b) = nil
-  const replayQ = replay<C>(clock, reset, flush, again=retryMask, miss, index=indices)
-  mut waitingNext                          = waiting
-  mut best:[p]Unsigned(bits=C.robBits + 1) = nil
-  mut pick:[p]Unsigned(bits=b)             = 0
+  wire retryMask:Unsigned(bits=p)    = nil
+  wire miss:Unsigned(bits=p)         = nil
+  wire indices:Unsigned(bits=p*b)    = nil
+  wire rejected:Unsigned(bits=p)     = nil
+  wire firstPending:Unsigned(bits=b) = nil
+  const replayQ = replay<C>(clock, reset, flush, again=retryMask, miss, index=indices, rejected, firstPending, rarFull)
+  // Include in-flight loads in the writeback frontier until S2 succeeds.
+  reg unfinished:Unsigned(bits=n):[reset_pin=reset] = 0
+  mut oldestIndex:Unsigned(bits=b)          = 0
+  mut pending                               = unfinished
+  mut frontier:Unsigned(bits=C.robBits + 1) = C.robSize
+  mut waitingNext                           = waiting
+  mut best:[p]Unsigned(bits=C.robBits + 1)  = nil
+  mut pick:[p]Unsigned(bits=b)              = 0
   for j in 0..<p {
     best[j] = C.robSize
   }
   for i in 0..<n {
     comptime const j = i%p
-    const op        = queue[i]
-    const rank      = order.distance<C>(head, slot=op.slot)
+    const op   = queue[i]
+    const rank = order.distance<C>(head, slot=op.slot)
+    if unfinished#[i] != 0 and rank < frontier {
+      frontier    = rank
+      oldestIndex = i
+    }
     const dependent = waiting#[i] != 0 and unresolved#[op.store] != 0
     waitingNext#[i] = U1(dependent)
-    if !dependent and ready#[i] != 0 and replayQ.defer#[i] == 0 and busy#[op.base] == 0 and (op.barrier == 0 or rank == 0) and rank
-        < best[j] {
+    if !dependent
+      and ready#[i] != 0
+      and replayQ.defer#[i] == 0
+      and busy#[op.base] == 0
+      and (op.barrier == 0 or rank == 0)
+      and rank < best[j] {
       best[j] = rank
       pick[j] = i
     }
   }
+  oldest       = frontier
+  firstPending = oldestIndex
   mut next                       = ready
   mut replaying:Unsigned(bits=p) = 0
+  mut noEntry:Unsigned(bits=p)   = 0
   mut missed:Unsigned(bits=p)    = 0
   mut idx:Unsigned(bits=p*b)     = nil
   speculative = 0
@@ -129,17 +149,19 @@ pub mod LoadQueue<C=cfg.standard>(
     loads[j] = entry
     const f      = forward[j]
     const deps   = f.unknown != 0
-    const hold   = (rarSpace#[j] == 0 and op.slot != head)
-      or f.blocked != 0
-      or (deps and (op.strict != 0 or room#[j] == 0 or (f.unknown & resolving) != 0))
+    const hazard = f.blocked != 0 or (deps and (op.strict != 0 or room#[j] == 0 or (f.unknown & resolving) != 0))
+    const hold   = hazard or rarSpace#[j] == 0
     const finish = active and (misaligned or (!hold and reply[j].ready != 0))
     const bad    = misaligned or reply[j].bad != 0
     const track  = finish and !bad and deps
-    complete#[j] = U1(finish and !bad)
-    watch[j]     = (valid=U1(track), entry=entry, pending=f.unknown)
-    speculative  |= U1(track)
-    forwarded    |= U1(finish and !bad and f.mask != 0)
-    blocked      |= U1(active and hold)
+    query#[j] = U1(active and !bad and !hazard and reply[j].ready != 0)
+    if finish {
+      pending#[index] = 0
+    }
+    watch[j]    = (valid=U1(track), entry=entry, pending=f.unknown)
+    speculative |= U1(track)
+    forwarded   |= U1(finish and !bad and f.mask != 0)
+    blocked     |= U1(active and hold)
     mut data:U64 = (reply[j].data << (addr#[0..+3] << 3))#[0..+64]
     for k in 0..<8 {
       if f.mask#[k] != 0 {
@@ -169,6 +191,7 @@ pub mod LoadQueue<C=cfg.standard>(
     if active and !finish {
       next#[index]  = 1
       replaying#[j] = 1
+      noEntry#[j]   = U1(rarSpace#[j] == 0)
       missed#[j]    = U1(reply[j].ready == 0)
     }
     valid = if flush != 0 { 0 } else { ((valid << 1) | U1(launch))#[0..<d] }
@@ -184,6 +207,7 @@ pub mod LoadQueue<C=cfg.standard>(
     }
   }
   indices   = idx
+  rejected  = noEntry
   retryMask = replaying
   miss      = missed
   again     = U1(replaying != 0)
@@ -210,6 +234,7 @@ pub mod LoadQueue<C=cfg.standard>(
           strict=pred.prediction[i].strict,
           x=op.inst.x,
         )
+        pending#[end]     = 1
         next#[end]        = 1
         waitingNext#[end] = pred.prediction[i].wait
         end               = (end + 1)%n
@@ -219,10 +244,11 @@ pub mod LoadQueue<C=cfg.standard>(
       }
     }
   }
-  waiting  = if flush != 0 { 0 } else { waitingNext }
-  ready    = if flush != 0 { 0 } else { next }
-  tail     = if flush != 0 { 0 } else { end }
-  first    = if flush != 0 { 0 } else { begin }
-  used     = if flush != 0 { 0 } else { count }
-  barriers = if flush != 0 { 0 } else { ordered }
+  unfinished = if flush != 0 { 0 } else { pending }
+  waiting    = if flush != 0 { 0 } else { waitingNext }
+  ready      = if flush != 0 { 0 } else { next }
+  tail       = if flush != 0 { 0 } else { end }
+  first      = if flush != 0 { 0 } else { begin }
+  used       = if flush != 0 { 0 } else { count }
+  barriers   = if flush != 0 { 0 } else { ordered }
 }

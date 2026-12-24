@@ -1,7 +1,8 @@
-const cfg   = import("../common/pyrope2/XSConfig")
-const line  = import("../cache/pyrope2/Line")
-const order = import("../mem/pyrope2/Order")
-const rar   = import("../mem/pyrope2/LoadQueueRAR.LoadQueueRAR")
+const replay = import("../mem/pyrope2/LoadQueueReplay.LoadQueueReplay")
+const cfg    = import("../common/pyrope2/XSConfig")
+const line   = import("../cache/pyrope2/Line")
+const order  = import("../mem/pyrope2/Order")
+const rar    = import("../mem/pyrope2/LoadQueueRAR.LoadQueueRAR")
 
 // ROB slot 1 is younger than slot 11 across the 12-entry ROB wrap.
 pub mod releaseOrder(clock:Clock, reset:Reset, flush:U1, take:U1, drop:U1, older:U1, mask:U8) -> (failed:U12@[]) {
@@ -11,24 +12,59 @@ pub mod releaseOrder(clock:Clock, reset:Reset, flush:U1, take:U1, drop:U1, older
   mut release:[2]line.Query = nil
   release[0] = line.idle
   release[1] = (key=1, valid=drop)
-  const r = rar<C=cfg.small>(clock, reset, flush, head=10, count=0, loads, release, complete=(older << 1) | take)
+  const r = rar<C=cfg.small>(clock, reset, flush, head=10, oldest=1, loads, release, query=(older << 1) | take)
   failed = r.poison
 }
 test releaseOrder.robWrap {
   mut d = releaseOrder
-  tick 14 {
-    const cycle = clock%5
+  tick 17 {
+    const cycle = clock%6
     d.reset = clock == 0
     d.flush = U1(cycle == 0)
     d.take  = U1(cycle == 1)
-    d.older = U1(cycle == 3)
-    d.drop  = U1(cycle == 2 and clock < 10)
-    d.mask  = if clock < 5 or clock >= 10 { 1 } else { 4 }
+    d.older = U1(cycle == 4)
+    d.drop  = U1(cycle == 2 and clock < 12)
+    d.mask  = if clock < 6 or clock >= 12 { 1 } else { 4 }
     step
-    if clock == 3 or clock == 4 {
+    // Both overlapping and disjoint byte masks match the same line.
+    if cycle >= 4 and clock < 12 {
       assert(d.failed == 2)
     } else {
       assert(d.failed == 0)
+    }
+  }
+}
+
+pub mod retryOrder(clock:Clock, reset:Reset, full:U1, first:U3, send:U2, flush:U1) -> (defer:U8@[]) {
+  // Simultaneous C_RAR rejects on load queue indices 3 and 5.
+  const q = replay<C=cfg.small>(
+    clock,
+    reset,
+    flush,
+    again=send,
+    rarFull=full,
+    firstPending=first,
+    rejected=send,
+    miss=0,
+    index=43,
+  )
+  defer = q.defer
+}
+test retryOrder.wakeup {
+  mut d = retryOrder
+  tick 12 {
+    d.reset = clock == 0
+    d.full  = U1(clock != 6)
+    d.first = if clock >= 4 and clock < 7 { 3 } else { 0 }
+    d.send  = if clock == 1 or clock == 8 { 3 } else { 0 }
+    d.flush = U1(clock == 10)
+    step
+    if (clock >= 1 and clock < 4) or (clock >= 8 and clock < 10) {
+      assert(d.defer == 40)
+    } elif clock == 4 or clock == 5 {
+      assert(d.defer == 32)
+    } else {
+      assert(d.defer == 0)
     }
   }
 }

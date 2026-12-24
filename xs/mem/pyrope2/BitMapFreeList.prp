@@ -1,0 +1,55 @@
+// FreeList.scala keeps two groups of candidates in front of the bitmap.
+// Refill only space visible before this cycle's requests are consumed.
+pub mod BitMapFreeList<N=96, W=3>(
+  clock:Clock,
+  live:Unsigned(bits=N),
+  request:Unsigned(bits=W),
+  reset:Reset,
+) -> (ready:Unsigned(bits=W)@[], slot:[W]Unsigned(bits=std.clog2(N))@[]) {
+  comptime const size = 2*W
+  comptime const b    = std.clog2(size)
+  comptime const c    = std.clog2(size + 1)
+  comptime const mask = (1 << N) - 1
+  cassert(N >= size)
+  reg pool:[size]Unsigned(bits=std.clog2(N))        = nil
+  reg written:Unsigned(bits=size):[reset_pin=reset] = 0
+  reg head:Unsigned(bits=b):[reset_pin=reset]       = 0
+  reg tail:Unsigned(bits=b):[reset_pin=reset]       = 0
+  reg count:Unsigned(bits=c):[reset_pin=reset]      = size
+  reg reserved:Unsigned(bits=N):[reset_pin=reset]   = (1 << size) - 1
+  mut used:Unsigned(bits=c) = 0
+  mut held                  = reserved
+  mut free                  = (live | reserved) ^ mask
+  for i in 0..<W {
+    const index = (head + used)%size
+    const id    = if written#[index] != 0 { pool[index] } else { index }
+    slot[i]   = id
+    ready#[i] = U1(request#[i] == 0 or used < count)
+    if request#[i] != 0 and used < count {
+      held ^= (1 << id)#[0..<N]
+      used += 1
+    }
+  }
+  mut filled:Unsigned(bits=c) = 0
+  for i in 0..<W {
+    if free != 0 and count + i < size {
+      const first = free & ((1 << N) - free)
+      mut id:Unsigned(bits=std.clog2(N)) = 0
+      for k in 0..<N {
+        if first#[k] != 0 {
+          id |= k
+        }
+      }
+      const index = (tail + i)%size
+      pool[index]     = id
+      written#[index] = 1
+      free            ^= first
+      held            |= first
+      filled          += 1
+    }
+  }
+  head     = (head + used)%size
+  tail     = (tail + filled)%size
+  reserved = held
+  count    = (count + filled - used)#[0..<c]
+}

@@ -13,7 +13,7 @@ if [[ $(git -C "$NOOP_HOME" rev-parse HEAD) != d42c05513be1dc1dee9e1541bbcc8bbf8
   exit 1
 fi
 if (($# == 0)); then
-  set -- Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorDivide SSIT LFST StoreData
+  set -- Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorDivide SSIT LFST LoadQueueRAR StoreData
 fi
 for top in "$@"; do
   flags=()
@@ -31,7 +31,7 @@ for top in "$@"; do
       python3 sim2/reference/grant_pair.py "$RTL/GrantBuffer.sv" >"$work/grant_pins.svh"
       area=cache ;;
     VTypeGen|RenameTable|StdFreeList|VectorMove|VectorDivide) area=backend ;;
-    SSIT|LFST) area=mem ;;
+    SSIT|LFST|LoadQueueRAR) area=mem ;;
     *) echo "Unknown block $top" >&2; exit 2 ;;
   esac
   src=$area/pyrope2/$top.prp
@@ -41,6 +41,7 @@ for top in "$@"; do
     RenameTable) pins=rename ;;
     StdFreeList) pins=freelist ;;
     LFST) pins=lfst ;;
+    LoadQueueRAR) pins=rar ;;
     *) pins= ;;
   esac
   if [[ -n $pins ]]; then
