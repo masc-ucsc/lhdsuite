@@ -1,0 +1,93 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const line = import("../../cache/pyrope2/Line")
+const lsu  = import("ScalarAccess")
+
+// The ROB head owns the oldest load. At S2, borrow one or two load
+// ports for the active halves of its 16-byte access. Both halves use
+// the same store-buffer lookup and bank arbiter as ordinary loads.
+pub mod VectorLoad<C=cfg.standard>(
+  clock:Clock,
+  covered:[C.loads]line.Read,
+  fragment:line.Fragment,
+  inject:U16,
+  mem:lsu.Request,
+  reset:Reset,
+  result:[C.loads]line.Reply,
+  scalar:[C.loads]line.Read,
+  valid:U1,
+) -> (
+  bad:U1@[],
+  data:U128@[],
+  faultByte:U4@[],
+  full:U1@[],
+  partial:U1@[],
+  reads:[C.loads]line.Read@[],
+  ready:U1@[],
+  reply:[C.loads]line.Reply@[],
+) {
+  comptime const ports = if C.loads > 1 { 2 } else { 1 }
+  comptime const width = 8*ports
+  const offset = mem.address#[0..<std.clog2(width)]
+  const base   = mem.address ^ offset
+  const packed = fragment.valid != 0
+  const mask   = (fragment.mask << offset)#[0..<width]
+  const active = if packed { mask } else { ((1 << (1 << mem.size)) - 1)#[0..<width] }
+  // Address and mask stay stable through a replay. Consecutive accesses
+  // to the same address each pay the S0 to S2 latency.
+  reg age:Unsigned(bits=std.clog2(C.dCycles + 1)):[reset_pin=reset] = 0
+  const check = valid != 0 and age == C.dCycles
+  mut complete                      = U1(check)
+  mut failed:Unsigned(bits=width)   = 0
+  mut bytes:Unsigned(bits=8*width)  = 0
+  mut supplied:Unsigned(bits=width) = 0
+  reads = scalar
+  reply = result
+  for i in 0..<ports {
+    const need = active#[8*i..+8]
+    if check and need != 0 {
+      reads[i] = if packed {
+        (address=(base + 8*i)#[0..+64], age=0, covered=need ^ 255, size=3, valid=1)
+      } else {
+        (address=mem.address, age=0, covered=0, size=mem.size, valid=1)
+      }
+      reply[i] = (bad=0, data=0, ready=0)
+      complete &= result[i].ready
+      if result[i].bad != 0 {
+        failed#[8*i..+8] = need
+      }
+      bytes#[64*i..+64]  = result[i].data
+      supplied#[8*i..+8] = covered[i].covered & need
+    }
+  }
+  // LoadUnitDataPath shifts the registered S2 payload at S3. Carry
+  // faults with the data even if a drain removes the source entry.
+  const shift  = if packed { offset } else { 0 }
+  const errors = (failed >> shift) | ((active >> shift) & inject)
+  reg live:U1:[reset_pin=reset] = 0
+  reg payload:U128              = nil
+  reg start:U4                  = nil
+  reg failures:U16              = nil
+  data      = payload >> (8*start)
+  ready     = live & valid
+  bad       = U1(failures != 0)
+  faultByte = 0
+  for j in 0..<16 {
+    comptime const k = 15 - j
+    if failures#[k] != 0 {
+      faultByte = k
+    }
+  }
+  live = complete
+  if complete != 0 {
+    payload  = bytes
+    start    = shift
+    failures = errors
+  }
+  full    = U1(check and supplied == active)
+  partial = U1(check and supplied != 0 and supplied != active)
+  if valid == 0 or complete != 0 or ready != 0 {
+    age = 0
+  } elif age < C.dCycles {
+    wrap age += 1
+  }
+}

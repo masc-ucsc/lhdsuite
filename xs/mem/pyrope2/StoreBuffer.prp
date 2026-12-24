@@ -32,7 +32,7 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
   comptime const b = std.clog2(n)
   cassert(n >= 2 and n == 1 << b)
   reg keys:[n]line.Key                         = nil
-  reg masks:[n]U512                            = nil
+  reg masks:[n]U64                             = nil
   reg data:[n]U512                             = nil
   reg live:Unsigned(bits=n):[reset_pin=reset]  = 0
   reg first:Unsigned(bits=b):[reset_pin=reset] = 0
@@ -41,7 +41,7 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
   const pop = live != 0 and done != 0
   empty  = U1(live == 0)
   drain  = (address=keys[first] << 6, command=cmd.store, data=0, size=3, store=1)
-  update = (bits=data[first], mask=masks[first], valid=U1(live != 0))
+  update = (bits=data[first], mask=line.enables<N=64>(lanes=masks[first]), valid=U1(live != 0))
   mut pos = tail
   mut hit = false
   for i in 0..<n {
@@ -58,17 +58,12 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
     mut value  = reply[j].data
     for i in 0..<n {
       if live#[i] != 0 and keys[i] == addr#[6..+58] {
-        const mask = (masks[i] >> shift)#[0..+64]
+        const mask = (masks[i] >> addr#[0..+6])#[0..+8]
         const bits = (data[i] >> shift)#[0..+64]
-        for k in 0..<8 {
-          if mask#[8*k] != 0 {
-            lookup.covered#[k] = 1
-          }
-        }
-        forwarded |= U1(
-          reads[j].valid != 0 and reply[j].ready != 0 and reply[j].bad == 0 and (mask & line.mask(size=reads[j].size)) != 0
-        )
-        value     = value ^ ((value ^ bits) & mask)
+        const need = ((1 << (1 << reads[j].size)) - 1)#[0..+8] & (reads[j].covered ^ 255)
+        lookup.covered |= mask
+        forwarded      |= U1(reads[j].valid != 0 and reply[j].ready != 0 and reply[j].bad == 0 and (mask & need) != 0)
+        value          = line.overlay(prior=value, value=bits, lanes=mask)
       }
     }
     request[j] = lookup
@@ -85,19 +80,14 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
     wrap first += 1
   }
   if take and !bad {
-    const shift = mem.address#[0..+6] << 3
-    mut enabled:U128 = line.mask(size=mem.size)
-    if fragment.valid != 0 {
-      for i in 0..<16 {
-        enabled#[i*8..+8] = if fragment.mask#[i] != 0 { 255 } else { 0 }
-      }
-    }
-    const value = if fragment.valid != 0 { fragment.bits } else { mem.data }
-    const mask  = (enabled << shift)#[0..+512]
-    const bits  = (value << shift)#[0..+512]
-    const old   = if hit { data[pos] } else { 0 }
+    const shift   = mem.address#[0..+6] << 3
+    const enabled = if fragment.valid != 0 { fragment.mask } else { ((1 << (1 << mem.size)) - 1)#[0..+8] }
+    const value   = if fragment.valid != 0 { fragment.bits } else { mem.data }
+    const mask    = (enabled << mem.address#[0..+6])#[0..+64]
+    const bits    = (value << shift)#[0..+512]
+    const old     = if hit { data[pos] } else { 0 }
     keys[pos]  = key
-    data[pos]  = old ^ ((old ^ bits) & mask)
+    data[pos]  = line.overlay<N=64>(prior=old, value=bits, lanes=mask)
     masks[pos] = if hit { masks[pos] | mask } else { mask }
     next#[pos] = 1
     if !hit {

@@ -5,8 +5,9 @@ import shutil
 
 XS = Path(__file__).resolve().parents[2]
 IMAGES = XS / 'programs'
+FORWARD = ['s2s', 's2v', 'v2s', 'v2v', 'mixed', 'partial', 'lowpart', 'warm']
 DEFAULT = ['dependent', 'hot', 'conflict', 'throughput', 'divide', 'integer', 'replay', 'vector', 'vindex', 'vmove',
-           'vscalar', 'vmask', 'vquot']
+           'vscalar', 'vmask', 'vquot', *FORWARD]
 
 
 def source(name):

@@ -1,0 +1,78 @@
+const cfg    = import("../../common/pyrope2/XSConfig")
+const line   = import("../../cache/pyrope2/Line")
+const buffer = import("../../mem/pyrope2/StoreBuffer.StoreBuffer")
+const load   = import("../../mem/pyrope2/VectorLoad.VectorLoad")
+
+// Present a store-buffer entry, a younger SQ overlay and the D-cache
+// word to the same byte selectors used by the scalar and vector paths.
+pub mod Forward(
+  cache:U128,
+  clock:Clock,
+  drain:U1,
+  fault:U16,
+  hit:U1,
+  lane:U2,
+  mask:U16,
+  newest:U16,
+  offset:U4,
+  push:U1,
+  requested:U16,
+  reset:Reset,
+  sq:U128,
+  store:U128,
+  valid:U1,
+) -> (bad:U1@[], data:U128@[], first:U4@[], full:U1@[], issued:U2@[], partial:U1@[], ready:U1@[], scalarReady:U2@[]) {
+  const C    = cfg.standard
+  const base = 0x80000400 + (lane << 4)
+  mut scalar:[C.loads]line.Read   = nil
+  mut replies:[C.loads]line.Reply = nil
+  wire covered:[C.loads]line.Read = nil
+  wire result:[C.loads]line.Reply = nil
+  for i in 0..<C.loads {
+    scalar[i]  = (address=0x80000500, age=5, covered=0, size=3, valid=1)
+    replies[i] = (bad=0, data=0, ready=hit)
+  }
+  const read = load<C>(
+    clock,
+    reset,
+    valid,
+    scalar,
+    result,
+    covered,
+    inject=fault,
+    mem=(address=base + offset, command=0, data=0, size=0, store=0),
+    fragment=(bits=0, mask=requested, valid=1),
+  )
+  mut selector = read.reads
+  for i in 0..<2 {
+    selector[i].covered |= newest#[8*i..+8]
+    replies[i].data     = cache#[64*i..+64]
+  }
+  const sb = buffer<C>(
+    clock,
+    reset,
+    run=1,
+    enable=1,
+    fault=0,
+    valid=push,
+    done=drain,
+    mem=(address=base, command=1, data=0, size=3, store=1),
+    fragment=(bits=store, mask=mask, valid=1),
+    reads=selector,
+    reply=replies,
+  )
+  mut forwarded = sb.result
+  for i in 0..<2 {
+    forwarded[i].data = line.overlay(prior=sb.result[i].data, value=sq#[64*i..+64], lanes=newest#[8*i..+8])
+    issued#[i]        = U1(read.reads[i].age == 0)
+    scalarReady#[i]   = read.reply[i].ready
+  }
+  covered = sb.request
+  result  = forwarded
+  data    = read.data
+  ready   = read.ready
+  full    = read.full
+  partial = read.partial
+  bad     = read.bad
+  first   = read.faultByte
+}

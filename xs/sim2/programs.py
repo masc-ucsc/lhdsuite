@@ -2,6 +2,8 @@
 import sys
 from pathlib import Path
 
+from ipc.prepare import FORWARD, source
+
 ROOT = Path(__file__).resolve().parents[1] / 'programs'
 
 
@@ -26,11 +28,16 @@ test Boot.{name}{'Training' if training else 'Long' if long else ''} {{
   step
   d.reset=false
   d.load=1''')
+    if name == 'partial':
+        print('  d.slot=136\n  d.word=0\n  step\n  d.slot=137\n  step')
     for i in range(0, len(image), 8):
         word = int.from_bytes(image[i:i+8], 'little')
         print(f'  d.slot={i//8}\n  d.word={word:#x}\n  step')
     print('  d.load=0')
     print('  const recover=' + ('true' if name in ('machine', 'machineBase') else 'false'))
+    # The injected fault is at byte 8 of the four-element e32 load.
+    # An aligned wide request can cover that byte before vstart reaches 2.
+    inject = '(256 >> (4*d.vstart#[0..+2]))#[0..+16]' if ooo else 'U1(d.vstart==2)'
     print('''  mut served=false
   mut finished=false
   mut count:U32=0
@@ -43,7 +50,7 @@ test Boot.{name}{'Training' if training else 'Long' if long else ''} {{
     d.dataEnable=U1(clock%8>=3)
     if recover {
       if d.present!=0 and d.pc==0x80000100 {served=true}
-      d.injectFault=U1(!served and d.vstart==2 and d.request!=0 and d.store==0)
+      d.injectFault=if !served and d.request!=0 and d.store==0 and d.vstart<=2 { ''' + inject + ''' } else { 0 }
     }
     step
     if !finished {
@@ -54,6 +61,7 @@ test Boot.{name}{'Training' if training else 'Long' if long else ''} {{
     }
     if !finished and d.trap!=0 {
       puts("trap at {d.pc} cause {d.cause} tval {d.tval} after {count} retired")
+      if d.cause==5 {assert(d.tval==0x80000408,"fault address inside load beat")}
       if d.cause==3 {finished=true}
       else {assert(recover and (d.cause==2 or d.cause==5))}
     }
@@ -69,6 +77,10 @@ test Boot.{name}{'Training' if training else 'Long' if long else ''} {{
             print('  assert((seen & 14)==0,"speculation disabled")')
         elif training or long:
             print('  assert((seen & 14)==14,"speculate, detect and replay")')
+    if ooo and name in ('s2v', 'v2v', 'mixed'):
+        print('  assert(seen#[4]!=0,"fully forwarded vector load")')
+    if ooo and name == 'partial':
+        print('  assert(seen#[5]!=0,"partially forwarded vector load")')
     if name == 'throughput':
         print('  assert(count==426)')
         if ooo:
@@ -99,7 +111,7 @@ if __name__ == '__main__':
     print('const cfg=import("../common/pyrope2/XSConfig")')
     print(f'const system=import("../core/pyrope2/{module}.{module}")')
     print('''
-pub mod Boot(clock:Clock,reset:Reset,run:U1,load:U1,slot:U9,word:U64,fetchEnable:U1,dataEnable:U1,injectFault:U1)
+pub mod Boot(clock:Clock,reset:Reset,run:U1,load:U1,slot:U9,word:U64,fetchEnable:U1,dataEnable:U1,injectFault:FAULTWIDTH)
  -> (events:U8@[],present:U1@[],retired:U16@[],pc:U64@[],trap:U1@[],cause:U64@[],tval:U64@[],vstart:U17@[],request:U1@[],store:U1@[],readback:U64@[]) {
   const profile=CONFIG
   const cpu=system<C=profile>(clock,reset,run,load,slot,word,fetchEnable,dataEnable,injectFaultPROBE)
@@ -120,12 +132,15 @@ pub mod Boot(clock:Clock,reset:Reset,run:U1,load:U1,slot:U9,word:U64,fetchEnable
   request=cpu.request
   store=cpu.store
   readback=cpu.readback
-}'''.replace('CONFIG', config)
+}'''.replace('CONFIG', config).replace('FAULTWIDTH', 'U16' if ooo else 'U1')
        .replace('PROBE', ',probe=0,probeKey=0' if ooo else '')
-       .replace('EVENTS', '(cpu.lsq.replay<<3)|(cpu.lsq.violation<<2)|(cpu.lsq.speculative<<1)|cpu.lsq.forwarded' if ooo else '0')
+       .replace('EVENTS', '(cpu.vectorPartial<<5)|(cpu.vectorFull<<4)|(cpu.lsq.replay<<3)|(cpu.lsq.violation<<2)|(cpu.lsq.speculative<<1)|cpu.lsq.forwarded' if ooo else '0')
        .replace('PRESENT', 'U1(cpu.occupancy!=0)' if ooo else '1')
        .replace('RETIRED', 'cpu.retired' if ooo else 'cpu.commit'))
-    for path in sorted(ROOT.glob('*.hex')):
+    images = sorted(ROOT.glob('*.hex'))
+    if profile not in ('base', 'oooBase', 'oooWait'):
+        images.extend(source(name) for name in FORWARD)
+    for path in images:
         if (path.stem == 'machineBase') != (profile in ('base', 'oooBase')):
             continue
         vlen = 256 if profile in ('wide', 'ooo256') else 128

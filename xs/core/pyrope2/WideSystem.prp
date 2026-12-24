@@ -1,3 +1,4 @@
+const vload  = import("../../mem/pyrope2/VectorLoad.VectorLoad")
 const buffer = import("../../mem/pyrope2/StoreBuffer.StoreBuffer")
 const lsu    = import("../../mem/pyrope2/ScalarAccess")
 const order  = import("../../mem/pyrope2/Order")
@@ -17,7 +18,8 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   word:U64,
   fetchEnable:U1,
   dataEnable:U1,
-  injectFault:U1,
+  // Byte mask relative to a vector load. Bit zero faults a scalar transfer.
+  injectFault:U16,
   probe:U1,
   probeKey:line.Key,
 ) -> (
@@ -29,6 +31,9 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   lsq:order.Events@[],
   snoop:line.Block@[],
   combined:U1@[],
+  vectorFull:U1@[],
+  vectorPartial:U1@[],
+  vectorRead:U1@[],
   pcs:Unsigned(bits=64*C.commitWidth)@[],
   values:Unsigned(bits=64*C.commitWidth)@[],
   dest:Unsigned(bits=5*C.commitWidth)@[],
@@ -49,6 +54,8 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   comptime const lanes = C.decodeWidth
   wire packet:Unsigned(bits=32*lanes)                  = nil
   wire available:Unsigned(bits=std.clog2(4*lanes + 1)) = nil
+  wire faultByte:U4                                    = nil
+  wire payload:U128                                    = nil
   wire response:line.Reply                             = nil
   wire fetched:U1                                      = nil
   wire reply:[C.loads]line.Reply                       = nil
@@ -56,7 +63,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   wire drained:U1                                      = nil
   wire done:U1                                         = nil
   wire fromCache:[C.loads]line.Reply                   = nil
-  const cpu = core<C>(
+  const cpu        = core<C>(
     drained,
     reply,
     release,
@@ -66,25 +73,40 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     packet,
     available,
     memReady=response.ready,
-    memData=response.data,
+    memData=payload,
     memFault=response.bad,
+    faultByte,
   )
-  const sb  = buffer<C=C, words=words>(
+  const loadVector = U1(cpu.request != 0 and cpu.mem.command == 0)
+  wire merged:[C.loads]line.Reply = nil
+  wire covered:[C.loads]line.Read = nil
+  const vlane = vload<C>(
+    clock,
+    reset,
+    valid=loadVector,
+    inject=injectFault,
+    mem=cpu.mem,
+    fragment=cpu.fragment,
+    scalar=cpu.reads,
+    covered,
+    result=merged,
+  )
+  const sb    = buffer<C=C, words=words>(
     clock,
     reset,
     run,
     enable=dataEnable,
-    fault=injectFault,
+    fault=injectFault#[0],
     valid=cpu.request & cpu.plainStore,
     mem=cpu.mem,
     fragment=cpu.fragment,
     done,
-    reads=cpu.reads,
+    reads=vlane.reads,
     reply=fromCache,
   )
   drained  = sb.empty
   combined = sb.merged
-  const direct          = cpu.request & (cpu.plainStore ^ 1)
+  const direct          = cpu.request & (cpu.plainStore ^ 1) & (loadVector ^ 1)
   const req:lsu.Request = if sb.empty != 0 { cpu.mem } else { sb.drain }
   const cache           = memory.Hierarchy<C=C, words=words>(
     clock,
@@ -94,7 +116,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     slot,
     word,
     enable=dataEnable,
-    injectFault=injectFault & sb.empty,
+    injectFault=injectFault#[0] & sb.empty & (loadVector ^ 1),
     serial=direct | (sb.empty ^ 1),
     mem=req,
     update=sb.update,
@@ -104,7 +126,12 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   )
   packet        = cache.packet
   fromCache     = cache.reply
-  reply         = sb.result
+  covered       = sb.request
+  merged        = sb.result
+  reply         = vlane.reply
+  vectorFull    = vlane.full
+  vectorPartial = vlane.partial
+  vectorRead    = loadVector & vlane.ready
   done          = cache.commit.ready
   snoop         = cache.snoop
   release       = cache.release
@@ -113,22 +140,27 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   available     = cache.available
   // A drain response belongs to the buffer. Direct requests wait
   // for their own turn even during a multi-element store.
-  response = if cpu.plainStore != 0 { sb.accept } elif sb.empty != 0 { cache.commit } else { (bad=0, data=0, ready=0) }
-  fetched  = cache.ready
-  events   = cache.events
-  readback = cache.readback
-  pc       = cpu.pc
-  commit   = U1(cpu.retired != 0)
-  rd       = cpu.arch[0].rd
-  result   = cpu.arch[0].value
-  trap     = cpu.trap
-  cause    = cpu.cause
-  tval     = cpu.tval
-  vl       = cpu.vl
-  vstart   = cpu.vstart
-  request  = cpu.request
-  address  = cpu.mem.address
-  store    = cpu.mem.store
+  response  = if loadVector != 0 { (bad=vlane.bad, data=0, ready=vlane.ready) }
+    elif cpu.plainStore != 0 { sb.accept }
+    elif sb.empty != 0 { cache.commit }
+    else { (bad=0, data=0, ready=0) }
+  faultByte = if loadVector != 0 { vlane.faultByte } else { 0 }
+  payload   = if loadVector != 0 { vlane.data } else { response.data }
+  fetched   = cache.ready
+  events    = cache.events
+  readback  = cache.readback
+  pc        = cpu.pc
+  commit    = U1(cpu.retired != 0)
+  rd        = cpu.arch[0].rd
+  result    = cpu.arch[0].value
+  trap      = cpu.trap
+  cause     = cpu.cause
+  tval      = cpu.tval
+  vl        = cpu.vl
+  vstart    = cpu.vstart
+  request   = cpu.request
+  address   = cpu.mem.address
+  store     = cpu.mem.store
 
   retired   = cpu.retired
   issued    = cpu.issued

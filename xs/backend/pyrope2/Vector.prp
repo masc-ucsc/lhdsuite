@@ -24,7 +24,8 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   active:U1,
   b:U64,
   clock:Clock,
-  memData:U64,
+  faultByte:U4,
+  memData:U128,
   memFault:U1,
   memReady:U1,
   reset:Reset,
@@ -244,7 +245,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     mask=regs[0],
     size=elementSize,
     vm,
-    valid=U1(buffered and issue and needs and op == 39 and access.unit and access.last == 0),
+    valid=U1(buffered and issue and needs and memory and access.unit and access.last == 0 and !access.faultFirst),
   )
   fragment = chunk.fragment
   const following = if parallel { group.next } elif fragment.valid != 0 { chunk.next } else { index + 1 }
@@ -267,7 +268,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     vta=kind#[6],
   )
   // Element-serial operations leave masked and tail lanes undisturbed.
-  const output = if memory { memData }
+  const output = if memory { memData#[0..+64] }
     elif fromInt or move.insert { a }
     elif move.active { if move.outside { 0 } else { first } }
     elif prefix { seq.bit }
@@ -276,9 +277,23 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     else { calc.result }
   const bits   = if predicate { 1 } else { alu.mask(size=elementSize) }
   const change = if compress { second#[0] != 0 } else { enabled and !move.keep and !count }
-  // Delay the architectural write until all source registers have
-  // been read. A reduction destination may overlap either source.
-  if progress and body and reduction {
+  // A fault inside a beat commits only whole elements before it.
+  const beatFault = issue and needs and op == 7 and fragment.valid != 0 and memReady != 0 and memFault != 0
+  const completed = (faultByte >> elementSize) << elementSize
+  if (progress or beatFault) and body and op == 7 and fragment.valid != 0 {
+    // Load beats arrive right-justified. Preserve masked bytes, earlier
+    // beats in this register, and elements before vstart.
+    mut lanes:U128 = 0
+    for i in 0..<16 {
+      if fragment.mask#[i] != 0 and (!beatFault or i < completed) {
+        lanes#[8*i..+8] = 255
+      }
+    }
+    const replace  = (lanes << dest.shift)#[0..<C.vlen]
+    const incoming = (memData << dest.shift)#[0..<C.vlen]
+    regs[dest.row] = prior ^ ((prior ^ incoming) & replace)
+  } elif progress and body and reduction {
+    // A reduction destination may overlap either source.
     if last {
       regs[dest.row] = reduced
     }
@@ -307,6 +322,8 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       accum = seq.after
     }
     index = if last { 0 } else { following#[0..<C.vlBits] }
+  } elif beatFault {
+    index = (index + (faultByte >> elementSize))#[0..<C.vlBits]
   } elif setStart != 0 {
     index = startValue#[0..<std.clog2(C.vlen)]
   }

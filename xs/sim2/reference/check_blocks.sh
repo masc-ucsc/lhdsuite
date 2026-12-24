@@ -13,7 +13,7 @@ if [[ $(git -C "$NOOP_HOME" rev-parse HEAD) != d42c05513be1dc1dee9e1541bbcc8bbf8
   exit 1
 fi
 if (($# == 0)); then
-  set -- Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorReduce VectorDivide SSIT LFST LoadQueueRAR StoreData
+  set -- Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorReduce VectorDivide SSIT LFST LoadQueueRAR Forward StoreData
 fi
 for top in "$@"; do
   flags=()
@@ -24,6 +24,7 @@ for top in "$@"; do
         flags+=(-DVECTOR_PATCH)
       fi
       area=backend ;;
+    Forward) area=sim2 ;;
     StoreData)
       if [[ ${VECTOR_PATCH:-0} == 1 ]]; then
         grep -q out_ex_0_bits_data_vstd_activeBytes "$RTL/VStdWrapper.sv" ||
@@ -48,6 +49,7 @@ for top in "$@"; do
     StdFreeList) pins=freelist ;;
     LFST) pins=lfst ;;
     LoadQueueRAR) pins=rar ;;
+    Forward) pins=forward ;;
     *) pins= ;;
   esac
   if [[ -n $pins ]]; then

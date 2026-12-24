@@ -2,6 +2,8 @@
 import argparse
 from pathlib import Path
 
+from ipc.prepare import FORWARD, source
+
 ROOT = Path(__file__).resolve().parents[1] / 'programs'
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -25,7 +27,8 @@ if args.trace:
         $display(",%0h,%0d,%0h",{mask},trap,trap ? cause : 64'b0);'''
 
 print('''module Bench;
-  reg clock=0, reset=1, run=0, load=0, fetchEnable=0, dataEnable=0, injectFault=0;
+  reg clock=0, reset=1, run=0, load=0, fetchEnable=0, dataEnable=0;
+  reg FAULTWIDTH injectFault=0;
   reg [8:0] slot=0;
   reg [63:0] word=0;
   wire [63:0] pc, cause, tval, readback;
@@ -45,10 +48,11 @@ print('''module Bench;
         fetchEnable=(i%4)!=0; dataEnable=(i%8)>=3;
         #1;
         if (PRESENT && pc=='h80000100) served=1;
-        injectFault=recover && !served && vstart==2 && request && !store;
+        injectFault=recover && !served && request && !store ? FAULTMASK : 0;
         #1;
 TRACE
         if (trap) begin
+          if (cause==5 && tval!==64'h80000408) $fatal(1,"wrong fault byte %h",tval);
           if (cause==3) finished=1;
           else if (!recover || (cause!=2 && cause!=5))
             $fatal(1,"unexpected trap pc=%h cause=%h tval=%h",pc,cause,tval);
@@ -59,8 +63,10 @@ TRACE
       run=0; injectFault=0;
     end
   endtask
-  initial begin'''.replace('MODULE', module).replace('PROBE', ".probe(1'b0),.probeKey(58'b0)," if args.wide else '').replace('PRESENT', present).replace('TRACE', trace))
-for path in sorted(ROOT.glob('*.hex')):
+  initial begin'''.replace('MODULE', module)
+    .replace('FAULTWIDTH', '[15:0]' if args.wide else '')
+    .replace('FAULTMASK', "(16'h0100 >> (4*vstart))" if args.wide else "(vstart==2)").replace('PROBE', ".probe(1'b0),.probeKey(58'b0)," if args.wide else '').replace('PRESENT', present).replace('TRACE', trace))
+for path in [*sorted(ROOT.glob('*.hex')), *(source(name) for name in FORWARD)]:
     name = path.stem
     if name == 'machineBase':
         continue
@@ -69,6 +75,8 @@ for path in sorted(ROOT.glob('*.hex')):
     # Speculative fetch may read past the image. Clear the entire SRAM per boot.
     print('    for (i=0;i<512;i=i+1) begin slot=i; step; end')
     data = bytes.fromhex(path.read_text())
+    if name == 'partial':
+        print('    slot=136; word=0; step; slot=137; step;')
     for i in range(0, len(data), 8):
         value = int.from_bytes(data[i:i+8], 'little')
         print(f"    slot={i//8}; word=64'h{value:x}; step;")

@@ -118,7 +118,8 @@ def check_reference(status, trace):
 # Bit order in Monitor.prp. Signals are concurrent observations, not
 # transaction identifiers or an attribution to the retiring instruction.
 SIGNALS = ('iMiss', 'dMiss', 'l2Miss', 'l2Hit', 'iFill', 'dFill',
-           'bankConflict', 'sliceConflict', 'flush', 'replay', 'forwarded', 'prefetch')
+           'bankConflict', 'sliceConflict', 'flush', 'replay', 'forwarded', 'prefetch',
+           'vectorFull', 'vectorPartial', 'vectorRead')
 
 
 def reference_events(trace):
