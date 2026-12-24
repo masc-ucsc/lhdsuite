@@ -1,3 +1,4 @@
+const moves    = import("VectorMove.VectorMove")
 const compare  = import("VectorCompare.VectorCompare")
 const indices  = import("VectorIndex.VectorIndex")
 const lsu      = import("../../mem/pyrope2/VectorAccess")
@@ -13,7 +14,7 @@ comb position<C>(base:U5, bit:Bool, idx:Unsigned(bits=C.vlBits), size:U2) -> (ro
   row   = (base + (offset >> std.clog2(C.vlen)))#[0..+5]
   shift = offset#[0..<std.clog2(C.vlen)]
 }
-// Index, comparison and division process one register per cycle. The host holds x and both
+// Moves, indices, comparisons and division process one register per step. The host holds x and both
 // scalar operands until done. An access fault preserves the failing vstart.
 pub mod Vector<C=cfg.standard>(
   a:U64,
@@ -82,7 +83,7 @@ pub mod Vector<C=cfg.standard>(
   const toInt       = fn == 16 and form == 2 and vs1 == 0 and vm != 0
   const fromInt     = !memory and fn == 16 and form == 6 and vs2 == 0 and vm != 0
   const vid         = op == 0x57 and form == 2 and fn == 20 and vs1 == 17 and vs2 == 0
-  const merge       = !mv and fn == 23
+  const merge       = op == 0x57 and (form == 0 or form == 3 or form == 4) and fn == 23
   const reduction   = form == 2 and fn < 8
   const bitOp       = form == 2 and fn >= 24 and fn <= 31
   const count       = form == 2 and fn == 16 and (vs1 == 16 or vs1 == 17)
@@ -93,7 +94,7 @@ pub mod Vector<C=cfg.standard>(
   const fold        = reduction or scan or compress
   const compareMask = op == 0x57 and !mv and fn >= 24 and fn <= 31
   const predicate   = prefix or compareMask or bitOp
-  const parallel    = vid or compareMask or divide
+  const parallel    = vid or compareMask or divide or merge
   const maskBit     = regs[0]#[index#[0..<std.clog2(C.vlen)]]
   const enabled     = vm != 0 or maskBit != 0 or merge
   const single      = fromInt or toInt
@@ -132,7 +133,7 @@ pub mod Vector<C=cfg.standard>(
     elif form == 3 { vs1#sext[0..+5]#[0..+64] }
     elif form == 4 or form == 6 { a }
     else { second }
-  const calc       = alu.element(a=first, b=operand, d=previous, fn, form, size=sew, select=vm | maskBit)
+  const calc       = alu.element(a=first, b=operand, d=previous, fn, form, size=sew)
   const srcOk      = (bitOp or single or scan or vid or vt.aligned(base=vs2, scale=lmul))
     and (
       (
@@ -152,7 +153,7 @@ pub mod Vector<C=cfg.standard>(
     !(iota or move.up) or disjoint
   }
   const arith      = op == 0x57
-    and (calc.legal != 0 or divide or single or vid or move.active or scan or compress)
+    and (calc.legal != 0 or merge or divide or single or vid or move.active or scan or compress)
     and srcOk
     and dstOk
     and safe
@@ -166,16 +167,17 @@ pub mod Vector<C=cfg.standard>(
   const shorten    = access.faultFirst and index != 0 and needs and memReady != 0 and memFault != 0
   // All lanes run, including inactive lanes. The mask is applied at
   // writeback. A scalar divisor broadcasts its low SEW bits.
-  const startDiv = issue and divide and body
-  mut divisor:Unsigned(bits=C.vlen) = regs[right.row]
-  for k in 0..<4 {
-    if form == 6 and sew == k {
-      comptime const width = 8 << k
-      for i in 0..<(C.vlen/width) {
-        divisor#[i*width..+width] = a#[0..+width]
-      }
-    }
-  }
+  const startDiv  = issue and divide and body
+  const moved     = moves<C>(
+    a=regs[left.row],
+    b=regs[right.row],
+    broadcast=U1(form != 0 and form != 2),
+    scalar=operand,
+    index,
+    mask=regs[0],
+    sew,
+    vm,
+  )
   const unit      = division<V=C.vlen>(
     clock,
     reset,
@@ -184,12 +186,23 @@ pub mod Vector<C=cfg.standard>(
     sign=fn#[0],
     flush=U1(!startDiv),
     a=regs[left.row],
-    b=divisor,
+    b=moved.operand,
   )
-  const computed  = if fn#[1] != 0 { unit.remainder } else { unit.quotient }
+  const computed  = if merge { moved.result } elif fn#[1] != 0 { unit.remainder } else { unit.quotient }
   const progress  = issue and (!startDiv or unit.done != 0) and (!needs or shorten or (memReady != 0 and memFault == 0))
   const advance   = !needs or shorten or field == access.last
-  const group     = indices<C>(vid=U1(vid), computed, index, length, sew, vm, vta=kind#[6], vma=kind#[7], mask=regs[0], prior)
+  const group     = indices<C>(
+    vid=U1(vid),
+    computed,
+    index,
+    length,
+    sew,
+    vm=vm | U1(merge),
+    vta=kind#[6],
+    vma=kind#[7],
+    mask=regs[0],
+    prior,
+  )
   const cmp       = compare<C>(
     a=regs[left.row],
     b=regs[right.row],

@@ -13,7 +13,7 @@ if [[ $(git -C "$NOOP_HOME" rev-parse HEAD) != d42c05513be1dc1dee9e1541bbcc8bbf8
   exit 1
 fi
 if (($# == 0)); then
-  set -- Refill L2Slice VTypeGen RenameTable StdFreeList VectorDivide SSIT LFST
+  set -- Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorDivide SSIT LFST
 fi
 for top in "$@"; do
   case "$top" in
@@ -22,7 +22,7 @@ for top in "$@"; do
       python3 sim2/reference/refill_pair.py "$RTL/Directory.sv" lookup >"$work/lookup_pins.svh"
       python3 sim2/reference/grant_pair.py "$RTL/GrantBuffer.sv" >"$work/grant_pins.svh"
       area=cache ;;
-    VTypeGen|RenameTable|StdFreeList|VectorDivide) area=backend ;;
+    VTypeGen|RenameTable|StdFreeList|VectorMove|VectorDivide) area=backend ;;
     SSIT|LFST) area=mem ;;
     *) echo "Unknown block $top" >&2; exit 2 ;;
   esac
