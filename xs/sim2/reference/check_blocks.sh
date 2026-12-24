@@ -8,12 +8,37 @@ work=${WORK:-$(mktemp -d)}
 mkdir -p "$work"
 work=$(realpath "$work")
 echo "Block comparisons in $work"
-WORK="$work/refill" sim2/reference/check_refill.sh
-python3 sim2/reference/rename_pair.py >"$work/rename_pins.svh"
-python3 sim2/reference/lfst_pair.py >"$work/lfst_pins.svh"
-for src in backend/pyrope2/RenameTable.prp mem/pyrope2/SSIT.prp mem/pyrope2/LFST.prp backend/pyrope2/VectorDivide.prp; do
-  top=$(basename "$src" .prp)
+if [[ $(git -C "$NOOP_HOME" rev-parse HEAD) != d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2 ]]; then
+  echo "Expected the pinned XiangShan revision" >&2
+  exit 1
+fi
+if (($# == 0)); then
+  set -- Refill L2Slice VTypeGen RenameTable StdFreeList VectorDivide SSIT LFST
+fi
+for top in "$@"; do
+  case "$top" in
+    Refill) WORK="$work/refill" sim2/reference/check_refill.sh; continue ;;
+    L2Slice)
+      python3 sim2/reference/refill_pair.py "$RTL/Directory.sv" lookup >"$work/lookup_pins.svh"
+      python3 sim2/reference/grant_pair.py "$RTL/GrantBuffer.sv" >"$work/grant_pins.svh"
+      area=cache ;;
+    VTypeGen|RenameTable|StdFreeList|VectorDivide) area=backend ;;
+    SSIT|LFST) area=mem ;;
+    *) echo "Unknown block $top" >&2; exit 2 ;;
+  esac
+  src=$area/pyrope2/$top.prp
+  case "$top" in
+    VTypeGen) pins=vtype ;;
+    RenameTable) pins=rename ;;
+    StdFreeList) pins=freelist ;;
+    LFST) pins=lfst ;;
+    *) pins= ;;
+  esac
+  if [[ -n $pins ]]; then
+    python3 -B "sim2/reference/${pins}_pair.py" >"$work/${pins}_pins.svh"
+  fi
   unit=${top%Table}
+  unit=${unit#Std}
   pair=${unit}Pair
   "${LHD:-lhd}" compile "$src" --workdir "$work/build_$unit" --emit "$work/generated_$top.v" --diag-fmt pretty
   # Give the two elaborations distinct module names in the same simulation.

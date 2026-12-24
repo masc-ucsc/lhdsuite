@@ -1,14 +1,9 @@
 """Connect both eight-wide integer rename tables to the same stimulus."""
+import snapshot_pins
+
 ref = [".clock", ".reset", ".io_redirect(redirect)"]
 port = [".clock", ".reset", ".redirect", ".old", ".free", ".result"]
-for name, signal in (("snptEnq", "enq"), ("snptDeq", "deq"),
-                     ("useSnpt", "useSaved"), ("snptSelect", "sel")):
-    ref.append(f".io_snpt_{name}({signal})")
-    field = "select" if signal == "sel" else signal
-    port.append(f".\\control.{field} ({signal})")
-for i in range(4):
-    ref.append(f".io_snpt_flushVec_{i}(flush[{i}])")
-port.append(".\\control.flush (flush)")
+snapshot_pins.connect(ref, port)
 for i in range(16):
     for name in ("addr", "hold"):
         ref.append(f".io_readPorts_{i}_{name}({name}[{i}])")

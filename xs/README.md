@@ -121,10 +121,26 @@ After building the DefaultConfig emulator below, run `sim2/reference/check_block
 | Block | Compared behavior | Extent |
 |---|---|---|
 | Vector integer divider | Input ready, latency pulse and count, output valid, quotient, remainder and flush | 3,661 completions and 435 cancellations |
+| Vector type decoder | Type before and after each slot, holds, commits, walk and recovery | 262,144 slots over 32,768 cycles |
+| Integer free list | All eight candidate tags, available count and allocation readiness | 23,296 cycles with 558 blocked cycles and 256 redirects |
 | Integer rename table | Read holds, write collisions, bypass, old mappings, frees, redirects and saved snapshots | 16,384 cycles with 512 redirects |
 | Store set ID table | Eight registered reads, labels on valid hits, strict state, violation updates and timeout sweeps | 311,776 port samples after reset |
 | Last fetched store table | All eight wait decisions, strict flags and SQ pointers, two issue ports, CSR controls and recovery | 32,764 cycles with 574 redirects |
+| L2 slice hit path | S1 acceptance, S3 hit or miss, bank hazards, final grant cycle, source and data | 8,192 hits, 16 misses, 4,096 stalls and 8,192 grants |
 | L2 directory | Refill selections, conflicts and retry timing | 4,075 responses with 31 retries |
+
+Pass module names to rerun individual tests. For example, from this directory run
+
+```sh
+sim2/reference/check_blocks.sh VTypeGen VectorDivide
+sim2/reference/check_blocks.sh RenameTable StdFreeList
+sim2/reference/check_blocks.sh SSIT LFST
+sim2/reference/check_blocks.sh Refill L2Slice
+```
+
+The [slice test](sim2/reference/L2SlicePair.sv) fills all eight ways of 1,024 sets. It connects the upstream Directory to GrantBuffer through a test adapter that constructs an uncontended S5 GrantData from each S3 hit. It checks the cycle and payload of the completed two-beat transfer against the Pyrope slice. It leaves MainPipe, competing tasks, D backpressure and the outer miss response untested. The [bank test](sim2/reference/BankPair.sv) checks the data array separately.
+
+The vector decoder sweep places a legal configuration before each reserved immediate. A separate reproducer chains a reserved LMUL of 4 into an instruction that keeps VL. Run `"$WORK/obj_VTypeGen/VVTypeGenPair" +reserved_chain` after setting WORK and running the VTypeGen test. It fails in cycle zero at lane five with instruction `0xc0507057`. The pinned RTL returns `0x005` and Pyrope returns `0x105`. XiangShan's VlmaxField omits the reserved LMUL pattern, so the intermediate VL maximum is unspecified. Pyrope uses zero and sets the illegal bit on the next instruction. This remains an open discrepancy.
 
 The block tests isolate these interfaces. They leave the timing of the surrounding queues and pipelines to the whole-core diagnostic. Use `sim2/reference/check_refill.sh` to run just the L2 directory check. This compares the two stages of retry signaling, occupied masks and selected ways against the generated Directory RTL. It exercises all 16 MSHR inputs and concurrent S3 decisions with invalid metadata. The test isolates directory behavior from the sources of MSHR status and from replacement history.
 
