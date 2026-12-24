@@ -2,7 +2,7 @@
 # Run after building the pinned DefaultConfig documented in ../ipc/README.md.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-rtl=${NOOP_HOME:?Set NOOP_HOME to the XiangShan checkout}/build/rtl
+rtl=${RTL:-${NOOP_HOME:?Set NOOP_HOME to the XiangShan checkout}/build/rtl}
 [[ $(git -C "$NOOP_HOME" rev-parse HEAD) == d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2 ]]
 work=${WORK:-$(mktemp -d)}
 mkdir -p "$work"

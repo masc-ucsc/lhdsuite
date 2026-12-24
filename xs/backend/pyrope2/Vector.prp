@@ -1,3 +1,4 @@
+const indices  = import("VectorIndex.VectorIndex")
 const lsu      = import("../../mem/pyrope2/VectorAccess")
 const division = import("Divide")
 const perm     = import("VectorPermute")
@@ -6,17 +7,12 @@ const vt       = import("VTypeGen")
 const alu      = import("VectorALU")
 
 // Split a group-relative index into an architectural register and bit offset.
-comb position<C>(
-  base:U5,
-  bit:Bool,
-  idx:Unsigned(bits=C.vlBits),
-  size:U2,
-) -> (row:U5, shift:Unsigned(bits=std.clog2(C.vlen))) {
+comb position<C>(base:U5, bit:Bool, idx:Unsigned(bits=C.vlBits), size:U2) -> (row:U5, shift:Unsigned(bits=std.clog2(C.vlen))) {
   const offset = if bit { idx } else { idx << (size + 3) }
   row   = (base + (offset >> std.clog2(C.vlen)))#[0..+5]
   shift = offset#[0..<std.clog2(C.vlen)]
 }
-// At most one element commits per cycle. The host holds x and both
+// VID writes one destination register per cycle. The host holds x and both
 // scalar operands until done. An access fault preserves the failing vstart.
 pub mod Vector<C=cfg.standard>(
   a:U64,
@@ -87,7 +83,7 @@ pub mod Vector<C=cfg.standard>(
   const divide      = !memory and mv and fn >= 32 and fn <= 35
   const toInt       = fn == 16 and form == 2 and vs1 == 0 and vm != 0
   const fromInt     = !memory and fn == 16 and form == 6 and vs2 == 0 and vm != 0
-  const vid         = form == 2 and fn == 20 and vs1 == 17 and vs2 == 0
+  const vid         = op == 0x57 and form == 2 and fn == 20 and vs1 == 17 and vs2 == 0
   const merge       = !mv and fn == 23
   const reduction   = form == 2 and fn < 8
   const bitOp       = form == 2 and fn >= 24 and fn <= 31
@@ -141,9 +137,7 @@ pub mod Vector<C=cfg.standard>(
     and (
       (
         form != 0 and form != 2
-      ) or fold or bitOp or toInt or vid or (
-          rightScale >= -3 and rightScale <= 3 and vt.aligned(base=vs1, scale=rightScale)
-        )
+      ) or fold or bitOp or toInt or vid or (rightScale >= -3 and rightScale <= 3 and vt.aligned(base=vs1, scale=rightScale))
     )
   const dstOk      = predicate or reduction or single or count or vt.aligned(base=vd, scale=lmul)
   const goodMask   = vm != 0 or ((vd != 0 or predicate or reduction or count or op == 39) and !bitOp)
@@ -165,9 +159,7 @@ pub mod Vector<C=cfg.standard>(
     and (!merge or vm == 0 or vs2 == 0)
     and (!fold or index == 0 or reducing != 0)
   const okay       = C.hasVPU
-    and (
-      set or (access.legal and (access.whole or (kind#[8] == 0 and goodMask))) or (kind#[8] == 0 and goodMask and arith)
-    )
+    and (set or (access.legal and (access.whole or (kind#[8] == 0 and goodMask))) or (kind#[8] == 0 and goodMask and arith))
   const body       = index < limit and (!fromInt or index == 0)
   const issue      = active != 0 and okay
   const needs      = memory and body and enabled
@@ -175,9 +167,11 @@ pub mod Vector<C=cfg.standard>(
   // Vector funct6 encodes signedness with the opposite polarity from DIV.
   const startDiv = issue and divide and body and enabled
   div = (active=U1(startDiv), a=first, b=operand, fn=fn#[0..+2] ^ 1, size=sew)
-  const progress = issue and (!startDiv or divReady != 0) and (!needs or shorten or (memReady != 0 and memFault == 0))
-  const advance  = !needs or shorten or field == access.last
-  const last     = advance and (shorten or set or single or index + 1 >= limit)
+  const progress  = issue and (!startDiv or divReady != 0) and (!needs or shorten or (memReady != 0 and memFault == 0))
+  const advance   = !needs or shorten or field == access.last
+  const group     = indices<C>(index, length, sew, vm, vta=kind#[6], vma=kind#[7], mask=regs[0], prior)
+  const following = if vid { group.next } else { index + 1 }
+  const last      = advance and (shorten or set or single or following >= limit or (vid and !body))
   legal   = U1(okay)
   request = U1(issue and needs)
   store   = U1(op == 39)
@@ -198,11 +192,10 @@ pub mod Vector<C=cfg.standard>(
   value   = if set { config.length } elif count { seq.after } else { alu.extend(x=first, size=sew) }
   done    = U1(progress and last)
 
-  // Undisturbed is also a legal implementation of mask/tail agnostic.
+  // Element-serial operations leave masked and tail lanes undisturbed.
   const reduced = if enabled { calc.result } else { operand }
   const output  = if memory { memData }
     elif divide { divValue }
-    elif vid { index }
     elif fromInt or move.insert { a }
     elif move.active { if move.outside { 0 } else { first } }
     elif prefix { seq.bit }
@@ -212,7 +205,9 @@ pub mod Vector<C=cfg.standard>(
     else { calc.result }
   const bits    = if predicate { 1 } else { alu.mask(size=elementSize) }
   const change  = if reduction { last } elif compress { second#[0] != 0 } else { enabled and !move.keep and !count }
-  if progress and !shorten and body and change and !set and !toInt and op != 39 {
+  if progress and !shorten and body and vid {
+    regs[dest.row] = group.result
+  } elif progress and !shorten and body and change and !set and !toInt and op != 39 {
     const clear  = (bits << dest.shift)#[0..<C.vlen]
     const insert = ((output & bits) << dest.shift)#[0..<C.vlen]
     regs[dest.row] = (prior & (clear ^ ((1 << C.vlen) - 1))) | insert
@@ -234,7 +229,7 @@ pub mod Vector<C=cfg.standard>(
     } elif scan or compress {
       accum = seq.after
     }
-    index = if last { 0 } else { (index + 1)#[0..<C.vlBits] }
+    index = if last { 0 } else { following#[0..<C.vlBits] }
   } elif setStart != 0 {
     index = startValue#[0..<std.clog2(C.vlen)]
   }

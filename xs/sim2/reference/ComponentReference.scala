@@ -78,4 +78,8 @@ object EmitComponents extends App {
     "--disable-all-randomization", "--strip-debug-info",
     "--lowering-options=disallowLocalVariables,disallowPackedArrays"))
   java.nio.file.Files.writeString(java.nio.file.Paths.get(args.head + ".divider"), divider)
+  val index = ChiselStage.emitSystemVerilog(new IndexReference, firtoolOpts = Array(
+    "--disable-all-randomization", "--strip-debug-info",
+    "--lowering-options=disallowLocalVariables,disallowPackedArrays"))
+  java.nio.file.Files.writeString(java.nio.file.Paths.get(args.head + ".index"), index)
 }

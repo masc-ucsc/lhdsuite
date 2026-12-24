@@ -1,0 +1,67 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+
+// Yunsuan v2 MergeUnit. Begin and end are byte offsets in this
+// register. Active bytes take data. Agnostic bytes take all ones.
+pub comb merge<V=128>(
+  data:Unsigned(bits=V),
+  prior:Unsigned(bits=V),
+  mask:Unsigned(bits=V/8),
+  start:Unsigned(bits=std.clog2(V/8 + 1)),
+  end:Unsigned(bits=std.clog2(V/8 + 1)),
+  vma:U1,
+  vta:U1,
+) -> (active:Unsigned(bits=V/8), result:Unsigned(bits=V)) {
+  result = prior
+  active = 0
+  for i in 0..<(V/8) {
+    const body = i >= start and i < end
+    if body and mask#[i] != 0 {
+      active#[i]       = 1
+      result#[8*i..+8] = data#[8*i..+8]
+    } elif (body and vma != 0) or (i >= end and vta != 0) {
+      result#[8*i..+8] = 255
+    }
+  }
+}
+
+// VMAlu produces one register of indices at EX0. The element number
+// includes the register offset in the LMUL group. Vstart is absolute.
+pub comb VectorIndex<C=cfg.standard>(
+  index:Unsigned(bits=C.vlBits),
+  length:Unsigned(bits=C.vlBits),
+  mask:Unsigned(bits=C.vlen),
+  prior:Unsigned(bits=C.vlen),
+  sew:U2,
+  vm:U1,
+  vma:U1,
+  vta:U1,
+) -> (data:Unsigned(bits=C.vlen), next:Unsigned(bits=C.vlBits), result:Unsigned(bits=C.vlen)) {
+  comptime const bytes = C.vlen/8
+  comptime const width = std.clog2(bytes + 1)
+  mut enabled:Unsigned(bits=bytes) = 0
+  mut start:Unsigned(bits=width)   = 0
+  mut end:Unsigned(bits=width)     = 0
+  data = 0
+  next = 0
+  for k in 0..<4 {
+    comptime const lanes = bytes >> k
+    comptime const bits  = 8 << k
+    if sew == k {
+      const offset = index%lanes
+      const base   = (index/lanes)*lanes
+      const upper  = base + lanes
+      next  = upper#[0..<C.vlBits]
+      start = (offset << k)#[0..<width]
+      end   = if length >= upper { bytes } elif length <= base { 0 } else { ((length - base) << k)#[0..<width] }
+      const group = (mask >> base)#[0..<lanes]
+      for i in 0..<lanes {
+        data#[i*bits..+bits] = (base + i)#[0..<bits]
+        if vm != 0 or group#[i] != 0 {
+          enabled#[i*(1 << k)..+(1 << k)] = (1 << (1 << k)) - 1
+        }
+      }
+    }
+  }
+  const merged = merge<V=C.vlen>(data, end, mask=enabled, prior, start, vma, vta)
+  result = if index >= length { prior } else { merged.result }
+}

@@ -1,0 +1,132 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+pub type PC<C> = Unsigned(bits=std.clog2(C.waitTableSize))
+pub type ID<C> = Unsigned(bits=std.clog2(C.lfstSize))
+
+comb hash<C>(pc:PC<C>) -> (id:ID<C>) {
+  id = 0
+  for i in 0..<std.clog2(C.waitTableSize) {
+    comptime const bit = i%std.clog2(C.lfstSize)
+    id#[bit] ^= pc#[i]
+  }
+}
+
+// mem/mdp/StoreSet.scala. Decode reads hold their address when disabled.
+// A violation borrows ports 0 and 1. Read in S1, choose the winner in S2,
+// then register both write ports and forward to coincident reads.
+pub mod SSIT<C=cfg.standard>(
+  clock:Clock,
+  enable:Unsigned(bits=C.decodeWidth),
+  ld:PC<C>,
+  pc:[C.decodeWidth]PC<C>,
+  reset:Reset,
+  st:PC<C>,
+  timeout:U5,
+  update:U1,
+) -> (ids:[C.decodeWidth]ID<C>@[], strict:Unsigned(bits=C.decodeWidth)@[], valid:Unsigned(bits=C.decodeWidth)@[]) {
+  comptime const n = C.waitTableSize
+  comptime const w = C.decodeWidth
+  cassert(w >= 2 and C.strictPeriod > 0)
+  reg seen:Unsigned(bits=n):[reset_pin=reset]                              = 0
+  reg hard:Unsigned(bits=n):[reset_pin=reset]                              = 0
+  reg labels:[n]ID<C>                                                      = nil
+  reg age:U20:[reset_pin=reset]                                            = 0
+  reg selector:U5:[reset_pin=reset]                                        = 0
+  reg clearing:U1:[reset_pin=reset]                                        = 1
+  reg cursor:PC<C>:[reset_pin=reset]                                       = 0
+  reg count:Unsigned(bits=std.clog2(C.strictPeriod + 1)):[reset_pin=reset] = 0
+  reg s1:U1:[reset_pin=reset]                                              = 0
+  reg s2:U1:[reset_pin=reset]                                              = 0
+  reg request:[w]PC<C>                                                     = nil
+  reg latched:Unsigned(bits=w)                                             = nil
+  reg pair:[2]PC<C>                                                        = nil
+  reg assigned:U2                                                          = nil
+  reg old:[2]ID<C>                                                         = nil
+  reg write:U2:[reset_pin=reset]                                           = 0
+  reg address:[2]PC<C>                                                     = nil
+  reg data:ID<C>                                                           = nil
+  reg setStrict:U1                                                         = nil
+  reg invalidate:U1                                                        = nil
+  mut hits:Unsigned(bits=w) = 0
+  mut results:[w]ID<C>      = nil
+  for i in 0..<w {
+    const a = request[i]
+    hits#[i]   = seen#[a]
+    results[i] = labels[a]
+    for j in 0..<2 {
+      if write#[j] != 0 and a == address[j] {
+        hits#[i] = if j == 0 { invalidate ^ 1 } else { 1 }
+        if j == 1 or invalidate == 0 {
+          results[i] = data
+        }
+      }
+    }
+  }
+  valid  = hits
+  ids    = results
+  strict = latched
+  const previous = request
+  for i in 0..<w {
+    if enable#[i] != 0 or (i < 2 and update != 0) {
+      const a = if i >= 2 or update == 0 { pc[i] } elif i == 0 { ld } else { st }
+      request[i]  = a
+      latched#[i] = hard#[a]
+    }
+  }
+
+  const expire = count == C.strictPeriod
+  if expire {
+    hard = 0
+  }
+  for i in 0..<2 {
+    if write#[i] != 0 {
+      const a     = address[i]
+      const clear = i == 0 and invalidate != 0
+      seen#[a] = U1(!clear)
+      if !clear {
+        labels[a] = data
+        if !expire {
+          hard#[a] = if i == 0 { setStrict } else { 0 }
+        }
+      }
+    }
+  }
+  const repeat = s2 != 0 and assigned == 3 and old[0] == old[1]
+  if expire or count == 0 {
+    count = U1(repeat)
+  } else {
+    wrap count += 1
+  }
+  const x = hash<C>(pc=pair[0])
+  const y = hash<C>(pc=pair[1])
+  data = if assigned == 0 { if x < y { x } else { y } } elif assigned == 1 or (assigned == 3 and old[0] < old[1]) { old[0] } else { old[1] }
+  setStrict = U1(repeat)
+  const putLoad  = s2 != 0 and assigned != 1
+  const putStore = s2 != 0 and assigned != 2
+  const a0       = if putLoad { pair[0] } elif clearing != 0 { cursor } else { 0 }
+  address[0] = a0
+  address[1] = pair[1]
+  invalidate = U1(!putLoad)
+  write      = (U1(putStore and a0 != pair[1]) << 1) | U1(putLoad or clearing != 0)
+  if s1 != 0 {
+    assigned = hits#[0..+2]
+    for i in 0..<2 {
+      pair[i] = previous[i]
+      old[i]  = results[i]
+    }
+  }
+  s2 = s1
+  s1 = update
+  const ticks:U8 = age#[14..<20]
+  const expired  = ticks#[selector#[0..+3]]
+  selector = timeout
+  wrap age += 1
+  if clearing != 0 {
+    if cursor == n - 1 {
+      clearing = 0
+    }
+    wrap cursor += 1
+  } elif expired != 0 {
+    clearing = 1
+    age      = 0
+  }
+}

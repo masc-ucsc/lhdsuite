@@ -1,40 +1,31 @@
+const lfst  = import("LFST")
+const ssit  = import("SSIT")
 const cfg   = import("../../common/pyrope2/XSConfig")
 const order = import("Order")
 const u     = import("../../backend/pyrope2/IntUop")
 const table = import("WaitTable.WaitTable")
 type PC<C> = Unsigned(bits=std.clog2(C.waitTableSize))
-type ID<C> = Unsigned(bits=std.clog2(C.lfstSize))
-
-comb hash<C>(pc:PC<C>) -> (id:ID<C>) {
-  id = 0
-  for i in 0..<std.clog2(C.waitTableSize) {
-    comptime const bit = i%std.clog2(C.lfstSize)
-    id#[bit] = id#[bit] ^ pc#[i]
-  }
-}
 
 // Train a load/store pair on an address violation. Keep the lower ID
-// when merging sets. A repeat failure within one set forces a strict wait.
+// when merging sets. Strict waits require repeated failure and multiple pending stores.
 // The LFST holds the most recent store queue indices for each set.
 pub mod StoreSet<C=cfg.standard>(
   clock:Clock,
+  decode:[C.decodeWidth]PC<C>,
+  enable:Unsigned(bits=C.decodeWidth),
   reset:Reset,
   flush:U1,
   ops:[C.renameWidth]u.Op<C>,
   fire:Unsigned(bits=C.renameWidth),
   tail:Unsigned(bits=std.clog2(C.storeQueue)),
-  unresolved:Unsigned(bits=C.storeQueue),
+  resolved:[C.storePipes]order.Address<C>,
   train:order.Train<C>,
   retry:U1,
   pc:U64,
 ) -> (prediction:[C.renameWidth]order.Prediction<C>@[]) {
   comptime const n     = C.waitTableSize
-  comptime const w     = C.lfstWidth
-  comptime const sets  = C.lfstSize
-  comptime const bits  = std.clog2(w)
   comptime const lanes = C.renameWidth
   comptime const b     = std.clog2(C.storeQueue)
-  cassert(w >= 2 and w == 1 << bits and sets >= 2 and sets == 1 << std.clog2(sets))
   cassert(n == 1 << std.clog2(n) and C.strictPeriod > 0 and lanes == C.decodeWidth)
   mut folded:[lanes]PC<C> = nil
   for i in 0..<lanes {
@@ -49,112 +40,85 @@ pub mod StoreSet<C=cfg.standard>(
       address=order.folded<C>(pc=pc),
       disable=0,
       noSpecLoad=U1(!C.loadSpeculation),
-      timeout=0,
+      timeout=C.lvpredTimeout%8,
     )
     for i in 0..<lanes {
       prediction[i] = (wait=0, strict=wait.waitMask#[i], store=0)
     }
   } else {
-    reg pcs:[C.robSize]PC<C>                                                    = nil
-    reg ids:[n]ID<C>                                                            = nil
-    reg assigned:Unsigned(bits=n):[reset_pin=reset]                             = 0
-    reg strict:Unsigned(bits=n):[reset_pin=reset]                               = 0
-    reg age:U14:[reset_pin=reset]                                               = 0
-    reg failures:Unsigned(bits=std.clog2(C.strictPeriod + 1)):[reset_pin=reset] = 0
-    reg live:Unsigned(bits=sets*w):[reset_pin=reset]                            = 0
-    reg last:[sets*w]Unsigned(bits=b)                                           = nil
-    reg pointer:Unsigned(bits=sets*bits):[reset_pin=reset]                      = 0
-    mut valid = live
-    for i in 0..<(sets*w) {
-      if live#[i] != 0 and unresolved#[last[i]] == 0 {
-        valid#[i] = 0
-      }
-    }
-    mut alloc                           = pointer
-    mut end:Unsigned(bits=b)            = tail
-    mut targets:[lanes]Unsigned(bits=b) = nil
-    mut matches:Unsigned(bits=lanes)    = 0
-    mut labels:[lanes]ID<C>             = nil
-    for i in 0..<lanes {
-      const addr = folded[i]
-      const id   = ids[addr]
-      labels[i] = id
-      const ptr = pointer#[id*bits..+bits]
-      mut target:Unsigned(bits=b)                       = 0
-      mut count:Unsigned(bits=std.clog2(w + lanes + 1)) = 0
-      for j in 0..<w {
-        const loc = id*w + (ptr + j)%w
-        if valid#[loc] != 0 {
-          target = last[loc]
-          wrap count += 1
-        }
-      }
-      for j in 0..<i {
-        if matches#[j] != 0 and labels[j] == id {
-          target = targets[j]
-          wrap count += 1
-        }
-      }
-      const hit  = assigned#[addr] != 0
-      const hard = !C.loadSpeculation or (hit and (strict#[addr] != 0 or count > 1))
-      prediction[i] = (store=target, strict=U1(hard), wait=U1(hit and count != 0))
-      targets[i]    = end
-      if fire#[i] != 0 {
-        pcs[ops[i].slot%C.robSize] = addr
-        if ops[i].unit == u.ordered and ops[i].inst.x#[0..+7] == 0x23 {
-          matches#[i] = U1(hit)
-          wrap end += 1
-        }
-      }
-    }
-    for i in 0..<lanes {
-      if matches#[i] != 0 {
-        const id  = labels[i]
-        const ptr = alloc#[id*bits..+bits]
-        const loc = id*w + ptr
-        valid#[loc]            = 1
-        last[loc]              = targets[i]
-        alloc#[id*bits..+bits] = (ptr + 1)%w
-      }
-    }
-    live    = if flush != 0 { 0 } else { valid }
-    pointer = if flush != 0 { 0 } else { alloc }
-    // The SSIT is persistent across squashes. Capture the pair while
-    // both slots still refer to the original instructions.
+    reg pcs:[C.robSize]PC<C> = nil
+    // MemCtrl captures the pair before the SSIT takes over two decode
+    // ports. On normal reads the response travels with the RAT result.
     reg ld:PC<C>                    = nil
     reg st:PC<C>                    = nil
     reg update:U1:[reset_pin=reset] = 0
-    if update != 0 {
-      const l      = assigned#[ld] != 0
-      const s      = assigned#[st] != 0
-      const a      = ids[ld]
-      const bID    = ids[st]
-      const x      = hash<C>(pc=ld)
-      const y      = hash<C>(pc=st)
-      const winner = if l and s { if a < bID { a } else { bID } } elif l { a } elif s { bID } elif x < y { x } else { y }
-      const repeat = l and s and a == bID
-      ids[ld] = winner
-      if ld != st {
-        ids[st] = winner
-      }
-      assigned#[ld] = 1
-      assigned#[st] = 1
-      if repeat {
-        strict#[ld] = 1
-        wrap failures += 1
-      }
-    }
+    const read = ssit.SSIT<C>(clock, reset, enable, pc=decode, update, ld, st, timeout=C.lvpredTimeout)
     update = train.valid
-    ld     = pcs[train.ld%C.robSize]
-    st     = pcs[train.st%C.robSize]
-    if failures == C.strictPeriod {
-      strict   = 0
-      failures = 0
+    if train.valid != 0 {
+      ld = pcs[train.ld%C.robSize]
+      st = pcs[train.st%C.robSize]
     }
-    if age == 16383 {
-      assigned = 0
-      strict   = 0
+    // Capture the dispatched set and both wrap flags with each physical
+    // store slot. MemCtrl registers both issue ports before invalidation.
+    comptime const size  = C.storeQueue
+    comptime const ports = C.storePipes
+    reg epoch:Unsigned(bits=std.clog2(C.storeQueueMultiple) + 1):[reset_pin=reset] = 0
+    reg owner:[size]ssit.ID<C>                                                     = nil
+    reg tags:[size]lfst.Ptr<C>                                                     = nil
+    reg tracked:Unsigned(bits=size):[reset_pin=reset]                              = 0
+    reg issue:Unsigned(bits=ports):[reset_pin=reset]                               = 0
+    reg hit:Unsigned(bits=ports)                                                   = nil
+    reg issued:[ports]lfst.Ptr<C>                                                  = nil
+    reg labels:[ports]ssit.ID<C>                                                   = nil
+    mut store:Unsigned(bits=lanes) = 0
+    mut sq:[lanes]lfst.Ptr<C>      = nil
+    mut end:lfst.Ptr<C>            = (epoch << b) | tail
+    for i in 0..<lanes {
+      const op = ops[i]
+      sq[i]     = end
+      store#[i] = U1(op.unit == u.ordered and op.inst.x#[0..+7] == 0x23)
+      if fire#[i] != 0 and store#[i] != 0 {
+        wrap end += 1
+      }
     }
-    wrap age += 1
+    const wait = lfst.LFST<C>(
+      clock,
+      reset,
+      clear=flush,
+      valid=fire & read.valid,
+      store,
+      ids=read.ids,
+      sq,
+      issue,
+      hit,
+      issued,
+      labels,
+      redirect=0,
+      recover=0,
+      disabled=0,
+      noSpec=U1(!C.loadSpeculation),
+      waitStore=0,
+    )
+    for j in 0..<ports {
+      const slot = resolved[j].idx
+      issue#[j] = if flush != 0 { 0 } else { resolved[j].valid }
+      hit#[j]   = tracked#[slot]
+      issued[j] = tags[slot]
+      labels[j] = owner[slot]
+    }
+    epoch = if flush != 0 { 0 } else { end >> b }
+    for i in 0..<lanes {
+      const hard = read.strict#[i] & wait.shouldWait#[i] & wait.strict#[i]
+      prediction[i] = (store=wait.target[i]#[0..<b], strict=if C.loadSpeculation { hard } else { 1 }, wait=wait.shouldWait#[i])
+      if fire#[i] != 0 {
+        pcs[ops[i].slot%C.robSize] = folded[i]
+        if store#[i] != 0 {
+          const slot = sq[i]#[0..<b]
+          tags[slot]     = sq[i]
+          owner[slot]    = read.ids[i]
+          tracked#[slot] = read.valid#[i]
+        }
+      }
+    }
   }
 }

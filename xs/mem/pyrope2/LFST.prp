@@ -1,0 +1,99 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const ssit = import("SSIT")
+pub type Ptr<C> = Unsigned(bits=std.clog2(C.storeQueue*C.storeQueueMultiple) + 1)
+
+// Last fetched store table. Each set is a ring of outstanding stores.
+// The dispatch ports see the pre-issue contents and all older lanes.
+pub mod LFST<C=cfg.standard>(
+  clear:U1,
+  clock:Clock,
+  disabled:U1,
+  hit:Unsigned(bits=C.storePipes),
+  ids:[C.renameWidth]ssit.ID<C>,
+  issue:Unsigned(bits=C.storePipes),
+  issued:[C.storePipes]Ptr<C>,
+  labels:[C.storePipes]ssit.ID<C>,
+  noSpec:U1,
+  recover:Ptr<C>,
+  redirect:U1,
+  reset:Reset,
+  sq:[C.renameWidth]Ptr<C>,
+  store:Unsigned(bits=C.renameWidth),
+  valid:Unsigned(bits=C.renameWidth),
+  waitStore:U1,
+) -> (shouldWait:Unsigned(bits=C.renameWidth)@[], strict:Unsigned(bits=C.renameWidth)@[], target:[C.renameWidth]Ptr<C>@[]) {
+  comptime const n = C.lfstSize
+  comptime const w = C.lfstWidth
+  comptime const b = std.clog2(w)
+  comptime const m = C.storeQueue*C.storeQueueMultiple
+  cassert(w >= 2 and w == 1 << b and n >= 2 and n == 1 << std.clog2(n))
+  cassert(C.storeQueueMultiple > 1 and m == 1 << std.clog2(m))
+  reg live:Unsigned(bits=n*w):[reset_pin=reset]    = 0
+  reg pointer:Unsigned(bits=n*b):[reset_pin=reset] = 0
+  reg last:[n*w]Ptr<C>                             = nil
+  reg adjust:U1:[reset_pin=reset]                  = 0
+  mut next  = live
+  mut alloc = pointer
+  const old = last
+  for i in 0..<C.storePipes {
+    if issue#[i] != 0 and hit#[i] != 0 {
+      for j in 0..<w {
+        const k = labels[i]*w + j
+        if old[k] == issued[i] {
+          next#[k] = 0
+        }
+      }
+    }
+  }
+  for i in 0..<C.renameWidth {
+    const id   = ids[i]
+    const head = pointer#[id*b..+b]
+    mut count:Unsigned(bits=std.clog2(w + C.renameWidth + 1)) = 0
+    mut found:Ptr<C>                                          = (sq[i] + 2*m - 1)%(2*m)
+    for j in 0..<w {
+      const k = id*w + (head + j)%w
+      if live#[k] != 0 {
+        count += 1
+        if noSpec == 0 {
+          found = old[k]
+        }
+      }
+    }
+    for j in 0..<i {
+      if valid#[j] != 0 and store#[j] != 0 and ids[j] == id {
+        count += 1
+        if noSpec == 0 {
+          found = sq[j]
+        }
+      }
+    }
+    target[i]  = found
+    strict#[i] = U1(valid#[i] != 0 and store#[i] == 0 and count > 1)
+    const delay = valid#[i] != 0 and count != 0 and (store#[i] == 0 or waitStore != 0)
+    shouldWait#[i] = U1(noSpec != 0 or (disabled == 0 and delay))
+    if valid#[i] != 0 and store#[i] != 0 {
+      const pos = alloc#[id*b..+b]
+      const k   = id*w + pos
+      alloc#[id*b..+b] = (pos + 1)%w
+      next#[k]         = 1
+      last[k]          = sq[i]
+    }
+  }
+  for i in 0..<n {
+    const head = pointer#[i*b..+b]
+    for j in 0..<w {
+      comptime const k = i*w + j
+      const same = old[k]/m == recover/m
+      if redirect != 0 and live#[k] != 0 and same == (old[k]%m >= recover%m) {
+        next#[k] = 0
+      }
+      const pos = (head + j + 1)%w
+      if adjust != 0 and live#[i*w + pos] == 0 {
+        alloc#[i*b..+b] = pos
+      }
+    }
+  }
+  live    = if clear != 0 { 0 } else { next }
+  pointer = if clear != 0 { 0 } else { alloc }
+  adjust  = redirect
+}

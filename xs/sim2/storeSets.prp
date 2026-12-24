@@ -10,7 +10,7 @@ pub mod storeSets(
   dispatch:U2,
   update:U1,
   tail:U3,
-  unknown:U8,
+  resolve:U1,
   alias:U1,
 ) -> (strict:U1@[], target:U3@[], wait:U1@[]) {
   mut ops:[2]u.Op<cfg.small> = nil
@@ -28,51 +28,48 @@ pub mod storeSets(
     )
   }
   const pair:order.Train<cfg.small> = (ld=3, st=2, valid=update)
-  const p                           = sets<C=cfg.small>(
-    clock,
-    reset,
-    flush,
-    tail,
-    ops,
-    fire=dispatch,
-    unresolved=unknown,
-    train=pair,
-    pc=0,
-    retry=0,
-  )
-  wait   = p.prediction[1].wait
-  strict = p.prediction[1].strict
-  target = p.prediction[1].store
+  mut decode:[2]Unsigned(bits=std.clog2(cfg.small.waitTableSize)) = nil
+  for i in 0..<2 {
+    decode[i] = order.folded<C=cfg.small>(pc=ops[i].inst.pc)
+  }
+  mut resolved:[cfg.small.storePipes]order.Address<cfg.small> = nil
+  for i in 0..<cfg.small.storePipes {
+    resolved[i] = (entry=(mask=0, slot=0, word=0), idx=0, valid=if i == 0 { resolve } else { 0 })
+  }
+  const p = sets<C=cfg.small>(clock, decode, enable=3, reset, flush, tail, ops, fire=dispatch, resolved, train=pair, pc=0, retry=0)
+  reg observed:order.Prediction<cfg.small> = nil
+  wait     = observed.wait
+  strict   = observed.strict
+  target   = observed.store
+  observed = p.prediction[1]
 }
 
 test storeSets.training {
   mut d = storeSets
-  tick 16 {
+  // SSIT clears one entry per cycle after reset.
+  tick 1042 {
+    const t = if clock > 1025 { clock - 1025 } else { 0 }
     d.reset    = clock == 0
-    d.dispatch = if clock == 1 { 3 } elif clock == 5 or clock == 7 or clock == 13 { 1 } else { 0 }
-    d.update   = U1(clock == 2 or clock == 10)
-    d.tail     = if clock == 7 { 0 } else { 7 }
-    d.flush    = U1(clock == 4 or clock == 9 or clock == 12)
-    d.unknown  = if clock == 7 { 129 } else { 128 }
-    d.alias    = U1(clock == 14)
+    d.dispatch = if t == 1 or t == 6 or t == 7 or t == 13 or t == 16 { 3 } else { 2 }
+    d.update   = U1(t == 2 or t == 10)
+    d.tail     = if t == 7 or t == 16 { 0 } else { 7 }
+    d.flush    = U1(t == 4 or t == 10 or t == 12)
+    d.resolve  = U1(t == 8)
+    d.alias    = U1(t == 14)
     step
-    if clock == 1 or clock == 4 or clock == 9 or clock == 14 {
+    if t == 1 or t == 4 or t == 11 or t == 15 or t == 5 {
       assert(d.wait == 0)
     }
-    if clock == 5 or clock == 6 {
-      assert(d.wait == 1 and d.target == 7)
-    }
-    if clock == 6 {
-      assert(d.strict == 0)
-    }
-    if clock == 7 {
-      assert(d.wait == 1 and d.target == 0 and d.strict == 1)
-    }
-    if clock == 8 {
+    if t == 6 or t == 10 or t == 13 {
       assert(d.wait == 1 and d.target == 7 and d.strict == 0)
     }
-    if clock == 13 {
-      assert(d.strict == 1 and d.wait == 1)
+    // The address issue at t8 is registered in MemCtrl and consumed
+    // at the t9 edge. Two outstanding stores alone do not force strict.
+    if t == 7 or t == 8 or t == 9 {
+      assert(d.wait == 1 and d.target == 0 and d.strict == 0)
+    }
+    if t == 16 {
+      assert(d.strict == 1 and d.wait == 1 and d.target == 0)
     }
   }
 }
