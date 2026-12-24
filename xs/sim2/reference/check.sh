@@ -20,7 +20,7 @@ echo "Component comparison in $work"
   wrapper=$(mktemp --suffix=.scala src/test/scala/CompareXXXXXX)
   bank_wrapper=$(mktemp --suffix=.scala src/test/scala/CompareBanksXXXXXX)
   trap 'unlink "$wrapper"; unlink "$bank_wrapper"' EXIT
-  cat "$root/sim2/reference/"{IndexReference,ComponentReference}.scala >"$wrapper"
+  cat "$root/sim2/reference/"{IndexReference,CompareReference,ComponentReference}.scala >"$wrapper"
   cp "$root/sim2/reference/BankReference.scala" "$bank_wrapper"
   mill -i -j "${JOBS:-6}" 'xiangshan[].test.runMain' EmitComponents "$work/Reference.sv"
   mill -i -j "${JOBS:-6}" 'xiangshan[].test.runMain' EmitBanks "$work/Banks.sv"
@@ -28,7 +28,7 @@ echo "Component comparison in $work"
 # CIRCT appends separate verification-layer files using split markers.
 # Icarus cannot bind those modules. Keep the design and all its submodules.
 sed '/^\/\/ ----- 8< ----- FILE /,$d' "$work/Reference.sv" >"$work/design.sv"
-for src in backend/pyrope2/AgeDetector.prp backend/pyrope2/SRT16.prp frontend/pyrope2/MicroBtb.prp cache/pyrope2/DataStorage.prp sim2/reference/Policy.prp sim2/reference/IndexUnit.prp; do
+for src in backend/pyrope2/AgeDetector.prp backend/pyrope2/SRT16.prp frontend/pyrope2/MicroBtb.prp cache/pyrope2/DataStorage.prp sim2/reference/Policy.prp sim2/reference/IndexUnit.prp backend/pyrope2/VectorCompare.prp; do
   top=$(basename "$src" .prp)
   "${LHD:-lhd}" compile "$src" --workdir "$work/build_$top" --emit "$work/$top.v" --diag-fmt pretty
 done
@@ -80,3 +80,11 @@ iverilog -g2012 -I"$LIVEHD/tech/rtl" -s IndexPair -o "$work/index" \
 }
 vvp "$work/index" | tee "$work/index-comparison.log"
 grep -q '^PASS ' "$work/index-comparison.log"
+sed '/^\/\/ ----- 8< ----- FILE /,$d' "$work/Reference.sv.compare" >"$work/compare.sv"
+iverilog -g2012 -I"$LIVEHD/tech/rtl" -s ComparePair -o "$work/compare" \
+  "$work/compare.sv" "$work/VectorCompare.v" sim2/reference/ComparePair.sv 2>"$work/compare.log" || {
+  tail -40 "$work/compare.log" >&2
+  exit 1
+}
+vvp "$work/compare" | tee "$work/compare-comparison.log"
+grep -q '^PASS ' "$work/compare-comparison.log"

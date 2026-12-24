@@ -1,7 +1,6 @@
 const srt    = import("../../backend/pyrope2/SRT16.SRT16")
 const cfg    = import("../../common/pyrope2/XSConfig")
 const scalar = import("../../backend/pyrope2/Scalar.Scalar")
-const divide = import("../../backend/pyrope2/Divide")
 const vector = import("../../backend/pyrope2/Vector.Vector")
 const mach   = import("../../backend/pyrope2/Machine")
 const lsu    = import("../../mem/pyrope2/ScalarAccess")
@@ -50,29 +49,10 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   const vop       = op == 0x57 or op == 7 or op == 39
   const vecEnable = good and vop and state.status#[9..+2] != 0 and C.hasVPU
   const calc      = scalar<C=C, withMul=single>(x, pc=current, a, b, rvc=U1(short))
-  wire divReady:U1  = nil
-  wire divValue:U64 = nil
-  const access = lsu.access<C>(x, a, b, readData=memData)
+  const access    = lsu.access<C>(x, a, b, readData=memData)
   wire setStart:U1    = nil
   wire startValue:U64 = nil
-  const vec  = vector<C>(
-    clock,
-    reset,
-    active=U1(vecEnable),
-    x,
-    a,
-    b,
-    memReady,
-    memFault,
-    memData,
-    setStart,
-    startValue,
-    divReady,
-    divValue,
-  )
-  const lane = divide.Divide<C>(clock, reset, req=vec.div)
-  divReady = lane.done
-  divValue = lane.value
+  const vec = vector<C>(clock, reset, active=U1(vecEnable), x, a, b, memReady, memFault, memData, setStart, startValue)
   mut finished     = false
   mut quotient:U64 = 0
   if single and C.hasDiv {
@@ -87,13 +67,9 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   const ret        = x == 0x30200073
   const breakpoint = x == 0x00100073
   const ecall      = x == 0x73
-  const okay       = calc.legal != 0
-    or access.legal != 0
-    or csr.legal != 0
-    or ret
-    or breakpoint
-    or ecall
-    or (vecEnable and vec.legal != 0)
+  const okay       = calc.legal != 0 or access.legal != 0 or csr.legal != 0 or ret or breakpoint or ecall or (
+      vecEnable and vec.legal != 0
+    )
   const unaligned  = access.legal != 0 and access.misaligned != 0
   request = if vop { vec.request } else { U1(good and access.legal != 0 and !unaligned) }
   mem     = access.req
@@ -103,10 +79,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   const badMem   = request != 0 and memReady != 0 and memFault != 0 and !(vop and vec.done != 0)
   const badInst  = !good or !okay
   const taken    = busy != 0 and (badInst or unaligned or badMem or calc.misaligned != 0 or ecall or breakpoint)
-  const complete = if vop { vec.done != 0 }
-    elif access.legal != 0 { memReady != 0 }
-    elif calc.divide != 0 { finished }
-    else { true }
+  const complete = if vop { vec.done != 0 } elif access.legal != 0 { memReady != 0 } elif calc.divide != 0 { finished } else { true }
   const retire   = busy != 0 and !taken and complete
   commit = U1(retire)
   trap   = U1(taken)

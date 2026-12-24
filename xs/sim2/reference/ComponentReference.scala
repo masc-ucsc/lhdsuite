@@ -78,6 +78,10 @@ object EmitComponents extends App {
     "--disable-all-randomization", "--strip-debug-info",
     "--lowering-options=disallowLocalVariables,disallowPackedArrays"))
   java.nio.file.Files.writeString(java.nio.file.Paths.get(args.head + ".divider"), divider)
+  val compare = ChiselStage.emitSystemVerilog(new CompareReference, firtoolOpts = Array(
+    "--disable-all-randomization", "--strip-debug-info",
+    "--lowering-options=disallowLocalVariables,disallowPackedArrays"))
+  java.nio.file.Files.writeString(java.nio.file.Paths.get(args.head + ".compare"), compare)
   val index = ChiselStage.emitSystemVerilog(new IndexReference, firtoolOpts = Array(
     "--disable-all-randomization", "--strip-debug-info",
     "--lowering-options=disallowLocalVariables,disallowPackedArrays"))

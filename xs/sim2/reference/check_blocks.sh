@@ -11,7 +11,7 @@ echo "Block comparisons in $work"
 WORK="$work/refill" sim2/reference/check_refill.sh
 python3 sim2/reference/rename_pair.py >"$work/rename_pins.svh"
 python3 sim2/reference/lfst_pair.py >"$work/lfst_pins.svh"
-for src in backend/pyrope2/RenameTable.prp mem/pyrope2/SSIT.prp mem/pyrope2/LFST.prp; do
+for src in backend/pyrope2/RenameTable.prp mem/pyrope2/SSIT.prp mem/pyrope2/LFST.prp backend/pyrope2/VectorDivide.prp; do
   top=$(basename "$src" .prp)
   unit=${top%Table}
   pair=${unit}Pair

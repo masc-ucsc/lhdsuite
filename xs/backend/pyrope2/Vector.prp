@@ -1,6 +1,7 @@
+const compare  = import("VectorCompare.VectorCompare")
 const indices  = import("VectorIndex.VectorIndex")
 const lsu      = import("../../mem/pyrope2/VectorAccess")
-const division = import("Divide")
+const division = import("VectorDivide.VectorDivide")
 const perm     = import("VectorPermute")
 const cfg      = import("../../common/pyrope2/XSConfig")
 const vt       = import("VTypeGen")
@@ -12,15 +13,13 @@ comb position<C>(base:U5, bit:Bool, idx:Unsigned(bits=C.vlBits), size:U2) -> (ro
   row   = (base + (offset >> std.clog2(C.vlen)))#[0..+5]
   shift = offset#[0..<std.clog2(C.vlen)]
 }
-// VID writes one destination register per cycle. The host holds x and both
+// Index, comparison and division process one register per cycle. The host holds x and both
 // scalar operands until done. An access fault preserves the failing vstart.
 pub mod Vector<C=cfg.standard>(
   a:U64,
   active:U1,
   b:U64,
   clock:Clock,
-  divReady:U1,
-  divValue:U64,
   memData:U64,
   memFault:U1,
   memReady:U1,
@@ -31,7 +30,6 @@ pub mod Vector<C=cfg.standard>(
 ) -> (
   address:U64@[],
   data:U64@[],
-  div:division.Request@[],
   done:U1@[],
   legal:U1@[],
   request:U1@[],
@@ -93,7 +91,9 @@ pub mod Vector<C=cfg.standard>(
   const scan        = count or iota or prefix
   const compress    = form == 2 and fn == 23 and vm != 0
   const fold        = reduction or scan or compress
-  const predicate   = prefix or (!memory and fn >= 24 and fn <= 31 and (!mv or bitOp))
+  const compareMask = op == 0x57 and !mv and fn >= 24 and fn <= 31
+  const predicate   = prefix or compareMask or bitOp
+  const parallel    = vid or compareMask or divide
   const maskBit     = regs[0]#[index#[0..<std.clog2(C.vlen)]]
   const enabled     = vm != 0 or maskBit != 0 or merge
   const single      = fromInt or toInt
@@ -164,14 +164,48 @@ pub mod Vector<C=cfg.standard>(
   const issue      = active != 0 and okay
   const needs      = memory and body and enabled
   const shorten    = access.faultFirst and index != 0 and needs and memReady != 0 and memFault != 0
-  // Vector funct6 encodes signedness with the opposite polarity from DIV.
-  const startDiv = issue and divide and body and enabled
-  div = (active=U1(startDiv), a=first, b=operand, fn=fn#[0..+2] ^ 1, size=sew)
-  const progress  = issue and (!startDiv or divReady != 0) and (!needs or shorten or (memReady != 0 and memFault == 0))
+  // All lanes run, including inactive lanes. The mask is applied at
+  // writeback. A scalar divisor broadcasts its low SEW bits.
+  const startDiv = issue and divide and body
+  mut divisor:Unsigned(bits=C.vlen) = regs[right.row]
+  for k in 0..<4 {
+    if form == 6 and sew == k {
+      comptime const width = 8 << k
+      for i in 0..<(C.vlen/width) {
+        divisor#[i*width..+width] = a#[0..+width]
+      }
+    }
+  }
+  const unit      = division<V=C.vlen>(
+    clock,
+    reset,
+    sew,
+    active=U1(startDiv),
+    sign=fn#[0],
+    flush=U1(!startDiv),
+    a=regs[left.row],
+    b=divisor,
+  )
+  const computed  = if fn#[1] != 0 { unit.remainder } else { unit.quotient }
+  const progress  = issue and (!startDiv or unit.done != 0) and (!needs or shorten or (memReady != 0 and memFault == 0))
   const advance   = !needs or shorten or field == access.last
-  const group     = indices<C>(index, length, sew, vm, vta=kind#[6], vma=kind#[7], mask=regs[0], prior)
-  const following = if vid { group.next } else { index + 1 }
-  const last      = advance and (shorten or set or single or following >= limit or (vid and !body))
+  const group     = indices<C>(vid=U1(vid), computed, index, length, sew, vm, vta=kind#[6], vma=kind#[7], mask=regs[0], prior)
+  const cmp       = compare<C>(
+    a=regs[left.row],
+    b=regs[right.row],
+    scalar=operand,
+    broadcast=U1(form != 0),
+    fn=fn#[0..+3],
+    index,
+    length,
+    mask=regs[0],
+    prior,
+    sew,
+    vm,
+    vma=kind#[7],
+  )
+  const following = if parallel { group.next } else { index + 1 }
+  const last      = advance and (shorten or set or single or following >= limit or (parallel and !body))
   legal   = U1(okay)
   request = U1(issue and needs)
   store   = U1(op == 39)
@@ -195,7 +229,6 @@ pub mod Vector<C=cfg.standard>(
   // Element-serial operations leave masked and tail lanes undisturbed.
   const reduced = if enabled { calc.result } else { operand }
   const output  = if memory { memData }
-    elif divide { divValue }
     elif fromInt or move.insert { a }
     elif move.active { if move.outside { 0 } else { first } }
     elif prefix { seq.bit }
@@ -205,8 +238,8 @@ pub mod Vector<C=cfg.standard>(
     else { calc.result }
   const bits    = if predicate { 1 } else { alu.mask(size=elementSize) }
   const change  = if reduction { last } elif compress { second#[0] != 0 } else { enabled and !move.keep and !count }
-  if progress and !shorten and body and vid {
-    regs[dest.row] = group.result
+  if progress and !shorten and body and parallel {
+    regs[dest.row] = if compareMask { cmp.result } else { group.result }
   } elif progress and !shorten and body and change and !set and !toInt and op != 39 {
     const clear  = (bits << dest.shift)#[0..<C.vlen]
     const insert = ((output & bits) << dest.shift)#[0..<C.vlen]

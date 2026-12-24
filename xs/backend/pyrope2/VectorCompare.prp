@@ -1,0 +1,59 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+
+// OPIVV, OPIVX and OPIVI comparisons write one bit per element, packed
+// into one destination register across all micro-ops of the group.
+pub comb VectorCompare<C=cfg.standard>(
+  a:Unsigned(bits=C.vlen),
+  b:Unsigned(bits=C.vlen),
+  broadcast:U1,
+  fn:U3,
+  index:Unsigned(bits=C.vlBits),
+  length:Unsigned(bits=C.vlBits),
+  mask:Unsigned(bits=C.vlen),
+  prior:Unsigned(bits=C.vlen),
+  scalar:U64,
+  sew:U2,
+  vm:U1,
+  vma:U1,
+) -> (raw:Unsigned(bits=C.vlen/8), result:Unsigned(bits=C.vlen)) {
+  raw    = 0
+  result = prior
+  for k in 0..<4 {
+    comptime const width = 8 << k
+    comptime const lanes = C.vlen/width
+    if sew == k {
+      const base = (index/lanes)*lanes
+      const sign = fn#[0] << (width - 1)
+      mut bits:Unsigned(bits=lanes) = 0
+      for i in 0..<lanes {
+        const x  = a#[i*width..+width]
+        const y  = if broadcast != 0 { scalar#[0..+width] } else { b#[i*width..+width] }
+        const lt = (x ^ sign) < (y ^ sign)
+        const eq = x == y
+        bits#[i] = U1(
+          match fn {
+            == 0 { eq }
+            == 1 { !eq }
+            == 2 { lt }
+            == 3 { lt }
+            == 4 { lt or eq }
+            == 5 { lt or eq }
+            else { !lt and !eq }
+          }
+        )
+      }
+      raw = bits
+      if index < length {
+        comptime const ones = (1 << C.vlen) - 1
+        const tail    = (ones << length)#[0..<C.vlen]
+        const span    = (((1 << lanes) - 1) << base)#[0..<C.vlen]
+        const write   = span & (ones << index)#[0..<C.vlen]
+        const enabled = if vm != 0 { ones } else { mask }
+        const fill    = if vma != 0 { ones } else { prior }
+        const data    = (bits << base)#[0..<C.vlen]
+        const updated = (data & enabled) | (fill & (ones ^ enabled))
+        result = tail | (prior & (ones ^ write)) | (updated & write)
+      }
+    }
+  }
+}

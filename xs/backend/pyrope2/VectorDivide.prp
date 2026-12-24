@@ -1,0 +1,171 @@
+const srt = import("SRT16.lane")
+
+// I8DivNr4. Each non-restoring step speculates both signs of the
+// intermediate remainder and appends two quotient bits.
+mod byteLane(a:U8, b:U8, clock:Clock, kill:U1, reset:Reset, sign:U1, start:U1) -> (cycles:U5@[], done:U1@[], q:U8@[], r:U8@[]) {
+  reg phase:U3:[reset_pin=reset] = 0
+  reg x:U8                       = nil
+  reg d:U8                       = nil
+  reg rem:U9                     = nil
+  reg quot:U8                    = nil
+  reg negQ:U1                    = nil
+  reg negR:U1                    = nil
+  reg early:U1                   = nil
+  const corrected = (rem + if rem#[8] != 0 { d } else { 0 })#[0..+8]
+  q      = if negQ != 0 { (-quot)#[0..+8] } else { quot }
+  r      = if negR != 0 { (-corrected)#[0..+8] } else { corrected }
+  done   = U1(phase == 7)
+  cycles = if early != 0 { 3 } else { 7 }
+  if kill != 0 {
+    phase = 0
+  } elif phase == 0 {
+    if start != 0 {
+      const sx = sign & a#[7]
+      const sy = sign & b#[7]
+      negQ  = (sx ^ sy) & U1(b != 0)
+      negR  = sx
+      x     = if sx != 0 { (-a)#[0..+8] } else { a }
+      d     = if sy != 0 { (-b)#[0..+8] } else { b }
+      phase = 1
+    }
+  } elif phase == 1 {
+    const skip = x < d or d == 0 or x == 0
+    quot  = if d == 0 { 255 } else { 0 }
+    rem   = if skip { x } else { 0 }
+    phase = if skip { 6 } else { 2 }
+    early = U1(skip)
+  } elif phase < 6 {
+    const twice  = (rem << 1) | x#[7]
+    const first  = (if rem#[8] != 0 { twice + d } else { twice - d })#[0..+9]
+    const four   = (rem << 2) | x#[6..+2]
+    const second = (match (rem#[8] << 1) | first#[8] {
+      == 0 { four - 3*d }
+      == 1 { four - d }
+      == 2 { four + d }
+      else { four + 3*d }
+    })#[0..+9]
+    quot = (quot#[0..+6] << 2) | ((first#[8] ^ 1) << 1) | (second#[8] ^ 1)
+    rem  = second
+    x    = (x << 2)#[0..+8]
+    wrap phase += 1
+  } elif phase == 6 {
+    phase = 7
+  }
+}
+
+// Map the high bytes to successively wider dividers. The lower eight
+// byte lanes are active for every SEW and participate in completion.
+comb source<I>(data:U128, sew:U2, sign:U1) -> (value:U64) {
+  value = 0
+  for k in 0..<4 {
+    comptime const width = 8 << k
+    comptime const base  = 16 - 128/width
+    if I >= base {
+      comptime const start = (I - base)*width
+      if sew == k {
+        const bits = data#[start..+width]
+        value = if sign != 0 { bits#sext[0..+width]#[0..+64] } else { bits }
+      }
+    }
+  }
+}
+
+// Yunsuan VectorIdiv. The latency pulse reports the remaining cycles
+// once all children have normalized. A flush cancels the entire group.
+pub mod VectorDivide<V=128>(
+  a:Unsigned(bits=V),
+  active:U1,
+  b:Unsigned(bits=V),
+  clock:Clock,
+  flush:U1,
+  reset:Reset,
+  sew:U2,
+  sign:U1,
+) -> (done:U1@[], latency:U5@[], quotient:Unsigned(bits=V)@[], ready:U1@[], remainder:Unsigned(bits=V)@[], report:U1@[]) {
+  cassert(V >= 128 and V%128 == 0)
+  reg phase:U2:[reset_pin=reset]   = 0
+  reg num:Unsigned(bits=V)         = nil
+  reg den:Unsigned(bits=V)         = nil
+  reg signedOp:U1                  = nil
+  reg size:U2                      = nil
+  reg elapsed:U5:[reset_pin=reset] = 0
+  reg remaining:U5                 = nil
+  reg pulse:U1:[reset_pin=reset]   = 0
+  reg quot:Unsigned(bits=V)        = nil
+  reg rem:Unsigned(bits=V)         = nil
+  ready     = U1(phase == 0)
+  done      = U1(phase == 2)
+  latency   = remaining
+  report    = pulse
+  quotient  = quot
+  remainder = rem
+  const kill  = flush | done
+  const start = U1(phase == 1)
+  mut finish:U1          = 1
+  mut longest:U5         = 0
+  mut q:Unsigned(bits=V) = 0
+  mut r:Unsigned(bits=V) = 0
+  for block in 0..<(V/128) {
+    const x = num#[128*block..+128]
+    const y = den#[128*block..+128]
+    for i in 0..<16 {
+      mut cycles:U5   = nil
+      mut digit:U64   = nil
+      mut residue:U64 = nil
+      if i < 8 {
+        const lane = byteLane(a=x#[8*i..+8], b=y#[8*i..+8], clock, kill, reset, sign=signedOp, start)
+        digit   = lane.q
+        residue = lane.r
+        cycles  = lane.cycles
+        finish  &= lane.done
+      } else {
+        const u = source<I=i>(data=x, sew=size, sign=signedOp)
+        const v = source<I=i>(data=y, sew=size, sign=signedOp)
+        comptime const bits = if i < 12 { 16 } elif i < 14 { 32 } else { 64 }
+        const wide = srt<W=bits, vector=true>(clock, reset, active=start, kill, word=0, a=u, b=v, fn=signedOp ^ 1)
+        digit   = wide.quotient
+        residue = wide.remainder
+        cycles  = wide.cycles
+        finish  &= wide.done
+      }
+      if cycles > longest {
+        longest = cycles
+      }
+      for k in 0..<4 {
+        comptime const width = 8 << k
+        comptime const base  = 16 - 128/width
+        if i >= base {
+          comptime const pos = block*128 + (i - base)*width
+          if size == k {
+            q#[pos..+width] = digit#[0..+width]
+            r#[pos..+width] = residue#[0..+width]
+          }
+        }
+      }
+    }
+  }
+  pulse = 0
+  if kill != 0 {
+    phase   = 0
+    elapsed = 0
+  } elif phase == 0 {
+    if active != 0 {
+      phase    = 1
+      num      = a
+      den      = b
+      signedOp = sign
+      size     = sew
+    }
+  } else {
+    if elapsed == 3 {
+      pulse     = 1
+      remaining = (longest - 3)#[0..+5]
+    }
+    wrap elapsed += 1
+    if finish != 0 {
+      phase = 2
+      quot  = q
+      rem   = r
+    }
+  }
+}
