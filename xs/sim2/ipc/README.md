@@ -61,6 +61,20 @@ In `calls`, the first two intervals between retirements of the call at 0x8000001
 
 [`pattern`](../../programs/ipc/pattern.S) rotates 0xd3 through an eight-bit register value for 96 iterations. Both the conditional skip and loop branch fit in the same cache line. The signature is 156. Pyrope reports 139 packets with a tagged provider, 56 S2 overrides, seven S3 corrections and 24 training conflicts. The largest retirement gap difference occurs at instruction 24, PC 0x80000014, with 18 cycles on XiangShan and three on Pyrope. The same gap persists with the return predictors off. A high-priority next comparison is the interval from branch resolution to correct-path fetch and retirement. The current port reads bytes before choosing a packet boundary and resolves redirects at retirement.
 
+### Isolating branch prediction
+
+Keep the RAS enabled and change the Pyrope predictor switches independently. Disabling the ahead BTB leaves the micro BTB at S1. Disabling TAGE leaves the main BTB direction counters in use. All four combinations matched the ordered PC trace and signature on each image.
+
+| Program | Both off | Ahead only | TAGE only | Both on |
+|---|---:|---:|---:|---:|
+| calls | 114 | 113 | 114 | 113 |
+| nested | 275 | 275 | 187 | 190 |
+| recurse | 302 | 310 | 309 | 316 |
+| dependent | 275 | 275 | 275 | 275 |
+| pattern | 768 | 768 | 498 | 436 |
+
+In `pattern`, measure from one retirement of the loop head at 0x80000014 to the next. The first five eight-iteration intervals took 140, 93, 68, 39 and 58 cycles on XiangShan and 90, 60, 42, 33 and 33 with both predictors on in Pyrope. The next six took 23, 25, 24, 23, 25 and 25 cycles on XiangShan and 24, 24, 25, 24, 24 and 24 on Pyrope. From the first through the 41st loop-head retirement the difference is 398 versus 258 cycles. From the 41st through the 96th it is 165 versus 166. The split follows inspection of this trace. It excludes setup before the first loop head and the tail after the last one. It suggests comparing the first allocations, redirects and refills before changing steady-state timing.
+
 ### Reproduce fetch observations
 
 Use the stock checkout from [Reproduce](#reproduce). The probe relinks the generated Verilator model separately. These runs gave identical decoded DiffTest traces with and without the probe.
@@ -73,6 +87,10 @@ EMU="$work/probe/emu" sim2/ipc/check.sh calls nested recurse dependent pattern
 python3 -B sim2/ipc/fetch_trace.py "$traces" calls nested recurse dependent pattern
 awk -F, '$2=="0x80000010" {if (a) print $3-a,$4-b; a=$3; b=$4}' "$traces/calls.csv"
 RAS=0 sim2/ipc/check.sh calls nested recurse dependent pattern
+TAGE=0 sim2/ipc/check.sh pattern
+ABTB=0 sim2/ipc/check.sh pattern
+ABTB=0 TAGE=0 sim2/ipc/check.sh pattern
+awk -F, '$2=="0x80000014" {++i; if (i==1 || i==41 || i==96) print i,$3,$4}' "$traces/pattern.csv"
 ```
 
 The [prediction counts](fetch-results.csv) include speculative work. Count stock S1 transfers with both start PC and final branch halfword in the image. `xs_ahead` counts taken predictions when the ahead BTB is valid. `xs_micro` counts predicted returns with a usable micro stack and verifies the selected target against that stack. `xs_redirect` counts FTQ redirects into the image independently of S1 acceptance. For the shared leaf, 31 of 37 predicted returns used the micro stack. Its targets were 0x80000014 and 0x8000001c.

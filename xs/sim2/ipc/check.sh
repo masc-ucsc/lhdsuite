@@ -43,6 +43,8 @@ if (($# == 0)); then
 fi
 options=()
 if [[ ${RAS:-1} == 0 ]]; then options+=(--no-ras); fi
+if [[ ${ABTB:-1} == 0 ]]; then options+=(--no-abtb); fi
+if [[ ${TAGE:-1} == 0 ]]; then options+=(--no-tage); fi
 python3 -B prepare.py "${options[@]}" "$work" "$@"
 "${CXX:-g++}" -std=c++17 -I"$NOOP_HOME/build/generated-src" read_trace.cpp -o "$work/read"
 "${LHD:-lhd}" sim "$work/xs/sim2/ipc/Monitor.prp" --set sim.vcd=false \

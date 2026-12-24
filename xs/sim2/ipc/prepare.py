@@ -64,6 +64,8 @@ test Monitor.{name} {{
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--no-ras', action='store_true', help='disable both Pyrope return predictors')
+    p.add_argument('--no-abtb', action='store_true', help='use the micro BTB alone at S1')
+    p.add_argument('--no-tage', action='store_true', help='use main BTB base direction counters')
     p.add_argument('work', type=Path)
     p.add_argument('names', nargs='*')
     args = p.parse_args()
@@ -78,10 +80,11 @@ def main():
     monitor.parent.mkdir(exist_ok=True, parents=True)
     with monitor.open('w') as out:
         driver = Path(__file__).with_name('Monitor.prp').read_text()
-        if args.no_ras:
+        disabled = [name + '=false' for name in ('ras', 'abtb', 'tage') if getattr(args, 'no_' + name)]
+        if disabled:
             if driver.count('cfg.standard') != 1:
                 raise ValueError('Unexpected Monitor system instantiation')
-            driver = driver.replace('cfg.standard', 'cfg.params(ras=false)')
+            driver = driver.replace('cfg.standard', 'cfg.params(' + ', '.join(disabled) + ')')
         out.write(driver)
         for name in args.names or DEFAULT:
             path = source(name)
