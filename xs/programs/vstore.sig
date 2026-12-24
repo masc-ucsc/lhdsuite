@@ -1,0 +1,11 @@
+ffffffffffffffff
+000400030002ffff
+0008000700060005
+ffffffff000a0009
+ffffffffffffffff
+ffffffffffffffff
+ffffffffffffffff
+ff07ff05ff03ffff
+ff0fff0dff0bff09
+ff17ff15ff13ff11
+ffffffffffffffff

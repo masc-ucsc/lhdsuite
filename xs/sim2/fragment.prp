@@ -1,0 +1,61 @@
+const cfg    = import("../common/pyrope2/XSConfig")
+const vector = import("../backend/pyrope2/Vector.Vector")
+
+// Sample the request before the edge so that an accepted fragment
+// cannot advance the source register ahead of the address check.
+pub mod fragment(clock:Clock, cycle:U4, reset:Reset) -> (address:U64@[], data:U64@[], done:U1@[], mask:U16@[], start:U8@[]) {
+  const inst:U32 = if cycle == 0 { 0xc01c7057 } elif cycle < 3 { 0x5208a157 } else { 0x02050127 }
+  const v        = vector<C=cfg.standard, buffered=true>(
+    clock,
+    reset,
+    x=inst,
+    active=1,
+    a=0x80000408,
+    b=0,
+    memData=0,
+    memFault=U1(cycle == 4),
+    memReady=U1(cycle != 5),
+    setStart=0,
+    startValue=0,
+  )
+  reg addr:U64  = nil
+  reg bits:U64  = nil
+  reg lanes:U16 = nil
+  reg index:U8  = nil
+  reg last:U1   = nil
+  address = addr
+  mask    = lanes
+  data    = bits
+  start   = index
+  done    = last
+  addr    = v.address
+  bits    = v.fragment.bits#[0..+64]
+  lanes   = if v.fragment.valid != 0 and v.request != 0 { v.fragment.mask } else { 0 }
+  index   = v.vstart
+  last    = v.done
+}
+
+test fragment.restart {
+  mut d = fragment
+  d.reset = true
+  d.cycle = 0
+  step
+  d.reset = false
+  tick 8 {
+    d.cycle = clock
+    step
+    if clock >= 3 {
+      assert(d.mask == 255)
+      assert(d.done == U1(clock == 7))
+    }
+    if clock == 3 {
+      assert(d.start == 0 and d.address == 0x80000408 and d.data == 0x0706050403020100)
+    }
+    if clock >= 4 and clock <= 6 {
+      assert(d.start == 8 and d.address == 0x80000410 and d.data == 0x0f0e0d0c0b0a0908)
+    }
+    if clock == 7 {
+      assert(d.start == 16 and d.address == 0x80000418 and d.data == 0x1716151413121110)
+    }
+  }
+}

@@ -13,10 +13,18 @@ if [[ $(git -C "$NOOP_HOME" rev-parse HEAD) != d42c05513be1dc1dee9e1541bbcc8bbf8
   exit 1
 fi
 if (($# == 0)); then
-  set -- Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorDivide SSIT LFST
+  set -- Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorDivide SSIT LFST StoreData
 fi
 for top in "$@"; do
+  flags=()
   case "$top" in
+    StoreData)
+      if [[ ${VECTOR_PATCH:-0} == 1 ]]; then
+        grep -q out_ex_0_bits_data_vstd_activeBytes "$RTL/VStdWrapper.sv" ||
+          { echo "Expected patched vector store RTL" >&2; exit 1; }
+        flags+=(-DVECTOR_PATCH)
+      fi
+      area=sim2 ;;
     Refill) WORK="$work/refill" sim2/reference/check_refill.sh; continue ;;
     L2Slice)
       python3 sim2/reference/refill_pair.py "$RTL/Directory.sv" lookup >"$work/lookup_pins.svh"
@@ -27,6 +35,7 @@ for top in "$@"; do
     *) echo "Unknown block $top" >&2; exit 2 ;;
   esac
   src=$area/pyrope2/$top.prp
+  if [[ $area == sim2 ]]; then src=sim2/reference/$top.prp; fi
   case "$top" in
     VTypeGen) pins=vtype ;;
     RenameTable) pins=rename ;;
@@ -43,7 +52,7 @@ for top in "$@"; do
   "${LHD:-lhd}" compile "$src" --workdir "$work/build_$unit" --emit "$work/generated_$top.v" --diag-fmt pretty
   # Give the two elaborations distinct module names in the same simulation.
   sed "s/^module $top(/module Py$unit(/" "$work/generated_$top.v" >"$work/Py$unit.v"
-  verilator --binary --timing --top-module "$pair" -j "${JOBS:-8}" -Wno-fatal \
+  verilator "${flags[@]}" --binary --timing --top-module "$pair" -j "${JOBS:-8}" -Wno-fatal \
     -I"${LIVEHD:?Set LIVEHD to the LiveHD source directory}/tech/rtl" -I"$work" \
     -y "$RTL" --Mdir "$work/obj_$unit" "$work/Py$unit.v" \
     "sim2/reference/$pair.sv" >"$work/$unit.log" 2>&1 || {

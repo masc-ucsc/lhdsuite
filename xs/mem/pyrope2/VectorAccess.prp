@@ -1,4 +1,6 @@
-const vt = import("../../backend/pyrope2/VTypeGen")
+const cfg  = import("../../common/pyrope2/XSConfig")
+const line = import("../../cache/pyrope2/Line")
+const vt   = import("../../backend/pyrope2/VTypeGen")
 
 // NF encodes either a segment's field count minus one or the size of a
 // whole-register group. Indexed ops encode the offset width and use SEW
@@ -62,17 +64,37 @@ pub comb decode<C>(
     else { length }
 }
 
-pub comb address(
-  a:U64,
-  b:U64,
-  field:U3,
-  index:U64,
-  indexed:Bool,
-  last:U3,
-  offset:U64,
-  size:U2,
-  unit:Bool,
-) -> (addr:U64) {
+pub comb address(a:U64, b:U64, field:U3, index:U64, indexed:Bool, last:U3, offset:U64, size:U2, unit:Bool) -> (addr:U64) {
   const start = if unit { (index*(last + 1)) << size } elif indexed { offset } else { index*b }
   addr = (a + start + (field << size))#[0..+64]
+}
+
+// Pack unit-stride stores up to either a physical register boundary
+// or a 16-byte memory boundary. The first element is active, so a
+// failed request retains its exact fault address and restart index.
+pub comb pack<C=cfg.standard>(
+  addr:U64,
+  data:Unsigned(bits=C.vlen),
+  index:Unsigned(bits=C.vlBits),
+  limit:Unsigned(bits=C.vlBits),
+  mask:Unsigned(bits=C.vlen),
+  size:U2,
+  valid:U1,
+  vm:U1,
+) -> (fragment:line.Fragment, next:Unsigned(bits=C.vlBits)) {
+  comptime const bytes = C.vlen/8
+  const offset = (index << size)%bytes
+  const room   = 16 - addr#[0..+4]
+  const span   = if room < bytes - offset { room } else { bytes - offset }
+  const stop   = index + (span >> size)
+  next = if stop < limit { stop#[0..<C.vlBits] } else { limit }
+  const active = (mask >> index)#[0..+16]
+  mut lanes:U16 = 0
+  for j in 0..<16 {
+    const lane = j >> size
+    lanes#[j] = U1(index + lane < next and (vm != 0 or active#[lane] != 0))
+  }
+  const aligned   = (addr & ((1 << size) - 1)) == 0
+  const bits:U128 = (data >> (offset*8)) & ((1 << 128) - 1)
+  fragment = (bits=bits, mask=lanes, valid=U1(valid != 0 and aligned and lanes#[0] != 0))
 }

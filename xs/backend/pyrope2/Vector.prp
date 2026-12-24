@@ -1,3 +1,4 @@
+const line     = import("../../cache/pyrope2/Line")
 const moves    = import("VectorMove.VectorMove")
 const compare  = import("VectorCompare.VectorCompare")
 const indices  = import("VectorIndex.VectorIndex")
@@ -16,7 +17,7 @@ comb position<C>(base:U5, bit:Bool, idx:Unsigned(bits=C.vlBits), size:U2) -> (ro
 }
 // Moves, indices, comparisons and division process one register per step. The host holds x and both
 // scalar operands until done. An access fault preserves the failing vstart.
-pub mod Vector<C=cfg.standard>(
+pub mod Vector<C=cfg.standard, buffered=false>(
   a:U64,
   active:U1,
   b:U64,
@@ -32,6 +33,7 @@ pub mod Vector<C=cfg.standard>(
   address:U64@[],
   data:U64@[],
   done:U1@[],
+  fragment:line.Fragment@[],
   legal:U1@[],
   request:U1@[],
   size:U2@[],
@@ -167,8 +169,8 @@ pub mod Vector<C=cfg.standard>(
   const shorten    = access.faultFirst and index != 0 and needs and memReady != 0 and memFault != 0
   // All lanes run, including inactive lanes. The mask is applied at
   // writeback. A scalar divisor broadcasts its low SEW bits.
-  const startDiv  = issue and divide and body
-  const moved     = moves<C>(
+  const startDiv = issue and divide and body
+  const moved    = moves<C>(
     a=regs[left.row],
     b=regs[right.row],
     broadcast=U1(form != 0 and form != 2),
@@ -178,7 +180,7 @@ pub mod Vector<C=cfg.standard>(
     sew,
     vm,
   )
-  const unit      = division<V=C.vlen>(
+  const unit     = division<V=C.vlen>(
     clock,
     reset,
     sew,
@@ -188,10 +190,10 @@ pub mod Vector<C=cfg.standard>(
     a=regs[left.row],
     b=moved.operand,
   )
-  const computed  = if merge { moved.result } elif fn#[1] != 0 { unit.remainder } else { unit.quotient }
-  const progress  = issue and (!startDiv or unit.done != 0) and (!needs or shorten or (memReady != 0 and memFault == 0))
-  const advance   = !needs or shorten or field == access.last
-  const group     = indices<C>(
+  const computed = if merge { moved.result } elif fn#[1] != 0 { unit.remainder } else { unit.quotient }
+  const progress = issue and (!startDiv or unit.done != 0) and (!needs or shorten or (memReady != 0 and memFault == 0))
+  const advance  = !needs or shorten or field == access.last
+  const group    = indices<C>(
     vid=U1(vid),
     computed,
     index,
@@ -203,7 +205,7 @@ pub mod Vector<C=cfg.standard>(
     mask=regs[0],
     prior,
   )
-  const cmp       = compare<C>(
+  const cmp      = compare<C>(
     a=regs[left.row],
     b=regs[right.row],
     scalar=operand,
@@ -217,8 +219,6 @@ pub mod Vector<C=cfg.standard>(
     vm,
     vma=kind#[7],
   )
-  const following = if parallel { group.next } else { index + 1 }
-  const last      = advance and (shorten or set or single or following >= limit or (parallel and !body))
   legal   = U1(okay)
   request = U1(issue and needs)
   store   = U1(op == 39)
@@ -234,10 +234,23 @@ pub mod Vector<C=cfg.standard>(
     indexed=access.indexed,
     unit=access.unit,
   )
-  data    = previous & alu.mask(size=elementSize)
-  write   = U1(set or toInt or count)
-  value   = if set { config.length } elif count { seq.after } else { alu.extend(x=first, size=sew) }
-  done    = U1(progress and last)
+  const chunk = lsu.pack<C>(
+    addr=address,
+    data=prior,
+    index,
+    limit,
+    mask=regs[0],
+    size=elementSize,
+    vm,
+    valid=U1(buffered and issue and needs and op == 39 and access.unit and access.last == 0),
+  )
+  fragment = chunk.fragment
+  const following = if parallel { group.next } elif fragment.valid != 0 { chunk.next } else { index + 1 }
+  const last      = advance and (shorten or set or single or following >= limit or (parallel and !body))
+  data  = previous & alu.mask(size=elementSize)
+  write = U1(set or toInt or count)
+  value = if set { config.length } elif count { seq.after } else { alu.extend(x=first, size=sew) }
+  done  = U1(progress and last)
 
   // Element-serial operations leave masked and tail lanes undisturbed.
   const reduced = if enabled { calc.result } else { operand }
