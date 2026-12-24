@@ -183,6 +183,32 @@ python3 sim2/reference/ifu_swap.py "$RTL" "$WORK/long" --livehd "$LIVEHD" --seed
 Use `--emit-only` to generate just the replacement. The stock module paces the input trace. Both Verilator models sample before the active edge. The comparison starts after four reset cycles. It checks control signals, counters and logger probes every cycle. It compares payloads when the corresponding transfer is valid, including stalled packets and all valid or enabled instruction lanes. The two child tests check all output bits. The work directory retains the input records, expected and observed outputs, and build logs.
 
 
+### Swapping the instruction buffer and FTQ queues
+
+[IBuffer](frontend/pyrope2/IBuffer.prp) accepts the native IFU lane mask, corrected enqueue mask and pointer. Its 48 entries use four write banks and eight read banks. The read window advances on a bypass and can fill spare decode lanes during a stall. The queue tracks the first pending exception and runs [VTypeGen](backend/pyrope2/VTypeGen.prp) on fresh decode lanes. The configuration controls `ibufSize`, `ibufReadBanks`, `writeBanks`, `fetchBlockSize` and `decodeWidth`. Existing dense-packet clients call `Packed` for bank alignment.
+
+[PrefetchQueue](frontend/pyrope2/PrefetchQueue.prp) arbitrates predicted and software requests. The defaults give it eight entries, one empty slot, three load ports and a preference distance of two. [ResolveQueue](frontend/pyrope2/ResolveQueue.prp) combines the three branch units and the IFU into 16 rows of eight branch slots. Simultaneous resolutions of the same FTQ pointer share a row. Redirects suppress younger rows for three cycles, and BPU slot reuse invalidates a row regardless of its wrap bit. The parameters are `softPrefetchEntries`, `preferFdipDistance`, `loadPipelineWidth`, `resolveEntries`, `resolveSlots` and `branches`.
+
+Run from the same environment as the IFU example. Each single-block target produces a replacement with the stock module name. To test one in SimTop, substitute just that file in a fresh RTL directory. The [emulator comparison](sim2/ipc/README.md#checking-the-ifu-in-the-upstream-core) records which substitutions have run in the full system.
+
+```bash
+sim2/reference/check_blocks.sh IBuffer FetchPath PrefetchQueue ResolveQueue FtqQueues
+```
+
+`FetchPath` wires IFU outputs to IBuffer and returns ready to the IFU. It models the pipeline-empty gate using the current and previous queue-empty signals and the backend input. The test drives the FTQ redirect and queue flush together. `FtqQueues` keeps the upstream FTQ parent, replaces both queue children and compares all 427 parent outputs and three child logger probes. The stimuli stress ports independently and can include combinations a running core would never produce. Counts of valid signals include stalled cycles.
+
+To reproduce each 114,676-cycle result below, use the default 16,384-cycle run above and these additional seeds. Each run excludes four reset cycles.
+
+```bash
+for block in IBuffer FetchPath PrefetchQueue ResolveQueue FtqQueues; do
+  for spec in 32768:137 65536:104729; do
+    python3 -B sim2/reference/ifu_swap.py "$RTL" "$WORK/$block-${spec#*:}" \
+      --block "$block" --livehd "$LIVEHD" --cycles "${spec%:*}" --seed "${spec#*:}"
+  done
+done
+```
+
+
 ### Comparing individual blocks to XiangShan
 
 Run [sim2/reference/check.sh](sim2/reference/check.sh) with NOOP_HOME set to a disposable checkout of the pinned revision with its submodules, LIVEHD set to the compiler source tree and Mill 0.12.17, Java 17, lhd and Icarus Verilog on PATH. The script adds temporary Scala wrappers during the Mill build and removes them on exit. It uses DefaultConfig, with performance logging disabled. Only the design portion of the emitted Chisel RTL enters Icarus because it lacks support for the separate verification layer bindings.
@@ -204,11 +230,16 @@ After building the DefaultConfig emulator below, run `sim2/reference/check_block
 | Path history and TAGE keys | Path hashing, index and raw tag for all eight tables against Phr and Tage | 32,768 cycles |
 | Main BTB and TAGE | Base direction, target, provider and fast and late directions at zero history with separated training | 4,096 lookups with 4,032 providers and 161 fast/late differences across all eight tables |
 | FTQ control | BPU, IFU and prefetch pointers, ready, valid, commit, prefetch addresses and line pairing | 32,768 cycles with 3,167 overrides, 1,127 stalls and 2,616 prefetch pairs |
-| Instruction buffer | PC, instruction bits, FTQ tag, valid lanes, readiness and empty state against IBuffer | 32,768 cycles with 199,380 instructions, 4,302 stalls and 338 flushes |
+| Instruction buffer | 358 inputs, 242 outputs, 55 logger probes, all valid lanes including exceptions and vector types, nine performance outputs | 114,676 cycles and 847,272 valid lane observations |
+| IFU and instruction buffer | Coupled backpressure, active fetch packets and valid decode lanes | 114,676 cycles, 18,794 redirects and 404,549 valid lane observations |
+| FTQ prefetch queue | All request fields, pairing, arbitration and pointer check | 114,676 cycles, 30,218 paired and 2,184 mixed request cycles |
+| FTQ resolve queue | All slot payloads including inactive data, training valid and two logger probes | 114,676 cycles and 74,871 valid training cycles |
+| Stock FTQ with both queues replaced | All external outputs and queue probes | 114,676 cycles and 82,555 valid training cycles |
+| Dense instruction buffer adapter | PC, instruction bits, FTQ tag, valid lanes, readiness and empty state against IBuffer | 32,768 cycles with 199,380 instructions, 4,302 stalls and 338 flushes |
 | L1 instruction replacement | Victim selection with concurrent demand touches and allocations | 32,768 cycles with 16,569 allocations and 1,050 three-way overlaps |
 | Return stack | Top, pointer snapshots, counter, overflow, speculative writes, commits and repairs | 32,768 cycles with 1,646 recoveries |
 | Vector integer divider | Input ready, latency pulse and count, output valid, quotient, remainder and flush | 3,661 completions and 435 cancellations |
-| Vector type decoder | Type before and after each slot, holds, commits, walk and recovery | 262,144 slots over 32,768 cycles |
+| Vector type decoder | Type before and after each slot, holds, commits, walk and recovery | 524,288 slots over two 32,768-cycle sweeps |
 | Vector moves | One-register moves, masked merges and scalar broadcasts at every element width | 32,768 cases |
 | Integer free list | All eight candidate tags, available count and allocation readiness | 23,296 cycles with 558 blocked cycles and 256 redirects |
 | Integer rename table | Read holds, write collisions, bypass, old mappings, frees, redirects and saved snapshots | 16,384 cycles with 512 redirects |
@@ -240,7 +271,7 @@ The [store-data test](sim2/reference/StoreDataPair.sv) checks 302,240 combinatio
 
 The [slice test](sim2/reference/L2SlicePair.sv) fills all eight ways of 1,024 sets. It connects the upstream Directory to GrantBuffer through a test adapter that constructs an uncontended S5 GrantData from each S3 hit. It checks the cycle and payload of the completed two-beat transfer against the Pyrope slice. It leaves MainPipe, competing tasks, D backpressure and the outer miss response untested. The [bank test](sim2/reference/BankPair.sv) checks the data array separately.
 
-The vector decoder sweep places a legal configuration before each reserved immediate. A separate reproducer chains a reserved LMUL of 4 into an instruction that keeps VL. Run `"$WORK/obj_VTypeGen/VVTypeGenPair" +reserved_chain` after setting WORK and running the VTypeGen test. It fails in cycle zero at lane five with instruction `0xc0507057`. The pinned RTL returns `0x005` and Pyrope returns `0x105`. XiangShan's VlmaxField omits the reserved LMUL pattern, so the intermediate VL maximum is unspecified. Pyrope uses zero and sets the illegal bit on the next instruction. This remains an open discrepancy.
+The vector decoder test runs both a legal-predecessor sweep and a reserved-immediate chain. The latter includes LMUL 4 followed by a keep-VL instruction. Chisel leaves the intermediate capacity unspecified. The pinned decoder ignores SEW bit 2 in this path and sets several mask bits for LMUL 4. The DefaultConfig translation preserves that behavior for the next lane while keeping the architectural legality check separate. A different minimization of the upstream decoder could change these cases.
 
 The block tests isolate these interfaces. They leave the timing of the surrounding queues and pipelines to the whole-core diagnostic. Use `sim2/reference/check_refill.sh` to run just the L2 directory check. This compares the two stages of retry signaling, occupied masks and selected ways against the generated Directory RTL. It exercises all 16 MSHR inputs and concurrent S3 decisions with invalid metadata. The test isolates directory behavior from the sources of MSHR status and from replacement history.
 
