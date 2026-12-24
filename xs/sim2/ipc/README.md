@@ -70,7 +70,7 @@ for spec in counter:8445 copy:8353 pattern:8829 calls:8449 recurse:8687 conflict
 done
 ```
 
-The first three builds matched all seven programs through the breakpoint on the pinned DefaultConfig. Comparison includes retirement cycle, PC, instruction, fusion flags, stores, refills, traps and final counters. The raw buffers contained different initial floating-point, vector, vector CSR and scratch register values and inactive trap payloads. No differing register byte took a new unequal pair of values during these runs. The all-Pyrope measurements below use WideSystem.
+All five builds matched all seven programs through the breakpoint on the pinned DefaultConfig. Comparison includes retirement cycle, PC, instruction, fusion flags, stores, refills, traps and final counters. The raw buffers contained different initial floating-point, vector, vector CSR and scratch register values and inactive trap payloads. No differing register byte took a new unequal pair of values during these runs. The all-Pyrope measurements below use WideSystem.
 
 ## Regular loops
 

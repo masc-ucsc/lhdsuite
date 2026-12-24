@@ -119,3 +119,59 @@ def link(top, generated, wrapper, work, rtl, livehd, lhd, interface, emit, names
         text = text.replace('module Slice(', 'module SliceLogic(', 1)
         children.extend((wrapper, emit('DataStorage', work, rtl, livehd, lhd).read_text()))
     return '\n'.join([text, *children])
+
+
+def probe_sequence(inputs, outputs, pack, pack_width, compare, work, count=128):
+    """Exercise a clean exclusive fill and snoop on successive sets of bank zero."""
+    # Allow the full directory reset sweep before allocating. Only one
+    # request is outstanding so the first MSHR and grant ID are always zero.
+    start, period = 2100, 80
+    data = bytearray()
+    for cycle in range(start + count*period):
+        values = dict(io_in_b_ready=1, io_in_d_ready=1, io_out_tx_req_ready=1,
+                      io_out_tx_rsp_ready=1, io_out_tx_dat_ready=1,
+                      io_l1Hint_ready=1, io_prefetch_resp_ready=1)
+        if cycle < 4:
+            values = {'reset': 1}
+        elif cycle >= start:
+            index, phase = divmod(cycle-start, period)
+            addr = 0x80000000 + index*256
+            if phase == 0:  # AcquireBlock NtoT
+                values.update(io_in_a_valid=1, io_in_a_bits_opcode=6, io_in_a_bits_param=1,
+                              io_in_a_bits_size=6, io_in_a_bits_address=addr)
+            elif phase in (16, 17):  # CompData UC
+                values.update(io_out_rx_dat_valid=1, io_out_rx_dat_bits_opcode=4, io_out_rx_dat_bits_resp=2,
+                              io_out_rx_dat_bits_dataID=2*(phase-16), io_out_rx_dat_bits_dataCheck=0xffffffff)
+            elif phase == 30:
+                values['io_in_e_valid'] = 1
+            elif phase == 40:  # SnpUnique uses eight-byte address units.
+                values.update(io_out_rx_snp_valid=1, io_out_rx_snp_bits_opcode=7, io_out_rx_snp_bits_addr=addr >> 3)
+            elif phase == 57:  # ProbeAck TtoN
+                values.update(io_in_c_valid=1, io_in_c_bits_opcode=4, io_in_c_bits_param=1,
+                              io_in_c_bits_size=6, io_in_c_bits_address=addr)
+        data.extend(pack(inputs, values))
+
+    ref, got = [subprocess.check_output([work/k/'VReplay'], input=data) for k in ('reference', 'candidate')]
+    metrics = compare(outputs, ref, got, 'Slice')
+    width = 4*pack_width(outputs)
+    for i in range(count):
+        addr = 0x80000000 + i*256
+        for phase, expected in (
+            (0, dict(io_in_a_ready=1)),
+            (4, dict(io_out_tx_req_valid=1, io_out_tx_req_bits_addr=addr, io_out_tx_req_bits_txnID=0)),
+            (22, dict(io_in_d_valid=1, io_in_d_bits_opcode=5, io_in_d_bits_sink=0)),
+            (23, dict(io_in_d_valid=1, io_in_d_bits_opcode=5, io_in_d_bits_sink=0)),
+            (40, dict(io_out_rx_snp_ready=1)),
+            (45, dict(io_in_b_valid=1, io_in_b_bits_param=2, io_in_b_bits_address=addr >> 2)),
+            (46, dict(io_error_valid=1, io_error_bits_valid=0)),
+            (57, dict(io_in_c_ready=1)),
+            (62, dict(io_out_tx_rsp_valid=1, io_out_tx_rsp_bits_opcode=1)),
+        ):
+            offset = (start + i*period + phase)*width
+            word = int.from_bytes(ref[offset:offset+width], 'little')
+            for name, value in expected.items():
+                if outputs[name].get(word) != value:
+                    raise ValueError(f"Unexpected {name} on set {i} at phase {phase}")
+    if metrics['io_in_b_valid'] != count or metrics['io_in_d_valid'] != 2*count:
+        raise ValueError(f"Unexpected probe or grant count: {metrics}")
+    print(f"Slice directed replay passed {count} probes in {metrics['cycles']} post-reset cycles")

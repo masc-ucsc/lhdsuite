@@ -771,6 +771,8 @@ def main():
     build(work/"reference", stock, rtl, args.j, livehd)
     stock_children = args.block in ("FtqQueues", "DataStorage", "Directory", "Slice", "ICache", *icache_arrays.ARRAYS)
     build(work/"candidate", swap, rtl if stock_children else livehd/"tech/rtl", args.j, livehd, extra)
+    if block == "Slice":
+        cache_hierarchy.probe_sequence(inputs, outputs, pack, word_count, compare, work)
     replay(work, inputs, outputs, block, args.cycles, args.seed)
     for seed in args.extra_seeds:
         replay(work, inputs, outputs, block, args.cycles + 4, seed)
