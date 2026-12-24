@@ -1,0 +1,206 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const ib   = import("IBuffer")
+const b    = import("InstrBoundary")
+const pred = import("PredChecker")
+
+// Addresses inside the IFU are byte addresses with a guard bit. The
+// external I-cache and IBuffer interfaces omit the always-zero low bit.
+pub type Pc<C>     = Unsigned(bits=C.vaBits + 1)
+pub type Half<C>   = (valid:U1, pc:Pc<C>, data:U16)
+pub type Block<C>  = (
+  pc:Pc<C>,
+  tag:Unsigned(bits=C.ftqBits),
+  taken:U1,
+  end:b.Position<C>,
+  data:Unsigned(bits=8*C.icacheBytes),
+  exception:U3,
+  mmio:U1,
+  pbmt:U2,
+  physical:Unsigned(bits=C.paBits - 1),
+  guest:U55,
+  nonLeaf:U1,
+  backend:U1,
+  satp:U1,
+)
+pub type Hit       = (first:U1, second:U1, both:U1)
+pub type Packet<C> = (
+  blocks:[2]Block<C>,
+  group:[C.fetchWidth]pred.Parcel<C>,
+  hits:Hit,
+  count:ib.Size<C>,
+  faultIndex:Unsigned(bits=std.clog2(C.fetchWidth)),
+  first:Half<C>,
+  last:Half<C>,
+  prior:Half<C>,
+  uncached:U1,
+)
+pub comb uncached<C>(block:Block<C>) -> (use:U1) {
+  use = U1(block.exception == 0 and (block.mmio != 0 or block.pbmt == 1 or block.pbmt == 2))
+}
+
+comb read<C>(data:Unsigned(bits=C.icacheBytes*8), index:Unsigned(bits=C.fetchIndexBits)) -> (word:U32) {
+  const ring = data | (data#[0..+16] << (C.icacheBytes*8))
+  word = (ring >> (index*16))#[0..+32]
+}
+
+// S0 captures the raw parcels and their destination ranks. S1 assembles
+// the instruction words and aligns the compacted group to the IBuffer.
+pub mod IfuAlign<C=cfg.standard>(
+  clock:Clock,
+  fire:U1,
+  live:U1,
+  blocks:[2]Block<C>,
+  dual:U1,
+  firstSize:ib.Size<C>,
+  firstRange:Unsigned(bits=C.halfwords),
+  totalRange:Unsigned(bits=C.halfwords),
+  maybe:Unsigned(bits=C.halfwords),
+  corrupt:[2]U2,
+  hits:Hit,
+  carry:U1,
+  previous:Half<C>,
+  shift:Unsigned(bits=std.clog2((C.fetchWidth - C.halfwords))),
+) -> (aligned:Packet<C>@[], estimate:ib.Size<C>@[], partial:U1@[0]) {
+  comptime const n  = C.halfwords
+  comptime const w  = std.clog2(n)
+  comptime const iw = C.fetchIndexBits
+  const a   = blocks[0]
+  const z   = blocks[1]
+  const end = if dual != 0 { (z.end + firstSize)#[0..<w] } else { a.end }
+  mut index:[n]Unsigned(bits=iw) = 0
+  for i in 0..<n {
+    index[i] = if i < firstSize { (a.pc#[1..+iw] + i)#[0..<iw] } else { (z.pc#[1..+iw] + i - firstSize)#[0..<iw] }
+  }
+  const marks = b.InstrBoundary<C>(
+    index,
+    blockSel=if dual != 0 { firstRange ^ ((1 << n) - 1) } else { 0 },
+    firstEnd=a.end,
+    firstSize,
+    firstHalf=carry,
+    maybeRvc=maybe,
+    secondValid=dual,
+    taken=a.taken,
+    totalEnd=end,
+  )
+  partial = marks.totalPartial
+  reg lines:[2]Block<C> = nil
+  reg pair:U1           = nil
+  reg cache:Hit         = nil
+  reg firstHalf:U1      = nil
+  reg lastHalf:U1       = nil
+  reg incoming:U1       = nil
+  mut count:[2]ib.Size<C>  = 0
+  mut starts:[2]ib.Size<C> = 0
+  for j in 0..<2 {
+    reg done:ib.Size<C>  = nil
+    reg begun:ib.Size<C> = nil
+    count[j]  = done
+    starts[j] = begun
+    if fire != 0 {
+      const mask = if j == 0 { firstRange } else { totalRange }
+      mut ends:ib.Size<C>  = 0
+      mut valid:ib.Size<C> = 0
+      for i in 0..<n {
+        ends  += mask#[i] & marks.ends#[i]
+        valid += mask#[i] & marks.slots[i].valid
+      }
+      done  = ends
+      begun = valid
+    }
+  }
+  // Capture each parcel and its destination together. Each register
+  // drives the compactor directly, with no shared memory read ports.
+  mut slots:[n]b.Slot<C> = nil
+  mut rank:[n]ib.Size<C> = 0
+  mut before:ib.Size<C>  = 0
+  for i in 0..<n {
+    reg held:b.Slot<C>  = nil
+    reg dest:ib.Size<C> = nil
+    slots[i] = held
+    rank[i]  = dest
+    if fire != 0 {
+      held = marks.slots[i]
+      dest = before
+    }
+    before += marks.slots[i].valid
+  }
+  const one = lines[0]
+  const two = lines[1]
+  mut meta = lines
+  for j in 0..<2 {
+    if meta[j].exception == 0 and corrupt[j] != 0 {
+      meta[j].exception = 5
+    }
+  }
+  const fault0   = meta[0].exception != 0
+  const fault1   = pair != 0 and meta[1].exception != 0
+  const badFirst = one.taken != 0 and firstHalf != 0
+  const number   = if fault0 { 1 } elif badFirst { count[0] } elif fault1 { count[0] + 1 } else { count[1] }
+  const io       = uncached<C>(block=meta[0]).use & live
+  estimate           = if io != 0 { 1 } else { count[1] }
+  aligned.blocks     = meta
+  aligned.hits       = cache
+  aligned.count      = number#[0..+(w + 1)]
+  aligned.faultIndex = (shift + (if fault0 { 0 } else { count[0] }))#[0..<std.clog2(C.fetchWidth)]
+  aligned.uncached   = io
+  aligned.prior      = (data=previous.data, pc=previous.pc, valid=incoming)
+  for j in 0..<2 {
+    const item = if j == 1 and pair != 0 { two } else { one }
+    const addr = (item.pc + 2*item.end)#[0..+(C.vaBits + 1)]
+    const word = read<C>(data=item.data, index=addr#[1..+iw]).word
+    if j == 0 {
+      aligned.first = (data=word#[0..+16], pc=addr, valid=firstHalf)
+    } else {
+      aligned.last = (data=word#[0..+16], pc=addr, valid=lastHalf)
+    }
+  }
+  mut packed:[n]b.Slot<C> = nil
+  for k in 0..<n {
+    comptime const stop = if 2*k + 2 < n { 2*k + 2 } else { n }
+    mut item:b.Slot<C> = (cross=0, endOffset=0, index=0, rvc=0, second=0, start=0, valid=0)
+    for i in k..<stop {
+      if slots[i].valid != 0 and rank[i] == k {
+        item = slots[i]
+      }
+    }
+    packed[k] = item
+  }
+  const high = read<C>(data=two.data, index=two.pc#[1..+iw]).word
+  for i in 0..<C.fetchWidth {
+    const pos = (i - shift)#[0..<w]
+    mut x:b.Slot<C> = (cross=0, endOffset=0, index=0, rvc=0, second=0, start=0, valid=0)
+    for j in 0..<(C.fetchWidth - C.halfwords) {
+      if i >= j and i < j + n and shift == j {
+        x = packed[(i + n - j)%n]
+      }
+    }
+    const inRange = i >= shift and i < shift + n
+    const pred0   = inRange and one.taken != 0 and (starts[0] - 1)#[0..<w] == pos
+    const pred1   = inRange and pair != 0 and two.taken != 0 and (starts[1] - 1)#[0..<w] == pos
+    const head    = i == shift and incoming != 0
+    const low     = read<C>(data=one.data, index=x.index).word
+    const other   = read<C>(data=two.data, index=x.index).word
+    const data    = if x.second != 0 { other } elif x.cross != 0 { (high#[0..+16] << 16) | low#[0..+16] } else { low }
+    const base    = if x.second != 0 { two.pc } else { one.pc }
+    const pc      = if head { previous.pc } elif x.cross != 0 { two.pc - 2 } else { base + x.start*2 }
+    aligned.group[i] = (
+      inst=if i == C.fetchWidth - 1 { 0 } elif head { (data#[0..+16] << 16) | previous.data } else { data },
+      valid=U1(inRange and pos < number),
+      rvc=x.rvc,
+      pc=pc#[0..+(C.vaBits + 1)],
+      predicted=U1(pred0 or pred1),
+      invalidTaken=U1((pred0 and firstHalf != 0) or (pred1 and lastHalf != 0)),
+      second=x.second,
+      cross=x.cross,
+      endOffset=if head or x.cross != 0 { 0 } else { x.endOffset },
+    )
+  }
+  if fire != 0 {
+    lines     = blocks
+    pair      = dual
+    cache     = hits
+    firstHalf = marks.firstPartial
+    lastHalf  = partial
+    incoming  = carry
+  }
+}

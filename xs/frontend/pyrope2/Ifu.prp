@@ -1,0 +1,352 @@
+const cfg    = import("../../common/pyrope2/XSConfig")
+const ib     = import("IBuffer")
+const align  = import("IfuAlign")
+const bounds = import("InstrBoundary")
+const unc    = import("IfuUncacheUnit")
+const pred   = import("PredChecker")
+const pd     = import("PreDecode")
+const expand = import("RvcExpander.expand")
+const trg    = import("FrontendTrigger")
+
+pub type Tag<C>      = Unsigned(bits=C.ftqBits)
+pub type Ptr<C>      = Unsigned(bits=std.clog2(C.ibufSize) + 1)
+pub type Redirect<C> = (
+  valid:U1,
+  tag:Tag<C>,
+  train:U1,
+  pc:align.Pc<C>,
+  taken:U1,
+  mispred:U1,
+  offset:bounds.Position<C>,
+  rvc:U1,
+  kind:U2,
+  ras:U2,
+  target:align.Pc<C>,
+)
+pub type Entry<C>    = (
+  inst:U32,
+  rvc:U1,
+  fold:Unsigned(bits=std.clog2(C.waitTableSize)),
+  taken:U1,
+  offset:bounds.Position<C>,
+  action:U4,
+  pc:Unsigned(bits=C.vaBits - 1),
+  tag:Tag<C>,
+)
+
+comb advance<C>(count:ib.Size<C>, ptr:Ptr<C>) -> (next:Ptr<C>) {
+  comptime const w = std.clog2(C.ibufSize)
+  const sum   = ptr#[0..<w] + count
+  const carry = sum >= C.ibufSize
+  const index = if carry { sum - C.ibufSize } else { sum }
+  next = ((ptr#[w] ^ U1(carry)) << w) | index#[0..<w]
+}
+
+// S0 accepts the I-cache's paired response. S1 checks ECC and aligns
+// parcels. S2 can stall at IBuffer, but each cached packet gets exactly
+// one writeback opportunity, independent of the number of stall cycles.
+pub mod Ifu<C=cfg.standard>(
+  accept:U1,
+  beat:unc.Beat,
+  blocks:[2]align.Block<C>,
+  busReady:U1,
+  clock:Clock,
+  corrupt:[2]U2,
+  csr:trg.Control<C>,
+  dual:U1,
+  empty:U1,
+  firstRange:Unsigned(bits=C.halfwords),
+  firstSize:ib.Size<C>,
+  fsOff:U1,
+  hits:align.Hit,
+  maybe:Unsigned(bits=C.halfwords),
+  override:U1,
+  overrideTag:Tag<C>,
+  redirect:U1,
+  reset:Reset,
+  totalRange:Unsigned(bits=C.halfwords),
+  valid:U1,
+) -> (
+  address:Unsigned(bits=C.paBits - 1)@[],
+  backend:U1@[],
+  crossPage:U1@[],
+  enq:Unsigned(bits=C.fetchWidth)@[],
+  entries:[C.fetchWidth]Entry<C>@[],
+  fault:U3@[],
+  faultMask:Unsigned(bits=C.fetchWidth)@[],
+  gpAddr:U56@[],
+  gpIndex:Unsigned(bits=C.ftqBits - 1)@[],
+  gpWrite:U1@[],
+  mask:Unsigned(bits=C.fetchWidth)@[],
+  memory:U1@[],
+  nc:U1@[],
+  nonLeaf:U1@[],
+  perf:U13@[],
+  present:U1@[],
+  prior:ib.Size<C>@[],
+  ptr:Ptr<C>@[],
+  ready:U1@[],
+  request:U1@[],
+  satp:U1@[],
+  wb:Redirect<C>@[],
+) {
+  comptime const w = std.clog2(C.fetchWidth - C.halfwords)
+  comptime const t = C.ftqBits - 1
+  comptime const f = std.clog2(C.waitTableSize)
+  comptime const n = C.fetchWidth
+  cassert((1 << w) == C.fetchWidth - C.halfwords and C.ibufSize%(1 << w) == 0)
+  reg s1:U1:[reset_pin=reset]                  = 0
+  reg s2:U1:[reset_pin=reset]                  = 0
+  reg packet:align.Packet<C>                   = nil
+  reg nextPtr:Ptr<C>:[reset_pin=reset]         = 0
+  reg position:Ptr<C>                          = nil
+  reg carry:U1:[reset_pin=reset]               = 0
+  reg previous:align.Half<C>:[reset_pin=reset] = 0
+  reg fresh:U1:[reset_pin=reset]               = 0
+  reg busy:U1:[reset_pin=reset]                = 0
+  reg first:U1:[reset_pin=reset]               = 1
+  reg uncPc:align.Pc<C>:[reset_pin=reset]      = 0
+  reg wbValid:U1:[reset_pin=reset]             = 0
+  reg tags:[2]Tag<C>                           = nil
+  reg start:[2]align.Pc<C>                     = nil
+  reg halves:[2]align.Half<C>                  = nil
+  reg repaired:Ptr<C>                          = nil
+  const a     = packet.blocks[0]
+  const z     = packet.blocks[1]
+  const lane  = position#[0..<w]
+  const io    = packet.uncached
+  const check = pred.PredChecker<C>(clock, reset, valid=s2, group=packet.group)
+  const fix   = check.redirect
+  const retry = wbValid & check.send
+  const same  = tags[0] == a.tag and s2 != 0
+  const flush = U1(redirect != 0 or (retry != 0 and !same))
+  const uc    = unc.IfuUncacheUnit<C>(
+    clock,
+    reset,
+    flush,
+    stall=accept ^ 1,
+    first,
+    empty,
+    valid=s2 & io & (busy ^ 1),
+    req=(address=a.physical, mmio=a.mmio, pbmt=a.pbmt),
+    accept=busReady,
+    beat,
+  )
+  request = uc.send
+  address = uc.address
+  memory  = uc.memory
+  nc      = uc.nc
+  const resp    = uc.response
+  const resend  = resp.valid & resp.resend
+  const done    = io == 0 or (resp.valid != 0 and resend == 0)
+  const restart = U1(s2 != 0 and accept != 0 and io != 0 and resp.valid != 0)
+  const kill    = redirect | restart | retry
+  const fire1   = U1(s1 != 0 and (s2 == 0 or (accept != 0 and done)))
+  const earlier = overrideTag#[0..<t] <= blocks[0].tag#[0..<t]
+  const cancel  = valid & override & (overrideTag#[t] ^ blocks[0].tag#[t] ^ U1(earlier))
+  ready = fire1 | (s1 ^ 1) | kill | cancel
+  const fire0    = valid & ready & ((kill | cancel) ^ 1)
+  const boundary = align.IfuAlign<C>(
+    clock,
+    fire=fire0,
+    live=s1,
+    blocks,
+    dual,
+    firstSize,
+    firstRange,
+    totalRange,
+    maybe,
+    corrupt,
+    hits,
+    carry,
+    previous,
+    shift=nextPtr#[0..<w],
+  )
+  const aligned  = boundary.aligned
+  present = U1(s2 != 0 and done and flush == 0)
+  const fire2     = present & accept
+  const writeback = fresh & (io ^ 1) & (flush ^ 1)
+  ptr   = position
+  prior = if fire1 != 0 { boundary.estimate } elif io != 0 { 1 } else { packet.count }
+
+  // Uncached instructions issue singly. A cross-page replay preserves
+  // the low half and the original PC without advancing the enqueue pointer.
+  const raw      = if packet.prior.valid != 0 { (resp.bits#[0..+16] << 16) | packet.prior.data } else { resp.bits }
+  const short    = U1(raw#[0..+2] != 3)
+  const single   = short | packet.prior.valid
+  const stepHalf = single | resend
+  const info     = pd.decode<C>(inst=raw, rvc=short, valid=1)
+  const uncExp   = expand<C>(x=raw, fsOff)
+  const useAttr  = io != 0 and resend == 0
+  const second   = fix.second | fix.cross
+  if wbValid != 0 {
+    wb = (
+      kind=fix.kind,
+      mispred=1,
+      offset=fix.endOffset,
+      pc=start[second],
+      ras=fix.ras,
+      rvc=fix.rvc,
+      tag=tags[second],
+      taken=fix.taken,
+      target=fix.target,
+      train=U1(fix.kind == pd.direct or fix.ras == 1 or fix.invalidTaken != 0 or fix.notCfiTaken != 0),
+      valid=retry,
+    )
+  } else {
+    wb = (
+      kind=if useAttr { info.kind } else { 0 },
+      mispred=0,
+      offset=stepHalf ^ 1,
+      pc=a.pc,
+      ras=if useAttr { info.ras } else { 0 },
+      rvc=short,
+      tag=a.tag,
+      taken=0,
+      target=(a.pc + (if stepHalf != 0 { 2 } else { 4 }))#[0..+(C.vaBits + 1)],
+      train=0,
+      valid=restart & (redirect ^ 1),
+    )
+  }
+  mut pcs:[n]Unsigned(bits=C.vaBits) = nil
+  for i in 0..<n {
+    pcs[i] = packet.group[i].pc#[0..<C.vaBits]
+  }
+  const triggers = trg.FrontendTrigger<C>(clock, reset, csr, pc=pcs)
+  mut illegal:Unsigned(bits=n) = 0
+  mut firstIllegal             = false
+  mut count:ib.Size<C>         = 0
+  for i in 0..<n {
+    const x       = packet.group[i]
+    const other   = x.second | x.cross
+    const decoded = expand<C>(x=x.inst, fsOff)
+    const replace = io != 0 and lane == i
+    mut fold:Unsigned(bits=f) = 0
+    for j in 1..<C.vaBits {
+      fold#[(j - 1)%f] ^= x.pc#[j]
+    }
+    entries[i]  = (
+      inst=if replace { if uncExp.illegal != 0 { raw } else { uncExp.bits } } elif decoded.illegal != 0 { x.inst } else { decoded.bits },
+      rvc=if replace { short } else { x.rvc },
+      fold=fold,
+      taken=x.predicted & (io ^ 1),
+      offset=if replace { single ^ 1 } else { x.endOffset },
+      action=triggers.actions[i],
+      pc=if replace { uncPc#[1..<C.vaBits] } else { x.pc#[1..<C.vaBits] },
+      tag=if other != 0 { z.tag } else { a.tag },
+    )
+    mask#[i]    = if io != 0 { U1(replace) } else { x.valid }
+    enq#[i]     = if io != 0 { U1(replace) } else { check.fixed#[i] }
+    count       += enq#[i]
+    illegal#[i] = decoded.illegal & check.fixed#[i]
+    if illegal#[i] != 0 and other == 0 {
+      firstIllegal = true
+    }
+  }
+  const error0 = a.exception != 0
+  const error1 = z.exception != 0
+  backend = a.backend
+  satp    = a.satp
+  if io != 0 {
+    fault     = if error0 { a.exception } elif resp.exception != 0 { resp.exception } else { uncExp.illegal << 2 }
+    faultMask = (1 << lane)#[0..<n]
+    crossPage = packet.prior.valid & U1(error0 or resp.exception != 0)
+  } else {
+    fault     = if error0 { a.exception } elif firstIllegal { 4 } elif error1 { z.exception } else { U1(illegal != 0) << 2 }
+    faultMask = if error0 or (!firstIllegal and error1) { (1 << packet.faultIndex)#[0..<n] } else { illegal }
+    crossPage = if error0 { packet.prior.valid } else { packet.first.valid & U1(error1) }
+  }
+  const gp = if present != 0 and a.exception == 2 { a } else { z }
+  gpWrite = present & U1(gp.exception == 2)
+  gpIndex = gp.tag#[0..<t]
+  gpAddr  = gp.guest << 1
+  nonLeaf = gp.nonLeaf
+
+  const h = packet.hits
+  reg events:U13  = nil
+  reg delayed:U13 = nil
+  perf    = delayed
+  delayed = events
+  mut now:U13 = 0
+  now#[0] = retry
+  now#[1] = fire2
+  now#[2] = fire2 & U1(h.first == 0 or (h.both != 0 and h.second == 0))
+  now#[3] = fire2
+  now#[4] = fire2 & h.both
+  now#[5] = fire2 & h.first
+  now#[6] = fire2 & h.both & h.second
+  for j in 0..<2 {
+    now#[7 + j] = fire2 & (h.both ^ 1) & U1(h.first != j)
+    for k in 0..<2 {
+      now#[9 + 2*j + k] = fire2 & h.both & U1(h.first != j and h.second != k)
+    }
+  }
+  events = now
+
+  const ptrNextBase = nextPtr
+  if redirect != 0 {
+    carry    = 0
+    previous = (data=0, pc=0, valid=0)
+    nextPtr  = 0
+  } elif retry != 0 {
+    const half = halves[fix.second]
+    previous = half
+    carry    = half.valid & fix.invalidTaken
+    nextPtr  = repaired
+  } elif restart != 0 {
+    previous = (data=resp.bits#[0..+16], pc=uncPc, valid=resend)
+    carry    = resend
+    nextPtr  = advance<C>(count=resend ^ 1, ptr=position).next
+  } else {
+    if fire0 != 0 and align.uncached<C>(block=blocks[0]).use == 0 {
+      carry = boundary.partial
+    }
+    if fire1 != 0 {
+      previous = aligned.last
+      if aligned.uncached == 0 {
+        nextPtr = advance<C>(count=aligned.count, ptr=ptrNextBase).next
+      }
+    }
+  }
+  if flush != 0 {
+    busy  = 0
+    uncPc = 0
+  } elif s2 != 0 and io != 0 and busy == 0 and uc.ready != 0 {
+    busy  = 1
+    uncPc = if packet.prior.valid != 0 { packet.prior.pc } else { packet.group[lane].pc }
+  } elif resp.valid != 0 {
+    busy = 0
+  }
+  if fire2 != 0 {
+    first = 0
+  }
+  if writeback != 0 {
+    tags[0]   = a.tag
+    tags[1]   = z.tag
+    start[0]  = a.pc
+    start[1]  = z.pc
+    halves[0] = packet.first
+    halves[1] = packet.last
+    repaired  = advance<C>(count, ptr=position).next
+  }
+  wbValid = writeback
+  fresh   = fire1 & (kill ^ 1)
+  if flush != 0 {
+    s2 = 0
+  } elif fire1 != 0 and kill == 0 {
+    s2 = 1
+  } elif fire2 != 0 or resend != 0 {
+    s2 = 0
+  }
+  if kill != 0 {
+    s1 = 0
+  } elif fire0 != 0 {
+    s1 = 1
+  } elif fire1 != 0 {
+    s1 = 0
+  }
+  if fire1 != 0 {
+    position = ptrNextBase
+    packet   = aligned
+  }
+}

@@ -156,6 +156,33 @@ The test also runs the committed program images under independent instruction an
 
 [kernel.c](programs/kernel.c) is compiled with Clang at `-O3`. The LLVM 19 image processes 19 integers using whole-register loads and stores, vector multiply-accumulate and a scalar tail. Compiler versions may generate different bytes. The assembler links each optional C file to its assembly harness by stem.
 
+### Swapping the IFU in DefaultConfig
+
+[Ifu](frontend/pyrope2/Ifu.prp) takes the paired ICache response, FTQ redirects and CSR updates and drives IBuffer, FTQ writeback, the guest address memory and the uncached bus. [IfuAlign](frontend/pyrope2/IfuAlign.prp) carries split instructions across packets and aligns the compacted lanes to the enqueue pointer. [IfuUncacheUnit](frontend/pyrope2/IfuUncacheUnit.prp) waits for older instructions when required and handles retries. This path has its own pipeline registers. The all-Pyrope WideSystem still uses its earlier fetch path.
+
+Run these commands from `xs` with the pinned Chisel checkout in `NOOP_HOME`, its generated DefaultConfig directory in `RTL` and the LiveHD checkout in `LIVEHD`. The compiler and Verilator must be on PATH.
+
+```bash
+export WORK=$(mktemp -d)
+sim2/reference/check_blocks.sh Ifu IfuUncacheUnit FrontendTrigger
+mkdir "$WORK/hybrid"
+for f in "$RTL"/*; do
+  if [[ ${f##*/} != Ifu.sv ]]; then ln -s "$(realpath "$f")" "$WORK/hybrid/"; fi
+done
+cp "$WORK/Ifu/Ifu.sv" "$WORK/hybrid/Ifu.sv"
+```
+
+Use the hybrid directory in place of the stock RTL directory for the existing Verilator build. Keep the original SimTop and compile exactly one definition of `Ifu`. The replacement contains the LiveHD memory primitives and private module names. The `instrBoundary` hierarchy preserves the simulation logger's checks by comparing the Pyrope boundary bits with a separate parcel walk. To replace just one child, keep the stock parent and substitute that child's file instead.
+
+[The adapter and replay driver](sim2/reference/ifu_swap.py) check the pinned flattened ports. They map 65 inputs and 368 outputs for the IFU. The second block size is retained in the upstream registers without driving an output. Slot 35 is padding. Other core configurations need a matching port map. The [native test](sim2/ifu.prp) exercises the smaller Pyrope configuration with two alignment banks.
+
+```bash
+python3 sim2/reference/ifu_swap.py "$RTL" "$WORK/long" --livehd "$LIVEHD" --seed 1729 --cycles 65536
+```
+
+Use `--emit-only` to generate just the replacement. The stock module paces the input trace. Both Verilator models sample before the active edge. The comparison starts after four reset cycles. It checks control signals, counters and logger probes every cycle. It compares payloads when the corresponding transfer is valid, including stalled packets and all valid or enabled instruction lanes. The two child tests check all output bits. The work directory retains the input records, expected and observed outputs, and build logs.
+
+
 ### Comparing individual blocks to XiangShan
 
 Run [sim2/reference/check.sh](sim2/reference/check.sh) with NOOP_HOME set to a disposable checkout of the pinned revision with its submodules, LIVEHD set to the compiler source tree and Mill 0.12.17, Java 17, lhd and Icarus Verilog on PATH. The script adds temporary Scala wrappers during the Mill build and removes them on exit. It uses DefaultConfig, with performance logging disabled. Only the design portion of the emitted Chisel RTL enters Icarus because it lacks support for the separate verification layer bindings.
@@ -170,6 +197,8 @@ After building the DefaultConfig emulator below, run `sim2/reference/check_block
 
 | Block | Compared behavior | Extent |
 |---|---|---|
+| IFU | Paired responses, all active lanes, exceptions, uncached requests, pointers, redirects, triggers, counters and boundary probes | 114,676 cycles across seeds 42, 137 and 1729, with 37,738 valid packet cycles and 18,272 redirects |
+| Uncached fetch and frontend trigger | Separate replacements in the stock IFU interface hierarchy | 16,380 cycles per child |
 | Micro return predictor | Held and usable targets, stalls, S2 and S3 overrides, redirects | 32,768 cycles with 1,473 redirects |
 | Ahead BTB | Prediction, target and position with one tag per row and separated updates | 4,096 lookups with 3,328 hits |
 | Path history and TAGE keys | Path hashing, index and raw tag for all eight tables against Phr and Tage | 32,768 cycles |

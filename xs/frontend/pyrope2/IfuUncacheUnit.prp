@@ -1,0 +1,49 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+
+pub type Request<C> = (address:Unsigned(bits=C.paBits - 1), mmio:U1, pbmt:U2)
+pub type Beat       = (valid:U1, bits:U32, corrupt:U1, denied:U1, resend:U1)
+pub type Response   = (valid:U1, bits:U32, exception:U3, resend:U1)
+
+// One outstanding fetch. Idempotent non-cacheable reads may bypass
+// the drain. Once issued, responses are always accepted, even on flush.
+pub mod IfuUncacheUnit<C=cfg.standard>(
+  accept:U1,
+  beat:Beat,
+  clock:Clock,
+  empty:U1,
+  first:U1,
+  flush:U1,
+  req:Request<C>,
+  reset:Reset,
+  stall:U1,
+  valid:U1,
+) -> (address:Unsigned(bits=C.paBits - 1)@[], memory:U1@[], nc:U1@[], ready:U1@[], response:Response@[], send:U1@[]) {
+  reg state:U2:[reset_pin=reset]         = 0
+  reg saved:Request<C>:[reset_pin=reset] = 0
+  reg result:Response:[reset_pin=reset]  = 0
+  ready    = U1(state == 0)
+  send     = U1(state == 2 and stall == 0)
+  address  = saved.address
+  memory   = saved.mmio ^ 1
+  nc       = U1(saved.pbmt == 1)
+  response = result
+  const take = state == 0 and valid != 0
+  if take {
+    saved = req
+  }
+  result.valid = 0
+  if flush != 0 {
+    state         = 0
+    saved.address = 0
+    result        = (bits=0, exception=0, resend=0, valid=0)
+  } elif take {
+    state = if req.mmio != 0 or req.pbmt == 2 { 1 } else { 2 }
+  } elif state == 1 and (first != 0 or empty != 0) {
+    state = 2
+  } elif send != 0 and accept != 0 {
+    state = 3
+  } elif state == 3 and beat.valid != 0 {
+    state  = 0
+    result = (bits=beat.bits, exception=if beat.denied != 0 { 3 } elif beat.corrupt != 0 { 5 } else { 0 }, resend=beat.resend, valid=1)
+  }
+}

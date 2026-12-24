@@ -1,0 +1,87 @@
+const cfg = import("../common/pyrope2/XSConfig")
+const f   = import("../frontend/pyrope2/Ifu")
+const a   = import("../frontend/pyrope2/IfuAlign")
+
+// The small configuration changes the number of parcels, alignment,
+// address width and IBuffer wrap point. Exercise it through the same IFU.
+pub mod ifu(
+  clock:Clock,
+  reset:Reset,
+  cycle:U8,
+) -> (enq:U10@[], fault:U3@[], inst:U32@[], pc:U38@[], present:U1@[], redirect:U1@[], request:U1@[], second:U32@[], tag:U7@[], target:U40@[]) {
+  const pair   = cycle == 6
+  const device = cycle == 11
+  mut blocks:[2]a.Block<cfg.small> = nil
+  for j in 0..<2 {
+    blocks[j] = (
+      backend=0,
+      data=if j == 1 { 0x6f } elif cycle == 1 { 0x93 << 496 } elif cycle == 2 { 0x10 } else { 1 },
+      end=j,
+      exception=0,
+      guest=0,
+      mmio=0,
+      nonLeaf=0,
+      pbmt=U1(device),
+      pc=if j == 1 { 256 } elif cycle == 2 { 64 } elif cycle == 1 { 62 } else { 128 },
+      physical=64,
+      satp=0,
+      tag=j + 2,
+      taken=0,
+    )
+  }
+  mut corrupt:[2]U2 = 0
+  const d = f.Ifu<cfg.small>(
+    clock,
+    reset,
+    blocks,
+    corrupt,
+    redirect=U1(cycle == 10),
+    override=0,
+    overrideTag=0,
+    valid=U1(cycle == 1 or cycle == 2 or pair or device),
+    firstRange=1,
+    totalRange=if pair { 7 } else { 1 },
+    maybe=if pair { 5 } elif cycle == 1 { 0 } else { 1 },
+    firstSize=1,
+    dual=U1(pair),
+    hits=(both=0, first=1, second=1),
+    accept=U1(cycle != 4),
+    empty=1,
+    fsOff=0,
+    busReady=1,
+    beat=(bits=0x100113, corrupt=0, denied=0, resend=0, valid=U1(cycle == 15)),
+    csr=(canRaise=0, data=(action=0, address=0, chain=0, mode=0, select=0, timing=0), debugMode=0, enable=0, index=0, update=0),
+  )
+  present  = d.present
+  enq      = d.enq
+  inst     = d.entries[0].inst
+  pc       = d.entries[0].pc
+  second   = d.entries[2].inst
+  request  = d.request
+  redirect = d.wb.valid
+  target   = d.wb.target
+  tag      = d.wb.tag
+  fault    = d.fault
+}
+test ifu.cross_and_redirect {
+  mut d = ifu
+  tick 18 {
+    d.cycle = clock
+    d.reset = clock == 0
+    step
+    if clock == 2 {
+      assert(d.present == 1 and d.enq == 0)
+    } elif clock == 3 or clock == 4 {
+      assert(d.present == 1 and d.enq == 1 and d.inst == 0x100093 and d.pc == 31)
+    } elif clock == 7 {
+      assert(d.present == 1 and d.enq == 6 and d.second == 0x6f)
+    } elif clock == 8 {
+      assert(d.redirect == 1 and d.target == 256 and d.tag == 3)
+    } elif clock == 13 {
+      assert(d.request == 1)
+    } elif clock == 15 {
+      assert(d.present == 1 and d.enq == 1 and d.inst == 0x100113 and d.fault == 0)
+      assert(d.redirect == 1 and d.target == 132)
+    }
+  }
+}
