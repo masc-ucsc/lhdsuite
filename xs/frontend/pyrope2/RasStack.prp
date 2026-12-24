@@ -1,0 +1,142 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const ras = import("MicroRas")
+
+pub type Index<C> = Unsigned(bits=std.clog2(C.rasDepth))
+pub type Ptr<C>   = Unsigned(bits=std.clog2(C.rasQueue) + 1)
+pub type Count<C> = Unsigned(bits=C.rasCounter)
+pub type Meta<C>  = (ssp:Index<C>, sctr:Count<C>, tosw:Ptr<C>, tosr:Ptr<C>, nos:Ptr<C>)
+pub type Entry<C> = (addr:ras.Addr<C>, count:Count<C>)
+
+comb before<C>(x:Ptr<C>, y:Ptr<C>) -> (yes:U1) {
+  yes = U1(x%C.rasQueue < y%C.rasQueue) ^ U1(x/C.rasQueue != y/C.rasQueue)
+}
+
+comb distance<C>(head:Ptr<C>, tail:Ptr<C>) -> (n:Ptr<C>) {
+  comptime const b = std.clog2(C.rasQueue)
+  const delta = (tail - head)#[0..+b]
+  n = if tail/C.rasQueue == head/C.rasQueue { delta } else { (tail - head)#[0..+(b + 1)] }
+}
+
+// Persistent speculative stack. Each push records the previous top pointer.
+// The registered write also bypasses the speculative RAM for one cycle.
+pub mod RasStack<C=cfg.standard>(
+  action:U2,
+  clock:Clock,
+  commit:U1,
+  commitPtr:Ptr<C>,
+  commitSp:Index<C>,
+  fire:U1,
+  redirect:U1,
+  repair:ras.Pending<C>,
+  reset:Reset,
+  restore:Meta<C>,
+  spec:ras.Pending<C>,
+) -> (meta:Meta<C>@[], nearFull:U1@[], top:ras.Addr<C>@[]) {
+  comptime const q        = C.rasQueue
+  comptime const depth    = C.rasDepth
+  comptime const maxCount = (1 << C.rasCounter) - 1
+  reg committed:[depth]Entry<C>:[reset_pin=reset] = 0
+  reg queue:[q]Entry<C>:[reset_pin=reset]         = 0
+  reg link:[q]Ptr<C>:[reset_pin=reset]            = 0
+  reg sp:Index<C>:[reset_pin=reset]               = 0
+  reg ssp:Index<C>:[reset_pin=reset]              = 0
+  reg count:Count<C>:[reset_pin=reset]            = 0
+  reg reader:Ptr<C>:[reset_pin=reset]             = 2*q - 1
+  reg writer:Ptr<C>:[reset_pin=reset]             = 0
+  reg bottom:Ptr<C>:[reset_pin=reset]             = 0
+  reg full:U1:[reset_pin=reset]                   = 0
+  reg address:ras.Addr<C>:[reset_pin=reset]       = 0
+  reg pending:U1:[reset_pin=reset]                = 0
+  reg slot:Ptr<C>                                 = nil
+  reg data:Entry<C>                               = nil
+  reg previous:Ptr<C>                             = nil
+  const nos              = if pending != 0 { previous } else { link[reader%q] }
+  const snapshot:Meta<C> = (ssp=ssp, sctr=count, tosr=reader, tosw=writer, nos=nos)
+  top      = address
+  nearFull = full
+  meta     = snapshot
+  const m              = if redirect != 0 { restore } else { snapshot }
+  const op             = if redirect != 0 { repair } else { spec }
+  const push           = op.action == ras.push
+  const pop            = op.action == ras.pop
+  const live           = before<C>(x=m.tosr, y=bottom) == 0 and before<C>(x=m.tosr, y=m.tosw) != 0
+  const nextLive       = before<C>(x=m.nos, y=bottom) == 0 and before<C>(x=m.nos, y=m.tosw) != 0
+  const current        = if redirect == 0 and pending != 0 { data } elif live { queue[m.tosr%q] } else { committed[m.ssp] }
+  const same           = current.addr == op.addr
+  const inc            = (m.sctr + 1)#[0..<C.rasCounter]
+  const entry:Entry<C> = (addr=op.addr, count=if same and current.count < maxCount { inc } else { 0 })
+  const lower          = (m.ssp - 1)#[0..<std.clog2(depth)]
+  const below          = if nextLive { queue[m.nos%q] } else { committed[lower] }
+  const old            = committed[sp]
+  const pushed         = queue[commitPtr%q].addr
+  const nextSp         = (commitSp + 1)%depth
+
+  // The timing register anticipates the new top after a pop, including
+  // a repeated return address that still occupies the same committed slot.
+  if push {
+    address = op.addr
+  } elif pop {
+    address = if !nextLive and m.sctr != 0 { committed[m.ssp].addr } else { below.addr }
+  } else {
+    address = current.addr
+  }
+  reader = m.tosr
+  writer = m.tosw
+  ssp    = m.ssp
+  count  = m.sctr
+  if push {
+    reader = m.tosw
+    wrap writer += 1
+    if same and m.sctr < maxCount {
+      count = inc
+    } else {
+      wrap ssp += 1
+      count = 0
+    }
+  } elif pop {
+    if live {
+      reader = m.nos
+    }
+    if m.sctr != 0 {
+      wrap count -= 1
+    } else {
+      ssp   = lower
+      count = below.count
+    }
+  }
+  full = U1(distance<C>(head=bottom, tail=snapshot.tosw) > q - 2)
+  if pending != 0 {
+    queue[slot%q] = data
+    link[slot%q]  = previous
+  }
+  pending = U1(push and (fire != 0 or redirect != 0))
+  if push {
+    data     = entry
+    slot     = m.tosw
+    previous = m.tosr
+  }
+  if commit != 0 {
+    if action == ras.push {
+      bottom = commitPtr
+      if old.count < maxCount and old.addr == pushed {
+        committed[commitSp].count = (old.count + 1)#[0..<C.rasCounter]
+        sp                        = commitSp
+      } else {
+        committed[nextSp] = (addr=pushed, count=0)
+        sp                = nextSp
+      }
+    } else {
+      if distance<C>(head=bottom, tail=commitPtr) > 2 {
+        bottom = (commitPtr - 1)#[0..+(std.clog2(q) + 1)]
+      }
+      if action == ras.pop {
+        if old.count != 0 {
+          committed[commitSp].count = (old.count - 1)#[0..<C.rasCounter]
+          sp                        = commitSp
+        } else {
+          sp = (commitSp - 1)#[0..<std.clog2(depth)]
+        }
+      }
+    }
+  }
+}

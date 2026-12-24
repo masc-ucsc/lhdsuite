@@ -1,0 +1,97 @@
+const cfg      = import("../../common/pyrope2/XSConfig")
+const boundary = import("InstrBoundary")
+
+// GuardedPc drops bit zero. Keep the guard bit in the stored halfword PC.
+pub type Addr<C>       = Unsigned(bits=C.vaBits)
+pub type Prediction<C> = (start:Addr<C>, position:boundary.Position<C>, action:U2)
+pub type Pending<C>    = (action:U2, addr:Addr<C>)
+pub const push = 2
+pub const pop  = 1
+
+pub comb link<C>(p:Prediction<C>) -> (addr:Addr<C>) {
+  comptime const align = C.halfwords/2
+  addr = (p.start - p.start%align + p.position + 1)#[0..<C.vaBits]
+}
+
+// Resolve S1 against the two younger-than-main-stack operations. A pop
+// without a matching push hides the next entry until S3 updates the stack.
+pub mod MicroRas<C=cfg.standard>(
+  clock:Clock,
+  fire1:U1,
+  fire2:U1,
+  fire3:U1,
+  first:Prediction<C>,
+  override2:U1,
+  override3:U1,
+  redirect:U1,
+  reset:Reset,
+  second:Prediction<C>,
+  third:Prediction<C>,
+  top:Addr<C>,
+) -> (target:Addr<C>@[], usable:U1@[]) {
+  reg s2:Pending<C>:[reset_pin=reset] = 0
+  reg s3:Pending<C>:[reset_pin=reset] = 0
+  reg recovering:U1:[reset_pin=reset] = 0
+  reg valid:U1:[reset_pin=reset]      = 0
+  reg addr:Addr<C>:[reset_pin=reset]  = 0
+  usable = valid
+  target = addr
+  const a:Pending<C> = (action=first.action, addr=link<C>(p=first))
+  const b:Pending<C> = (action=second.action, addr=link<C>(p=second))
+  const c:Pending<C> = (action=third.action, addr=link<C>(p=third))
+  const young        = if override2 != 0 { b } else { s2 }
+  if redirect != 0 {
+    valid = 0
+  } elif override3 != 0 {
+    valid = U1(c.action != pop)
+    addr  = if c.action == push { c.addr } elif c.action == pop { 0 } else { top }
+  } elif fire1 != 0 or override2 != 0 {
+    if override2 == 0 and a.action == push {
+      valid = 1
+      addr  = a.addr
+    } elif override2 == 0 and a.action == pop {
+      const paired = s2.action == push
+      valid = U1((paired and s3.action != pop) or (s2.action != pop and s3.action == push))
+      if paired {
+        addr = if s3.action == push { s3.addr } elif s3.action == pop { 0 } else { top }
+      } elif s2.action != pop and s3.action == push {
+        addr = top
+      }
+    } elif young.action == push {
+      valid = 1
+      addr  = young.addr
+    } elif young.action == pop {
+      valid = U1(s3.action == push)
+      addr  = if s3.action == push { top } else { 0 }
+    } elif s3.action == push {
+      valid = 1
+      addr  = s3.addr
+    } elif s3.action == pop {
+      valid = 0
+    } else {
+      valid = recovering ^ 1
+      addr  = if recovering == 0 { top } else { 0 }
+    }
+  }
+  if redirect != 0 or override3 != 0 {
+    s2.action = 0
+    s3.action = 0
+  } else {
+    if fire2 != 0 {
+      s3 = if override2 != 0 { b } else { s2 }
+    } elif fire3 != 0 {
+      s3.action = 0
+    }
+    if override2 != 0 {
+      s2 = b
+      if fire2 != 0 {
+        s2.action = 0
+      }
+    } elif fire1 != 0 {
+      s2 = a
+    } elif fire2 != 0 {
+      s2.action = 0
+    }
+  }
+  recovering = redirect
+}

@@ -1,6 +1,7 @@
 const order      = import("../../mem/pyrope2/Order")
 const line       = import("../../cache/pyrope2/Line")
 const cfg        = import("../../common/pyrope2/XSConfig")
+const pipeFetch  = import("../../frontend/pyrope2/FetchPipeline.FetchPipeline")
 const btb        = import("../../frontend/pyrope2/MicroBtb")
 const pd         = import("../../frontend/pyrope2/PreDecode")
 const ib         = import("../../frontend/pyrope2/IBuffer")
@@ -29,6 +30,7 @@ pub mod WideCore<C=cfg.standard>(
   release:[2]line.Query,
 ) -> (
   fetchPC:U64@[],
+  prediction:U4@[],
   reads:[C.loads]line.Read@[],
   memory:order.Events@[],
   pc:U64@[],
@@ -49,65 +51,32 @@ pub mod WideCore<C=cfg.standard>(
 ) {
   comptime const w = C.decodeWidth
   cassert(w == C.renameWidth and 2*w <= C.halfwords and C.halfwords <= 256 and C.ibufSize > w)
-  reg ip:U64:[reset_pin=reset] = C.resetVector
-  fetchPC = ip
-  wire lookup:U1             = nil
-  wire consume:U1            = nil
-  wire upcoming:U64          = nil
-  wire resolve:btb.Update<C> = nil
-  const idle:btb.Update<C> = (attr=0, position=0, start=0, taken=0, target=0, valid=0)
-  const guess              = btb.MicroBtb<C>(clock, reset, lookup, consume, start=upcoming, fast=idle, resolve)
-  mut taken                                   = false
-  mut fetch:[C.fetchWidth]ib.Entry<C>         = nil
-  mut bytes:Unsigned(bits=std.clog2(w*4 + 1)) = 0
-  mut faults:Unsigned(bits=C.halfwords)       = 0
-  mut size:ib.Size<C>                         = 0
-  for i in 0..<C.fetchWidth {
-    const addr    = (ip + bytes)#[0..+64]
-    const x       = (packet >> (bytes << 3))#[0..+32]
-    const short   = C.hasC and x#[0..+2] != 3
-    const end     = (bytes >> 1) + U1(!short)
-    const pos     = (ip%C.halfwords)/2 + end
-    const info    = pd.decode<C>(inst=x, rvc=U1(short), valid=1)
-    const predict = guess.hit != 0 and guess.position == pos and info.kind != 0
-    fetch[i] = (
-      endOffset=end%C.halfwords,
-      foldpc=0,
-      ftq=0,
-      inst=x,
-      last=U1(i == w - 1),
-      pc=addr#[0..<C.vaBits],
-      predTaken=U1(predict),
-      predTarget=guess.target,
-      rvc=U1(short),
-      trigger=0,
-    )
-    if i < w and faults == 0 and !taken {
-      taken = predict
-      const stride = if short { 2 } else { 4 }
-      faults#[i] = U1(bytes + stride > available)
-      bytes      = (bytes + stride)#[0..<std.clog2(w*4 + 1)]
-      size       += 1
-    }
-  }
-  wire accept:U1 = nil
-  wire clear:U1  = nil
+  wire accept:U1                         = nil
+  wire clear:U1                          = nil
+  wire ready:U1                          = nil
+  wire restart:U64                       = nil
+  wire commit:[C.commitWidth]u.Retire<C> = nil
+  wire resolve:btb.Update<C>             = nil
+  const front = pipeFetch<C>(clock, reset, ready, fetchReady, packet, available, arch=commit, flush=clear, restart, resolve)
+  fetchPC    = front.pc
+  prediction = front.events
   const control:vt.Control = (commit=0, committed=0, fromVl=0, setVl=0, toArch=0, walk=0, walked=0)
-  const fault:ib.Fault     = (backend=0, crossPage=0, kind=if faults != 0 { 1 } else { 0 }, satpFlush=0)
+  const fault:ib.Fault     = (backend=0, crossPage=0, kind=if front.faults != 0 { 1 } else { 0 }, satpFlush=0)
   const q                  = ib.IBuffer<C>(
     clock,
     reset,
     accept,
     control,
-    fetch,
+    fetch=front.entries,
     fault,
     flush=clear,
-    faultMask=faults,
+    faultMask=front.faults,
     offset=0,
     resuming=0,
     prevInstrCount=w,
-    size=if fetchReady != 0 { size } else { 0 },
+    size=front.size,
   )
+  ready = q.ready
   mut inst:[w]u.Inst = nil
   for i in 0..<w {
     const e          = q.lanes[i].entry
@@ -168,7 +137,7 @@ pub mod WideCore<C=cfg.standard>(
   const start  = (endPC - 2*branch.offset)#[0..+64]
   const where  = (start%C.halfwords)/2 + branch.offset
   const kind   = pd.decode<C>(inst=branch.x, rvc=0, valid=1)
-  resolve = (
+  resolve    = (
     valid=U1(back.flush != 0 and back.trap == 0 and kind.kind != 0 and where < C.halfwords),
     start=start,
     target=back.next,
@@ -176,13 +145,8 @@ pub mod WideCore<C=cfg.standard>(
     attr=(kind.ras << 2) | kind.kind,
     taken=U1(back.next != (endPC + 2)#[0..+64]),
   )
-  consume = fetchReady & q.ready & (back.flush ^ 1)
-  lookup  = consume | back.flush
-  const following = if taken { guess.target } else { (ip + bytes)#[0..+64] }
-  upcoming = if back.trap != 0 { unit.handler } elif back.flush != 0 { back.next } else { following }
-  if lookup != 0 {
-    ip = upcoming
-  }
+  commit     = back.arch
+  restart    = if back.trap != 0 { unit.handler } else { back.next }
   pc         = back.headPC
   reads      = back.reads
   memory     = back.memory

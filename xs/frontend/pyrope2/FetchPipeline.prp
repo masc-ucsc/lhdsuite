@@ -1,0 +1,158 @@
+const cfg   = import("../../common/pyrope2/XSConfig")
+const btb   = import("MicroBtb")
+const micro = import("MicroRas")
+const ras   = import("Ras.Ras")
+const pd    = import("PreDecode")
+const ib    = import("IBuffer")
+const u     = import("../../backend/pyrope2/IntUop")
+
+type Block<C> = (
+  cfi:micro.Prediction<C>,
+  kind:U2,
+  conditional:U1,
+  predicted:U64,
+  direct:U64,
+  size:ib.Size<C>,
+  faults:Unsigned(bits=C.halfwords),
+)
+
+// S1 selects a target. S3 checks direct jumps and substitutes the main
+// stack for returns. A correction keeps its own packet and kills S1/S2.
+pub mod FetchPipeline<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  ready:U1,
+  fetchReady:U1,
+  packet:Unsigned(bits=32*C.decodeWidth),
+  available:Unsigned(bits=std.clog2(C.decodeWidth*4 + 1)),
+  arch:[C.commitWidth]u.Retire<C>,
+  flush:U1,
+  restart:U64,
+  resolve:btb.Update<C>,
+) -> (entries:[C.fetchWidth]ib.Entry<C>@[], events:U4@[], faults:Unsigned(bits=C.halfwords)@[], pc:U64@[], size:ib.Size<C>@[]) {
+  comptime const w    = C.decodeWidth
+  comptime const bits = std.clog2(C.halfwords)
+  reg ip:U64:[reset_pin=reset]    = C.resetVector
+  reg valid2:U1:[reset_pin=reset] = 0
+  reg valid3:U1:[reset_pin=reset] = 0
+  reg s2:Block<C>                 = nil
+  reg s3:Block<C>                 = nil
+  reg lanes2:[w]ib.Entry<C>       = nil
+  reg lanes3:[w]ib.Entry<C>       = nil
+  pc = ip
+  wire fire1:U1                  = nil
+  wire fire2:U1                  = nil
+  wire fire3:U1                  = nil
+  wire override3:U1              = nil
+  wire first:micro.Prediction<C> = nil
+  const ret     = ras<C>(clock, reset, arch, flush, first, third=s3.cfi, fire1, fire2, fire3, override3)
+  const advance = ready != 0 and (valid3 == 0 or ret.ready != 0) and flush == 0
+  fire3 = U1(advance and valid3 != 0)
+  const jump      = s3.kind == pd.direct
+  const returning = C.ras and s3.cfi.action == micro.pop
+  const actual    = if returning { ret.late } elif jump { s3.direct } else { s3.predicted }
+  override3 = U1(fire3 != 0 and actual != s3.predicted)
+  fire2     = U1(advance and valid2 != 0 and override3 == 0)
+  fire1     = U1(advance and fetchReady != 0 and override3 == 0)
+  size      = if fire3 != 0 { s3.size } else { 0 }
+  faults    = if fire3 != 0 { s3.faults } else { 0 }
+  for i in 0..<C.fetchWidth {
+    entries[i] = lanes3[i%w]
+    if i < w and i + 1 == s3.size and (jump or returning) {
+      entries[i].predTaken  = 1
+      entries[i].predTarget = actual
+    }
+  }
+  // A later jump in this packet may be on the wrong path. Without
+  // a later direction predictor, leave that block to resolve training.
+  const fast:btb.Update<C> = (
+    attr=(s3.cfi.action << 2) | s3.kind,
+    position=s3.cfi.position,
+    start=s3.cfi.start << 1,
+    taken=1,
+    target=actual,
+    valid=U1(fire3 != 0 and s3.conditional == 0 and (jump or returning)),
+  )
+  wire upcoming:U64 = nil
+  const lookup = fire1 | override3 | flush
+  const guess  = btb.MicroBtb<C>(clock, reset, lookup, consume=fire1, start=upcoming, fast, resolve)
+  mut stop                                    = false
+  mut bytes:Unsigned(bits=std.clog2(w*4 + 1)) = 0
+  mut lanes:[w]ib.Entry<C>                    = nil
+  mut group:Block<C>                          = (
+    cfi=(action=0, position=0, start=ip#[1..+C.vaBits]),
+    conditional=0,
+    direct=0,
+    faults=0,
+    kind=0,
+    predicted=0,
+    size=0,
+  )
+  mut used                                    = false
+  mut hit                                     = false
+  for i in 0..<w {
+    const addr     = (ip + bytes)#[0..+64]
+    const x        = (packet >> (bytes << 3))#[0..+32]
+    const short    = C.hasC and x#[0..+2] != 3
+    const end      = (bytes >> 1) + U1(!short)
+    const pos      = (ip%C.halfwords)/2 + end
+    const info     = pd.decode<C>(inst=x, rvc=U1(short), valid=1)
+    const stride   = if short { 2 } else { 4 }
+    const error    = bytes + stride > available
+    const branch   = guess.hit != 0 and guess.position == pos and info.kind != 0
+    const useStack = branch and guess.attr#[2..+2] == micro.pop and ret.usable != 0
+    const target   = if useStack { ret.early } else { guess.target }
+    const cut      = branch or info.kind == pd.direct or info.kind == pd.indirect
+    lanes[i] = (
+      endOffset=end%C.halfwords,
+      foldpc=0,
+      ftq=0,
+      inst=x,
+      last=U1(cut or i == w - 1),
+      pc=addr#[0..<C.vaBits],
+      predTaken=U1(branch),
+      predTarget=target,
+      rvc=U1(short),
+      trigger=0,
+    )
+    if !stop {
+      if info.kind == pd.conditional {
+        group.conditional = 1
+      }
+      group.faults#[i] = U1(error)
+      group.size       = i + 1
+      bytes            = (bytes + stride)#[0..<std.clog2(w*4 + 1)]
+      if cut and !error {
+        group.cfi.position = pos#[0..<bits]
+        group.cfi.action   = info.ras
+        group.kind         = info.kind
+        group.direct       = (addr + info.offset#sext[0..+(C.vaBits + 1)])#[0..+64]
+        hit                = branch
+        used               = useStack
+        group.predicted    = target
+      }
+      stop = cut or error
+    }
+  }
+  if !hit {
+    group.predicted = (ip + bytes)#[0..+64]
+  }
+  first    = group.cfi
+  upcoming = if flush != 0 { restart } elif override3 != 0 { actual } else { group.predicted }
+  events   = U1(fire1 != 0 and hit) | (U1(fire1 != 0 and used) << 1) | (override3 << 2) | (U1(fire3 != 0 and returning) << 3)
+  if lookup != 0 {
+    ip = upcoming
+  }
+  if advance or flush != 0 {
+    valid3 = fire2
+    valid2 = fire1
+    if fire2 != 0 {
+      s3     = s2
+      lanes3 = lanes2
+    }
+    if fire1 != 0 {
+      s2     = group
+      lanes2 = lanes
+    }
+  }
+}

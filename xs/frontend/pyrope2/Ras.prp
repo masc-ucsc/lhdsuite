@@ -1,0 +1,88 @@
+const cfg   = import("../../common/pyrope2/XSConfig")
+const micro = import("MicroRas")
+const stack = import("RasStack")
+const pd    = import("PreDecode")
+const u     = import("../../backend/pyrope2/IntUop")
+
+type Checkpoint<C> = (snapshot:stack.Meta<C>, action:U2)
+
+// WideCore redirects at retirement. Keep a checkpoint before every S3
+// call and return. A flush restores the first discarded operation after
+// the retiring prefix, which already includes the resolved branch.
+pub mod Ras<C=cfg.standard>(
+  arch:[C.commitWidth]u.Retire<C>,
+  clock:Clock,
+  fire1:U1,
+  fire2:U1,
+  fire3:U1,
+  first:micro.Prediction<C>,
+  flush:U1,
+  override3:U1,
+  reset:Reset,
+  third:micro.Prediction<C>,
+) -> (early:U64@[], late:U64@[], ready:U1@[], usable:U1@[]) {
+  comptime const q = C.rasQueue
+  reg history:[q]Checkpoint<C>               = nil
+  reg head:stack.Ptr<C>:[reset_pin=reset]    = 0
+  reg retired:stack.Ptr<C>:[reset_pin=reset] = 0
+  reg tail:stack.Ptr<C>:[reset_pin=reset]    = 0
+  const room  = (tail - head)#[0..+(std.clog2(q) + 1)] < q - 2
+  const track = C.ras and (third.action == micro.push or third.action == micro.pop)
+  ready = U1(room or !track)
+  mut after = retired
+  for i in 0..<C.commitWidth {
+    const item    = arch[i]
+    const decoded = pd.decode<C>(inst=item.x, rvc=0, valid=item.valid)
+    if C.ras and item.valid != 0 and (decoded.ras == micro.push or decoded.ras == micro.pop) {
+      wrap after += 1
+    }
+  }
+  const oldest                = history[head%q]
+  const undo                  = history[after%q]
+  const recover               = flush != 0 and after != tail
+  const save                  = fire3 != 0 and track
+  const cmd:micro.Pending<C>  = (action=if save { third.action } else { 0 }, addr=micro.link<C>(p=third))
+  const none:micro.Pending<C> = (action=0, addr=0)
+  const main                  = stack.RasStack<C>(
+    clock,
+    reset,
+    fire=fire3,
+    spec=cmd,
+    commit=U1(retired != head),
+    action=oldest.action,
+    commitPtr=oldest.snapshot.tosw,
+    commitSp=oldest.snapshot.ssp,
+    redirect=U1(recover),
+    repair=none,
+    restore=undo.snapshot,
+  )
+  const fast                  = micro.MicroRas<C>(
+    clock,
+    reset,
+    first,
+    second=first,
+    third,
+    fire1,
+    fire2,
+    fire3,
+    override2=0,
+    override3,
+    redirect=flush,
+    top=main.top,
+  )
+  early  = (fast.target#sext[0..<C.vaBits] << 1)#[0..+64]
+  late   = (main.top#sext[0..<C.vaBits] << 1)#[0..+64]
+  usable = U1(C.ras and fast.usable != 0)
+  // The commit port drains one operation per cycle even when several
+  // retire together. Backpressure preserves every live checkpoint.
+  if head != retired {
+    wrap head += 1
+  }
+  retired = after
+  if flush != 0 {
+    tail = after
+  } elif save {
+    history[tail%q] = (action=third.action, snapshot=main.meta)
+    wrap tail += 1
+  }
+}
