@@ -51,9 +51,27 @@ pub mod ICache<C=cfg.standard, words=512>(
       pipeline[j] = pipeline[j - 1]
     }
   }
+  const sameBank = drop.valid != 0 and fill.key%C.iMetaBanks == drop.key%C.iMetaBanks
+  grant = U1(fill.valid != 0 and !sameBank)
   mut read:[3]line.Query = nil
   read[0] = (valid=U1(valid and lookup != 0), key=key)
   read[1] = (valid=U1(valid and cross and lookup != 0), key=other)
+  // A demand with a live MSHR needs no second tag lookup until fill.
+  // Release that bank to the next FTQ hint while waiting for the bytes.
+  mut waiting = false
+  wire taken:U2 = nil
+  for i in 0..<2 {
+    reg pending:line.Query:[reset_pin=reset] = (key=0, valid=0)
+    if pending.valid != 0 and pending.key == read[i].key and read[i].valid != 0 {
+      waiting       = true
+      read[i].valid = 0
+    }
+    if taken#[i] != 0 {
+      pending = read[i]
+    } elif grant != 0 and fill.key == pending.key {
+      pending = line.idle
+    }
+  }
   // Demand ports cover the current window. Prefer an uncovered FTQ
   // line over the sequential hint and ignore out-of-range speculation.
   // On a cold fetch, the BPU can keep offering fall-through blocks
@@ -79,8 +97,6 @@ pub mod ICache<C=cfg.standard, words=512>(
   const room = directed or (starved != 0 and next - key <= C.ftqPrefetchDepth)
   read[2]   = (valid=U1(C.prefetch and run != 0 and valid and next < limit and room), key=next)
   priorLine = key
-  const same = drop.valid != 0 and fill.key == drop.key
-  grant = U1(fill.valid != 0 and !same)
   const put:line.Block = (bits=fill.bits, corrupt=fill.corrupt, key=fill.key, valid=grant)
   mut masks:[3]U64 = 0
   masks[0] = ((1 << C.iBanks) - 1) & (0xffffffffffffffff << (pc#[0..+6]/(64/C.iBanks)))
@@ -100,23 +116,24 @@ pub mod ICache<C=cfg.standard, words=512>(
     hint=0,
     refillHint=0,
     occupied=0,
+    reloading=grant,
     refillWay,
     dirty=0,
   )
   mut misses:[2]line.Query = nil
   for i in 0..<2 {
-    misses[i] = (key=read[i].key, valid=read[i].valid & (tags.result[i].valid ^ 1))
+    misses[i] = (key=read[i].key, valid=read[i].valid & tags.accepted#[i] & (tags.result[i].valid ^ 1))
   }
-  starved = U1(misses[0].valid != 0 or misses[1].valid != 0)
+  starved = U1(waiting or misses[0].valid != 0 or misses[1].valid != 0)
   const clash           = grant != 0
-    and (
-      (tags.result[0].valid != 0 and tags.hitWay == tags.writeWay) or (tags.result[1].valid != 0 and tags.otherWay == tags.writeWay)
-    )
-  const ok              = !clash and misses[0].valid == 0 and misses[1].valid == 0
-  const hint:line.Query = (key=next, valid=U1(drop.valid == 0 and read[2].valid != 0 and tags.result[2].valid == 0))
+    and ((tags.result[0].valid != 0 and tags.hitWay == tags.writeWay) or (tags.result[1].valid != 0 and tags.otherWay == tags.writeWay))
+  const stalled         = (read[0].valid != 0 and tags.accepted#[0] == 0) or (read[1].valid != 0 and tags.accepted#[1] == 0)
+  const ok              = !waiting and !stalled and !clash and misses[0].valid == 0 and misses[1].valid == 0
+  const hint:line.Query = (key=next, valid=U1(drop.valid == 0 and read[2].valid != 0 and tags.accepted#[2] != 0 and tags.result[2].valid == 0))
   const ack:line.Query  = (key=fill.key, valid=grant)
   const mq              = file<N=depth, P=2, delay=1, pf=C.iPrefetch, ports=1, separate=true>(clock, reset, grant=ack, hint, miss=misses)
-  const consumed        = tags.result[2].valid != 0 or mq.prefetched != 0 or mq.duplicateHint != 0
+  taken = mq.handled
+  const consumed = tags.result[2].valid != 0 or mq.prefetched != 0 or mq.duplicateHint != 0
   cursor = if !directed and consumed { (sequential + 1)#[0..+58] } else { sequential }
   const replacement = policy<C>(
     clock,

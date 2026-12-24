@@ -9,7 +9,27 @@ ROOT = Path(__file__).resolve().parents[1] / 'programs'
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--wide', action='store_true', help='run the standard WideSystem')
 parser.add_argument('--trace', action='store_true', help='include one TRACE row per cycle')
+parser.add_argument('--program', action='append', help='limit the testbench to one or more named images')
+parser.add_argument('--no-stalls', action='store_true', help='keep external instruction and data enables high')
+parser.add_argument('--pyrope', action='store_true', help='emit the WideSystem edge monitor for lhd sim')
 args = parser.parse_args()
+images = [*sorted(ROOT.glob('*.hex')), *(source(name) for name in (*FORWARD, *BRANCH, *REGULAR))]
+images = [path for path in images if path.stem != 'machineBase']
+if args.program:
+    if len(set(args.program)) != len(args.program):
+        parser.error("each program may be selected only once")
+    available = {path.stem: path for path in images}
+    for name in args.program:
+        if name not in available:
+            parser.error(f'unknown image {name}')
+    images = [available[name] for name in args.program]
+if args.pyrope:
+    import edge_trace
+    if not (args.wide and args.trace):
+        parser.error("--pyrope requires --wide --trace")
+    edge_trace.emit(images, args.no_stalls)
+    raise SystemExit
+enables = 'fetchEnable=1; dataEnable=1;' if args.no_stalls else 'fetchEnable=(i%4)!=0; dataEnable=(i%8)>=3;'
 module = 'WideSystem' if args.wide else 'XSSystem'
 present = 'dut.occupancy!=0' if args.wide else "1'b1"
 trace = ''
@@ -45,7 +65,7 @@ print('''module Bench;
     begin
       load=0; run=1; served=0; finished=0;
       for (i=0; i<2048 && !finished; i=i+1) begin
-        fetchEnable=(i%4)!=0; dataEnable=(i%8)>=3;
+        ENABLES
         #1;
         if (PRESENT && pc=='h80000100) served=1;
         injectFault=recover && !served && request && !store ? FAULTMASK : 0;
@@ -65,11 +85,9 @@ TRACE
   endtask
   initial begin'''.replace('MODULE', module)
     .replace('FAULTWIDTH', '[15:0]' if args.wide else '')
-    .replace('FAULTMASK', "(16'h0100 >> (4*vstart))" if args.wide else "(vstart==2)").replace('PROBE', ".probe(1'b0),.probeKey(58'b0)," if args.wide else '').replace('PRESENT', present).replace('TRACE', trace))
-for path in [*sorted(ROOT.glob('*.hex')), *(source(name) for name in (*FORWARD, *BRANCH, *REGULAR))]:
+    .replace('FAULTMASK', "(16'h0100 >> (4*vstart))" if args.wide else "(vstart==2)").replace('PROBE', ".probe(1'b0),.probeKey(58'b0)," if args.wide else '').replace('PRESENT', present).replace('TRACE', trace).replace('ENABLES', enables))
+for path in images:
     name = path.stem
-    if name == 'machineBase':
-        continue
     print(f'    $display("Starting {name}");')
     print('    reset=1; step; reset=0; load=1; word=0;')
     # Speculative fetch may read past the image. Clear the entire SRAM per boot.

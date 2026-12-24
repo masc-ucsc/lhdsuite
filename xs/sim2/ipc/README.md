@@ -52,10 +52,10 @@ The largest gaps initially occurred at the same PC, 0x8000002c, just after a sto
 
 | Program | Retired | Stock cycles | Pyrope before | Pyrope now | Stock IPC | Pyrope IPC |
 |---|---:|---:|---:|---:|---:|---:|
-| Counter | 261 | 177 | 156 | 175 | 1.475 | 1.491 |
-| Copy | 165 | 78 | 181 | 82 | 2.115 | 2.012 |
+| Counter | 261 | 177 | 156 | 174 | 1.475 | 1.500 |
+| Copy | 165 | 78 | 181 | 81 | 2.115 | 2.037 |
 
-The baseline uses the 356fdea0 design with these same two images. With store merging and retirement past a ready store, copy took 114 cycles. Registering the IFU path took it to 122. Fetching subsequent lines during misses brought it to 92. Waking replays by line on an L2 response and forwarding returning data brought it to 79. The 79-cycle checkpoint also included a registered dispatch boundary, redirect restart and pipelined store completion. Bank sharing and the new replay and retirement paths brought it to 82 cycles. We used these workloads for debugging.
+The baseline uses the 356fdea0 design with these same two images. With store merging and retirement past a ready store, copy took 114 cycles. Registering the IFU path took it to 122. Fetching subsequent lines during misses brought it to 92. Waking replays by line on an L2 response and forwarding returning data brought it to 79. The 79-cycle checkpoint also included a registered dispatch boundary, redirect restart and pipelined store completion. Bank sharing and the new replay and retirement paths brought it to 82 cycles. Sharing each tag address and releasing the bank during a pending instruction miss brought it to 81. We used these workloads for debugging.
 
 [Stage offsets](stages.csv) count cycles from each design's redirect to its first activity at each stage. In both programs, the first two loop-back redirects reach rename after 9 and 10 cycles and dispatch after 10 and 11 cycles on both designs. Stock uses FTQ redirect, BPU and cache transfers, IFU valid, buffered decode lanes, rename valid and the ROB request. Pyrope uses retirement recovery and the corresponding activity in the wide pipeline. Held valid outputs can count. These samples do not identify a particular instruction or prove equal occupancy.
 
@@ -65,8 +65,8 @@ The [retirement groups](retirement.csv) show a structural difference. In XiangSh
 
 | Program | Cycles with retirement, stock / Pyrope | Peak instructions per cycle, stock / Pyrope | Peak stock slots | Largest offset, Pyrope minus stock |
 |---|---:|---:|---:|---:|
-| Counter | 129 / 130 | 6 / 5 | 3 | +2 cycles at instruction 41 |
-| Copy | 20 / 40 | 20 / 6 | 16 | −10 cycles at instruction 96 |
+| Counter | 129 / 130 | 6 / 5 | 3 | −3 cycles at instruction 259 |
+| Copy | 20 / 38 | 20 / 6 | 16 | −11 cycles at instruction 96 |
 
 The offset compares the time of the same instruction relative to the first guest retirement on each core. A positive value means Pyrope is behind. The script checks that expanding the occupied DiffTest slots recovers the exact instruction count on each cycle. Pass additional program names to analyze other validated traces in the same directory.
 
@@ -92,10 +92,10 @@ workloads passed on Pyrope but still lack successful stock comparisons.
 
 | Program | Stock cycles | Earlier Pyrope | Current Pyrope |
 |---|---:|---:|---:|
-| Counter | 177 | 175 | 175 |
-| Copy | 78 | 79 | 82 |
-| Hot line | 299 | 309 | 332 |
-| Five conflicting lines | 1,018 | 657 | 1,029 |
+| Counter | 177 | 175 | 174 |
+| Copy | 78 | 79 | 81 |
+| Hot line | 299 | 309 | 328 |
+| Five conflicting lines | 1,018 | 657 | 1,096 |
 | Store dependency replay | 75 | 36 | 35 |
 
 Run the stock probe on the serial chain of 40 loads in conflict.S.
@@ -117,10 +117,10 @@ and the corresponding S3 decision. Pyrope uses issue plus two cycles,
 skipping issue on a flush edge. This reconstruction requires a single
 dependent chain. We align by load ordinal. Addresses come from stock.
 
-The first five successful S2 responses span 268 cycles from first S2
-on both cores. On the sixth load, stock tried at offsets 0, 3, 8 and
+The first five successful S2 responses span 268 stock cycles and 264 Pyrope
+cycles from the first S2. On the sixth load, stock tried at offsets 0, 3, 8 and
 16, while Pyrope tried at 0 and 8. The final success came at 1,010
-and 1,006 cycles respectively. The 36-cycle host delay estimates
+and 1,073 cycles respectively. The 36-cycle host delay estimates
 outer service from a 48-cycle cold retry interval less 12 local cycles.
 Both this and the release delay were calibrated on the measured workload.
 These are development observations, not an independent validation run.
@@ -268,3 +268,51 @@ expanding compressed groups, the largest batches contain 14 and four
 guest instructions respectively. Similar total spans hide a very
 different retirement distribution. The expanded count is distinct
 from the number of physical commit slots.
+
+## Simulation measurements
+
+Run from `lhdsuite/xs` with `LIVEHD` pointing at the source tree and
+`lhd` and Verilator on PATH. Use a fresh work directory for each build.
+
+```bash
+WORK=$(mktemp -d) sim2/check_edges.sh
+WORK=$(mktemp -d) sim2/check_edges.sh --program counter --no-stalls
+```
+
+The first command runs the same 512-word WideSystem on two engines.
+Both benches reset, clear all words, load identical images and apply
+the same external enables and fault injection. The native monitor
+registers the pre-edge signals that the RTL bench samples immediately
+before rising clock edges. The comparison checks the full issue mask,
+retirement count and ordered PCs, traps, active causes and final signatures.
+It includes idle cycles during execution. Both engines use zero initialization.
+All 30 programs agreed across 8,078 execution cycles and 3,132 retirements.
+The stock comparisons above use a larger host memory and continuous enables.
+
+One local wall-clock sample per stage, in seconds, on December 24, 2026.
+Parallel jobs shared this machine. The stock RTL generation sample comes
+from the original clean build. The simulator was rebuilt from that RTL.
+
+| Step | DefaultConfig SimTop | Pyrope WideSystem |
+|---|---:|---:|
+| Generate RTL | 405.28 | 25.55 |
+| Verilator C++ generation | 468.43 | included below |
+| Build simulator | 158.90 + 1.49 | 155.22 including C++ generation |
+| Counter with Verilator | 121.01 | 0.99 |
+| Counter with native LiveHD, including compilation | — | 68.54 |
+| 30 stalled programs with Verilator, execution only | — | 41.22 |
+| 30 stalled programs with native LiveHD, including compilation | — | 72.71 |
+
+Stock used Verilator 5.032, 48 make jobs and OPT_FAST=-O0. Its archived
+command needed the DiffTest spikedasm object restored at link time.
+The two build figures include the first link attempt and the incremental
+relink. Pyrope used Verilator --binary --timing with 12 jobs. The 155.22 s
+build contains all 30 programs. The second command above builds a
+counter-only bench, which took 242.10 s under concurrent load.
+
+Stock ran 8,451 simulator cycles including boot and DiffTest with NEMU.
+Its decoded DiffTest trace matched the archived run byte for byte.
+WideSystem starts from a loaded SRAM, executes 287 counter cycles after
+setup and has a smaller hardware and verification scope. The measurements
+describe development turnaround. They cannot establish a language speedup
+or replace the guest retirement spans used to calculate IPC.

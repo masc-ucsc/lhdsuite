@@ -9,7 +9,7 @@ work=$(mktemp -d)
 tool=${LHD:-lhd}
 "$tool" compile core/pyrope2/WideSystem.prp --workdir "$work/design" --emit "$work/WideSystem.v"
 python3 -B sim2/reference/memory_inventory.py "$NOOP_HOME/build/rtl" "$work/report" \
-  --wide "$work/WideSystem.v" --lhd "$tool" --check sim2/reference/memories/groups.csv
+  --mbist "$NOOP_HOME/build" --wide "$work/WideSystem.v" --lhd "$tool" --check sim2/reference/memories/groups.csv
 ```
 
 The check detects changes from this checkpoint, including changes to
@@ -20,14 +20,41 @@ instance lists are [stock.csv](stock.csv) and [pyrope.csv](pyrope.csv).
 
 ## Scope and interpretation
 
-The script walks the split RTL from XSTile. It compiles each of 59 distinct
-FIRRTL memory leaf modules with LiveHD, verifies its depth and width against
-the source and expands the hierarchy to 520 instances. It separately walks
-the compiled WideSystem hierarchy and finds 522 LiveHD memory wrappers.
-The reference includes fabric queues and DiffTest storage. Pyrope includes
-host memory and arrays that the reference implements in registers. Packed
-registers, black boxes and external memory macros are outside the scan.
-A row absent from one side may be represented by registers there.
+[Coverage](coverage.csv) starts at SimTop. The enumerator expands
+instances, compiles each of 106 distinct FIRRTL Memory leaves through
+LiveHD and checks the lowered depth and width. A repeated definition
+counts once per instance. Each exclusive count excludes the listed
+subtrees below that scope.
+
+| Scope | Exclusive RAMs | RAMs including children |
+|---|---:|---:|
+| XSCore | 346 | 346 |
+| XSTile | 174 | 520 |
+| OpenLLC | 29 | 29 |
+| XSTop | 371 | 920 |
+| SimTop | 19 | 939 |
+
+The 522 WideSystem wrappers include the test host RAM and some arrays
+represented by registers in the reference. The stock rows include
+interconnect queues, DiffTest and the full OpenLLC. Every unpaired
+group is marked unmapped. A missing RAM row alone cannot establish
+whether the function is missing, packed into another memory or held in
+registers. Black boxes and external models are outside this count.
+
+[MBIST](mbist.csv) independently checks the 397 tile SRAMs by block,
+depth, width and RW count against the three generated manifests.
+The 402 test nodes cover 246 frontend, 62 memory-block and 89 L2 arrays.
+Six nodes select different lanes of the same 4 × 786 PTW array.
+Mask granularity and latency in this file come from the macro name.
+
+[Physical register files](registers.csv) lists five separately emitted
+register banks outside the RAM count. The stock integer file stores
+223 words with x0 omitted. Twelve logical readers have four bank
+addresses each and there are nine write ports. Pyrope's
+`WideSystem.cpu.back.dp.bank` has 224 × 64 bits, 27 read ports and 13
+write ports. Floating-point, vector and vector-length files still need
+individual mappings. This supplemental list covers named physical
+register files only.
 
 Each dimension string gives instances × rows × bits. R, W and RW count
 source address ports on stock modules. Blank Pyrope entries indicate no
@@ -46,9 +73,11 @@ in one cycle. Neither column certifies physical single-port operation.
   the write address. L1D and L2 tags merge preserved ways with a read of
   the old row. Stock has masked writes. L2 replacement uses the same local
   set index in source, with distinct read and write expressions in RTL.
-* The primary L1 tag copies still read the old row and inspect a snoop or
-  prefetch alongside demand. Four instruction banks and two data banks
-  have three read paths each. Six other data copies have one each.
+* All four instruction and eight data tag arrays now have one
+  shared address each. A waiting instruction miss releases the bank
+  for prefetch. L1D consumes a snoop on the next tag cycle and blocks
+  the stale key. L1 tags still preserve unchanged ways by reading the
+  row, while stock uses two masked lanes per row.
 * The ahead BTB and TAGE use different packing and access patterns. The
   other queues and predictor structures remain unpaired. In particular
   the expanded ROB payload uses 1,280 rows with up to 64 retirement reads

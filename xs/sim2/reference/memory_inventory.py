@@ -29,10 +29,10 @@ def parse_cgen(body):
 
 
 def reachable(bodies, root):
+    children = {kind: INSTANCE.findall(text) for kind, text in bodies.items()}
     def visit(module, path):
-        body = bodies[module]
         yield path, module
-        for kind, name in INSTANCE.findall(body):
+        for kind, name in children[module]:
             if kind in bodies:
                 yield from visit(kind, path + '.' + name)
     return visit(root, root)
@@ -63,10 +63,14 @@ def stock(rtl, work, tool):
             raise ValueError(f'Ambiguous memory source {src}')
         bodies[name] = text
         paths[name] = src
-    found = [(path, name) for path, name in reachable(bodies, 'XSTile') if RAM.search(bodies[name])]
+    register_files(bodies, work)
+    leaves = {kind for kind, text in bodies.items() if RAM.search(text)}
+    found = [(path, kind) for path, kind in reachable(bodies, "SimTop") if kind in leaves]
     names = sorted({name for path, name in found})
+    if leaves != set(names):
+        raise ValueError(f"Unreachable memory definitions: {leaves - set(names)}")
     if not names:
-        raise ValueError('No FIRRTL RAMs reachable from XSTile')
+        raise ValueError('No FIRRTL RAMs reachable from SimTop')
     with ThreadPoolExecutor(max_workers=4) as pool:
         compiled = dict(pool.map(lambda name: compile_leaf(paths[name], work, tool), names))
     for path, name in found:
@@ -111,6 +115,91 @@ PAIRS = {
 }
 
 
+SOC = 'SimTop.cpu.l_soc.'
+TILE = SOC + 'core_with_l2.'
+CORE = TILE + 'core.'
+LLC = SOC + 'chi_openllc_opt.'
+SCOPES = [('XSCore', CORE), ('XSTile', TILE), ('OpenLLC', LLC), ('XSTop', SOC), ('SimTop', 'SimTop.')]
+MBIST = {'Frontend': CORE + 'frontend.', 'MemBlk': CORE + 'memBlock.', 'L2': TILE + 'l2top.'}
+
+
+def scope(path):
+    return next((name, path[len(prefix):]) for name, prefix in SCOPES if path.startswith(prefix))
+
+
+def coverage(rows, work):
+    with (work / 'coverage.csv').open('w') as dst:
+        out = csv.writer(dst, lineterminator='\n')
+        out.writerow(['scope', 'exclusive', 'inclusive', 'inclusive_definitions', 'inclusive_bits'])
+        for name, prefix in SCOPES + [('WideSystem', 'WideSystem.')]:
+            subset = [r for r in rows if r[1].startswith(prefix)]
+            exclusive = sum(r[0] == 'pyrope' or scope(r[1])[0] == name for r in subset)
+            out.writerow([name, exclusive, len(subset),
+                          len({r[2] for r in subset}) if name != 'WideSystem' else '',
+                          sum(r[3]*r[4] for r in subset)])
+
+
+def mbist(root, rows, work):
+    """Cross-check macro counts by block, dimensions and source RW ports."""
+    unique = {}
+    nodes = Counter()
+    macro = re.compile(r'sram_array_(\d+)p(\d+)x(\d+)m(\d+)s\d+h\d+l(\d+)b_(.*)\.sv')
+    for unit in MBIST:
+        with (root / f'Mbist{unit}.csv').open() as src:
+            for row in list(csv.reader(src))[3:]:
+                if not row:
+                    continue
+                name, kind = row[:2]
+                match = macro.fullmatch(kind)
+                if not match:
+                    raise ValueError(kind)
+                ports, depth, bits, mask, latency = map(int, match.groups()[:5])
+                key = unit, re.sub(r'_node\d+$', '', name)
+                shape = unit, depth, bits, ports, match[6], mask, latency
+                if unique.setdefault(key, shape) != shape:
+                    raise ValueError(f'Conflicting MBIST nodes for {key}')
+                nodes[key] += 1
+    expected = Counter(shape[:4] for shape in unique.values())
+    actual = Counter()
+    for r in rows:
+        if r[1].startswith(TILE) and r[2].startswith('array_'):
+            unit, = [k for k, prefix in MBIST.items() if r[1].startswith(prefix)]
+            if r[5] or r[6]:
+                raise ValueError(r)
+            actual[unit, r[3], r[4], r[7]] += 1
+    if expected != actual:
+        raise ValueError(f'MBIST only {expected-actual}, RTL only {actual-expected}')
+    counts = Counter(unique.values())
+    totals = Counter()
+    for key, shape in unique.items():
+        totals[shape] += nodes[key]
+    with (work / 'mbist.csv').open('w') as dst:
+        out = csv.writer(dst, lineterminator='\n')
+        out.writerow(['block', 'depth', 'bits', 'RW', 'macro', 'mask_bits_per_lane', 'latency', 'arrays', 'test_nodes'])
+        for shape, n in sorted(counts.items()):
+            out.writerow([*shape, n, totals[shape]])
+
+
+def register_files(bodies, work):
+    # These physical files are individual registers, outside FIRRTL Memory[].
+    with (work / 'registers.csv').open('w') as dst:
+        out = csv.writer(dst, lineterminator='\n')
+        out.writerow(['path', 'module', 'index_span', 'stored_rows', 'bits', 'read_ports', 'read_addresses', 'write_ports'])
+        for path, kind in reachable(bodies, 'SimTop'):
+            if not re.fullmatch(r'(?:Int|Fp|Vf|Vl)RegFile(?:_\d+)?', kind):
+                continue
+            body = bodies[kind]
+            entries = re.findall(r'\breg\s+\[(\d+):0\]\s+mem_(\d+);', body)
+            bits, = {int(width)+1 for width, _ in entries}
+            ports = re.findall(r'\bio_(read|write)Ports_(\d+)_addr(?:_\d+)?\b', body.split(');', 1)[0])
+            read = [index for mode, index in ports if mode == 'read']
+            writes = {index for mode, index in ports if mode == 'write'}
+            if not read or not writes:
+                raise ValueError(kind)
+            out.writerow([path, kind, max(int(i) for _, i in entries)+1, len(entries), bits,
+                          len(set(read)), len(read), len(writes)])
+
+
 def group(row):
     design, path, module = row[:3]
     for label, (original, translated) in PAIRS.items():
@@ -119,8 +208,9 @@ def group(row):
                 continue
             return label
     if design == 'stock':
-        suffix = path.split('.inner_')[-1].split('.')
-        return 'stock/' + '.'.join(suffix[:2])
+        block, suffix = scope(path)
+        parts = suffix.split('.inner_')[-1].split('.')
+        return 'stock/' + block + '/' + re.sub(r'_\d+(?=\.|$)', '', '.'.join(parts[:2]))
     if '.cache.l2.' in path and path.endswith('.ram'):
         return 'pyrope/host RAM'
     return 'pyrope/' + ('L2Slice' if module.startswith('Key_') else module)
@@ -136,7 +226,7 @@ def compare(rows, work):
     with (work / 'comparison.csv').open('w') as file:
         out = csv.writer(file, lineterminator='\n')
         out.writerow(['group', 'stock', 'pyrope', 'dimensions', 'address_budget', 'lhd_ports_and_mask'])
-        for name in PAIRS:
+        for name in [*PAIRS, *sorted({group(row) for row in rows} - PAIRS.keys())]:
             def histogram(design, fields):
                 return Counter(tuple(r[i] for i in fields) for r in rows
                                if r[0] == design and group(r) == name)
@@ -145,6 +235,9 @@ def compare(rows, work):
                 return ' + '.join(f'{n}x{d}x{w}' for (d, w), n in sorted(histogram(design, [3, 4]).items()))
 
             a, b = sizes('stock'), sizes('pyrope')
+            if name not in PAIRS:
+                out.writerow([name, a, b, 'unmapped', 'unpaired', 'unpaired'])
+                continue
             if not (a and b):
                 raise ValueError(f'Missing side of {name}: {a}, {b}')
             dimensions = a == b
@@ -165,6 +258,7 @@ def main():
     parser.add_argument('work', type=Path)
     parser.add_argument('--lhd', default='lhd')
     parser.add_argument('--wide', type=Path, required=True, help='LiveHD emitted WideSystem.v')
+    parser.add_argument('--mbist', type=Path, help='check the three Mbist*.csv files in this directory')
     parser.add_argument('--check', type=Path, help='reject changes to the specified groups.csv baseline')
     args = parser.parse_args()
     if args.check and args.check.resolve() == (args.work / 'groups.csv').resolve():
@@ -185,9 +279,12 @@ def main():
         if len(set(paths)) != len(paths):
             raise ValueError(f'Duplicate instance paths in {design[0][0]}')
     save('pyrope', translated)
+    coverage(original + translated, args.work)
+    if args.mbist:
+        mbist(args.mbist, original, args.work)
     compare(original + translated, args.work)
     print(f'{len(original)} stock RAMs, {len(translated)} Pyrope arrays')
-    print((args.work / 'comparison.csv').read_text())
+    print((args.work / 'coverage.csv').read_text())
     if args.check and args.check.read_bytes() != (args.work / 'groups.csv').read_bytes():
         raise SystemExit(f'Memory inventory changed. Compare {args.check} with {args.work}/groups.csv')
 

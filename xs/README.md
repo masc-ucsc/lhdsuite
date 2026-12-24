@@ -221,6 +221,8 @@ The block tests isolate these interfaces. They leave the timing of the surroundi
 
 ### Retirement timing within Pyrope
 
+Run `sim2/check_edges.sh` with LiveHD and Verilator to compare the wide system on both engines at every execution edge. Set `LIVEHD` to the source tree. Use `--program counter --no-stalls` for a single regular loop. See [simulation measurements](sim2/ipc/README.md#simulation-measurements).
+
 Run `sim2/check_rtl.sh` from this directory with Icarus Verilog and lhd on PATH and LIVEHD set to its source directory. Set WORK to keep the generated RTL, logs and traces in a chosen directory. The script checks signatures and compares ordered retired PCs and trap causes before printing one CSV row per program. Its reference is XSSystem. The throughput program spans multiple ROB revolutions and includes a wrong-path store. Its expected count is 426 retired instructions.
 
 A trace includes one `TRACE,program,cycle,count,pcs,issued,trap,cause` row per cycle and a `PASS program` marker after signature verification. Cycle zero starts with run enabled, after loading SRAM. The window includes the final breakpoint cycle. Traps do not count as retired instructions. PCs are hex in retirement order separated by `|`. The issue mask and trap cause are hex. The single-issue reference uses commit as a proxy for issue. Fetch stalls on cycle 0 modulo 4 and data stalls on cycles 0 through 2 modulo 8.
