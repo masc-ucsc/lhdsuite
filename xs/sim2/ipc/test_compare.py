@@ -1,7 +1,7 @@
 """Exercise trace rejection without an emulator or compiler build."""
 import unittest
 
-from compare import BASE, upstream
+from compare import BASE, annotate, check_reference, port_events, reference_events, upstream
 
 # addi, compressed nop, ebreak
 IMAGE = bytes.fromhex('13 05 10 00 01 00 73 00 10 00')
@@ -19,6 +19,40 @@ class TraceTest(unittest.TestCase):
     def test_reject_breakpoint(self):
         with self.assertRaisesRegex(ValueError, 'breakpoint PC differs'):
             upstream(TRACE, IMAGE, ['1', '2'], BASE+8)
+
+    def test_reference_status(self):
+        status = 'Difftest enabled'
+        check_reference(status, TRACE)
+        for bad in ('', status+' ABORT', status+' CRITICAL ERROR', status+' BAD TRAP'):
+            with self.subTest(status=bad), self.assertRaises(ValueError):
+                check_reference(bad, TRACE)
+
+    def test_mismatch_uses_trace_group(self):
+        bad = 'Difftest enabled\nv4_low different at pc = 0xdead, right = 0xff, wrong = 0x00'
+        with self.assertRaisesRegex(ValueError, 'v4_low mismatch at cycle 11, last commit group 0x80000000'):
+            check_reference(bad, TRACE)
+
+    def test_unexpected_store(self):
+        status = ('Difftest enabled\nMismatch for store commits\n'
+                  'DUT commits addr 0x408, data 0xcf, mask 0x01, pc 0x28\n'
+                  'DUT origin: addr 0x400, high:0 low 0 mask:0xffff')
+        with self.assertRaisesRegex(ValueError, 'at 0x408 from PC 0x28, DUT base 0x400 mask 0xffff'):
+            check_reference(status, TRACE)
+
+    def test_events(self):
+        self.assertEqual(list(reference_events(TRACE)), [
+            (12, 'STORE@0x80000400/0xff00'), (13, 'STORE@0x80000400/0xff')])
+        rows = []
+
+        class Timeline:
+            writerow = rows.append
+
+        stream = [(11, BASE), (11, BASE+4), (14, BASE+6)]
+        notes = annotate(stream, port_events([(5, 1), (11, 6), (13, 32), (15, 256)]),
+                         Timeline(), 'port')
+        self.assertEqual(notes, ['11:dMiss|11:l2Miss', '', '13:dFill'])
+        self.assertEqual([r[3] for r in rows], ['', 1, 1, 3, ''])
+        self.assertEqual(rows[-1], ['port', 15, 4, '', 'flush'])
 
     def test_reject_partial(self):
         for broken in (TRACE.split('TRAP')[0], TRACE.replace('3 0\nEND', '2 0\nEND'),

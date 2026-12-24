@@ -1,5 +1,6 @@
 """Check the architectural window before computing diagnostic retirement rates."""
 import argparse
+from bisect import bisect_left
 import csv
 from itertools import zip_longest
 from pathlib import Path
@@ -89,18 +90,77 @@ def upstream(trace, image, sig, trap):
     raise ValueError(f'no breakpoint after {len(pcs)} guest instructions, last PC {last}')
 
 
+def check_reference(status, trace):
+    if 'Difftest enabled' not in status:
+        raise ValueError('reference model disabled')
+    failure = re.search(r'(\w+) different at pc = \S+, right = (\w+), wrong = (\w+)', status)
+    if failure:
+        # DiffTest can print an invalid PC after the mismatch. Identify
+        # the retirement group from the binary trace instead.
+        field, expected, actual = failure.groups()
+        commits = re.findall(r'^PC (\d+) (\d+) ', trace, re.M)
+        where = 'before retirement'
+        if commits:
+            cycle, pc = commits[-1]
+            where = f'at cycle {cycle}, last commit group {int(pc):#x}'
+        raise ValueError(f'{field} mismatch {where}, NEMU {expected}, RTL {actual}')
+    if 'Mismatch for store commits' in status:
+        store = re.search(r'DUT commits addr (\w+).*?pc (\w+)', status)
+        origin = re.search(r'DUT origin: addr (\w+).*?mask:(\w+)', status)
+        where = f' at {store[1]} from PC {store[2]}' if store else ''
+        if origin:
+            where += f', DUT base {origin[1]} mask {origin[2]}'
+        raise ValueError('store commit mismatch' + where)
+    if any(token in status for token in ('ABORT', 'CRITICAL ERROR', 'BAD TRAP', 'different at pc')):
+        raise ValueError('failed reference run')
+
+
+# Bit order in Monitor.prp. Signals are concurrent observations, not
+# transaction identifiers or an attribution to the retiring instruction.
+SIGNALS = ('iMiss', 'dMiss', 'l2Miss', 'l2Hit', 'iFill', 'dFill',
+           'bankConflict', 'sliceConflict', 'flush', 'replay', 'forwarded', 'prefetch')
+
+
+def reference_events(trace):
+    for line in trace.splitlines():
+        if line.startswith(('REFILL ', 'STORE ')):
+            kind, cycle, addr, *rest = line.split()
+            label = f'{kind}@{int(addr):#x}'
+            if kind == 'STORE':
+                label += f'/{int(rest[0]):#x}'
+            yield int(cycle), label
+
+
+def port_events(events):
+    for cycle, flags in events:
+        for bit, name in enumerate(SIGNALS):
+            if flags >> bit & 1:
+                yield cycle, name
+
+
+def annotate(stream, events, timeline, design):
+    """Assign each observation once to the first retirement at or after it."""
+    times = [t for t, _ in stream]
+    groups = [[] for _ in stream]
+    for cycle, label in events:
+        idx = bisect_left(times, cycle)
+        inside = times[0] <= cycle <= times[-1]
+        if inside:
+            groups[idx].append(f'{cycle}:{label}')
+        timeline.writerow([design, cycle, cycle-times[0], idx+1 if inside else '', label])
+    return ['|'.join(group) for group in groups]
+
+
 def compare(work, name, log):
     path = source(name)
     image = bytes.fromhex(path.read_text())
     if image != (work / f'{name}.bin').read_bytes():
         raise ValueError('image changed since preparation')
     port, events, trap = pyrope(log, name)
-    ref = upstream((work / f'{name}.txt').read_text(), image,
-                   path.with_suffix('.sig').read_text().split(), trap)
     status = (work / f'{name}.log').read_text()
-    if 'Difftest enabled' not in status or any(token in status for token in
-                                              ('ABORT', 'CRITICAL ERROR', 'BAD TRAP', 'different at pc')):
-        raise ValueError('failed reference run or reference model disabled')
+    trace = (work / f'{name}.txt').read_text()
+    check_reference(status, trace)
+    ref = upstream(trace, image, path.with_suffix('.sig').read_text().split(), trap)
     gaps = []
     for i, (a, b) in enumerate(zip_longest(ref, port)):
         if not a or not b or a[1] != b[1]:
@@ -110,11 +170,17 @@ def compare(work, name, log):
         gaps.append((a[0] - ref[max(i-1, 0)][0], b[0] - port[max(i-1, 0)][0]))
     if not ref or ref[0][1] != BASE:
         raise ValueError('missing entry instruction')
+    with (work / f'{name}.events.csv').open('w') as out:
+        timeline = csv.writer(out)
+        timeline.writerow(['design', 'cycle', 'since_entry', 'next_retirement', 'event'])
+        xs_notes = annotate(ref, reference_events(trace), timeline, 'xs')
+        port_notes = annotate(port, port_events(events), timeline, 'port')
     with (work / f'{name}.csv').open('w') as out:
         rows = csv.writer(out)
-        rows.writerow(['retirement', 'pc', 'xs_cycle', 'port_cycle', 'xs_gap', 'port_gap'])
+        rows.writerow(['retirement', 'pc', 'xs_cycle', 'port_cycle', 'xs_gap', 'port_gap',
+                       'xs_events', 'port_events'])
         for i, (a, b) in enumerate(zip(ref, port)):
-            rows.writerow([i+1, hex(a[1]), a[0], b[0], *gaps[i]])
+            rows.writerow([i+1, hex(a[1]), a[0], b[0], *gaps[i], xs_notes[i], port_notes[i]])
     first = next((i for i, (x, y) in enumerate(gaps) if x != y), None)
     worst = max(range(len(gaps)), key=lambda i: abs(gaps[i][1] - gaps[i][0]))
 

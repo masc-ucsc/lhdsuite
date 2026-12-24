@@ -12,11 +12,36 @@ make -C "$NOOP_HOME" -j48 emu CONFIG=DefaultConfig DISABLE_PERF=1 DISABLE_ALWAYS
   OPT_FAST=-O0 EMU_OPTIMIZE="-O3 -Wno-fatal" MILL_BUILD_ARGS="-j 12"
 # In lhdsuite/xs
 python3 programs/assemble.py --qemu
-sim2/ipc/check.sh dependent hot conflict throughput integer replay vmove
-sim2/ipc/check.sh vindex vector divide
+sim2/ipc/check.sh dependent hot conflict throughput integer replay vmove vquot
+sim2/ipc/check.sh vindex vector divide vmask vscalar
 ```
 
-The second command group exercises the outstanding vector issue. With no names the script runs all ten and returns failure if any are incomplete. Each emulator run starts from reset. The cycle caps end the seven completed runs just after the first breakpoint, before unhandled traps enter the empty machine trap vector. Set CYCLES to investigate changes to those bounds. A timeout, a missing signature byte or an unexpected trap fails the test. The script prints the work directory with binaries, raw DiffTest streams, text events and per-instruction CSVs. The independent QEMU runs use a user-mode exit wrapper and check the same signature at both VLEN settings.
+The second command group exercises the outstanding vector issue. With no names the script runs all thirteen and returns failure if any are incomplete. Each emulator run starts from reset. The cycle caps end the eight completed stock runs just after the first breakpoint, before unhandled traps enter the empty machine trap vector. Set CYCLES to investigate changes to those bounds. A timeout, a missing signature byte or an unexpected trap fails the test. The script prints the work directory with binaries, raw DiffTest streams, text events and per-instruction CSVs. The independent QEMU runs use a user-mode exit wrapper and check the same signature at both VLEN settings.
+
+### Experimental vector build
+
+Use a second disposable checkout at the same revision and submodule pins. Keep its build directory separate from stock. In the suite's `xs` directory, set `NOOP_HOME` to that second checkout and run
+
+```sh
+git -C "$NOOP_HOME" apply --check "$PWD/sim2/ipc/vector.patch"
+git -C "$NOOP_HOME" apply "$PWD/sim2/ipc/vector.patch"
+make -C "$NOOP_HOME" -j48 emu CONFIG=DefaultConfig DISABLE_PERF=1 DISABLE_ALWAYSDB=1 \
+  OPT_FAST=-O0 EMU_OPTIMIZE="-O3 -Wno-fatal" MILL_BUILD_ARGS="-j 12"
+VECTOR_PATCH=1 sim2/ipc/check.sh vmove vindex vquot vscalar vmask vector divide
+```
+
+The driver checks the source profile and records the emulator and NEMU hashes in `reference.txt`. Rebuild whenever the sources change. The driver cannot establish which source tree produced an arbitrary prebuilt binary. Keep the experimental output separate from [stock results](results.csv).
+
+The patch attaches the Yunsuan mask unit, routes scalar and vector operands, applies the scalar insert tail policy, and chains integer reductions by register. The first reduction micro-op reads the scalar seed in vs1. Subsequent ones consume the preceding partial result and the next vs2 register. The patch also marks the unit-stride stores as VL readers to capture a same-group configuration change and carries VL to the vector store-data pipes. The store queue intersects the enabled bytes with the address mask on both the forwarding and drain paths. The replicated register reads, reduction unit, mask path and unit-stride byte enables are experimental. Mask renaming still uses a constant tag, and support for arbitrary masked memory operations is incomplete. Keep these diagnostics separate from performance baselines.
+
+### Results with the experimental patch
+
+All [seven vector programs](vector-results.csv) passed with NEMU enabled. The six scalar programs produced byte-identical decoded traces and per-instruction CSVs on both reference builds. The initial long runs continued past the expected breakpoint to an unhandled trap. The reported runs stop one cycle after the first breakpoint, at 8,351 cycles for `vector` and 8,353 for `divide`.
+
+The largest gaps initially occurred at the same PC, 0x8000002c, just after a store. The instructions differ.
+
+* In `divide`, `vrem.vv` needs only registers. Waiting for store drain took the interval from ten cycles to 38. Allowing register-only vector operations to proceed restored ten cycles on both cores. The full spans are 88 cycles in the experimental build and 70 in Pyrope. The first configuration instruction alone still takes 19 versus one.
+* In `vector`, `vle32.v` reads the 32 bytes just stored. The gap is 21 versus 49 cycles, and the full spans are 86 versus 112. Both reference store beats appear during the gap. Pyrope reports a D-cache miss followed by fills. Its vector load waits for the buffer to empty and then uses the direct memory port. Trace store forwarding and load acceptance in the reference before assigning the 28 cycles to individual stages.
 
 ## Measurement
 
@@ -25,12 +50,20 @@ The second command group exercises the outstanding vector issue. With no names t
 * Measure cycles from the first guest retirement through the last inclusive. Exclude boot, initial cache clearing and the final trap on both systems. This differs from the reset-to-breakpoint window used in the two-Pyrope-system regression. Never divide a partial instruction count by elapsed cycles for a failed program.
 * [Results](results.csv) record absolute gaps between consecutive retirements in each design. For example, `9@0x80000020(58/34)` means instruction nine retired 58 cycles after instruction eight in XiangShan and 34 cycles later in Pyrope. A retirement gap can reflect an earlier instruction or resource conflict.
 
-## Open issues from December 23, 2026
+The last two columns of each instruction CSV list events in the interval after the previous retirement through the current one. For several instructions retiring together, only the first receives events. The companion `<program>.events.csv` records the complete event stream, including observations before entry and after the last retirement. The offset is relative to each system's own first guest retirement. A blank retirement number places the event outside the measured window. Chisel reports DiffTest refill addresses and store addresses with byte masks. Pyrope reports the signals from [Monitor](Monitor.prp). Signals can include speculative activity, prefetches and other outstanding requests. Coincident events alone cannot identify the instruction responsible.
 
-1. **Vector retirement.** In `vindex`, `vector` and `divide`, both systems reach the configuration instruction at 0x80000010. XiangShan's ROB head remains at 0x80000014 (`vid.v`) until the 15,000-cycle stuck check at cycle 23,285. Its diagnostic advances NEMU one instruction after the timeout. The printed register differences therefore do not establish an arithmetic fault. The otherwise identical `vmove` control writes and stores the expected vector. Initializing v0 or v2 with a move before the index instruction also left it unretired through cycle 8,700. Investigate vector issue, completion and the simulator before assigning a cause. Pyrope serializes vector instructions at the ROB head.
+## Observations on the stock build, December 23, 2026
+
+1. **Vector retirement.** In `vindex`, `vector` and `divide`, both systems reach the configuration instruction at 0x80000010. XiangShan's ROB head remains at 0x80000014 (`vid.v`) until the 15,000-cycle stuck check at cycle 23,285. Its diagnostic advances NEMU one instruction after the timeout. The printed register differences therefore do not establish an arithmetic fault. The otherwise identical `vmove` control writes and stores the expected vector. Initializing v0 or v2 with a move before the index instruction also left it unretired through cycle 8,700. The decoder selects `vmpu`, but none of the configured vector execution units accepts it. The dependent store waits for physical register 47. In `vscalar` a separate `vmv.v.x` reads zero where NEMU expects eight copies of 0x80. The stock backend ties the integer operand bus to zero. Pyrope still serializes vector instructions at the ROB head.
 2. **Memory traffic.** The hot and conflict programs have the same 262 dynamic instructions and 40 dependent loads. Cycling through five lines in one four-way set instead of one line adds 719 cycles upstream and 455 in Pyrope. Pyrope records 2 versus 40 demand D-cache allocations including the signature store. Its L1 writes through to L2. The port retries when every replacement way is reserved. XSCache has additional ownership state, MSHR dependencies, grant and release traffic, prefetchers and a 32 MiB outer cache in this system. The miss path into host SRAM cannot reproduce those interactions. Trace request acceptance, grant beats and replay before changing latencies.
-3. **Retirement and scheduling.** Instruction two retires with instruction one upstream and a cycle later in Pyrope on all seven completed images. The Pyrope ROB lacks XiangShan's compression and paired slots. Track readiness, dispatch, bypass and commit separately. The dependent chain has similar total IPC but a gap of 18 versus one cycle at retirement 205.
+3. **Retirement and scheduling.** Instruction two retires with instruction one upstream and a cycle later in Pyrope on the original seven completed images. The Pyrope ROB lacks XiangShan's compression and paired slots. Track readiness, dispatch, bypass and commit separately. The dependent chain has similar total IPC but a gap of 18 versus one cycle at retirement 205.
 4. **Division and replay.** At retirement 15 in `throughput` the Pyrope gap fell from 65 to nine cycles with the SRT16 unit. The upstream group has zero gap there. The refill pipeline lengthened the full window from 180 to 192 cycles versus 143 upstream. On `replay` a divide by one now takes the special path, so an additional long dependency chain exercises speculative load recovery under stalls. Keep the original program for cross-core measurements.
+
+### Isolating the divider
+
+On `vquot`, both systems spend ten cycles from retirement of the second immediate move at PC 0x80000018 to the signed divide at 0x8000001c. Both retire the store one cycle later. The store event in DiffTest follows four cycles after retirement. Pyrope accepts the write into its buffer at cycle 49 and records a D-cache miss at 51, after the measurement window. The component test also checks the Yunsuan latency report and flush at the divider interface.
+
+These matching intervals leave a large difference earlier in the program. The full retirement spans are 55 and 17 cycles. The three intervals ending at the `mstatus` write, `vsetivli` and the first vector move are 18, 19 and five cycles upstream. Each takes one cycle in the port. These intervals account for 39 cycles. Pyrope also takes one additional cycle to retire the second instruction, giving a net difference of 38. Inspect the pipeline flush and restart after the CSR write before attributing this to vector execution latency.
 
 ### Isolating warm-loop and retirement differences
 

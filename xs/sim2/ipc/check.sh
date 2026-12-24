@@ -13,10 +13,30 @@ else
   (cd "$NOOP_HOME/XSCache" && find src/main/scala -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum) | grep -q '^31f74d6511065e83e3efbee592af08b5197428b4f27a3bd58d01a07630d2c39b ' ||
     { echo "XSCache sources differ from $cache" >&2; exit 1; }
 fi
+case "${VECTOR_PATCH:-0}" in
+  0)
+    git -C "$NOOP_HOME" diff --quiet HEAD -- src/main/scala || {
+      echo "Stock comparison requires unmodified XiangShan Scala sources" >&2
+      exit 1
+    }
+    profile=stock ;;
+  1)
+    git -C "$NOOP_HOME" apply --check --reverse "$PWD/vector.patch" || {
+      echo "Expected the experimental vector changes in a separate build" >&2
+      exit 1
+    }
+    profile=experimental-vector ;;
+  *) echo "Set VECTOR_PATCH to 0 or 1" >&2; exit 1 ;;
+esac
 emu=$(realpath "${EMU:-$NOOP_HOME/build/emu}")
 ref="$NOOP_HOME/ready-to-run/riscv64-nemu-interpreter-so"
 work=$(mktemp -d "${TMPDIR:-/tmp}/xs-ipc.XXXXXXXX")
-echo "Logs and traces in $work" >&2
+echo "$profile logs and traces in $work" >&2
+{
+  echo "$profile $revision"
+  sha256sum "$emu" "$ref"
+  if [[ $profile == experimental-vector ]]; then sha256sum vector.patch; fi
+} >"$work/reference.txt"
 if (($# == 0)); then
   mapfile -t programs < <(python3 -B -c 'from prepare import DEFAULT; print(*DEFAULT, sep="\n")')
   set -- "${programs[@]}"
@@ -40,13 +60,22 @@ for name in "$@"; do
     integer) cycles=8375 ;;
     replay) cycles=8339 ;;
     vmove) cycles=8309 ;;
+    vquot) cycles=8320 ;;
     *) cycles=24000 ;;
   esac
+  if [[ $profile == experimental-vector ]]; then
+    case "$name" in
+      vindex|vscalar) cycles=8309 ;;
+      vmask) cycles=8316 ;;
+      vector) cycles=8351 ;;
+      divide) cycles=8353 ;;
+    esac
+  fi
   echo "Running $name" >&2
   if ! (cd "$NOOP_HOME" && "$emu" --diff "$ref" -i "$work/$name.bin" \
         --dump-difftrace="$work/$name" -C "${CYCLES:-$cycles}" --ram-size=128MB) \
         >"$work/$name.log" 2>&1; then
-    grep -E 'stuck|ABORT|CROB-STUCK' "$work/$name.log" >&2 || tail -8 "$work/$name.log" >&2
+    grep -E 'stuck|ABORT|CROB-STUCK|different at pc' "$work/$name.log" >&2 || tail -8 "$work/$name.log" >&2
     failed=1
   fi
   mapfile -t traces < <(find "$work/$name" -name '*.bin' | sort -V)

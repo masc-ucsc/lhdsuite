@@ -1,0 +1,698 @@
+diff --git a/src/main/scala/xiangshan/Parameters.scala b/src/main/scala/xiangshan/Parameters.scala
+index 1d0f726dc6..a55ff439f2 100644
+--- a/src/main/scala/xiangshan/Parameters.scala
++++ b/src/main/scala/xiangshan/Parameters.scala
+@@ -473,7 +473,7 @@ case class XSCoreParameters
+       IssueBlockParams(Seq(
+         ExeUnitParams(
+           "VFEX0",
+-          Seq(VialuCfg, VimacCfg, VmoveCfg, VfcvtCfg, VfmacCfg),
++          Seq(VialuCfg, VimacCfg, VmoveCfg, VmpuCfg, ViredCfg, VfcvtCfg, VfmacCfg),
+           Seq(VfWB(port = 3, 0), IntWB(port = 4, 1), FpWB(port = 6, 0)),
+           Seq(Seq(VfRD(0, 0), FpRD(12, 1)), Seq(VfRD(1, 0)), Seq(VfRD(2, 0))),
+           vlRD = VlRD(0, 0),
+@@ -520,6 +520,7 @@ case class XSCoreParameters
+           Seq(VStdCfg),
+           Seq(),
+           Seq(Seq(VfRD(12, 0))),
++          vlRD = VlRD(4, 0),
+         )
+       ), numEntries = 16, numEnq = 2, numComp = 14),
+       IssueBlockParams(Seq(
+@@ -528,6 +529,7 @@ case class XSCoreParameters
+           Seq(VStdCfg),
+           Seq(),
+           Seq(Seq(VfRD(13, 0))),
++          vlRD = VlRD(5, 0),
+         )
+       ), numEntries = 16, numEnq = 2, numComp = 14),
+     ),
+diff --git a/src/main/scala/xiangshan/backend/Backend.scala b/src/main/scala/xiangshan/backend/Backend.scala
+index f87f95a387..2ce8bf9102 100644
+--- a/src/main/scala/xiangshan/backend/Backend.scala
++++ b/src/main/scala/xiangshan/backend/Backend.scala
+@@ -425,6 +425,14 @@ class BackendInlinedImp(override val wrapper: BackendInlined)(implicit p: Parame
+     sink.bits := source.bits
+   }
+   intRegion.io.fromVecExu.get := 0.U.asTypeOf(intRegion.io.fromVecExu.get)
++  val vecToInt = intRegion.io.fromVecExu.get.flatten.filter(_.bits.toIntRf.nonEmpty)
++  require(vecToInt.size == vecRegion.out.gpWbNext.flatten.size)
++  vecToInt.zip(vecRegion.out.gpWbNext.flatten).foreach { case (sink, wb) =>
++    sink.valid := wb.wen
++    sink.bits.pdest := wb.pdest
++    sink.bits.toIntRf.get.valid := wb.wen
++    sink.bits.toIntRf.get.bits := wb.data
++  }
+   intRegion.io.fpRfRdataIn.get := fpRegion.out.toIntRegion.fpRfRdataOut
+   intRegion.io.fromFpIQ.get.flatten.foreach { case x =>
+     x.valid := false.B
+@@ -481,7 +489,7 @@ class BackendInlinedImp(override val wrapper: BackendInlined)(implicit p: Parame
+       sink.data := source.bits.toVlRf.get.bits
+   }
+   vecRegion.in.fromIntRegion.is0GpRdDataFail.foreach(_.foreach(_.foreach(_ := false.B))) // Todo: vec read gp
+-  vecRegion.in.fromIntRegion.is1GpRdDataNext.foreach(_.foreach(_.foreach(_ := 0.U))) // Todo: vec read gp
++  vecRegion.in.fromIntRegion.writes := intRegion.io.toIntPreg
+
+   vecRegion.in.fromFltRegion := fpRegion.out.toVecRegion
+
+diff --git a/src/main/scala/xiangshan/backend/Region.scala b/src/main/scala/xiangshan/backend/Region.scala
+index beba127fbf..e6754c9e66 100644
+--- a/src/main/scala/xiangshan/backend/Region.scala
++++ b/src/main/scala/xiangshan/backend/Region.scala
+@@ -329,6 +329,8 @@ class Region(val params: SchdBlockParams)(implicit p: Parameters) extends XSModu
+     vstdEnq.bits.srcType(0) := staEnq.bits.srcType(vstdSrcIdx)
+     vstdEnq.bits.psrc(0) := staEnq.bits.psrc(vstdSrcIdx)
+
++    vstdEnq.bits.psrcVl.foreach(_ := staEnq.bits.psrcVl.get)
++    vstdEnq.bits.srcStateVl.foreach(_ := staEnq.bits.srcStateVl.get)
+     vstdEnq.bits.vtype.foreach(_ := staEnq.bits.vtype.get)
+     vstdEnq.bits.pdest := 0.U
+     vstdEnq.bits.useRegCache := 0.U.asTypeOf(vstdEnq.bits.useRegCache)
+diff --git a/src/main/scala/xiangshan/backend/decode/opcode/Opcode.scala b/src/main/scala/xiangshan/backend/decode/opcode/Opcode.scala
+index 6daaac0bb0..06f30b211c 100644
+--- a/src/main/scala/xiangshan/backend/decode/opcode/Opcode.scala
++++ b/src/main/scala/xiangshan/backend/decode/opcode/Opcode.scala
+@@ -616,10 +616,10 @@ object Opcode {
+      * Since segment number and the opcode are orthogonal, segment number will be passed separatedly in some field of bundle.
+      */
+
+-    val vse8        = Value(US    , nonH, nonX, nonFof, VB, uopStore) + Src1Gp + Src3Vp
+-    val vse16       = Value(US    , nonH, nonX, nonFof, VH, uopStore) + Src1Gp + Src3Vp
+-    val vse32       = Value(US    , nonH, nonX, nonFof, VW, uopStore) + Src1Gp + Src3Vp
+-    val vse64       = Value(US    , nonH, nonX, nonFof, VD, uopStore) + Src1Gp + Src3Vp
++    val vse8        = Value(US    , nonH, nonX, nonFof, VB, uopStore) + Src1Gp + Src3Vp + VlRen
++    val vse16       = Value(US    , nonH, nonX, nonFof, VH, uopStore) + Src1Gp + Src3Vp + VlRen
++    val vse32       = Value(US    , nonH, nonX, nonFof, VW, uopStore) + Src1Gp + Src3Vp + VlRen
++    val vse64       = Value(US    , nonH, nonX, nonFof, VD, uopStore) + Src1Gp + Src3Vp + VlRen
+
+     val vse8ff      = Value(US    , nonH, nonX, isFof , VB, uopStore) + Src1Gp + Src3Vp
+     val vse16ff     = Value(US    , nonH, nonX, isFof , VH, uopStore) + Src1Gp + Src3Vp
+diff --git a/src/main/scala/xiangshan/backend/fu/FuConfig.scala b/src/main/scala/xiangshan/backend/fu/FuConfig.scala
+index fd73bea9c1..f71f9fb6d8 100644
+--- a/src/main/scala/xiangshan/backend/fu/FuConfig.scala
++++ b/src/main/scala/xiangshan/backend/fu/FuConfig.scala
+@@ -165,7 +165,7 @@ case class FuConfig (
+   def needVecCtrl: Boolean = {
+     import FuType._
+     Seq(
+-      vialu,
++      vmpu, vired, vialu,
+       vimac,
+       vidiv,
+       vfmac,
+@@ -205,7 +205,7 @@ case class FuConfig (
+
+   def isVecArith: Boolean = FuType.FuTypeOrR(
+     fuType,
+-    FuType.vialu,
++    FuType.vmpu, FuType.vired, FuType.vialu,
+     FuType.vimac,
+     FuType.vfmac,
+     FuType.vfdiv,
+@@ -659,6 +659,11 @@ object FuConfig {
+     readVType = true,
+   )
+
++  val VmpuCfg = VmoveCfg.copy(name = "vmpu", fuType = FuType.vmpu,
++    writeFpRf = false, latency = CertainLatency(2))
++  val ViredCfg = VmoveCfg.copy(name = "vired", fuType = FuType.vired,
++    writeFpRf = false, writeIntRf = false)
++
+   val VfmacCfg = FuConfig (
+     name = "vfmac",
+     fuType = FuType.vfmac,
+@@ -833,6 +838,7 @@ object FuConfig {
+
+   val VStdCfg: FuConfig = FuConfig(
+     name = "vstd",
++    readVl = true,
+     fuType = FuType.stu,
+     fuGen = null,
+     srcData = Seq(
+@@ -847,7 +853,7 @@ object FuConfig {
+     NJmpCfg, LinkCfg, BrhCfg, I2fCfg, I2vCfg, CsrCfg, AluCfg, MulCfg, DivCfg, FenceCfg, BkuCfg, VSetCfg,
+     LduCfg, StaCfg, StdCfg, MouCfg, MoudCfg,
+     FaluCfg, FmulCfg, FcvtCfg, FdivCfg,
+-    VialuCfg, VimacCfg, VidivCfg, VmoveCfg,
++    VialuCfg, VimacCfg, VidivCfg, VmoveCfg, VmpuCfg, ViredCfg,
+     VfmacCfg, VfdivCfg, VfcvtCfg,
+     HyldaCfg, HystaCfg
+   )
+diff --git a/src/main/scala/xiangshan/backend/fu/FuType.scala b/src/main/scala/xiangshan/backend/fu/FuType.scala
+index bb98d85a25..f38b8771e1 100644
+--- a/src/main/scala/xiangshan/backend/fu/FuType.scala
++++ b/src/main/scala/xiangshan/backend/fu/FuType.scala
+@@ -55,6 +55,8 @@ object FuType extends ChiselOHEnum {
+   val vsha256ms = addType(name = "vsha256ms")
+   val vsha256c = addType(name = "vsha256c")
+
++  val vired = addType(name = "vired")
++
+   val intArithAll = Seq(jmp, link, brh, i2f, i2v, csr, alu, mul, div, fence, bku)
+   // dq0 includes int's iq0 and iq1
+   // dq1 includes int's iq2 and iq3
+@@ -108,7 +110,7 @@ object FuType extends ChiselOHEnum {
+   }
+   val fpArithAll = Seq(falu, fcvt, fmul, fDivSqrt, fcmp)
+   val scalaMemAll = Seq(ldu, stu, mou)
+-  val vecOPI = Seq(vialu, vimac, vidiv)
++  val vecOPI = Seq(vialu, vimac, vidiv, vmpu, vired)
+   val vecOPF = Seq(vfmac, vfdiv, vfcvt)
+   val vecVSET = Seq(vset)
+   val vecArith = vecOPI ++ vecOPF
+@@ -194,6 +196,8 @@ object FuType extends ChiselOHEnum {
+     ldu -> "load",
+     stu -> "store",
+     mou -> "mou",
++    vmpu -> "vmpu",
++    vired -> "vired",
+     vialu -> "vialu",
+     vimac -> "vimac",
+     vidiv -> "vidiv",
+diff --git a/src/main/scala/xiangshan/backend/fu/wrapper/VStdWrapper.scala b/src/main/scala/xiangshan/backend/fu/wrapper/VStdWrapper.scala
+index 7ec92cea4e..e64b5b4d22 100644
+--- a/src/main/scala/xiangshan/backend/fu/wrapper/VStdWrapper.scala
++++ b/src/main/scala/xiangshan/backend/fu/wrapper/VStdWrapper.scala
+@@ -1,6 +1,7 @@
+ package xiangshan.backend.fu.wrapper
+
+ import chisel3._
++import chisel3.util._
+ import org.chipsalliance.cde.config.Parameters
+ import xiangshan.backend.vector.fu.{Func, VecFuConfig}
+
+@@ -12,6 +13,14 @@ class VStdWrapper(cfg: VecFuConfig)(implicit p: Parameters) extends Func(cfg) {
+       vstd.fuType := cfg.fuType.U
+       vstd.fuOpType := inStage.bits.ctrl.opcode
+       vstd.data := inStage.bits.data.src(0)
++      // A unit-stride store consumes one physical register per micro-op.
++      // Form the active byte mask before the SQ rotates it by address.
++      val vl = inStage.bits.data.vl.get
++      val bytes = vl << vstd.fuOpType(2,1)
++      val first = inStage.bits.ctrl.uopIdx << log2Ceil(VLEN/8)
++      val active = VecInit.tabulate(VLEN/8)(i => (first +& i.U) < bytes)
++      vstd.activeBytes := Mux(xiangshan.LSUOpType.isUStride(vstd.fuOpType),
++        active.asUInt, Fill(VLEN/8, true.B))
+       vstd.sqIdx := inStage.bits.ctrl.sqIdx.get
+       vstd.vecDebug.foreach(_.start := 0.U)
+       vstd.vecDebug.foreach(_.offset := 0.U)
+diff --git a/src/main/scala/xiangshan/backend/vector/BypassNetwork.scala b/src/main/scala/xiangshan/backend/vector/BypassNetwork.scala
+index a405a6aa1d..4ee0ce83f7 100644
+--- a/src/main/scala/xiangshan/backend/vector/BypassNetwork.scala
++++ b/src/main/scala/xiangshan/backend/vector/BypassNetwork.scala
+@@ -38,16 +38,7 @@ class BypassNetwork(implicit val param: ExuParam, val p: Parameters) extends Mod
+
+   for (i <- out.src.indices) {
+     val gpSeq: Seq[(Bool, UInt)] = Option.when(param.readPortCfgs(i).exists(_.isInstanceOf[IntRD])){
+-      val gpData = gpDataOption(i).get
+-      Seq(
+-        (gpRen(i) && delay(i) === BypassDelay.delay1) -> Mux1H(Seq(
+-          in.sewOH.is8  -> Fill(VLEN /  8, gpData.take( 8)),
+-          in.sewOH.is16 -> Fill(VLEN / 16, gpData.take(16)),
+-          in.sewOH.is32 -> Fill(VLEN / 32, gpData.take(32)),
+-          in.sewOH.is64 -> Fill(VLEN / 64, gpData.take(64)),
+-        )),
+-        (gpRen(i) && delay(i) >= BypassDelay.delay2) -> in.gpRdData(i),
+-      )
++      Seq(gpRen(i) -> scalarToVector(in.gpRdData(i)))
+     }.getOrElse(Seq())
+
+     val fpSeq: Seq[(Bool, UInt)] = Option.when(param.readPortCfgs(i).exists(_.isInstanceOf[FpRD])){
+diff --git a/src/main/scala/xiangshan/backend/vector/Decoder/DecodeChannels.scala b/src/main/scala/xiangshan/backend/vector/Decoder/DecodeChannels.scala
+index 2635e2bf98..bef2709428 100644
+--- a/src/main/scala/xiangshan/backend/vector/Decoder/DecodeChannels.scala
++++ b/src/main/scala/xiangshan/backend/vector/Decoder/DecodeChannels.scala
+@@ -409,7 +409,9 @@ object DecodeChannelOutput {
+     uop.src1Type := vuop.renameInfo.src1Type
+     uop.src2Ren := vuop.renameInfo.src2Ren
+     uop.src2Type := vuop.renameInfo.src2Type
+-    uop.src3Ren := vuop.renameInfo.readVdAsSrc || vuop.vdDepElim =/= VdDepElim.Always
++    // A later comparison micro-op must carry the preceding mask bits.
++    val cmp = xiangshan.backend.fu.FuType.FuTypeOrR(vuop.fuType, Seq(xiangshan.backend.fu.FuType.vialu)) && Opcode.VIAluOpcodes.isDestM(vuop.opcode)
++    uop.src3Ren := cmp || vuop.renameInfo.readVdAsSrc || vuop.vdDepElim =/= VdDepElim.Always
+     uop.src3Type.value := DecodeSrcType.VP
+     uop.lsrc1 := vuop.src.src1
+     uop.lsrc2 := vuop.src.src2
+diff --git a/src/main/scala/xiangshan/backend/vector/Decoder/DecodeFields/VecDecodeChannel/FuTypeField.scala b/src/main/scala/xiangshan/backend/vector/Decoder/DecodeFields/VecDecodeChannel/FuTypeField.scala
+index 6ac0830e6c..7a38a0dce8 100644
+--- a/src/main/scala/xiangshan/backend/vector/Decoder/DecodeFields/VecDecodeChannel/FuTypeField.scala
++++ b/src/main/scala/xiangshan/backend/vector/Decoder/DecodeFields/VecDecodeChannel/FuTypeField.scala
+@@ -81,7 +81,7 @@ object FuTypeField {
+       case _: Opcode.VMoveOpcodes.type => FuType.vmove
+       case _: Opcode.VMAluOpcodes.type => FuType.vmpu
+       case _: Opcode.VIMacOpcodes.type => FuType.vimac
+-      case _: Opcode.VIRedOpcodes.type => FuType.vredu
++      case _: Opcode.VIRedOpcodes.type => FuType.vired
+       case _: Opcode.VIPermOpcodes.type => FuType.vperm
+       case _: Opcode.VIDivOpcodes.type => FuType.vidiv
+       case _: Opcode.VFRedOpcodes.type => FuType.vredu
+diff --git a/src/main/scala/xiangshan/backend/vector/Decoder/DecodeFields/VecDecodeChannel/Src1Select.scala b/src/main/scala/xiangshan/backend/vector/Decoder/DecodeFields/VecDecodeChannel/Src1Select.scala
+index f6fc65e55a..6aaafd3516 100644
+--- a/src/main/scala/xiangshan/backend/vector/Decoder/DecodeFields/VecDecodeChannel/Src1Select.scala
++++ b/src/main/scala/xiangshan/backend/vector/Decoder/DecodeFields/VecDecodeChannel/Src1Select.scala
+@@ -121,7 +121,7 @@ object Src1SelectField extends DecodeField[
+               case VecS2MDMPattern() => NONE
+               case VecS2MDVPattern() => NONE
+               case VecDVPattern() => NONE
+-              case VecIntRedPattern() => S2MAXx1_DCONST
++              case VecIntRedPattern() => S1MINx1_DCONST
+               case VecIntWRedPattern() => S2MAXF2x1_DCONST
+             }
+           case vfi: VecFpArithInstPattern =>
+diff --git a/src/main/scala/xiangshan/backend/vector/Decoder/DecodeFields/VecDecodeChannel/Src2Select.scala b/src/main/scala/xiangshan/backend/vector/Decoder/DecodeFields/VecDecodeChannel/Src2Select.scala
+index e5f2e66cd5..4280dcd4bd 100644
+--- a/src/main/scala/xiangshan/backend/vector/Decoder/DecodeFields/VecDecodeChannel/Src2Select.scala
++++ b/src/main/scala/xiangshan/backend/vector/Decoder/DecodeFields/VecDecodeChannel/Src2Select.scala
+@@ -99,7 +99,7 @@ object Src2SelectField extends DecodeField[
+               case VecS2MDMPattern() => CONST
+               case VecS2MDVPattern() => CONST
+               case VecDVPattern() => NONE
+-              case VecIntRedPattern() => INC1x7_S1
++              case VecIntRedPattern() => INC1
+               case VecIntWRedPattern() => INCF2x7_S1
+             }
+           case vfi: VecFpArithInstPattern =>
+diff --git a/src/main/scala/xiangshan/backend/vector/Decoder/Split/SplitTable.scala b/src/main/scala/xiangshan/backend/vector/Decoder/Split/SplitTable.scala
+index f57e6f4649..2c5993b163 100644
+--- a/src/main/scala/xiangshan/backend/vector/Decoder/Split/SplitTable.scala
++++ b/src/main/scala/xiangshan/backend/vector/Decoder/Split/SplitTable.scala
+@@ -686,38 +686,14 @@ object SplitTable {
+     )
+
+     val opm00Table = SeqMap[BitPat, SeqMap[SewLmulPattern, Seq[Opcode]]](
+-      VREDSUM_VS -> redu(
+-        vredsum_e8, vredsum_e16, vredsum_e32, vredsum_e64,
+-        vadd_e8.S1v, vadd_e16.S1v, vadd_e32.S1v, vadd_e64.S1v,
+-      ),
+-      VREDAND_VS -> redu(
+-        vredand_e8 , vredand_e16 , vredand_e32 , vredand_e64 ,
+-        vand_e8.S1v, vand_e16.S1v, vand_e32.S1v, vand_e64.S1v,
+-      ),
+-      VREDOR_VS -> redu(
+-        vredor_e8 , vredor_e16 , vredor_e32 , vredor_e64 ,
+-        vor_e8.S1v, vor_e16.S1v, vor_e32.S1v, vor_e64.S1v,
+-      ),
+-      VREDXOR_VS -> redu(
+-        vredxor_e8 , vredxor_e16 , vredxor_e32 , vredxor_e64 ,
+-        vxor_e8.S1v, vxor_e16.S1v, vxor_e32.S1v, vxor_e64.S1v,
+-      ),
+-      VREDMINU_VS -> redu(
+-        vredminu_e8 , vredminu_e16 , vredminu_e32 , vredminu_e64 ,
+-        vminu_e8.S1v, vminu_e16.S1v, vminu_e32.S1v, vminu_e64.S1v,
+-      ),
+-      VREDMIN_VS -> redu(
+-        vredmin_e8 , vredmin_e16 , vredmin_e32 , vredmin_e64 ,
+-        vmin_e8.S1v, vmin_e16.S1v, vmin_e32.S1v, vmin_e64.S1v,
+-      ),
+-      VREDMAXU_VS -> redu(
+-        vredmaxu_e8 , vredmaxu_e16 , vredmaxu_e32 , vredmaxu_e64 ,
+-        vmaxu_e8.S1v, vmaxu_e16.S1v, vmaxu_e32.S1v, vmaxu_e64.S1v,
+-      ),
+-      VREDMAX_VS -> redu(
+-        vredmax_e8 , vredmax_e16 , vredmax_e32 , vredmax_e64 ,
+-        vmax_e8.S1v, vmax_e16.S1v, vmax_e32.S1v, vmax_e64.S1v,
+-      ),
++      VREDSUM_VS -> dup(vredsum_e8, vredsum_e16, vredsum_e32, vredsum_e64)(_.S1v),
++      VREDAND_VS -> dup(vredand_e8, vredand_e16, vredand_e32, vredand_e64)(_.S1v),
++      VREDOR_VS -> dup(vredor_e8, vredor_e16, vredor_e32, vredor_e64)(_.S1v),
++      VREDXOR_VS -> dup(vredxor_e8, vredxor_e16, vredxor_e32, vredxor_e64)(_.S1v),
++      VREDMINU_VS -> dup(vredminu_e8, vredminu_e16, vredminu_e32, vredminu_e64)(_.S1v),
++      VREDMIN_VS -> dup(vredmin_e8, vredmin_e16, vredmin_e32, vredmin_e64)(_.S1v),
++      VREDMAXU_VS -> dup(vredmaxu_e8, vredmaxu_e16, vredmaxu_e32, vredmaxu_e64)(_.S1v),
++      VREDMAX_VS -> dup(vredmax_e8, vredmax_e16, vredmax_e32, vredmax_e64)(_.S1v),
+
+       VAADDU_VV   -> dup(vaaddu_e8, vaaddu_e16, vaaddu_e32, vaaddu_e64)(_.S1v),
+       VAADDU_VX   -> dup(vaaddu_e8, vaaddu_e16, vaaddu_e32, vaaddu_e64)(_.S2x),
+diff --git a/src/main/scala/xiangshan/backend/vector/Exu.scala b/src/main/scala/xiangshan/backend/vector/Exu.scala
+index 8d45e9b6a6..105ce38e98 100644
+--- a/src/main/scala/xiangshan/backend/vector/Exu.scala
++++ b/src/main/scala/xiangshan/backend/vector/Exu.scala
+@@ -138,7 +138,12 @@ class Exu(val param: ExuParam)(implicit val p: Parameters) extends Module with H
+   mgus.zipWithIndex.foreach {
+     case (mgu, i) =>
+       val context = resultContexts(i)
+-      val vl = context.data.vl.get.suggestName(s"ex${i}_vl")
++      // Scalar inserts write at most element zero. The remaining micro-ops
++      // of an LMUL group apply only the tail policy.
++      val move = FuType.FuTypeOrR(context.ctrl.fuType, Seq(FuType.vmove))
++      val insert = move && Opcode.VMoveOpcodes.vlIsOne(context.ctrl.opcode)
++      val tailOnly = move && context.ctrl.opcode(4,2) === 7.U
++      val vl = Mux(tailOnly, 0.U, Mux(insert, context.data.vl.get.orR.asUInt, context.data.vl.get))
+       val vdIdx = context.ctrl.uopIdx // Todo: may by wrong for some kind of uops
+       val vlMapVdIdx = elemIdxMapVdIdx(vl, eewOHEx(i))(3, 0) // 4 bits 0~8
+       val end = elemIdxMapElemE8Idx(vl, eewOHEx(i))
+@@ -151,7 +156,12 @@ class Exu(val param: ExuParam)(implicit val p: Parameters) extends Module with H
+       mgu.in.valid := ex(i).valid
+       mgu.in.ctrl.vma := context.ctrl.vtype.get.vma
+       mgu.in.ctrl.vta := context.ctrl.vtype.get.vta
+-      mgu.in.data.mask := Fill(vlenb, context.ctrl.vm.get) | context.data.v0.get // Todo: use vlenb v0
++      val activeMask = Mux1H((0 until 4).map { k =>
++        val offset = (vdIdx << (4-k)).pad(7)
++        eewOHEx(i)(k) -> VecInit.tabulate(vlenb)(j =>
++          context.data.v0.get((offset +& (j >> k).U)(6,0))).asUInt
++      })
++      mgu.in.data.mask := Fill(vlenb, context.ctrl.vm.get) | activeMask
+       // since vstart is always 0 for vector arith instruction, begin is always 0
+       mgu.in.data.begin := 0.U
+       mgu.in.data.end := Mux(
+@@ -173,7 +183,31 @@ class Exu(val param: ExuParam)(implicit val p: Parameters) extends Module with H
+       val fuOuts: Seq[ValidIO[Func.OutUop]] = fus.flatMap(_.out.ex.lift(i))
+       out.valid := fuOuts.map(_.valid).orR
+       out.bits :<#= fuOuts
+-      out.bits.toVpRf.foreach(_.data := mgus(i).out.res.asUInt)
++      if (!param.hasVStd) {
++        val ctx = resultContexts(i)
++        val cmp = FuType.FuTypeOrR(ctx.ctrl.fuType, Seq(FuType.vialu)) &&
++          Opcode.VIAluOpcodes.isDestM(ctx.ctrl.opcode) && !Opcode.VIAluOpcodes.isOpMask(ctx.ctrl.opcode)
++        val packed = Mux1H(fuOuts.map { f =>
++          val v = f.bits.data.vec.get
++          f.valid -> Mux1H(eewOHEx(i), Seq(v.maskE8, v.maskE16, v.maskE32, v.maskE64))
++        })
++        val shift = Mux1H(eewOHEx(i), (0 until 4).map(k => ctx.ctrl.uopIdx << (4-k)))(6,0)
++        val writeBits = Mux1H(eewOHEx(i), (0 until 4).map(k => Fill(16 >> k, true.B)))
++        val enabled = ((writeBits << shift)(VLEN-1,0) &
++          (Fill(VLEN,ctx.ctrl.vm.get) | ctx.data.v0.get))
++        val tail = (Fill(VLEN, true.B) << ctx.data.vl.get)(VLEN-1,0)
++        val assembled = (ctx.data.src(2) & ~enabled) | ((packed << shift)(VLEN-1,0) & enabled)
++        val merged = Mux(cmp, Mux(ctx.data.vl.get.orR, assembled | tail, ctx.data.src(2)), mgus(i).out.res.asUInt)
++        out.bits.toVpRf.foreach(_.data := merged)
++        out.bits.toV0Rf.foreach(_.data := merged)
++      }
++      if (i == 0) {
++        fus.filter(_.cfg.fuType == FuType.vired).foreach { fu =>
++          when (fu.out.ex.head.valid) {
++            out.bits.toVpRf.foreach(_.data := fu.out.ex.head.bits.data.vec.get.normal)
++          }
++        }
++      }
+
+       out.bits.toRob.vxsat.foreach {
+         case x =>
+diff --git a/src/main/scala/xiangshan/backend/vector/ExuParam.scala b/src/main/scala/xiangshan/backend/vector/ExuParam.scala
+index d6d446176f..357e1af8f4 100644
+--- a/src/main/scala/xiangshan/backend/vector/ExuParam.scala
++++ b/src/main/scala/xiangshan/backend/vector/ExuParam.scala
+@@ -321,7 +321,12 @@ object ExuParam {
+       name = exeUnitParams.name,
+       fuConfigs = exeUnitParams.fuConfigs.map(x => VecFuConfig.allConfigs.find(_.fuConfig == x).get),
+       writePortCfgs = exeUnitParams.wbPortConfigs,
+-      readPortCfgs = exeUnitParams.rfrPortConfigs,
++      // Each vector arithmetic pipe reads VS1 from the replicated GP file.
++      readPortCfgs = exeUnitParams.rfrPortConfigs.zipWithIndex.map { case (ports, i) =>
++        if (i == 0 && exeUnitParams.rfrPortConfigs.size >= 2 &&
++            !ports.exists(_.isInstanceOf[IntRD])) ports :+ IntRD(0, 0)
++        else ports
++      },
+       v0RD = exeUnitParams.v0RD,
+       v0WB = exeUnitParams.v0WB,
+       vlRD = exeUnitParams.vlRD,
+diff --git a/src/main/scala/xiangshan/backend/vector/IssuePipe.scala b/src/main/scala/xiangshan/backend/vector/IssuePipe.scala
+index c788333479..094ec3321e 100644
+--- a/src/main/scala/xiangshan/backend/vector/IssuePipe.scala
++++ b/src/main/scala/xiangshan/backend/vector/IssuePipe.scala
+@@ -199,7 +199,7 @@ class IssuePipe(
+
+   //to do
+
+-  is2Next.bits.data.v0.foreach(_ := 0.U)
++  is2Next.bits.data.v0.foreach(_ := in.maskRead)
+   is2Next.bits.data.vl.foreach(_ := in.is2VlRdDataNext.head.data)
+
+   is2.valid := is2Next.valid
+@@ -330,6 +330,7 @@ object IssuePipe {
+     val is2VpRdDataNext: MixedVec[RfReadDataBundle] = param.genRfRdDataBundle(backendParams.vfPregParams)
+     val is2VlRdDataNext: MixedVec[RfReadDataBundle] = param.genRfRdDataBundle(backendParams.vlPregParams)
+
++    val maskRead = UInt(VLEN.W)
+     val ex0GpRdDataNext: MixedVec[RfReadDataBundle] = param.genRfRdDataBundle(backendParams.intPregParams)
+     val ex0FpRdDataNext: MixedVec[RfReadDataBundle] = param.genRfRdDataBundle(backendParams.fpPregParams)
+
+diff --git a/src/main/scala/xiangshan/backend/vector/LatDecoder.scala b/src/main/scala/xiangshan/backend/vector/LatDecoder.scala
+index eb7330a83a..cf5f2c3ea3 100644
+--- a/src/main/scala/xiangshan/backend/vector/LatDecoder.scala
++++ b/src/main/scala/xiangshan/backend/vector/LatDecoder.scala
+@@ -41,6 +41,8 @@ object LatDecoder {
+     VIAluOpcodes,
+     VIMacOpcodes,
+     VMoveOpcodes,
++    VMAluOpcodes,
++    VIRedOpcodes,
+     VFCvtOpcodes,
+     VFMacOpcodes,
+     StuOpcodes,
+diff --git a/src/main/scala/xiangshan/backend/vector/VecIssueQueue.scala b/src/main/scala/xiangshan/backend/vector/VecIssueQueue.scala
+index 3c3ba5e5cd..8732c07c12 100644
+--- a/src/main/scala/xiangshan/backend/vector/VecIssueQueue.scala
++++ b/src/main/scala/xiangshan/backend/vector/VecIssueQueue.scala
+@@ -1210,7 +1210,7 @@ object VecIssueQueue {
+         s.fpRen := SrcType.isFp(enq.srcType(srcIdx))
+         s.vpRen := SrcType.isVp(enq.srcType(srcIdx))
+         s.psrc := enq.psrc(srcIdx)
+-        s.srcState := enq.srcState(srcIdx)
++        s.srcState := enq.srcState(srcIdx) || (SrcType.isXp(enq.srcType(srcIdx)) && !enq.psrc(srcIdx).orR)
+         s.bypassDelay := BypassDelay.delay3
+         s.bypassSource.idx := 0.U
+         s.loadDependency.foreach(_ := enq.srcLoadDependency.get(srcIdx))
+diff --git a/src/main/scala/xiangshan/backend/vector/VecRegionModule.scala b/src/main/scala/xiangshan/backend/vector/VecRegionModule.scala
+index 7ac81f4561..abf735737f 100644
+--- a/src/main/scala/xiangshan/backend/vector/VecRegionModule.scala
++++ b/src/main/scala/xiangshan/backend/vector/VecRegionModule.scala
+@@ -85,6 +85,16 @@ class VecRegionImp(
+   val vlWbDataPath = Module(new WbDataPath(backendParams.vlPregParams))
+   val v0WbDataPath = Module(new WbDataPath(backendParams.v0PregParams))
+
++  // Read replicas for the vector issue pipes. Write physical tags,
++  // including the normal integer and load result paths.
++  private val gpFile = Reg(Vec(IntPhyRegs, UInt(XLEN.W)))
++  for (w <- in.fromIntRegion.writes) {
++    when (w.wen && w.pdest.orR) { gpFile(w.pdest) := w.data }
++  }
++  private val maskFile = Reg(Vec(V0PhyRegs, UInt(VLEN.W)))
++  for (w <- v0WbDataPath.out.wb0) {
++    when (w.wen) { maskFile(w.pdest) := w.data }
++  }
+   val vpRaddr = Wire(Vec(numVpReadPort, UInt(VfPhyRegIdxWidth.W)))
+   val vpRdata = Wire(Vec(numVpReadPort, UInt(VLEN.W)))
+   val vpWen   = Wire(Vec(numVpWritePort, Bool()))
+@@ -252,7 +262,16 @@ class VecRegionImp(
+       // TODO
+       out.toFltRegion.wbNext := 0.U.asTypeOf(out.toFltRegion.wbNext)
+       out.toFltRegion.wbM3Wakeup := 0.U.asTypeOf(out.toFltRegion.wbM3Wakeup)
+-      pipe.in.ex0GpRdDataNext := RegNext(in.fromIntRegion.is1GpRdDataNext(iqIdx)(pipeIdx))
++      pipe.in.ex0GpRdDataNext.zip(pipe.out.is1GpRdAddrNext).foreach { case (data, read) =>
++        val key = ShiftRegister(read.addr, 3)
++        val wb = in.fromIntRegion.writes
++        data.data := Mux(!key.orR, 0.U, MuxCase(gpFile(key),
++          wb.map(w => (w.wen && w.pdest === key) -> w.data)))
++      }
++      pipe.in.maskRead := pipe.out.is1V0RdAddrNext.headOption.map { read =>
++        val key = RegNext(read.addr)
++        MuxCase(maskFile(key), v0WbDataPath.out.wb0.map(w => (w.wen && w.pdest === key) -> w.data))
++      }.getOrElse(0.U)
+       pipe.in.ex0FpRdDataNext := RegNext(in.fromFltRegion.is2RdDataNext(iqIdx)(pipeIdx))
+       pipe.in.is2GpRdFailNext := in.fromIntRegion.is0GpRdDataFail(iqIdx)(pipeIdx)
+       pipe.in.is2FpRdFailNext := in.fromFltRegion.is1RdDataFailNext(iqIdx)(pipeIdx)
+@@ -515,7 +534,7 @@ object VecRegionModule {
+       val gpWbWakeUp = Vec(backendParams.getIntRfWriteSize, new WakeUpBundle(backendParams.gpPregParams))
+       val vlWb0Next: MixedVec[Exu.ToRf] = MixedVec(intRegion.genExuToRfBundle(backendParams.vlPregParams).flatten)
+       val is0GpRdDataFail: MixedVec[MixedVec[Vec[Bool]]] = param.genRfRdFailBundle(backendParams.intPregParams)
+-      val is1GpRdDataNext: MixedVec[MixedVec[MixedVec[IssuePipe.RfReadDataBundle]]] = param.genRfRdDataBundle(backendParams.intPregParams)
++      val writes = backendParams.genIntWriteBackBundle
+       // Todo: bypass data
+     }
+
+diff --git a/src/main/scala/xiangshan/backend/vector/fu/VecFuConfig.scala b/src/main/scala/xiangshan/backend/vector/fu/VecFuConfig.scala
+index 3c10a68476..8cc648fda3 100644
+--- a/src/main/scala/xiangshan/backend/vector/fu/VecFuConfig.scala
++++ b/src/main/scala/xiangshan/backend/vector/fu/VecFuConfig.scala
+@@ -186,7 +186,7 @@ case class VecFuConfig (
+
+   def isVecArith: Boolean = FuType.FuTypeOrR(
+     fuType,
+-    FuType.vialu,
++    FuType.vmpu, FuType.vired, FuType.vialu,
+     FuType.vimac,
+     FuType.vfmac,
+     FuType.vfdiv,
+@@ -294,6 +294,8 @@ object VecFuConfig {
+   val FakeHystaCfg = VecFuConfig.fromFuConfig(FuConfig.FakeHystaCfg)
+   val MouCfg = VecFuConfig.fromFuConfig(FuConfig.MouCfg)
+   val MoudCfg = VecFuConfig.fromFuConfig(FuConfig.MoudCfg)
++  val VmpuCfg = VecFuConfig.fromFuConfig(FuConfig.VmpuCfg, (p: Parameters, cfg: VecFuConfig) => Module(new MaskUnit(cfg)(p)))
++  val ViredCfg = VecFuConfig.fromFuConfig(FuConfig.ViredCfg, (p: Parameters, cfg: VecFuConfig) => Module(new IntegerReduction(cfg)(p)))
+   val VialuCfg = VecFuConfig.fromFuConfig(FuConfig.VialuCfg, (p: Parameters, cfg: VecFuConfig) => Module(new VIAluWrapper(cfg)(p).suggestName("Vialu")))
+   val VimacCfg = VecFuConfig.fromFuConfig(FuConfig.VimacCfg, (p: Parameters, cfg: VecFuConfig) => Module(new VIMacU(cfg)(p).suggestName("Vimac")))
+   val VidivCfg = VecFuConfig.fromFuConfig(FuConfig.VidivCfg, (p: Parameters, cfg: VecFuConfig) => Module(new VIDiv(cfg)(p).suggestName("Vidiv")))
+@@ -335,7 +337,7 @@ object VecFuConfig {
+     FakeHystaCfg,
+     MouCfg,
+     MoudCfg,
+-    VialuCfg,
++    VmpuCfg, ViredCfg, VialuCfg,
+     VimacCfg,
+     VidivCfg,
+     VmoveCfg,
+diff --git a/src/main/scala/xiangshan/mem/lsqueue/LSQBundle.scala b/src/main/scala/xiangshan/mem/lsqueue/LSQBundle.scala
+index d79d4ecfaa..499d73ae10 100644
+--- a/src/main/scala/xiangshan/mem/lsqueue/LSQBundle.scala
++++ b/src/main/scala/xiangshan/mem/lsqueue/LSQBundle.scala
+@@ -136,6 +136,7 @@ class StoreAddrIO(implicit p: Parameters) extends MemBlockBundle {
+ }
+
+ class StoreQueueDataWrite(implicit p: Parameters) extends MemBlockBundle {
++  val activeBytes = UInt((VLEN/8).W)
+   val fuType             = FuType()
+   val fuOpType           = FuOpType()
+   val data               = UInt(VLEN.W)
+diff --git a/src/main/scala/xiangshan/mem/lsqueue/NewStoreQueue.scala b/src/main/scala/xiangshan/mem/lsqueue/NewStoreQueue.scala
+index 08509d0d75..47a7bba6e6 100644
+--- a/src/main/scala/xiangshan/mem/lsqueue/NewStoreQueue.scala
++++ b/src/main/scala/xiangshan/mem/lsqueue/NewStoreQueue.scala
+@@ -115,6 +115,7 @@ class SQDataEntryBundle(implicit p: Parameters) extends MemBlockBundle {
+   val vaddr                    = UInt(VAddrBits.W)
+   val paddrHigh                = UInt((PAddrBits - pageOffset).W) //don't need to storage low 12 bit, which is same as vaddr(11, 0)
+   val byteMask                 = UInt((VLEN/8).W)
++  val activeBytes              = UInt((VLEN/8).W)
+   def paddr :UInt              = Cat(paddrHigh, vaddr(pageOffset - 1, 0))
+   val data                     = UInt(VLEN.W)
+
+@@ -640,7 +641,7 @@ abstract class PhysicalStoreQueueBase(implicit p: Parameters) extends LSQModule
+       val s2OutData            = ParallelLookUp(s2ByteSelectOffset, s2SelectData)
+
+       val s2SelectMask         = (0 until VLENB).map(j =>
+-        j.U -> rotateByteRight(s2SelectDataEntry.byteMask, j)
++        j.U -> rotateByteRight(s2SelectDataEntry.byteMask & s2SelectDataEntry.activeBytes, j)
+       )
+       val s2RotatedMask        = ParallelLookUp(s2ByteSelectOffset, s2SelectMask)
+       // The byte rotation above is circular.  When the load starts after the
+@@ -959,7 +960,7 @@ abstract class PhysicalStoreQueueBase(implicit p: Parameters) extends LSQModule
+         j.U -> rotateByteRight(dataEntries(i).data, j * 8)
+       )
+
+-      val byteMask           = dataEntries(i).byteMask
++      val byteMask           = dataEntries(i).byteMask & dataEntries(i).activeBytes
+       val selectMsk          = (0 until VLENB).map(j => // generate circular right shift byte data.
+         j.U -> rotateByteRight(byteMask, j)
+       )
+@@ -2039,6 +2040,7 @@ class PhysicalStoreQueue(implicit p: Parameters) extends PhysicalStoreQueueBase
+     val stWbIdx       = storeDataIn.bits.sqIdx.value
+     when(storeDataIn.fire){
+       // if it's a cbo.zero, write zero.
++      dataEntries(stWbIdx).activeBytes := storeDataIn.bits.activeBytes
+       dataEntries(stWbIdx).data  := Mux(LSUOpType.isCboZero(storeDataIn.bits.fuOpType), 0.U, storeDataIn.bits.data)
+
+       // debug signal
+diff --git a/src/main/scala/xiangshan/mem/pipeline/StdExeUnit.scala b/src/main/scala/xiangshan/mem/pipeline/StdExeUnit.scala
+index c1c7892125..4a381f593e 100644
+--- a/src/main/scala/xiangshan/mem/pipeline/StdExeUnit.scala
++++ b/src/main/scala/xiangshan/mem/pipeline/StdExeUnit.scala
+@@ -80,6 +80,7 @@ class StdExeUnit(val param: ExeUnitParams)(implicit p: Parameters) extends XSMod
+   io.sqData.valid := io.out.toRob.fire || io.vstdIn.valid
+   io.sqData.bits.fuType := Mux(io.vstdIn.valid, io.vstdIn.bits.fuType, io.in.bits.fuType)
+   io.sqData.bits.fuOpType := Mux(io.vstdIn.valid, io.vstdIn.bits.fuOpType, io.in.bits.fuOpType)
++  io.sqData.bits.activeBytes := Mux(io.vstdIn.valid, io.vstdIn.bits.activeBytes, Fill(VLEN/8, true.B))
+   io.sqData.bits.data := Mux(io.vstdIn.valid, io.vstdIn.bits.data, io.in.bits.src(0))
+   io.sqData.bits.sqIdx := Mux(io.vstdIn.valid, io.vstdIn.bits.sqIdx, io.in.bits.sqIdx.get)
+   io.sqData.bits.vecDebug.foreach(_ := io.vstdIn.bits.vecDebug.get) // DontCare for scalar stds
+diff --git a/src/main/scala/xiangshan/mem/pipeline/VStdExeUnit.scala b/src/main/scala/xiangshan/mem/pipeline/VStdExeUnit.scala
+index eb98e7e80d..c6d67499f9 100644
+--- a/src/main/scala/xiangshan/mem/pipeline/VStdExeUnit.scala
++++ b/src/main/scala/xiangshan/mem/pipeline/VStdExeUnit.scala
+@@ -24,6 +24,7 @@ class VStdExeUnit(val param: ExeUnitParams)(implicit p: Parameters) extends XSMo
+           bits.fuOpType := in.uop.bits.fuOpType
+           bits.data := in.uop.bits.src(0)
+           bits.sqIdx := in.uop.bits.sqIdx.get
++          bits.activeBytes := (~0.U((VLEN/8).W))
+           bits.vecDebug.foreach(_.start := 0.U)
+           bits.vecDebug.foreach(_.offset := 0.U)
+       }
+diff --git a/src/main/scala/xiangshan/backend/fu/wrapper/MaskUnit.scala b/src/main/scala/xiangshan/backend/fu/wrapper/MaskUnit.scala
+new file mode 100644
+index 0000000000..40726d9913
+--- /dev/null
++++ b/src/main/scala/xiangshan/backend/fu/wrapper/MaskUnit.scala
+@@ -0,0 +1,84 @@
++package xiangshan.backend.fu.wrapper
++
++import chisel3._
++import chisel3.util._
++import org.chipsalliance.cde.config.Parameters
++import xiangshan.backend.vector.fu._
++import yunsuan.encoding.Opcode.Opcodes.VMAluOpcode
++import yunsuan.vector.VectorALU.VMAlu
++
++// Use the latency of each opcode in the pinned Yunsuan table.
++class MaskUnit(cfg: VecFuConfig)(implicit p: Parameters) extends VecFixLatFunc(cfg) {
++  private val unit = Module(new VMAlu)
++  private implicit val opcode: UInt = fuOpType
++  unit.in.valid := ex(0).valid
++  private val data = unit.in.bits.data
++  data.vm := ex0vm
++  data.vl := ex0vl
++  data.uopIdx := ex0uopIdx
++  data.vSrc := ex0vs2
++  data.mask := srcMask
++  private val ctrl = unit.in.bits.ctrl
++  ctrl.sel8 := VMAluOpcode.isSourceE8
++  ctrl.sel16 := VMAluOpcode.isSourceE16
++  ctrl.sel32 := VMAluOpcode.isSourceE32
++  ctrl.sel64 := VMAluOpcode.isSourceE64
++  ctrl.isVcpopV := VMAluOpcode.isVcpopV
++  ctrl.isVmsbf := VMAluOpcode.isVmsbf
++  ctrl.isVmsif := VMAluOpcode.isVmsif
++  ctrl.isVmsof := VMAluOpcode.isVmsof
++  ctrl.isViota := VMAluOpcode.isViota
++
++  for ((stage, res) <- out.ex.zip(Seq(unit.out.ex0, unit.out.ex1, unit.out.ex2))) {
++    stage.bits.data.int.foreach(_ := res.iData)
++    stage.bits.data.vec.foreach { vec =>
++      vec.normal := res.vData
++      vec.narrow := 0.U
++      vec.maskE8 := res.vData
++      vec.maskE16 := res.vData
++      vec.maskE32 := res.vData
++      vec.maskE64 := res.vData
++    }
++  }
++}
++
++// Each register contributes to the running reduction. The ordered
++// split selects the seed in vs1 first, then the preceding destination.
++class IntegerReduction(cfg: VecFuConfig)(implicit p: Parameters) extends VecFixLatFunc(cfg) {
++  private val op = fuOpType(6, 3)
++  private val wide = fuOpType(2)
++  private def reduce(width: Int, dest: Int): UInt = {
++    def combine(a: UInt, b: UInt): UInt = {
++      val lt = Mux(op(0), a.asSInt < b.asSInt, a < b)
++      MuxLookup(op, a + b)(Seq(
++        1.U -> (a & b), 2.U -> (a | b), 3.U -> (a ^ b),
++        4.U -> Mux(lt, a, b), 5.U -> Mux(lt, a, b),
++        6.U -> Mux(lt, b, a), 7.U -> Mux(lt, b, a)))
++    }
++    val seed = ex0vs1(dest-1, 0)
++    val values = Seq.tabulate(128/width) { i =>
++      val elem = ex0vs2((i+1)*width-1, i*width)
++      val value = if (dest == width) elem else Cat(Fill(width, elem(width-1) && !op(3)), elem)
++      val index = (ex0uopIdx << log2Ceil(128/width)) +& i.U
++      val enabled = ex0vl > index && srcMask(index.pad(7)(6,0))
++      val inactive = Mux(op(2), seed, Fill(dest, op === 1.U))
++      Mux(enabled, value, inactive)
++    }
++    val result = VecInit(seed +: values).reduceTree(combine)
++    val tail = Mux(ex0vta, Fill(128-dest, true.B), ex0oldVd(127, dest))
++    Mux(ex0vl.orR, Cat(tail, result), ex0oldVd)
++  }
++  private val choices = Seq(8,16,32,64).zipWithIndex.flatMap { case (width, sew) =>
++    Seq(width, width * 2).filter(_ <= 64).map { dest =>
++      ((fuOpType(1,0) === sew.U) && (wide === (dest != width).B)) -> reduce(width, dest)
++    }
++  }
++  out.ex(0).bits.data.vec.foreach { vec =>
++    vec.normal := Mux1H(choices)
++    vec.narrow := 0.U
++    vec.maskE8 := 0.U
++    vec.maskE16 := 0.U
++    vec.maskE32 := 0.U
++    vec.maskE64 := 0.U
++  }
++}
