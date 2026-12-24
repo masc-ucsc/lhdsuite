@@ -1,6 +1,7 @@
 """Exercise trace rejection without an emulator or compiler build."""
 import unittest
 
+from forward_trace import decisions
 from compare import BASE, annotate, check_reference, port_events, reference_events, upstream
 
 # addi, compressed nop, ebreak
@@ -10,6 +11,26 @@ STORE 12 {BASE+1024} 65280 0 2
 STORE 13 {BASE+1024} 255 1 0
 TRAP 14 {BASE+6} 3 0
 END 15 2'''
+
+
+class ForwardTest(unittest.TestCase):
+    def test_two_pipes(self):
+        records = """FORWARD2 120 0 80000400 ffff 0 ffff 0 0 1 0 0 0 0
+FORWARD2 120 1 80000410 00ff 0 0030 0 0 0 1 0 0 0
+FORWARD3 121 1 80000410 00ff 1 0 1
+FORWARD3 121 0 80000400 ffff 0 0 0"""
+        miss, hit = decisions(records)
+        self.assertEqual(miss[:6], [120, 1, '0x80000410', '00ff', '0000', '0030'])
+        self.assertEqual(miss[-3:], [1, 0, 1])
+        self.assertEqual(hit[8:10], [1, 0])
+        for invalid in ('', records.splitlines()[0], records.replace('121 0', '122 0'),
+                        records.replace('121 1 80000410', '121 1 80000400')):
+            with self.assertRaises(ValueError):
+                list(decisions(invalid))
+
+    def test_vector_events(self):
+        self.assertEqual(list(port_events([(4, 4096), (5, 8192), (6, 16384)])),
+                         [(4, 'vectorFull'), (5, 'vectorPartial'), (6, 'vectorRead')])
 
 
 class TraceTest(unittest.TestCase):

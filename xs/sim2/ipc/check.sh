@@ -61,6 +61,13 @@ for name in "$@"; do
     replay) cycles=8339 ;;
     vmove) cycles=8309 ;;
     vquot) cycles=8320 ;;
+    s2s) cycles=8321 ;;
+    lowpart) cycles=8332 ;;
+    warm) cycles=8372 ;;
+    s2v|v2v) cycles=8341 ;;
+    v2s) cycles=8338 ;;
+    mixed) cycles=8342 ;;
+    partial) cycles=8349 ;;
     *) cycles=24000 ;;
   esac
   if [[ $profile == experimental-vector ]]; then

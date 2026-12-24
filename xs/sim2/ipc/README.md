@@ -13,10 +13,11 @@ make -C "$NOOP_HOME" -j48 emu CONFIG=DefaultConfig DISABLE_PERF=1 DISABLE_ALWAYS
 # In lhdsuite/xs
 python3 programs/assemble.py --qemu
 sim2/ipc/check.sh dependent hot conflict throughput integer replay vmove vquot
+sim2/ipc/check.sh s2s s2v v2s v2v mixed partial lowpart warm
 sim2/ipc/check.sh vindex vector divide vmask vscalar
 ```
 
-The second command group exercises the outstanding vector issue. With no names the script runs all thirteen and returns failure if any are incomplete. Each emulator run starts from reset. The cycle caps end the eight completed stock runs just after the first breakpoint, before unhandled traps enter the empty machine trap vector. Set CYCLES to investigate changes to those bounds. A timeout, a missing signature byte or an unexpected trap fails the test. The script prints the work directory with binaries, raw DiffTest streams, text events and per-instruction CSVs. The independent QEMU runs use a user-mode exit wrapper and check the same signature at both VLEN settings.
+The last command group exercises the outstanding vector issue. With no names the script runs all 21 and returns failure if any are incomplete. Each emulator run starts from reset. The cycle caps end the 16 completed stock runs just after the first breakpoint, before unhandled traps enter the empty machine trap vector. Set CYCLES to investigate changes to those bounds. A timeout, a missing signature byte or an unexpected trap fails the test. The script prints the work directory with binaries, raw DiffTest streams, text events and per-instruction CSVs. The independent QEMU runs use a user-mode exit wrapper and check the same signature at both VLEN settings.
 
 ### Experimental vector build
 
@@ -36,12 +37,49 @@ The patch attaches the Yunsuan mask unit, routes scalar and vector operands, app
 
 ### Results with the experimental patch
 
-All [seven vector programs](vector-results.csv) passed with NEMU enabled. The six scalar programs produced byte-identical decoded traces and per-instruction CSVs on both reference builds. The initial long runs continued past the expected breakpoint to an unhandled trap. The reported runs stop one cycle after the first breakpoint, at 8,351 cycles for `vector` and 8,353 for `divide`.
+All 21 programs, including the [seven original vector programs](vector-results.csv), passed with NEMU enabled. The six scalar programs produced byte-identical decoded traces and per-instruction CSVs on both reference builds. The initial long runs continued past the expected breakpoint to an unhandled trap. The reported runs stop one cycle after the first breakpoint, at 8,351 cycles for `vector` and 8,353 for `divide`.
 
 The largest gaps initially occurred at the same PC, 0x8000002c, just after a store. The instructions differ.
 
 * In `divide`, `vrem.vv` needs only registers. Waiting for store drain took the interval from ten cycles to 38. Allowing register-only vector operations to proceed restored ten cycles on both cores. The full spans are 88 cycles in the experimental build and 70 in Pyrope. The first configuration instruction alone still takes 19 versus one.
-* In `vector`, `vle32.v` reads the 32 bytes just stored. The gap is 21 versus 49 cycles, and the full spans are 86 versus 112. Both reference store beats appear during the gap. Pyrope reports a D-cache miss followed by fills. Its vector load waits for the buffer to empty and then uses the direct memory port. Trace store forwarding and load acceptance in the reference before assigning the 28 cycles to individual stages.
+* In `vector`, `vle32.v` reads the 32 bytes just stored. The port previously waited for the store buffer to drain, then loaded each element. Two 16-byte requests now take eight cycles in total, down from 49. The experimental reference takes 21. The full spans are 86 cycles in the experimental build and 71 in Pyrope.
+
+## Load and store forwarding
+
+The [stock measurements](results.csv) include eight new programs. Each row below gives the retirement interval ending at the first dependent load. The first two columns of cycle counts use different processors. Both use the same instruction image. The last two programs use identical nonzero backing bytes. `warm` reads the line and fences before the halfword store.
+
+| Image | Stores and dependent load | Stock cycles | Pyrope cycles |
+|---|---|---:|---:|
+| s2s | Two scalar stores, scalar load | 49 | 2 |
+| s2v | Two scalar stores, vector load | 31 | 4 |
+| v2s | Vector store, scalar load | 27 | 5 |
+| v2v | Vector store, vector load | 30 | 4 |
+| mixed | Vector store, younger scalar halfword, vector load | 30 | 4 |
+| partial | Halfword at offset six, vector load | 39 | 34 |
+| lowpart | Halfword at offset zero, vector load | 22 | 29 |
+| warm | Same low halfword on a resident line | 5 | 4 |
+
+Retirement intervals include any delay from older instructions and can be zero when instructions retire together. Pyrope reports `vectorFull` or `vectorPartial` at S2, including repeated checks while stalled. `vectorRead` marks S3 completion. In the original `vector` program both register loads find every byte on the first check. In the experimental reference both pipes miss on the first check and replay 26 edges later. Those attempts can begin before the older store retires. The port still starts vector loads at the ROB head. Its shorter interval reflects the lack of speculative issue and replay in this path.
+
+### Reproduce the forwarding traces
+
+Use the checkout and environment from [Reproduce](#reproduce). The probe compiles a separate copy of the pinned Verilator evaluation loop and relinks it with the existing objects. It leaves the RTL and the original emulator intact.
+
+```bash
+work=$(mktemp -d)
+python3 -B sim2/ipc/forward_probe.py "$NOOP_HOME/build/verilator-compile" "$work/probe"
+EMU="$work/probe/emu" sim2/ipc/check.sh s2s s2v v2s v2v mixed partial lowpart warm
+# Set traces to the directory printed by check.sh.
+python3 -B sim2/ipc/forward_trace.py "$traces"/{s2s,s2v,v2s,v2v,mixed,partial,lowpart,warm}.log
+```
+
+For the [experimental vector trace](forward-vector.csv), point `NOOP_HOME` at the experimental checkout, repeat the first two commands with a fresh work directory, then run `VECTOR_PATCH=1 EMU="$work/probe/emu" sim2/ipc/check.sh vector`. Pass the resulting `vector.log` to `forward_trace.py`.
+
+The decoder joins each S2 attempt to the next edge's S3 result on the same pipe and checks the physical address and mask. Compare intervals only. The probe counts rising evaluations independently of the DiffTest cycle counter. Masks show the raw byte enables on each attempt. A retry can request a narrower mask than the original vector load. The `full` signal includes miss responses and grants, so by itself it cannot identify the forwarding source.
+
+* In the [stock trace](forward-stock.csv), `v2v` sees no store bytes at edge 8335 and reports both a cache miss and a memory ordering conflict (`nuke`). At 8365 the store buffer covers all 16 bytes. The retry requests mask `0001` and succeeds.
+* On the cold `lowpart` retry both pipes see `0003` from the store buffer and `ffff` from the miss response. With the same backing bytes, `warm` reports a conflict without a miss at 8392. Three edges later both loads see `0003` from the store queue and read the remaining bytes from the cache. Signatures check the nonzero bytes beyond the store.
+* In the experimental `vector` run both pipes see a store buffer mask of `ffff` and a valid grant on the retry. The trace cannot attribute completion to the store buffer alone.
 
 ## Measurement
 
