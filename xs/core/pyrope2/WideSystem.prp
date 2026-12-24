@@ -23,7 +23,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   probe:U1,
   probeKey:line.Key,
 ) -> (
-  retired:Unsigned(bits=std.clog2(C.commitWidth + 1))@[],
+  retired:Unsigned(bits=std.clog2(C.retireWidth + 1))@[],
   issued:Unsigned(bits=C.exus)@[],
   occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
   flush:U1@[],
@@ -36,9 +36,9 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   vectorFull:U1@[],
   vectorPartial:U1@[],
   vectorRead:U1@[],
-  pcs:Unsigned(bits=64*C.commitWidth)@[],
-  values:Unsigned(bits=64*C.commitWidth)@[],
-  dest:Unsigned(bits=5*C.commitWidth)@[],
+  pcs:Unsigned(bits=64*C.retireWidth)@[],
+  values:Unsigned(bits=64*C.retireWidth)@[],
+  dest:Unsigned(bits=5*C.retireWidth)@[],
   address:U64@[],
   cause:U64@[],
   commit:U1@[],
@@ -62,6 +62,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   wire fetched:U1                                      = nil
   wire reply:[C.loads]line.Reply                       = nil
   wire release:[2]line.Query                           = nil
+  wire handled:Unsigned(bits=C.loads)                  = nil
   wire wake:[C.l2Banks + 1]line.Query                  = nil
   wire drained:U1                                      = nil
   reg done:U1:[reset_pin=reset] = 0
@@ -69,6 +70,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   const cpu        = core<C>(
     drained,
     wake,
+    handled,
     reply,
     release,
     clock,
@@ -132,7 +134,14 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     reads=sb.request,
     probe=(key=probeKey, valid=probe),
   )
-  packet        = cache.packet
+  packet = cache.packet
+  mut selected:Unsigned(bits=C.loads) = 0
+  for i in 0..<C.loads {
+    // Vector accesses can borrow a scalar lane. Never park the
+    // displaced scalar instruction behind a different line's fill.
+    selected#[i] = cache.handled#[i] & U1(cpu.reads[i].address == vlane.reads[i].address)
+  }
+  handled       = selected
   fromCache     = cache.reply
   covered       = sb.request
   merged        = sb.result
@@ -178,7 +187,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   prediction = cpu.prediction
   stages     = cpu.stages
   flush      = cpu.flush
-  for i in 0..<C.commitWidth {
+  for i in 0..<C.retireWidth {
     pcs#[i*64..+64]    = cpu.arch[i].pc
     values#[i*64..+64] = cpu.arch[i].value
     dest#[i*5..+5]     = cpu.arch[i].rd

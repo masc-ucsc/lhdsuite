@@ -1,0 +1,68 @@
+const cfg = import("../common/pyrope2/XSConfig")
+const u   = import("../backend/pyrope2/IntUop")
+const rob = import("../backend/pyrope2/IntRob.IntRob")
+
+// Two two-instruction groups fit in one row. The first group has
+// a late member. Redirecting its head must not wait for that member.
+pub mod robCompression(
+  clock:Clock,
+  reset:Reset,
+  put:U1,
+  base:U5,
+  ready:U4,
+  redirect:U1,
+) -> (count:U3@[], flush:U1@[], pc:U64@[], used:U4@[]) {
+  const C = cfg.small
+  mut ops:[C.renameWidth]u.Op<C>    = nil
+  mut wb:[C.completions]u.Result<C> = nil
+  for i in 0..<C.renameWidth {
+    const x           = if i == 0 and redirect != 0 { 0x63 } else { 0x13 }
+    const inst:u.Inst = (pc=(base + i)*4, x=x, rvc=0, fault=0, offset=0, ftq=0, predTaken=0, predicted=0)
+    ops[i] = (inst=inst, rd=0, unit=if x == 0x63 { u.branch } else { u.alu }, a=0, b=0, dst=0, slot=(base + i)%C.opSlots)
+  }
+  for i in 0..<C.completions {
+    wb[i] = (
+      valid=U1(i < 4) & ready#[i%4],
+      slot=i,
+      dst=0,
+      value=0,
+      next=44,
+      redirect=redirect & U1(i == 0),
+      taken=0,
+      trap=0,
+      cause=0,
+      tval=0,
+    )
+  }
+  const r = rob<C=C>(clock, reset, ops, fire=if put != 0 { 3 } else { 0 }, wb, serial=wb[0], poison=0)
+  count = r.count
+  used  = r.occupancy
+  flush = r.flush
+  pc    = r.arch[3].pc
+}
+test robCompression.row {
+  mut d = robCompression
+  tick 11 {
+    d.reset    = clock == 0 or clock == 6
+    d.redirect = U1(clock >= 7)
+    d.put      = U1(clock == 1 or clock == 2 or clock == 7)
+    d.base     = if clock == 2 { 2 } else { 0 }
+    d.ready    = if clock == 3 { 13 } elif clock == 4 { 2 } elif clock == 8 { 1 } else { 0 }
+    step
+    if clock == 3 {
+      assert(d.count == 0 and d.used == 2)
+    }
+    if clock == 4 {
+      assert(d.count == 4 and d.pc == 12 and d.used == 2)
+    }
+    if clock == 5 {
+      assert(d.used == 0)
+    }
+    if clock == 8 {
+      assert(d.count == 1 and d.flush == 1)
+    }
+    if clock == 9 {
+      assert(d.used == 0)
+    }
+  }
+}

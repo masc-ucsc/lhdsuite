@@ -13,7 +13,7 @@ if [[ $(git -C "$NOOP_HOME" rev-parse HEAD) != d42c05513be1dc1dee9e1541bbcc8bbf8
   exit 1
 fi
 if (($# == 0)); then
-  set -- Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorReduce VectorDivide SSIT LFST LoadQueueRAR Forward StoreData MicroRas RasStack PathKeys AheadBtb BranchTables FtqControl FetchBuffer ICacheReplacer
+  set -- Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorReduce VectorDivide SSIT LFST LoadQueueRAR Forward StoreData MicroRas RasStack PathKeys AheadBtb BranchTables FtqControl FetchBuffer ICacheReplacer CompressUnit
 fi
 for top in "$@"; do
   flags=()
@@ -38,7 +38,7 @@ for top in "$@"; do
       python3 sim2/reference/refill_pair.py "$RTL/Directory.sv" lookup >"$work/lookup_pins.svh"
       python3 sim2/reference/grant_pair.py "$RTL/GrantBuffer.sv" >"$work/grant_pins.svh"
       area=cache ;;
-    VTypeGen|RenameTable|StdFreeList|VectorMove|VectorDivide) area=backend ;;
+    CompressUnit|VTypeGen|RenameTable|StdFreeList|VectorMove|VectorDivide) area=backend ;;
     SSIT|LFST|LoadQueueRAR) area=mem ;;
     MicroRas|RasStack|AheadBtb|FtqControl) area=frontend ;;
     *) echo "Unknown block $top" >&2; exit 2 ;;
@@ -46,6 +46,7 @@ for top in "$@"; do
   src=$area/pyrope2/$top.prp
   if [[ $area == sim2 ]]; then src=sim2/reference/$top.prp; fi
   case "$top" in
+    CompressUnit) pins=compress; flags+=(-Wno-PINMISSING) ;;
     VTypeGen) pins=vtype ;;
     RenameTable) pins=rename ;;
     StdFreeList) pins=freelist ;;

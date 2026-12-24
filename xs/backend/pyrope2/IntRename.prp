@@ -1,14 +1,15 @@
-const cfg  = import("../../common/pyrope2/XSConfig")
-const u    = import("IntUop")
-const rat  = import("RenameTable")
-const free = import("StdFreeList")
-const snap = import("Snapshot")
+const buffer = import("RenameBuffer.RenameBuffer")
+const cfg    = import("../../common/pyrope2/XSConfig")
+const u      = import("IntUop")
+const rat    = import("RenameTable")
+const free   = import("StdFreeList")
+const snap   = import("Snapshot")
 
 // Pipelined RAT reads plus the within-group bypass from Rename.scala.
 // On redirect, rewind both maps to the architectural boundary. The two
 // recovery stages correspond to the d1 and d2 registers in each table.
 pub mod IntRename<C=cfg.standard>(
-  arch:[C.commitWidth]u.Retire<C>,
+  arch:[C.retireWidth]u.Retire<C>,
   clock:Clock,
   flush:U1,
   inst:[C.renameWidth]u.Inst,
@@ -32,15 +33,14 @@ pub mod IntRename<C=cfg.standard>(
   const ctrl:snap.Control<C> = (deq=0, enq=0, flush=0, select=0, useSaved=0)
   wire reads:[2*w]rat.Read<32> = nil
   wire spec:[w]rat.Write<32,b> = nil
-  mut retired:[w]rat.Write<32,b> = nil
-  mut commit:Unsigned(bits=w)    = 0
-  mut request:Unsigned(bits=w)   = 0
+  const rab = buffer<C>(clock, reset, flush, arch, add=spec)
+  mut commit:Unsigned(bits=w)  = 0
+  mut request:Unsigned(bits=w) = 0
   for i in 0..<w {
-    commit#[i]  = arch[i].valid & U1(arch[i].rd != 0)
-    retired[i]  = (addr=arch[i].rd, data=arch[i].dst, enable=commit#[i])
+    commit#[i]  = rab.write[i].enable
     request#[i] = held#[i] & U1(decoded[i].rd != 0)
   }
-  const table = rat.RenameTable<B=b, C=C>(clock, reset, reads, spec, control=ctrl, arch=retired, redirect=flush)
+  const table = rat.RenameTable<B=b, C=C>(clock, reset, reads, spec, control=ctrl, arch=rab.write, redirect=rab.restore)
   mut release:Unsigned(bits=w) = 0
   for i in 0..<w {
     release#[i] = table.free#[i] & U1(old[i] != 0)
@@ -51,7 +51,7 @@ pub mod IntRename<C=cfg.standard>(
     reset,
     allocate,
     control=ctrl,
-    redirect=flush,
+    redirect=rab.restore,
     commit=1,
     archAlloc=commit,
     request,
@@ -61,11 +61,12 @@ pub mod IntRename<C=cfg.standard>(
     walkReq=0,
   )
   available = tags.available
-  const send = space != 0 and tags.canAllocate != 0 and flush == 0 and recovery == 0
-  accept   = U1((held == 0 or send) and flush == 0 and recovery == 0)
+  const running = flush == 0 and recovery == 0 and rab.recovering == 0
+  const send    = running and space != 0 and tags.canAllocate != 0 and rab.room != 0
+  accept   = U1((held == 0 or send) and running)
   allocate = U1(send or recovery#[1] != 0)
   fire     = if send { held } else { 0 }
-  recovery = (recovery#[0] << 1) | flush
+  recovery = (recovery#[0] << 1) | rab.restore
   if flush != 0 {
     held = 0
   } elif accept != 0 {
@@ -88,7 +89,7 @@ pub mod IntRename<C=cfg.standard>(
     }
     const dest = if request#[i] != 0 { tags.candidate[i] } else { 0 }
     nextSpec[i] = (addr=d.rd, data=dest, enable=U1(send) & request#[i])
-    ops[i]      = (inst=d.inst, unit=d.unit, rd=d.rd, a=a, b=bTag, dst=dest, slot=(tail + i)%C.robSize)
+    ops[i]      = (inst=d.inst, unit=d.unit, rd=d.rd, a=a, b=bTag, dst=dest, slot=(tail + i)%C.opSlots)
   }
   for i in 0..<w {
     const input = u.decode(inst=inst[i])

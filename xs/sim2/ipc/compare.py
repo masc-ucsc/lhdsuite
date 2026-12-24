@@ -121,7 +121,8 @@ SIGNALS = ('iMiss', 'dMiss', 'l2Miss', 'l2Hit', 'iFill', 'dFill',
            'bankConflict', 'sliceConflict', 'flush', 'replay', 'forwarded', 'prefetch',
            'vectorFull', 'vectorPartial', 'vectorRead', 'btbHit', 'microRas', 'fetchRedirect', 'rasReturn',
            'aheadTaken', 'mainHit', 'tageHit', 's2Override', 'trainConflict',
-           'predict', 'ic0', 'ic1', 'ic2', 'ifu', 'decode', 'rename', 'dispatch')
+           'predict', 'ic0', 'ic1', 'ic2', 'ifu', 'decode', 'rename', 'dispatch',
+           'loadIssue', 'loadRetry', 'loadBlocked', 'orderingViolation', 'merged')
 
 
 def reference_events(trace):

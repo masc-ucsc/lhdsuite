@@ -1,0 +1,38 @@
+const line = import("Line")
+const cfg  = import("../../common/pyrope2/XSConfig")
+
+// Voluntary L1 releases keep ownership of the block until ReleaseAck.
+// The data already reaches L2 through the write-through store port.
+// Compare full physical lines, independently of the folded set index.
+pub mod WritebackQueue<C=cfg.standard, P=4>(
+  clock:Clock,
+  release:line.Query,
+  request:[P]line.Query,
+  reset:Reset,
+) -> (available:U1@[], blocked:Unsigned(bits=P)@[]) {
+  comptime const n     = C.releaseEntries
+  comptime const delay = C.releaseCycles
+  reg keys:[n]line.Key                                              = nil
+  reg left:[n]Unsigned(bits=std.clog2(delay + 1)):[reset_pin=reset] = 0
+  mut spare                     = false
+  mut room                      = false
+  mut conflict:Unsigned(bits=P) = 0
+  for i in 0..<n {
+    if left[i] != 0 {
+      for j in 0..<P {
+        conflict#[j] |= request[j].valid & U1(request[j].key == keys[i])
+      }
+      left[i] = (left[i] - 1)#[0..<std.clog2(delay + 1)]
+    } elif room {
+      spare = true
+    } else {
+      room = true
+      if release.valid != 0 {
+        keys[i] = release.key
+        left[i] = delay
+      }
+    }
+  }
+  available = U1(spare or (room and release.valid == 0))
+  blocked   = conflict
+}

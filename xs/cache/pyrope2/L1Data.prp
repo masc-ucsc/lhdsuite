@@ -1,31 +1,56 @@
-// One SRAM per bank and way group. L1D reads all ways of a set
-// together. L1I has separate way arrays. Writes replace one lane.
-mod Bank<S, W, width, extra>(
+const encode = import("DataECC.encode")
+
+// Pack four SECDED-protected words per D-cache row. I-cache ways
+// are separate arrays with parity and configurable high padding.
+comb protect<width, packed, ecc, codeBits>(payload:Unsigned(bits=width)) -> (code:Unsigned(bits=codeBits)) {
+  if !ecc {
+    code = payload
+  } elif packed {
+    comptime const h = std.clog2(width) + 1
+    code = encode<H=h, N=width>(data=payload)
+  } else {
+    code = (payload#^[..] << width) | payload
+  }
+}
+
+mod Bank<S, W, width, extra, packed, ecc, codeBits>(
   clock:Clock,
   address:Unsigned(bits=std.clog2(S)),
   other:Unsigned(bits=std.clog2(S)),
   dst:Unsigned(bits=std.clog2(S)),
+  refill:U1,
   write:Unsigned(bits=W),
   value:Unsigned(bits=width),
-) -> (next:Unsigned(bits=W*width)@[], q:Unsigned(bits=W*width)@[]) {
-  reg rows:[S]Unsigned(bits=W*width) = nil
-  q    = rows[address]
+) -> (errors:Unsigned(bits=W)@[], more:Unsigned(bits=W)@[], next:Unsigned(bits=W*width)@[], q:Unsigned(bits=W*width)@[]) {
+  reg rows:[S]Unsigned(bits=W*codeBits) = nil
+  // Updates of an existing line already use its address. Refill has
+  // priority over reads of this bank. Reuse that read for preserved ways.
+  const port  = if refill != 0 { dst } else { address }
+  const prior = rows[port]
+  mut row = prior
   next = 0
+  more = 0
+  const incoming = protect<codeBits=codeBits, ecc=ecc, packed=packed, width=width>(payload=value)
+  for w in 0..<W {
+    const bits = prior#[w*codeBits..+codeBits]
+    const data = bits#[0..<width]
+    q#[w*width..+width] = data
+    errors#[w]          = U1(bits != protect<codeBits=codeBits, ecc=ecc, packed=packed, width=width>(payload=data))
+    if write#[w] != 0 {
+      row#[w*codeBits..+codeBits] = incoming
+    }
+  }
   if extra {
-    next = rows[other]
+    const bits = rows[other]
+    next = bits#[0..<width]
+    more = U1(bits != protect<codeBits=codeBits, ecc=ecc, packed=packed, width=width>(payload=next))
   }
   if write != 0 {
-    mut row = rows[dst]
-    for w in 0..<W {
-      if write#[w] != 0 {
-        row#[w*width..+width] = value
-      }
-    }
-    rows[dst] = row
+    rows[port] = row
   }
 }
 
-pub mod L1Data<S, W, P, banks, packed, extra>(
+pub mod L1Data<S, W, P, banks, packed, extra, ecc, padding>(
   clock:Clock,
   rows:[P]Unsigned(bits=std.clog2(S)),
   masks:[P]U64,
@@ -33,9 +58,17 @@ pub mod L1Data<S, W, P, banks, packed, extra>(
   dst:Unsigned(bits=std.clog2(S)),
   write:Unsigned(bits=W),
   data:U512,
-) -> (lines:Unsigned(bits=W*512)@[], second:Unsigned(bits=W*512)@[]) {
-  comptime const width = 512/banks
-  comptime const group = if packed { W } else { 1 }
+  refill:U1,
+) -> (
+  bad:Unsigned(bits=W*banks)@[],
+  lines:Unsigned(bits=W*512)@[],
+  more:Unsigned(bits=W*banks)@[],
+  second:Unsigned(bits=W*512)@[],
+) {
+  comptime const width    = 512/banks
+  comptime const group    = if packed { W } else { 1 }
+  comptime const check    = if !ecc { 0 } elif packed { std.clog2(width) + 2 } else { 1 }
+  comptime const codeBits = width + check + padding
   lines  = 0
   second = 0
   for i in 0..<banks {
@@ -46,15 +79,18 @@ pub mod L1Data<S, W, P, banks, packed, extra>(
       }
     }
     for k in 0..<(W/group) {
-      const ram = Bank<S=S, W=group, extra=extra, width=width>(
+      const ram = Bank<S=S, W=group, codeBits=codeBits, ecc=ecc, extra=extra, packed=packed, width=width>(
         address,
         clock,
         dst,
         other=rows[1],
+        refill=if packed { refill } else { write#[k] },
         value=data#[i*width..+width],
         write=write#[k*group..+group],
       )
       for w in 0..<group {
+        bad#[(k*group + w)*banks + i]  = ram.errors#[w]
+        more#[(k*group + w)*banks + i] = ram.more#[w]
         comptime const start = (k*group + w)*512 + i*width
         lines#[start..+width]  = ram.q#[w*width..+width]
         second#[start..+width] = ram.next#[w*width..+width]

@@ -1,0 +1,52 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const u   = import("IntUop")
+const rat = import("RenameTable")
+
+// Queue physical destinations in program order at rename. A compressed
+// ROB row may release many more destinations than the RAT can write.
+// Preserve that committed prefix on squash, then recover from the RAT
+// only after its final group has reached the architectural write ports.
+pub mod RenameBuffer<C=cfg.standard>(
+  add:[C.renameWidth]rat.Write<32,C.tagBits>,
+  arch:[C.retireWidth]u.Retire<C>,
+  clock:Clock,
+  flush:U1,
+  reset:Reset,
+) -> (recovering:U1@[], restore:U1@[], room:U1@[], write:[C.rabWidth]rat.Write<32,C.tagBits>@[]) {
+  comptime const n = C.rabSize
+  comptime const b = std.clog2(n + 1)
+  reg entries:[n]rat.Write<32,C.tagBits>         = nil
+  reg head:Unsigned(bits=b):[reset_pin=reset]    = 0
+  reg tail:Unsigned(bits=b):[reset_pin=reset]    = 0
+  reg used:Unsigned(bits=b):[reset_pin=reset]    = 0
+  reg pending:Unsigned(bits=b):[reset_pin=reset] = 0
+  reg wait:U1:[reset_pin=reset]                  = 0
+  mut credit:Unsigned(bits=b + 1) = pending
+  for i in 0..<C.retireWidth {
+    credit += U1(arch[i].valid != 0 and arch[i].rd != 0)
+  }
+  const take   = if credit < C.rabWidth { credit } else { C.rabWidth }
+  const remain = (credit - take)#[0..<b]
+  for i in 0..<C.rabWidth {
+    const item = entries[(head + i)%n]
+    write[i] = (addr=item.addr, data=item.data, enable=U1(i < take) & item.enable)
+  }
+  mut end    = tail
+  mut amount = (used - take)#[0..<b]
+  for i in 0..<C.renameWidth {
+    if add[i].enable != 0 {
+      entries[end%n] = add[i]
+      end            = (end + 1)%n
+      wrap amount += 1
+    }
+  }
+  room       = U1(used + C.renameWidth <= n)
+  recovering = wait
+  restore    = (flush | wait) & U1(remain == 0)
+  wait       = (flush | wait) & U1(remain != 0)
+  const nextHead = (head + take)%n
+  tail    = if flush != 0 { (head + credit)%n } else { end }
+  used    = if flush != 0 { remain } else { amount }
+  head    = nextHead
+  pending = remain
+}

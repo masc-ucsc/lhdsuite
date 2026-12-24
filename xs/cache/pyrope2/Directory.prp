@@ -7,6 +7,63 @@ const line    = import("Line")
 const l1      = import("L1Cache")
 const cfg     = import("../../common/pyrope2/XSConfig")
 
+// XSCache SplittedSRAM stores half the ways per row. Even-width
+// SECDED tags are split once more across two narrower SRAMs.
+mod TagBank<D, W, width, slices>(
+  clock:Clock,
+  address:Unsigned(bits=if D > 1 { std.clog2(D) } else { 1 }),
+  value:Unsigned(bits=width),
+  write:Unsigned(bits=W),
+) -> (data:Unsigned(bits=W*width)@[]) {
+  comptime const part = width/slices
+  for lane in 0..<slices {
+    reg tags:[D]Unsigned(bits=W*part) = nil
+    const old = tags[address%D]
+    mut updated = old
+    for way in 0..<W {
+      data#[(way*width + lane*part)..+part] = old#[way*part..+part]
+      if write#[way] != 0 {
+        updated#[way*part..+part] = value#[lane*part..+part]
+      }
+    }
+    if write != 0 {
+      tags[address%D] = updated
+    }
+  }
+}
+
+// The D-cache duplicates tags per reader. The I-cache interleaves
+// consecutive sets. Each copy writes the same packed group of ways.
+// The primary supplies the old row and snoop/prefetch read.
+mod TagCopy<D, bits, primary, width, group>(
+  clock:Clock,
+  addr:Unsigned(bits=if D > 1 { std.clog2(D) } else { 1 }),
+  inspect:Unsigned(bits=if D > 1 { std.clog2(D) } else { 1 }),
+  dst:Unsigned(bits=if D > 1 { std.clog2(D) } else { 1 }),
+  enable:U1,
+  value:Unsigned(bits=width),
+  select:Unsigned(bits=std.clog2(2*group)),
+  data:Unsigned(bits=bits),
+) -> (lookup:Unsigned(bits=bits)@[], merged:Unsigned(bits=bits)@[], prior:Unsigned(bits=bits)@[], snoop:Unsigned(bits=bits)@[]) {
+  reg tags:[D]Unsigned(bits=bits) = nil
+  lookup = tags[addr%D]
+  prior  = 0
+  snoop  = 0
+  if primary {
+    prior = tags[dst%D]
+    snoop = tags[inspect%D]
+  }
+  mut payload = data
+  if primary {
+    payload                                = prior
+    payload#[(select%group)*width..+width] = value
+  }
+  merged = payload
+  if enable != 0 {
+    tags[dst%D] = payload
+  }
+}
+
 // L1D folds virtual alias bits. L2 selects its bank with the low bits
 // of the line address, leaving the rest of the index for the slice.
 comb index<C, S, hashed, sliced>(key:line.Key) -> (row:Unsigned(bits=std.clog2(S))) {
@@ -35,6 +92,7 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   put:line.Block,
   read:[P]line.Query,
   refillHint:U1,
+  reloading:U1=0,
   reset:Reset,
 ) -> (
   otherWay:Unsigned(bits=std.clog2(W))@[],
@@ -58,8 +116,146 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
     rows[j]   = index<C=C, S=S, hashed=hashed, sliced=rrip>(key=read[j].key)
     result[j] = (bits=0, corrupt=0, key=read[j].key, valid=0)
   }
-  reg policy:[S]Unsigned(bits=2*W) = nil
-  const state = policy[dst]
+  // The local set and bank are implicit in a slice. Reassemble
+  // them on eviction. Hashed L1 indices still require the alias bits.
+  comptime const lo = if rrip { s + std.clog2(C.l2Banks) } elif s < 6 { s } else { 6 }
+  comptime const n  = C.paBits - 6 - lo
+  cassert(n >= 1)
+  comptime const checkBits   = std.clog2(n + 1)
+  comptime const h           = if (1 << checkBits) < n + checkBits + 1 { checkBits + 1 } else { checkBits }
+  comptime const ecc         = if rrip { C.enableTagECC } else { hashed and C.dTagECC }
+  comptime const instruction = !rrip and !hashed
+  comptime const parity      = instruction and C.iMetaParity
+  comptime const width       = if ecc { n + h + 1 } elif parity { n + 33 } elif instruction { n + 32 } else { n }
+  const tag = put.key#[lo..+n]
+  mut encoded:Unsigned(bits=width) = tag
+  if ecc {
+    encoded = encode<H=h, N=n>(data=tag)
+  } elif instruction {
+    // One possible compressed-instruction start per halfword.
+    for i in 0..<32 {
+      encoded#[n + i] = U1(put.bits#[i*16..+2] != 3)
+    }
+    if parity {
+      encoded#[n + 32] = encoded#^[0..<(n + 32)]
+    }
+  }
+  wire selectedWay:Unsigned(bits=b)  = nil
+  wire changePolicy:U1               = nil
+  wire nextPolicy:Unsigned(bits=2*W) = nil
+  wire policySet:Unsigned(bits=s)    = nil
+  mut state:Unsigned(bits=2*W)             = 0
+  mut policyValue:Unsigned(bits=2*W)       = 0
+  mut writeTags:Unsigned(bits=W*width)     = 0
+  mut dropTags:Unsigned(bits=W*width)      = 0
+  mut lookupTags:[P]Unsigned(bits=W*width) = 0
+  if rrip {
+    comptime const split = C.dirSetSplit
+    comptime const depth = S/split
+    comptime const lanes = if ecc and width%2 == 0 { 2 } else { 1 }
+    comptime const group = W/2
+    // One local set per bank. Probe and write preemption are decided
+    // in L2Slice before S3. A host inspection uses an otherwise idle bank.
+    for bank in 0..<split {
+      const write = put.valid != 0 and dst%split == bank
+      const fetch = read[0].valid != 0 and rows[0]%split == bank
+      const row   = if write { dst } elif fetch { rows[0] } elif drop.valid != 0 { invalidate } else { rows[1] }
+      reg policy:[depth]Unsigned(bits=2*W) = nil
+      const addr  = (row/split)%depth
+      const prior = policy[addr]
+      if policySet%split == bank {
+        policyValue = prior
+        if changePolicy != 0 {
+          policy[addr] = nextPolicy
+        }
+      }
+      if dst%split == bank {
+        state = prior
+      }
+      mut block:Unsigned(bits=W*width) = 0
+      for half in 0..<2 {
+        const mask     = if write { (1 << selectedWay)#[0..<W] } else { 0 }
+        const bankTags = TagBank<D=depth, W=group, slices=lanes, width=width>(
+          address=row/split,
+          clock,
+          value=encoded,
+          write=mask#[half*group..+group],
+        )
+        block#[half*group*width..+(group*width)] = bankTags.data
+      }
+      if dst%split == bank {
+        writeTags = block
+      }
+      if invalidate%split == bank {
+        dropTags = block
+      }
+      for j in 0..<P {
+        if rows[j]%split == bank {
+          lookupTags[j] = block
+        }
+      }
+    }
+  } else {
+    reg policy:[S]Unsigned(bits=2*W) = nil
+    state       = policy[dst]
+    policyValue = policy[policySet]
+    if changePolicy != 0 {
+      policy[policySet] = nextPolicy
+    }
+    comptime const banks  = if hashed { 1 } else { C.iMetaBanks }
+    comptime const depth  = S/banks
+    comptime const copies = if hashed { P - 1 } else { 1 }
+    comptime const group  = W/2
+    comptime const bits   = group*width
+    const probe = if hashed or drop.valid != 0 { invalidate } else { rows[P - 1] }
+    for bank in 0..<banks {
+      for half in 0..<2 {
+        comptime const pos = half*bits
+        mut incoming:Unsigned(bits=bits) = nil
+        for port in 0..<copies {
+          // Crossing I-cache fetches always span separate banks.
+          const row = if hashed and port == 0 and read[0].valid == 0 { rows[P - 1] }
+            elif !hashed and rows[0]/depth != bank { rows[1] }
+            else { rows[port] }
+          comptime const primary = port == 0
+          const part = TagCopy<D=depth, bits=bits, group=group, primary=primary, width=width>(
+            addr=row%depth,
+            clock,
+            data=incoming,
+            dst=dst%depth,
+            enable=U1(put.valid != 0 and dst/depth == bank and selectedWay/group == half),
+            inspect=probe%depth,
+            select=selectedWay,
+            value=encoded,
+          )
+          if port == 0 {
+            incoming = part.merged
+            if dst/depth == bank {
+              writeTags#[pos..+bits] = part.prior
+            }
+            if probe/depth == bank {
+              dropTags#[pos..+bits] = part.snoop
+              if !hashed and drop.valid == 0 {
+                lookupTags[P - 1]#[pos..+bits] = part.snoop
+              }
+            }
+          }
+          if hashed {
+            if port == 0 {
+              lookupTags[P - 1]#[pos..+bits] = part.lookup
+            }
+            lookupTags[port]#[pos..+bits] = part.lookup
+          } else {
+            for j in 0..<2 {
+              if rows[j]/depth == bank {
+                lookupTags[j]#[pos..+bits] = part.lookup
+              }
+            }
+          }
+        }
+      }
+    }
+  }
   mut replace:Unsigned(bits=b) = 0
   if rrip {
     replace = repl.victim<W=W>(state)
@@ -74,17 +270,6 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   mut cold                      = true
   mut invalid                   = false
   mut selected:Unsigned(bits=b) = 0
-  // The local set and bank are implicit in a slice. Reassemble
-  // them on eviction. Hashed L1 indices still require the alias bits.
-  comptime const lo = if rrip { s + std.clog2(C.l2Banks) } else { 0 }
-  comptime const n  = if rrip { C.paBits - 6 - lo } else { 58 }
-  cassert(n >= 1)
-  comptime const checkBits = std.clog2(n + 1)
-  comptime const h         = if (1 << checkBits) < n + checkBits + 1 { checkBits + 1 } else { checkBits }
-  comptime const ecc       = rrip and C.enableTagECC
-  comptime const width     = if ecc { n + h + 1 } else { n }
-  const tag = put.key#[lo..+n]
-  reg tags:[S*W]Unsigned(bits=width)               = nil
   reg poison:[S*W]U1                               = nil
   reg valid:Unsigned(bits=S*W):[reset_pin=reset]   = 0
   reg changed:Unsigned(bits=S*W):[reset_pin=reset] = 0
@@ -98,22 +283,24 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
       invalid = true
     } else {
       cold = false
-      if tags[wr]#[0..<n] == tag {
+      if writeTags#[i*width..+n] == tag {
         hit      = true
         selected = i
       }
     }
-    if drop.valid != 0 and valid#[inv] != 0 and tags[inv]#[0..<n] == drop.key#[lo..+n] {
+    if drop.valid != 0 and valid#[inv] != 0 and dropTags#[i*width..+n] == drop.key#[lo..+n] {
       next#[inv] = 0
     }
     for j in 0..<P {
       const a = rows[j]*W + i
-      if read[j].valid != 0 and valid#[a] != 0 and tags[a]#[0..<n] == read[j].key#[lo..+n] {
+      if read[j].valid != 0 and valid#[a] != 0 and lookupTags[j]#[i*width..+n] == read[j].key#[lo..+n] {
         ways[j]           = i
         result[j].valid   = 1
         result[j].corrupt = poison[a]
-        if ecc {
-          const code = tags[a]
+        const code = lookupTags[j]#[i*width..+width]
+        if parity {
+          result[j].corrupt |= code#^[..]
+        } elif ecc {
           result[j].corrupt |= U1(code != encode<H=h, N=n>(data=code#[0..<n]))
         }
       }
@@ -163,21 +350,26 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
     for j in 0..<P {
       ports#[j] = read[j].valid
     }
-    const ram = l1data<P=P, S=S, W=W, banks=banks, extra=extra, packed=hashed>(
-      clock,
-      rows,
-      masks,
-      valid=ports,
-      dst,
-      write=(put.valid << pick)#[0..<W],
-      data=put.bits,
-    )
+    const ram = l1data<
+      P=P,
+      S=S,
+      W=W,
+      banks=banks,
+      ecc=if hashed { C.dDataECC } else { C.iDataParity },
+      extra=extra,
+      packed=hashed,
+      padding=if hashed { 0 } else { C.iDataPadding },
+    >(clock, rows, masks, valid=ports, refill=reloading, dst, write=(put.valid << pick)#[0..<W], data=put.bits)
     for j in 0..<(P - 1) {
-      const data = if extra and j == 1 { ram.second } else { ram.lines }
-      result[j].bits = data#[ways[j]*512..+512]
+      const data     = if extra and j == 1 { ram.second } else { ram.lines }
+      const errors   = if extra and j == 1 { ram.more } else { ram.bad }
+      const badBanks = errors#[ways[j]*banks..+banks]
+      result[j].corrupt |= result[j].valid & U1((badBanks & masks[j]) != 0)
+      result[j].bits    = data#[ways[j]*512..+512]
     }
   }
-  const old    = tags[loc]
+  selectedWay = pick
+  const old    = writeTags#[pick*width..+width]
   const oldTag = old#[0..<n]
   const oldKey = (oldTag << lo) | (put.key & ((1 << lo) - 1))
   mut bad = poison[loc]
@@ -190,12 +382,11 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
     next#[loc]    = 1
     changed#[loc] = dirty
     poison[loc]   = put.corrupt
-    tags[loc]     = if ecc { encode<H=h, N=n>(data=tag) } else { tag }
     way           = pick
     access        = dst
   }
   valid = next
-  mut updated = policy[access]
+  mut updated = policyValue
   if put.valid != 0 and cold {
     updated = 0
   }
@@ -213,7 +404,7 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
     const pf     = if !write { hint } elif dirty != 0 { prefetched[cell] & found } else { refillHint }
     const refill = U1(write and dirty == 0)
     const kind   = (reuse << 3) | (dirty << 2) | (pf << 1) | refill
-    const prior  = if initialized#[access] != 0 { policy[access] } else { 0 }
+    const prior  = if initialized#[access] != 0 { policyValue } else { 0 }
     const change = repl.update<S=S, W=W, dynamic=C.l2DynamicRRIP>(
       state=prior,
       way,
@@ -240,7 +431,7 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
       updated#[node] = way#[b - level - 1] ^ 1
     }
   }
-  if (hashed or rrip) and (touched or put.valid != 0) {
-    policy[access] = updated
-  }
+  policySet    = access
+  nextPolicy   = updated
+  changePolicy = U1((hashed or rrip) and (touched or put.valid != 0))
 }

@@ -27,6 +27,7 @@ pub mod L2Slice<C=cfg.standard, words=512>(
   fill:U1@[],
   hit:U1@[],
   miss:U1@[],
+  offer:U1@[],
   owners:U2@[],
   readback:U64@[],
   response:line.Block@[],
@@ -168,7 +169,20 @@ pub mod L2Slice<C=cfg.standard, words=512>(
   const refillHint         = hints[f3%m]
   const occupied           = if fill != 0 { decision.occupied } else { 0 }
   mut query:[2]line.Query = nil
-  query[0] = (key=tagKey, valid=lookup#[1] & busy#[s3])
+  // The unbuffered store and probe paths can preempt a lookup
+  // already at S3. Cancel just that slot and let the outstanding
+  // L1 MSHR reissue. Other data banks can still make progress.
+  const bankS3   = (tagKey/C.l2Banks)%C.dataSetSplit
+  const conflict = (store.valid != 0 and (store.key/C.l2Banks)%C.dataSetSplit == bankS3)
+    or (probe.valid != 0 and (probe.key/C.l2Banks)%C.dataSetSplit == bankS3)
+  const dirBank  = (tagKey/C.l2Banks)%C.dirSetSplit
+  const blocked  = conflict
+    or (store.valid != 0 and (store.key/C.l2Banks)%C.dirSetSplit == dirBank)
+    or (probe.valid != 0 and (probe.key/C.l2Banks)%C.dirSetSplit == dirBank)
+  if lookup#[1] != 0 and blocked {
+    next#[s3] = 0
+  }
+  query[0] = (key=tagKey, valid=lookup#[1] & busy#[s3] & U1(!blocked))
   query[1] = (key=if probe.valid != 0 { probe.key } else { host }, valid=1)
   const masks:[2]U64 = 0
   const tags         = directory<C=C, P=2, S=C.l2Sets, W=C.l2Ways, rrip=true>(
@@ -245,6 +259,7 @@ pub mod L2Slice<C=cfg.standard, words=512>(
   const last    = beat == beats - 1
   const at      = chosen%m
   const done    = sending and last and invalid#[chosen] == 0
+  offer    = U1(sending and last and stale#[chosen] == 0) & dest[at]#[0]
   owners   = if done { dest[at] } else { 0 }
   response = (bits=payload[at], corrupt=poison[at], key=keys[at], valid=U1(done))
   if sending {

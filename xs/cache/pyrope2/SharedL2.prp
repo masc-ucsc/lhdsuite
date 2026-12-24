@@ -27,6 +27,7 @@ pub mod SharedL2<C=cfg.standard, words=512>(
   invalidate:line.Query@[],
   miss:U1@[],
   readback:U64@[],
+  reserve:U1@[],
   snoop:line.Block@[],
   wake:[C.l2Banks]line.Query@[],
   writeback:U1@[],
@@ -40,10 +41,11 @@ pub mod SharedL2<C=cfg.standard, words=512>(
   wire allow:Unsigned(bits=n) = nil
   mut pending:Unsigned(bits=n) = 0
   wire ack:Unsigned(bits=2*n) = nil
-  mut owners:[n]U2         = 0
-  mut blocks:[n]line.Block = nil
-  mut i:line.Block         = line.empty
-  mut d:line.Block         = line.empty
+  mut offers:Unsigned(bits=n) = 0
+  mut owners:[n]U2            = 0
+  mut blocks:[n]line.Block    = nil
+  mut i:line.Block            = line.empty
+  mut d:line.Block            = line.empty
 
   const host:line.Key = ((C.resetVector >> 6) + (slot >> 3))#[0..+58]
   readback   = 0
@@ -98,6 +100,7 @@ pub mod SharedL2<C=cfg.standard, words=512>(
     wake[bank]     = part.wake
     blocks[bank]   = part.response
     pending#[bank] = part.waiting
+    offers#[bank]  = part.offer
     owners[bank]   = part.owners
     conflict       |= part.bankBusy
     if part.evict.valid != 0 {
@@ -125,18 +128,23 @@ pub mod SharedL2<C=cfg.standard, words=512>(
   // Route the final beat by saved client, even after the L1 selector
   // rotates to another pending request. Backpressure holds the last beat.
   mut consumed:Unsigned(bits=2*n) = 0
+  // Arbitrate the destination before late cancellation by a store
+  // or probe. The data SRAM address must not depend on its ECC result.
+  mut selected = false
   for k in 0..<n {
     const bank = (cursor + k)%n
     if owners[bank]#[1] != 0 and i.valid == 0 {
       i                     = blocks[bank]
       consumed#[bank*2 + 1] = iGrant
     }
-    if owners[bank]#[0] != 0 and d.valid == 0 {
+    if offers#[bank] != 0 and !selected {
+      selected          = true
       d                 = blocks[bank]
       consumed#[bank*2] = dGrant
     }
   }
-  ack = consumed
+  reserve = U1(selected)
+  ack     = consumed
   const take = occupied == 0 and probe.valid == 0 and store.valid == 0 and choose != 0
   allow = if take { choose } else { 0 }
   if take {

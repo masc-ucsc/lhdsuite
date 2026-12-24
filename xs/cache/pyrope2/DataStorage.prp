@@ -1,22 +1,19 @@
 const encode = import("DataECC.encode")
 const cfg    = import("../../common/pyrope2/XSConfig")
 
-// One payload SRAM. The two taps expose the old victim for eviction and
-// the debug/probe value to the host. Only the lookup port feeds execution.
+// One address per SRAM bank. The S1 arbiter excludes simultaneous
+// refill and lookup. A write consumes the displaced row for eviction.
+// A probe or the idle host reads through the same address mux.
 mod Ram<depth, width>(
   clock:Clock,
   addr:Unsigned(bits=std.clog2(depth)),
-  tap:Unsigned(bits=std.clog2(depth)),
-  wr:Unsigned(bits=std.clog2(depth)),
   enable:U1,
   data:Unsigned(bits=width),
-) -> (debug:Unsigned(bits=width)@[], old:Unsigned(bits=width)@[], read:Unsigned(bits=width)@[]) {
+) -> (read:Unsigned(bits=width)@[]) {
   reg rows:[depth]Unsigned(bits=width) = nil
-  read  = rows[addr]
-  old   = rows[wr]
-  debug = rows[tap]
+  read = rows[addr]
   if enable != 0 {
-    rows[wr] = data
+    rows[addr] = data
   }
 }
 
@@ -52,23 +49,19 @@ pub mod DataStorage<C=cfg.standard>(
     }
   }
   for i in 0..<banks {
+    const write = enable != 0 and wr%banks == i
+    const fetch = lookup != 0 and addr%banks == i
+    const row   = if write { wr } elif fetch { addr } else { tap }
     for k in 0..<C.dataSRAMSplit {
-      const part = Ram<depth=depth, width=width>(
-        addr=addr/banks,
-        clock,
-        data=source#[k*width..+width],
-        enable=U1(enable != 0 and wr%banks == i),
-        tap=tap/banks,
-        wr=wr/banks,
-      )
+      const part = Ram<depth=depth, width=width>(addr=row/banks, clock, data=source#[k*width..+width], enable=U1(write))
       if addr%banks == i {
         word#[k*width..+width] = part.read
       }
       if tap%banks == i {
-        host#[k*width..+width] = part.debug
+        host#[k*width..+width] = part.read
       }
       if wr%banks == i {
-        victim#[k*width..+width] = part.old
+        victim#[k*width..+width] = part.read
       }
     }
   }

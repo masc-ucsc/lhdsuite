@@ -53,20 +53,20 @@ The largest gaps initially occurred at the same PC, 0x8000002c, just after a sto
 | Program | Retired | Stock cycles | Pyrope before | Pyrope now | Stock IPC | Pyrope IPC |
 |---|---:|---:|---:|---:|---:|---:|
 | Counter | 261 | 177 | 156 | 175 | 1.475 | 1.491 |
-| Copy | 165 | 78 | 181 | 79 | 2.115 | 2.089 |
+| Copy | 165 | 78 | 181 | 82 | 2.115 | 2.012 |
 
-The baseline uses the 356fdea0 design with these same two images. With store merging and retirement past a ready store, copy took 114 cycles. Registering the IFU path took it to 122. Fetching subsequent lines during misses brought it to 92. Waking replays by line on an L2 response and forwarding returning data brought it to 79. The final measurements also include a registered dispatch boundary, redirect restart and pipelined store completion. These are successive measurements on the same workloads used for debugging.
+The baseline uses the 356fdea0 design with these same two images. With store merging and retirement past a ready store, copy took 114 cycles. Registering the IFU path took it to 122. Fetching subsequent lines during misses brought it to 92. Waking replays by line on an L2 response and forwarding returning data brought it to 79. The 79-cycle checkpoint also included a registered dispatch boundary, redirect restart and pipelined store completion. Bank sharing and the new replay and retirement paths brought it to 82 cycles. We used these workloads for debugging.
 
 [Stage offsets](stages.csv) count cycles from each design's redirect to its first activity at each stage. In both programs, the first two loop-back redirects reach rename after 9 and 10 cycles and dispatch after 10 and 11 cycles on both designs. Stock uses FTQ redirect, BPU and cache transfers, IFU valid, buffered decode lanes, rename valid and the ROB request. Pyrope uses retirement recovery and the corresponding activity in the wide pipeline. Held valid outputs can count. These samples do not identify a particular instruction or prove equal occupancy.
 
-The counter's last increment retires five cycles after the preceding branch on stock and together with it on Pyrope. Copy retirement 96 has an eleven-cycle gap on stock and zero on Pyrope. Different grouping, cache responses and speculation can cancel in the total. The conflicting-load and recursive-call programs still have large differences.
+The last counter increment has a five-cycle gap on stock and one on Pyrope. Copy retirement 96 has an eleven-cycle gap on stock and one on Pyrope. Different grouping, cache responses and speculation can cancel in the total. Recursive calls still show a large difference.
 
-The [retirement groups](retirement.csv) show a structural difference. In XiangShan, `backend/rename/CompressUnit.scala` can group simple operations and pair slots in a ROB entry. In `backend/rob/Rob.scala` the two slots per entry each have a DiffTest record with `nFused` extra instructions. The Pyrope [ROB](../../backend/pyrope2/IntRob.prp) currently maps each instruction to its own entry.
+The [retirement groups](retirement.csv) show a structural difference. In XiangShan, `backend/rename/CompressUnit.scala` can group simple operations and pair slots in a ROB entry. In `backend/rob/Rob.scala` the two slots per entry each have a DiffTest record with `nFused` extra instructions. The Pyrope [ROB](../../backend/pyrope2/IntRob.prp) now counts compressed tails and keeps per-instruction completion and recovery state.
 
 | Program | Cycles with retirement, stock / Pyrope | Peak instructions per cycle, stock / Pyrope | Peak stock slots | Largest offset, Pyrope minus stock |
 |---|---:|---:|---:|---:|
-| Counter | 129 / 133 | 6 / 4 | 3 | −3 cycles at instruction 259 |
-| Copy | 20 / 40 | 20 / 8 | 16 | +11 cycles at instruction 25 |
+| Counter | 129 / 130 | 6 / 5 | 3 | +2 cycles at instruction 41 |
+| Copy | 20 / 40 | 20 / 6 | 16 | −10 cycles at instruction 96 |
 
 The offset compares the time of the same instruction relative to the first guest retirement on each core. A positive value means Pyrope is behind. The script checks that expanding the occupied DiffTest slots recovers the exact instruction count on each cycle. Pass additional program names to analyze other validated traces in the same directory.
 
@@ -82,6 +82,54 @@ python3 -B sim2/ipc/retirement.py "$traces"
 ```
 
 The tables below record earlier experiments through 356fdea0. Use [results.csv](results.csv) and [fetch-results.csv](fetch-results.csv) for current stock comparisons.
+
+## Load replay and bank conflicts, December 24
+
+[Results](results.csv) compare the latest Pyrope core with stock. The
+earlier Pyrope column uses cdc34511 with the same images. All 22 measured
+workloads matched ordered guest PCs and signatures. Five additional vector
+workloads passed on Pyrope but still lack successful stock comparisons.
+
+| Program | Stock cycles | Earlier Pyrope | Current Pyrope |
+|---|---:|---:|---:|
+| Counter | 177 | 175 | 175 |
+| Copy | 78 | 79 | 82 |
+| Hot line | 299 | 309 | 332 |
+| Five conflicting lines | 1,018 | 657 | 1,029 |
+| Store dependency replay | 75 | 36 | 35 |
+
+Run the stock probe on the serial chain of 40 loads in conflict.S.
+
+```bash
+work=$(mktemp -d)
+python3 -B sim2/ipc/replay_probe.py "$NOOP_HOME/build/verilator-compile" "$work/probe"
+EMU="$work/probe/emu" sim2/ipc/check.sh conflict
+# Set traces to the directory printed by check.sh.
+python3 -B sim2/ipc/replay_trace.py "$traces"
+```
+
+The probe preserved the stock DiffTest trace. We saw 36 releases, each
+resident for eight edges, and 62 load attempts blocked by a pending
+release. The stock LQ recorded 40 accepted misses, 27 replay requests
+without an MSHR and 40 completions. Fast retries can bypass the LQ.
+The [per-load comparison](replay-timing.csv) uses every stock S2 attempt
+and the corresponding S3 decision. Pyrope uses issue plus two cycles,
+skipping issue on a flush edge. This reconstruction requires a single
+dependent chain. We align by load ordinal. Addresses come from stock.
+
+The first five successful S2 responses span 268 cycles from first S2
+on both cores. On the sixth load, stock tried at offsets 0, 3, 8 and
+16, while Pyrope tried at 0 and 8. The final success came at 1,010
+and 1,006 cycles respectively. The 36-cycle host delay estimates
+outer service from a 48-cycle cold retry interval less 12 local cycles.
+Both this and the release delay were calibrated on the measured workload.
+These are development observations, not an independent validation run.
+
+The hot-line and copy regressions show that port sharing and latency
+matter even without repeated evictions. The largest replay discrepancy
+is at retirement 7 (PC 0x80000018), where stock pauses for 46 cycles
+and Pyrope for five. Compare the [actual memory interfaces](../reference/memories/README.md)
+before attributing differences to the ISA or language.
 
 ## Call and return prediction
 
@@ -181,7 +229,7 @@ The decoder joins each S2 attempt to the next edge's S3 result on the same pipe 
 
 The last two columns of each instruction CSV list events in the interval after the previous retirement through the current one. For several instructions retiring together, only the first receives events. The companion `<program>.events.csv` records the complete event stream, including observations before entry and after the last retirement. The offset is relative to each system's own first guest retirement. A blank retirement number places the event outside the measured window. Chisel reports DiffTest refill addresses and store addresses with byte masks. Pyrope reports the signals from [Monitor](Monitor.prp). Signals can include speculative activity, prefetches and other outstanding requests. Coincident events alone cannot identify the instruction responsible.
 
-## Observations on the stock build, December 23, 2026
+## Historical observations on the stock build, December 23, 2026
 
 1. **Vector retirement.** In `vindex`, `vector` and `divide`, both systems reach the configuration instruction at 0x80000010. XiangShan's ROB head remains at 0x80000014 (`vid.v`) until the 15,000-cycle stuck check at cycle 23,285. Its diagnostic advances NEMU one instruction after the timeout. The printed register differences therefore do not establish an arithmetic fault. The otherwise identical `vmove` control writes and stores the expected vector. Initializing v0 or v2 with a move before the index instruction also left it unretired through cycle 8,700. The decoder selects `vmpu`, but none of the configured vector execution units accepts it. The dependent store waits for physical register 47. In `vscalar` a separate `vmv.v.x` reads zero where NEMU expects eight copies of 0x80. The stock backend ties the integer operand bus to zero. Pyrope still serializes vector instructions at the ROB head.
 2. **Memory traffic.** The hot and conflict programs have the same 262 dynamic instructions and 40 dependent loads. Cycling through five lines in one four-way set instead of one line adds 719 cycles upstream and 456 in Pyrope. Pyrope records 2 versus 40 demand D-cache allocations including the signature store. Its L1 writes through to L2. The port retries when every replacement way is reserved. XSCache has additional ownership state, MSHR dependencies, grant and release traffic, prefetchers and a 32 MiB outer cache in this system. The miss path into host SRAM cannot reproduce those interactions. Trace request acceptance, grant beats and replay before changing latencies.

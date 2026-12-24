@@ -40,7 +40,7 @@ test Monitor.{name} {{
     step
     if !done {{
       if d.flags!=0 {{ puts("EVENT {name} {{clock}} {{d.flags}}") }}
-      for i in 0..<8 {{
+      for i in 0..<64 {{
         if i<d.count {{
           const pc=d.pcs#[64*i..+64]
           puts("PC {name} {{clock}} {{pc}}")

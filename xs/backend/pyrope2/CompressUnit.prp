@@ -1,0 +1,65 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+
+// Rename keeps the architectural lanes for DiffTest and redirects even
+// when fusion removes a uop. Only actual lanes allocate or finish an entry.
+pub comb CompressUnit<C=cfg.standard>(
+  actual:Unsigned(bits=C.renameWidth),
+  forceSingle:U1,
+  simple:Unsigned(bits=C.renameWidth),
+  solo:Unsigned(bits=C.renameWidth),
+  valid:Unsigned(bits=C.renameWidth),
+) -> (
+  former:Unsigned(bits=C.renameWidth*C.renameWidth),
+  heads:Unsigned(bits=C.renameWidth),
+  kinds:Unsigned(bits=2*C.renameWidth),
+  latter:Unsigned(bits=C.renameWidth*C.renameWidth),
+  tails:Unsigned(bits=C.renameWidth),
+) {
+  comptime const w = C.renameWidth
+  const live = actual & valid
+  mut open                                     = false
+  mut run                                      = false
+  mut second                                   = false
+  mut number:Unsigned(bits=std.clog2(w + 1))   = 0
+  mut group:[w]Unsigned(bits=std.clog2(w + 1)) = nil
+  mut phase:Unsigned(bits=w)                   = 0
+  mut complex:Unsigned(bits=w)                 = 0
+  for i in 0..<w {
+    const enabled = solo#[i] == 0 and forceSingle == 0
+    const plain   = valid#[i] != 0 and simple#[i] != 0 and enabled
+    if valid#[i] != 0 and !(plain and run) {
+      second = enabled and open
+      open   = enabled and !second
+      wrap number += U1(!second)
+    }
+    group[i]    = number
+    phase#[i]   = U1(second)
+    complex#[i] = U1(!plain)
+    run         = plain
+  }
+  for i in 0..<w {
+    mut a:Unsigned(bits=w) = 0
+    mut b:Unsigned(bits=w) = 0
+    mut first              = live#[i]
+    mut last               = live#[i]
+    for j in 0..<w {
+      if live#[i] != 0 and valid#[j] != 0 and group[i] == group[j] {
+        a#[j] = phase#[j] ^ 1
+        b#[j] = phase#[j]
+        if j < i and live#[j] != 0 {
+          first = 0
+        }
+        if j > i and live#[j] != 0 {
+          last = 0
+        }
+      }
+    }
+    heads#[i]        = first
+    tails#[i]        = last
+    former#[i*w..+w] = a
+    latter#[i*w..+w] = b
+    const left  = (a & complex) != 0
+    const right = (b & complex) != 0
+    kinds#[2*i..+2] = if b == 0 { 0 } elif left == right { 3 } elif left { 2 } else { 1 }
+  }
+}

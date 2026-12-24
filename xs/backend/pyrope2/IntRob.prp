@@ -1,15 +1,17 @@
-const cfg = import("../../common/pyrope2/XSConfig")
-const rob = import("RobPtr")
-const u   = import("IntUop")
+const cfg      = import("../../common/pyrope2/XSConfig")
+const compress = import("CompressUnit.CompressUnit")
+const u        = import("IntUop")
 
-// Uncompressed integer ROB. Completion is indexed by the allocated slot.
+// A compressed entry contains up to two slots. Each can describe a run
+// of simple operations. Keep the per-instruction payloads and completion
+// tags in a circular side array. Only entry tails consume ROB row space.
 // Retire a ready prefix of one ROB line. A single SQ transfer may
 // occur anywhere in that prefix. Trap and CSR handling stay at the head.
 pub mod IntRob<C=cfg.standard>(
   clock:Clock,
   fire:Unsigned(bits=C.renameWidth),
   ops:[C.renameWidth]u.Op<C>,
-  poison:Unsigned(bits=C.robSize),
+  poison:Unsigned(bits=C.opSlots),
   reset:Reset,
   serial:u.Result<C>,
   wb:[C.completions]u.Result<C>,
@@ -17,8 +19,8 @@ pub mod IntRob<C=cfg.standard>(
   tail:u.Index<C>@[],
   space:U1@[],
   ordered:u.Issue<C>@[],
-  arch:[C.commitWidth]u.Retire<C>@[],
-  count:Unsigned(bits=std.clog2(C.commitWidth + 1))@[],
+  arch:[C.retireWidth]u.Retire<C>@[],
+  count:Unsigned(bits=std.clog2(C.retireWidth + 1))@[],
   flush:U1@[],
   next:U64@[],
   correction:u.Inst@[],
@@ -31,26 +33,72 @@ pub mod IntRob<C=cfg.standard>(
   retry:U1@[],
   occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
 ) {
-  comptime const n = C.robSize
-  reg firstPtr:rob.Ptr<C>:[reset_pin=reset]                  = (flag=0, former=1, value=0)
-  reg endPtr:rob.Ptr<C>:[reset_pin=reset]                    = (flag=0, former=1, value=0)
+  comptime const n    = C.opSlots
+  comptime const w    = C.renameWidth
+  comptime const r    = C.retireWidth
+  comptime const bits = std.clog2(C.robSize + 1)
+  reg start:u.Index<C>:[reset_pin=reset]                     = 0
+  reg endPtr:u.Index<C>:[reset_pin=reset]                    = 0
+  reg row:Unsigned(bits=bits):[reset_pin=reset]              = 0
+  reg occupied:Unsigned(bits=bits):[reset_pin=reset]         = 0
   reg entries:[n]u.Op<C>                                     = nil
   reg results:[n]u.Result<C>                                 = nil
+  reg boundary:Unsigned(bits=n)                              = nil
   reg completed:Unsigned(bits=n):[reset_pin=reset]           = 0
   reg used:Unsigned(bits=std.clog2(n + 1)):[reset_pin=reset] = 0
-  const first   = entries[firstPtr.value%n]
+  mut solo:Unsigned(bits=w)   = 0
+  mut simple:Unsigned(bits=w) = 0
+  for i in 0..<w {
+    const op   = ops[i]
+    const code = op.inst.x#[0..+7]
+    solo#[i]   = U1(op.inst.fault != 0 or (op.unit == u.ordered and code != 0x23))
+    simple#[i] = U1(
+      C.highDensityRobCompression and ((op.unit == u.alu and code != 0x17) or op.unit == u.multiply or op.unit == u.divide)
+    )
+  }
+  const layout = compress<C>(valid=fire, actual=fire, simple, solo, forceSingle=U1(!C.robCompression))
+  // Read each retire position once for readiness, store selection and commit.
+  mut window:[r]u.Op<C>           = nil
+  mut statusWindow:[r]u.Result<C> = nil
+  for i in 0..<r {
+    const slot = (start + i)%n
+    window[i]       = entries[slot]
+    statusWindow[i] = results[slot]
+  }
+  const first   = window[0]
   const special = used != 0 and first.unit == u.ordered
   // Select before consulting the store response. Poison, exception and
   // redirect boundaries must never expose a younger store to the buffer.
-  const pos = firstPtr.value%C.commitWidth
+  // Compute eligibility before evaluating the serial port. A compressed
+  // run waits for its final member. Exceptions and redirects cut a pair
+  // at the affected instruction, so younger work cannot block recovery.
+  mut endOf:Unsigned(bits=r)       = 0
+  mut eligibleRow:Unsigned(bits=r) = 0
+  mut full:Unsigned(bits=r)        = 0
+  mut span                         = row
+  for i in 0..<r {
+    const id = (start + i)%n
+    endOf#[i]       = boundary#[id]
+    eligibleRow#[i] = U1(i < used and span < C.commitWidth)
+    wrap span += endOf#[i]
+  }
+  mut readySuffix = false
+  for k in 0..<r {
+    comptime const i = r - 1 - k
+    const id     = (start + i)%n
+    const cut    = poison#[id] != 0 or window[i].unit == u.ordered
+    const status = statusWindow[i]
+    readySuffix = cut or (completed#[id] != 0 and (endOf#[i] != 0 or readySuffix or status.trap != 0 or status.redirect != 0))
+    full#[i]    = U1(readySuffix)
+  }
   mut select = first
   mut active = special
   mut prefix = true
-  for i in 0..<C.commitWidth {
-    const slot     = (firstPtr.value + i)%n
-    const entry    = entries[slot]
-    const result   = results[slot]
-    const eligible = prefix and i < used and pos + i < C.commitWidth and poison#[slot] == 0
+  for i in 0..<r {
+    const slot     = (start + i)%n
+    const entry    = window[i]
+    const result   = statusWindow[i]
+    const eligible = prefix and eligibleRow#[i] != 0 and full#[i] != 0 and poison#[slot] == 0
     if eligible and entry.unit == u.ordered and entry.inst.x#[0..+7] == 0x23 {
       select = entry
       active = true
@@ -59,29 +107,30 @@ pub mod IntRob<C=cfg.standard>(
   }
   ordered = (op=select, valid=U1(active))
   headPC  = first.inst.pc
-  head    = firstPtr.value
-  const redo = used != 0 and poison#[firstPtr.value] != 0
+  head    = start
+  const redo = used != 0 and poison#[start] != 0
   retry     = U1(redo)
-  tail      = endPtr.value
-  space     = U1(used + C.renameWidth <= n)
-  occupancy = used
-  mut done:Unsigned(bits=std.clog2(C.commitWidth + 1)) = 0
+  tail      = endPtr
+  space     = U1(occupied + w <= C.robSize and used + w <= n)
+  occupancy = occupied
+  mut released:Unsigned(bits=bits)                     = 0
+  mut done:Unsigned(bits=std.clog2(C.retireWidth + 1)) = 0
   mut stop:Bool                                        = false
   mut redirect:Bool                                    = false
   mut exception:Bool                                   = false
   mut target:U64                                       = 0
   correction = first.inst
   progress   = (offset=0, tag=0, taken=0, valid=0)
-  const oldest = if special { serial } else { results[firstPtr.value%n] }
+  const oldest = if special { serial } else { statusWindow[0] }
   cause = oldest.cause
   tval  = oldest.tval
-  for i in 0..<C.commitWidth {
-    const slot      = (firstPtr.value + i)%n
-    const entry     = entries[slot]
+  for i in 0..<r {
+    const slot      = (start + i)%n
+    const entry     = window[i]
     const slow      = entry.unit == u.ordered
-    const status    = if slow { serial } else { results[slot] }
+    const status    = if slow { serial } else { statusWindow[i] }
     const ready     = if slow { active and slot == select.slot and serial.valid != 0 } else { completed#[slot] != 0 }
-    const available = !stop and i < used and pos + i < C.commitWidth and ready and poison#[slot] == 0
+    const available = !stop and eligibleRow#[i] != 0 and full#[i] != 0 and ready and poison#[slot] == 0
     const take      = available and status.trap == 0
     arch[i] = (dst=entry.dst, pc=entry.inst.pc, rd=entry.rd, valid=U1(take), value=status.value, x=entry.inst.x)
     if i == 0 and available and status.trap != 0 {
@@ -95,8 +144,9 @@ pub mod IntRob<C=cfg.standard>(
       target     = status.next
       correction = entry.inst
     }
-    stop = !take or redirect or (slow and entry.inst.x#[0..+7] != 0x23)
-    done += U1(take)
+    stop     = !take or redirect or (slow and entry.inst.x#[0..+7] != 0x23)
+    done     += U1(take)
+    released += U1(take) & endOf#[i]
   }
   trap  = U1(exception)
   flush = U1(exception or redirect or redo)
@@ -104,25 +154,31 @@ pub mod IntRob<C=cfg.standard>(
   count = done
   mut readyBits = completed
   for i in 0..<C.completions {
-    const r = wb[i]
-    if r.valid != 0 {
-      results[r.slot%n]    = r
-      readyBits#[r.slot%n] = 1
+    const result = wb[i]
+    if result.valid != 0 {
+      results[result.slot%n]    = result
+      readyBits#[result.slot%n] = 1
     }
   }
   mut added:Unsigned(bits=std.clog2(C.renameWidth + 1)) = 0
+  mut allocated:Unsigned(bits=bits)                     = 0
+  mut ends                                              = boundary
   for i in 0..<C.renameWidth {
     const op = ops[i]
     if fire#[i] != 0 {
       entries[op.slot%n]    = op
+      ends#[op.slot%n]      = layout.tails#[i]
+      allocated             += layout.tails#[i]
       readyBits#[op.slot%n] = 0
       added                 += 1
     }
   }
-  const after   = rob.advance<C>(p=firstPtr, n=done)
-  const endNext = rob.advance<C>(p=endPtr, n=added)
-  firstPtr  = after
-  endPtr    = if flush != 0 { after } else { endNext }
+  const after = (start + done)%n
+  row       = if flush != 0 { 0 } else { (row + released)%C.commitWidth }
+  occupied  = if flush != 0 { 0 } else { (occupied + allocated - released)#[0..<bits] }
+  start     = after
+  endPtr    = if flush != 0 { after } else { (endPtr + added)%n }
+  boundary  = ends
   completed = if flush != 0 { 0 } else { readyBits }
   used      = if flush != 0 { 0 } else { (used + added - done)#[0..<std.clog2(n + 1)] }
 }

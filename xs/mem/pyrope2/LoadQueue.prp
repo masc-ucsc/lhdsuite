@@ -11,7 +11,7 @@ type Entry<C> = (
   base:u.Tag<C>,
   dst:u.Tag<C>,
   x:U32,
-  barrier:U1,
+  barrier:Unsigned(bits=C.opBits + 1),
   strict:U1,
   store:Unsigned(bits=std.clog2(C.storeQueue)),
 )
@@ -20,8 +20,9 @@ type Entry<C> = (
 // oldest ready load. A response consumes the original slot at S2, even
 // when the next address issued on that pipe belongs to a different load.
 pub mod LoadQueue<C=cfg.standard>(
-  arch:[C.commitWidth]u.Retire<C>,
+  arch:[C.retireWidth]u.Retire<C>,
   barrierDone:U1,
+  handled:Unsigned(bits=C.loads),
   wake:[C.l2Banks + 1]line.Query,
   busy:Unsigned(bits=C.intPregs),
   clock:Clock,
@@ -51,7 +52,7 @@ pub mod LoadQueue<C=cfg.standard>(
   forwarded:U1@[],
   issued:U1@[],
   loads:[C.loads]order.Match<C>@[],
-  oldest:Unsigned(bits=C.robBits + 1)@[],
+  oldest:Unsigned(bits=C.opBits + 1)@[],
   query:Unsigned(bits=C.loads)@[],
   reads:[C.loads]line.Read@[],
   space:U1@[],
@@ -65,27 +66,32 @@ pub mod LoadQueue<C=cfg.standard>(
   comptime const p = C.loads
   comptime const d = C.dCycles
   cassert(n >= C.renameWidth and n >= p and n >= 2 and C.decodeWidth == C.renameWidth)
-  reg queue:[n]Entry<C>                                       = nil
-  reg ready:Unsigned(bits=n):[reset_pin=reset]                = 0
-  reg waiting:Unsigned(bits=n):[reset_pin=reset]              = 0
-  reg first:Unsigned(bits=b):[reset_pin=reset]                = 0
-  reg tail:Unsigned(bits=b):[reset_pin=reset]                 = 0
-  reg used:Unsigned(bits=b + 1):[reset_pin=reset]             = 0
-  reg barriers:Unsigned(bits=C.robBits + 1):[reset_pin=reset] = 0
+  reg queue:[n]Entry<C>                           = nil
+  reg ready:Unsigned(bits=n):[reset_pin=reset]    = 0
+  reg waiting:Unsigned(bits=n):[reset_pin=reset]  = 0
+  reg first:Unsigned(bits=b):[reset_pin=reset]    = 0
+  reg tail:Unsigned(bits=b):[reset_pin=reset]     = 0
+  reg used:Unsigned(bits=b + 1):[reset_pin=reset] = 0
+  // A compressed group can include several loads. Waiting for each
+  // lane to reach the ROB head deadlocks the group. Snapshot the number
+  // of preceding serial operations instead. At most opSlots are live.
+  reg served:Unsigned(bits=C.opBits + 1):[reset_pin=reset]   = 0
+  reg barriers:Unsigned(bits=C.opBits + 1):[reset_pin=reset] = 0
   space = U1(used + C.renameWidth <= n)
   const pred = predict<C>(clock, reset, decode, enable, fire, flush, ops, pc, retry, train, tail=storeTail, resolved)
   wire defer:Unsigned(bits=n) = nil
   // Include in-flight loads in the writeback frontier until S2 succeeds.
   reg unfinished:Unsigned(bits=n):[reset_pin=reset] = 0
-  mut oldestIndex:Unsigned(bits=b)          = 0
-  mut pending                               = unfinished
-  mut lines:[p]line.Key                     = nil
-  mut frontier:Unsigned(bits=C.robBits + 1) = C.robSize
-  mut waitingNext                           = waiting
-  mut best:[p]Unsigned(bits=C.robBits + 1)  = nil
-  mut pick:[p]Unsigned(bits=b)              = 0
+  mut oldestIndex:Unsigned(bits=b)         = 0
+  mut pending                              = unfinished
+  mut beat:Unsigned(bits=p)                = 0
+  mut lines:[p]line.Key                    = nil
+  mut frontier:Unsigned(bits=C.opBits + 1) = C.opSlots
+  mut waitingNext                          = waiting
+  mut best:[p]Unsigned(bits=C.opBits + 1)  = nil
+  mut pick:[p]Unsigned(bits=b)             = 0
   for j in 0..<p {
-    best[j] = C.robSize
+    best[j] = C.opSlots
   }
   for i in 0..<n {
     comptime const j = i%p
@@ -97,13 +103,14 @@ pub mod LoadQueue<C=cfg.standard>(
     }
     const dependent = waiting#[i] != 0 and unresolved#[op.store] != 0
     waitingNext#[i] = U1(dependent)
-    if !dependent and ready#[i] != 0 and defer#[i] == 0 and busy#[op.base] == 0 and (op.barrier == 0 or rank == 0) and rank < best[j] {
+    if !dependent and ready#[i] != 0 and defer#[i] == 0 and busy#[op.base] == 0 and op.barrier == served and rank < best[j] {
       best[j] = rank
       pick[j] = i
     }
   }
   oldest = frontier
   mut next                       = ready
+  mut finished:Unsigned(bits=p)  = 0
   mut replaying:Unsigned(bits=p) = 0
   mut noEntry:Unsigned(bits=p)   = 0
   mut missed:Unsigned(bits=p)    = 0
@@ -116,7 +123,7 @@ pub mod LoadQueue<C=cfg.standard>(
     reg valid:Unsigned(bits=d):[reset_pin=reset] = 0
     reg stageIdx:[d]Unsigned(bits=b)             = nil
     reg address:[d]U64                           = nil
-    const launch   = best[j] < C.robSize
+    const launch   = best[j] < C.opSlots
     const incoming = queue[pick[j]%n]
     tags[j] = incoming.base
     if launch {
@@ -138,6 +145,7 @@ pub mod LoadQueue<C=cfg.standard>(
       size=size,
     )
     loads[j] = entry
+    beat#[j] = U1(addr#[0..+6] >= C.beatBytes)
     lines[j] = addr#[6..+58]
     const f      = forward[j]
     const deps   = f.unknown != 0
@@ -146,7 +154,8 @@ pub mod LoadQueue<C=cfg.standard>(
     const finish = active and (misaligned or (!hold and reply[j].ready != 0))
     const bad    = misaligned or reply[j].bad != 0
     const track  = finish and !bad and deps
-    query#[j] = U1(active and !bad and !hazard and reply[j].ready != 0)
+    query#[j]    = U1(active and !bad and !hazard and reply[j].ready != 0)
+    finished#[j] = U1(finish)
     if finish {
       pending#[index] = 0
     }
@@ -201,8 +210,11 @@ pub mod LoadQueue<C=cfg.standard>(
     reset,
     flush,
     wake,
+    handled,
     keys=lines,
+    lastBeat=beat,
     again=replaying,
+    finished,
     miss=missed,
     index=idx,
     rejected=noEntry,
@@ -213,20 +225,20 @@ pub mod LoadQueue<C=cfg.standard>(
   again = U1(replaying != 0)
   mut count = used
   mut begin = first
-  for i in 0..<C.commitWidth {
+  for i in 0..<C.retireWidth {
     if arch[i].valid != 0 and arch[i].x#[0..+7] == 3 {
       begin = (begin + 1)%n
       wrap count -= 1
     }
   }
-  mut ordered = (barriers - barrierDone)#[0..+(C.robBits + 1)]
+  mut ordered = barriers
   mut end     = tail
   for i in 0..<C.renameWidth {
     const op = ops[i]
     if fire#[i] != 0 {
       if op.unit == u.load {
         queue[end%n]      = (
-          barrier=U1(ordered != 0),
+          barrier=ordered,
           base=op.a,
           dst=op.dst,
           slot=op.slot,
@@ -250,5 +262,6 @@ pub mod LoadQueue<C=cfg.standard>(
   tail       = if flush != 0 { 0 } else { end }
   first      = if flush != 0 { 0 } else { begin }
   used       = if flush != 0 { 0 } else { count }
+  served     = if flush != 0 { 0 } else { (served + barrierDone)#[0..+(C.opBits + 1)] }
   barriers   = if flush != 0 { 0 } else { ordered }
 }

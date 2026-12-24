@@ -16,7 +16,7 @@ for i in range(3):
                f".{req}_dataValid(1'b1)", f".{req}_nc(1'b0)",
                f".{q}_revokeLastCycle(1'b0)", f".{q}_revokeLastLastCycle(1'b0)",
                f".{q}_resp_valid(valid[{i}])", f".{q}_resp_bits_nuke(replay[{i}])"])
-    port.extend([fr".\loads.{i}.slot (slot[{i}])",
+    port.extend([fr".\loads.{i}.slot (11'(head) + age[{i}])",
                  fr".\loads.{i}.word ({{16'b0,addr[{i}][47:3]}})",
                  fr".\loads.{i}.mask (8'b1<<addr[{i}][2:0])"])
 print("LoadQueueRAR upstream(\n  " + ",\n  ".join(xs) + "\n);")

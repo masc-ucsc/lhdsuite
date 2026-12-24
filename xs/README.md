@@ -48,6 +48,25 @@ The FTQ advances its prefetch pointer independently and checks confirmed neighbo
 
 Use `cfg.params` with equal `decodeWidth`, `renameWidth`, `rabWidth` and `commitWidth`. Set `robSize` to a multiple of that power-of-two width. Configure `intPregs`, `alus`, `branches`, `muls`, `branchEntries` and `issueEntries` independently within the constraints in XSConfig. Branch units share the first queues and multipliers use the last queues. The divider uses ALU1, or ALU0 on a one-ALU build. The predictor defaults to 32 entries, 22-bit tags and targets, and two-bit counters. Set `ubtb=false` to disable it or `ubtbFix=true` for target carry and borrow.
 
+### Retirement groups
+
+[CompressUnit](backend/pyrope2/CompressUnit.prp) groups simple operations
+and pairs eligible slots. The stock RTL comparison covers 131,072 rename
+groups, 283,129 entries and 151,589 pairs. It checks grouping masks and
+boundaries with shared eligibility inputs. The integrated decoder still
+has its own eligibility logic and does not implement every fusion rule.
+
+[The ROB](backend/pyrope2/IntRob.prp) charges one entry at each group
+tail. It checks completion over a whole group and cuts recovery at the
+faulting or redirecting instruction. One scalar store can retire per
+cycle. The [rename buffer](backend/pyrope2/RenameBuffer.prp) queues
+destination writes and drains at most `rabWidth` before restoring the
+committed map. The defaults enable `robCompression` and
+`highDensityRobCompression` with `rabSize=352`. Disabling high density
+limits groups to pairs. Disabling compression gives one entry per op.
+The default retains up to eight payloads for each logical ROB entry.
+This is costly and still differs from the stock two-slot representation.
+
 ### Memory subsystem
 
 | Resource | Standard | Small |
@@ -88,13 +107,28 @@ Count rising edges from request acceptance. These are uncontended paths. The Pyr
 
 [L2Slice](cache/pyrope2/L2Slice.prp) interleaves local sets within each slice using `dirSetSplit` and `dataSetSplit`. Requests on consecutive cycles must use distinct data banks. A directory update blocks its bank. [DataStorage](cache/pyrope2/DataStorage.prp) splits each payload into `dataSRAMSplit` lanes. Only the lookup port has the two-cycle SRAM path. Combinational victim and debug reads and L1 read-modify-write ports add logical ports compared with physical macros. Each of the four 128-bit data lanes carries nine SECDED bits. A standard 30-bit L2 tag carries seven. Set `enableDataECC` and `enableTagECC` independently. The read path reports corruption and returns the uncorrected payload. SRAM test controls and the physical tag and metadata port organization remain open.
 
-The host refill delay `ramCycles` is 16 in the standard profile and 6 in the small profile. Miss service, arbitration, backpressure, probes and external stalls add cycles. [cacheTiming](sim2/cacheTiming.prp), [bankTiming](sim2/bankTiming.prp), [sliceTiming](sim2/sliceTiming.prp) and [memory](sim2/memory.prp) check pipeline stages, sharing, contention, grant stalls and reloads. The slice test also uses a seven-cycle setting with four 16-byte beats.
+The host refill delay `ramCycles` is 36 in the standard profile and 6 in the small profile. Miss service, arbitration, backpressure, probes and external stalls add cycles. [cacheTiming](sim2/cacheTiming.prp), [bankTiming](sim2/bankTiming.prp), [sliceTiming](sim2/sliceTiming.prp) and [memory](sim2/memory.prp) check pipeline stages, sharing, contention, grant stalls and reloads. The slice test also uses a seven-cycle setting with four 16-byte beats.
 
 [VectorLoad](mem/pyrope2/VectorLoad.prp) borrows the load ports for the active eight-byte halves at S2. A displaced scalar load retries. At S3 it shifts the captured payload, so a simultaneous store-buffer drain cannot change the value. WideSystem accepts a 16-bit `injectFault` mask relative to a vector load address. Bit zero retains the single-transfer fault behavior. On a fault within a beat, only complete enabled elements before the first bad byte are written. The trap records the faulting byte address and `vstart` identifies the element to resume. [vload.S](programs/vload.S) combines masked stores and loads with a nonzero start across two lines.
 
 [LoadQueue](mem/pyrope2/LoadQueue.prp) selects the oldest ready entry per pipe. A load merges matching bytes from the store buffer and then the youngest matching older stores. The RAW tracker watches unresolved stores. [LoadQueueRAR](mem/pyrope2/LoadQueueRAR.prp) tracks loads that finish ahead of the oldest unfinished load. It folds physical line addresses into 16 bits and checks releases with the same enqueue bypass and registered CAM timing as the pinned RTL. A [bitmap free list](mem/pyrope2/BitMapFreeList.prp) caches two groups of slots. A rejected request waits for two groups of free entries or for older loads to finish. The ROB restarts at a violating load before it or its dependents can retire. [StoreSet](mem/pyrope2/StoreSet.prp) learns load and store PC pairs. It tracks the newest unresolved stores in each set, including stores renamed in the same group. [SSIT](mem/pyrope2/SSIT.prp) registers the decode reads, borrows two ports on a violation and forwards pending writes. [LFST](mem/pyrope2/LFST.prp) checks the previous slots and earlier stores in the group. A strict wait requires a repeated violation, a predicted wait and more than one pending store. Configure `waitTableSize`, `lfstSize`, `lfstWidth`, `storeQueueMultiple`, `lvpredTimeout` and `strictPeriod`. The two flag fields distinguish SQ laps. The core still flushes the full speculative SQ on recovery. Set `storeSets=false` to select the folded-PC wait table or `loadSpeculation=false` to prevent loads from completing past unresolved older stores. [replay.S](programs/replay.S) checks partial forwarding and recovery. The training variant repeats the same delayed store and load four times. It expects one replay with store sets, two with the two-hit wait table and zero with speculation disabled.
 
 [Hierarchy](cache/pyrope2/Hierarchy.prp) uses tree PLRU in L1 and [DRRIP](cache/pyrope2/RRIP.prp) in L2. Set `l2DynamicRRIP=false` to use SRRIP. The slice tracks prefetch, reuse and release status for policy updates. L1D writes through to a dirty L2 line. A probe on `probeKey` returns the resident line on `snoop` and invalidates local copies. Sample the response before the active edge. Dirty victims update backing memory. Next-line prefetch is optional. The implementation models a single coherent client and a probe source. The RTL host holds probes inactive during program runs. Directed cache tests exercise probes separately. Full TileLink or CHI transactions, dirty L1 ownership transfers, the upstream prefetch engines, L1 error protection, transport parity, split unaligned accesses and independent vector load pipelines remain open.
+
+[Load replay](mem/pyrope2/LoadQueueReplay.prp) waits on the matching
+line after an accepted miss. A rejected access can retry immediately
+once before queue selection. Loads count preceding serial operations
+so two members of a compressed group can both issue once the barrier
+retires. The [writeback queue](cache/pyrope2/WritebackQueue.prp) blocks
+same-line reacquisition for `releaseCycles` after enqueue. Its default
+18 entries and eight-cycle residence model the measured conflict
+workload. The outer delay models aggregate miss service. The port
+still lacks the complete coherence protocol and outer cache.
+
+See the [compiled memory inventory](sim2/reference/memories/README.md)
+for the stock leaf interfaces and Pyrope arrays, including outstanding
+port and mask differences. The stock/Pyrope DataStorage bench passed
+8,448 S3 to S5 comparisons and 1,096 injected ECC faults.
 
 ### Running programs
 
@@ -104,7 +138,7 @@ The host refill delay `ramCycles` is 16 in the standard profile and 6 in the sma
 
 * Select `hasA`, `hasC`, `hasM`, `hasDiv`, `hasVPU`, `vlen`, `elen` and `resetVector` with `XSConfig.params`. The disabled-extension profile checks that attempted operations trap. The vector tests use VLEN 128 and 256 and ELEN 64.
 * Scalar execution includes RV64 integer, multiply/divide, compressed integer expansion, LR/SC, AMOs and machine-mode synchronous traps with direct entry and `mret`. Vector execution includes configuration, integer arithmetic with a separate vector divider, reductions, masks, permutations, unit-stride, strided and indexed memory operations, mask and whole-register transfers, segmented accesses, fault-only-first loads and restart at `vstart`. Moves, merges, index, same-width integer reductions and divide operations apply the mask and tail policies at register writeback. Comparison masks retain earlier results across group boundaries and set tail bits to one. Element-serial operations preserve undisturbed lanes. The V bit in `misa` remains clear pending complete support.
-* The wide core still needs the independent BPU-to-I-cache request path, two-block fetch, FTQ prefetch and resolve queues, micro TAGE, statistical correction, ITTAGE, main BTB and TAGE SRAM write arbitration, early backend redirect and ROB walk, ROB compression, physical register port arbitration, full multi-agent coherence, translation, interrupts, additional privilege levels, floating point and the remaining vector operations. The current system cannot boot an OS. The standalone SpecMissPath and FetchDecode blocks have separate tests. Timing and IPC remain unvalidated against Chisel.
+* The wide core still needs the independent BPU-to-I-cache request path, two-block fetch, FTQ prefetch and resolve queues, micro TAGE, statistical correction, ITTAGE, main BTB and TAGE SRAM write arbitration, early backend redirect and ROB walk, physical ROB packing, physical register port arbitration, full multi-agent coherence, translation, interrupts, additional privilege levels, floating point and the remaining vector operations. The current system cannot boot an OS. The standalone SpecMissPath and FetchDecode blocks have separate tests. The [kernel results](sim2/ipc/results.csv) still show timing and IPC differences.
 
 ## Verification
 

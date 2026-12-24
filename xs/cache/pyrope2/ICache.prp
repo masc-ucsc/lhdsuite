@@ -72,7 +72,11 @@ pub mod ICache<C=cfg.standard, words=512>(
       directed = true
     }
   }
-  const room = directed or next - key <= C.ftqPrefetchDepth
+  // Fall through only while the BPU is starved for instruction bytes.
+  // Once fetching, an FTQ prediction to this line is a real prediction,
+  // not a request to continue refilling past a taken loop.
+  reg starved:U1:[reset_pin=reset] = 1
+  const room = directed or (starved != 0 and next - key <= C.ftqPrefetchDepth)
   read[2]   = (valid=U1(C.prefetch and run != 0 and valid and next < limit and room), key=next)
   priorLine = key
   const same = drop.valid != 0 and fill.key == drop.key
@@ -103,8 +107,13 @@ pub mod ICache<C=cfg.standard, words=512>(
   for i in 0..<2 {
     misses[i] = (key=read[i].key, valid=read[i].valid & (tags.result[i].valid ^ 1))
   }
-  const ok              = misses[0].valid == 0 and misses[1].valid == 0
-  const hint:line.Query = (key=next, valid=U1(read[2].valid != 0 and tags.result[2].valid == 0))
+  starved = U1(misses[0].valid != 0 or misses[1].valid != 0)
+  const clash           = grant != 0
+    and (
+      (tags.result[0].valid != 0 and tags.hitWay == tags.writeWay) or (tags.result[1].valid != 0 and tags.otherWay == tags.writeWay)
+    )
+  const ok              = !clash and misses[0].valid == 0 and misses[1].valid == 0
+  const hint:line.Query = (key=next, valid=U1(drop.valid == 0 and read[2].valid != 0 and tags.result[2].valid == 0))
   const ack:line.Query  = (key=fill.key, valid=grant)
   const mq              = file<N=depth, P=2, delay=1, pf=C.iPrefetch, ports=1, separate=true>(clock, reset, grant=ack, hint, miss=misses)
   const consumed        = tags.result[2].valid != 0 or mq.prefetched != 0 or mq.duplicateHint != 0

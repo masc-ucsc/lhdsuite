@@ -1,3 +1,4 @@
+const wbq       = import("WritebackQueue.WritebackQueue")
 const l1        = import("L1Cache")
 const cfg       = import("../../common/pyrope2/XSConfig")
 const line      = import("Line")
@@ -17,6 +18,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   fill:line.Block,
   injectFault:U1,
   mem:lsu.Request,
+  offer:U1,
   probe:U1,
   reads:[C.loads]line.Read,
   reset:Reset,
@@ -27,6 +29,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   commit:line.Reply@[],
   conflict:U1@[],
   grant:U1@[],
+  handled:Unsigned(bits=C.loads)@[],
   hints:Unsigned(bits=C.channels)@[],
   merged:U1@[],
   miss:U1@[],
@@ -111,6 +114,8 @@ pub mod DCache<C=cfg.standard, words=512>(
   read[p] = want
   wire put:line.Block = nil
   comptime const sets = 1 << C.indexBits
+  wire reservedPort:U1 = nil
+  wire installed:U1    = nil
   const tags = directory<C=C, P=count, S=sets, W=C.ways, hashed=true>(
     clock,
     reset,
@@ -119,6 +124,7 @@ pub mod DCache<C=cfg.standard, words=512>(
     put,
     hint=0,
     refillHint=0,
+    reloading=reservedPort,
     refillWay=0,
     occupied=0,
     dirty=0,
@@ -126,7 +132,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   )
   // Forward an accepted refill to a returning S2 load. A same-cycle
   // store, probe, or rejected fill must not expose a speculative payload.
-  wire installed:U1 = nil
+
   mut misses:[p]line.Query    = nil
   mut responses:[p]line.Reply = nil
   for i in 0..<p {
@@ -136,8 +142,11 @@ pub mod DCache<C=cfg.standard, words=512>(
         hit = fill
       }
     }
-    const ready = U1(access#[i] != 0 and enable != 0 and (full#[i] != 0 or bad#[i] != 0 or hit.valid != 0))
-    const data  = (hit.bits >> (port[i].address#[0..+6] << 3))#[0..+64]
+    // An installing refill owns the shared data ports. A load can
+    // consume that beat directly or bypass completely from the stores.
+    const collision = reservedPort != 0 and (i == 0 or fill.key != read[i].key or installed == 0) and hit.valid != 0 and full#[i] == 0
+    const ready     = U1(!collision and access#[i] != 0 and enable != 0 and (full#[i] != 0 or bad#[i] != 0 or hit.valid != 0))
+    const data      = (hit.bits >> (port[i].address#[0..+6] << 3))#[0..+64]
     responses[i] = (ready=ready, bad=bad#[i] | injectFault | hit.corrupt, data=data)
     misses[i]    = (key=read[i].key, valid=read[i].valid & (hit.valid ^ 1))
   }
@@ -151,7 +160,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   const owns    = reserved != 0 and lrAddr == mem.address and lrSize == mem.size
   const done    = responses[0].ready
   const fault   = responses[0].bad
-  const success = done != 0 and fault == 0
+  const success = access#[0] != 0 and enable != 0 and tags.result[0].valid != 0 and fault == 0
   const modify  = success and mem.store != 0 and (!sc or owns)
   const prior   = responses[0].data
   commit = (bad=fault, data=if sc { U1(!owns) } else { prior }, ready=done)
@@ -162,7 +171,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   const direct = (old ^ ((old ^ (alu << shift)) & (mask << shift)))#[0..+512]
   const bits   = if update.valid != 0 { old ^ ((old ^ update.bits) & update.mask) } else { direct }
   write = (corrupt=0, valid=U1(modify), key=mem.address#[6..+58], bits=bits)
-  if success and mem.command == cmd.lr {
+  if done != 0 and success and mem.command == cmd.lr {
     reserved = 1
     lrAddr   = mem.address
     lrSize   = mem.size
@@ -171,14 +180,32 @@ pub mod DCache<C=cfg.standard, words=512>(
     or (tags.victim.valid != 0 and lrAddr#[6..+58] == tags.victim.key) {
     reserved = 0
   }
-  grant     = U1(fill.valid != 0 and !modify and !(drop.valid != 0 and drop.key == fill.key))
-  installed = grant
-  release   = (key=tags.victim.key, valid=tags.victim.valid)
+  // The refill pipeline enqueues the victim after the returning beat.
+  // Keep the incoming transfer blocked through the enqueue register too.
+  reg victim:line.Query            = nil
+  reg sending:U1:[reset_pin=reset] = 0
+  const wb        = wbq<C=C, P=p>(clock, reset, release=(key=victim.key, valid=sending), request=misses)
+  const room      = wb.available != 0
+  const updateHit = mem.store != 0 and tags.result[0].valid != 0
+  reservedPort = offer & U1(!updateHit)
+  grant        = U1(room and fill.valid != 0 and !updateHit and !(drop.valid != 0 and drop.key == fill.key))
+  installed    = grant
+  release      = (key=tags.victim.key, valid=tags.victim.valid)
+  mut requests = misses
+  for i in 0..<p {
+    const enqueue = sending != 0 and misses[i].key == victim.key
+    if wb.blocked#[i] != 0 or enqueue {
+      requests[i].valid = 0
+    }
+  }
+  sending = release.valid
+  victim  = release
   const fetched:line.Block = (bits=fill.bits, corrupt=fill.corrupt, key=fill.key, valid=grant)
-  put = if modify { write } else { fetched }
+  put = if updateHit { write } else { fetched }
   const ack:line.Query  = (key=fill.key, valid=grant)
-  const hint:line.Query = (key=want.key, valid=want.valid & (tags.result[p].valid ^ 1))
-  const mq              = file<N=C.misses, P=p, delay=1, pf=reserve, ports=C.channels>(clock, reset, grant=ack, hint, miss=misses)
+  const hint:line.Query = (key=want.key, valid=want.valid & (read[0].valid ^ 1) & (tags.result[p].valid ^ 1))
+  const mq              = file<N=C.misses, P=p, delay=2, pf=reserve, ports=C.channels>(clock, reset, grant=ack, hint, miss=requests)
+  handled  = mq.handled#[1..+C.loads]
   hints    = mq.hints
   request  = mq.issue
   miss     = mq.allocated & (mq.prefetched ^ 1)

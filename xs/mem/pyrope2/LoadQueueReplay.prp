@@ -1,56 +1,75 @@
 const line = import("../../cache/pyrope2/Line")
 const cfg  = import("../../common/pyrope2/XSConfig")
 
-// A blocked S2 request relinquishes its pipe. Revisit it after a short
-// dependency or bank delay, or after the L2 lookup on a miss. If its
-// partition is full leave the original LQ entry eligible for reissue.
+// C_DM sleeps until the MSHR signals this line. The first port in
+// each bank can replay a rejected access immediately. A second rejection
+// goes through queue selection. C_RAR waits for space or the load frontier.
 pub mod LoadQueueReplay<C=cfg.standard>(
   clock:Clock,
   wake:[C.l2Banks + 1]line.Query,
   keys:[C.loads]line.Key,
   reset:Reset,
   flush:U1,
+  finished:Unsigned(bits=C.loads)=0,
   again:Unsigned(bits=C.loads),
   rarFull:U1,
   firstPending:Unsigned(bits=std.clog2(C.loadQueue)),
   rejected:Unsigned(bits=C.loads),
   miss:Unsigned(bits=C.loads),
+  handled:Unsigned(bits=C.loads),
+  lastBeat:Unsigned(bits=C.loads),
   index:Unsigned(bits=C.loads*std.clog2(C.loadQueue)),
 ) -> (defer:Unsigned(bits=C.loadQueue)@[]) {
-  comptime const n     = C.replayEntries
-  comptime const delay = C.l2Cycles + 64/C.beatBytes
+  comptime const n    = C.replayEntries
+  comptime const bits = std.clog2(C.loadQueue)
   cassert(n >= C.loads)
-  reg saved:[n]Unsigned(bits=std.clog2(C.loadQueue)) = nil
+  reg retried:Unsigned(bits=C.loadQueue):[reset_pin=reset] = 0
+  mut fast                               = retried
   mut blocked:Unsigned(bits=C.loadQueue) = 0
   mut pending                            = again
+  for j in 0..<C.loads {
+    const idx = index#[j*bits..+bits]
+    if again#[j] != 0 and rejected#[j] == 0 and miss#[j] != 0 and handled#[j] == 0 and retried#[idx] == 0 {
+      pending#[j] = 0
+      fast#[idx]  = 1
+    } elif again#[j] != 0 or finished#[j] != 0 {
+      fast#[idx] = 0
+    }
+  }
+  retried = if flush != 0 { 0 } else { fast }
   for i in 0..<n {
     comptime const j = i%C.loads
-    reg key:line.Key = nil
-    reg waiting:U1   = nil
-    mut returning = false
-    for k in 0..<(C.l2Banks + 1) {
-      returning = returning or (wake[k].valid != 0 and wake[k].key == key)
+    reg saved:Unsigned(bits=bits) = nil
+    reg key:line.Key              = nil
+    reg waiting:U1                = nil
+    reg rar:U1                    = nil
+    reg late:U1                   = nil
+    reg left:U2:[reset_pin=reset] = 0
+    mut hint = false
+    for k in 0..<C.l2Banks {
+      hint = hint or (wake[k].valid != 0 and wake[k].key == key)
     }
-    reg rar:U1                                                     = nil
-    reg left:Unsigned(bits=std.clog2(delay + 1)):[reset_pin=reset] = 0
+    const grant = wake[C.l2Banks]
+    const fill  = grant.valid != 0 and grant.key == key
     if flush != 0 {
       left = 0
     } elif left != 0 {
-      blocked#[saved[i]] = 1
-      // C_RAR wakes on capacity or when no earlier load remains.
-      // Wake only an outstanding miss on the same physical line.
-      // Retain the timer for replays that lost arbitration before MSHR allocation.
-      if waiting != 0 and returning {
-        left = 0
-      } elif rar == 0 or rarFull == 0 or firstPending == saved[i] {
+      blocked#[saved] = 1
+      if waiting != 0 {
+        if fill or hint {
+          left    = U1(hint and !fill and late != 0)
+          waiting = 0
+        }
+      } elif rar == 0 or rarFull == 0 or firstPending == saved {
         wrap left -= 1
       }
     } elif pending#[j] != 0 {
       key         = keys[j]
-      waiting     = miss#[j] & (rejected#[j] ^ 1)
+      waiting     = handled#[j] & miss#[j] & (rejected#[j] ^ 1)
       rar         = rejected#[j]
-      saved[i]    = index#[j*std.clog2(C.loadQueue)..+std.clog2(C.loadQueue)]
-      left        = if miss#[j] != 0 { delay } else { 1 }
+      late        = lastBeat#[j]
+      saved       = index#[j*bits..+bits]
+      left        = if miss#[j] != 0 and rejected#[j] == 0 { 2 } else { 1 }
       pending#[j] = 0
     }
   }
