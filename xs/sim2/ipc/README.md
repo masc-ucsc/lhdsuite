@@ -61,6 +61,15 @@ The baseline uses the 356fdea0 design with these same two images. With store mer
 
 The counter's last increment retires five cycles after the preceding branch on stock and together with it on Pyrope. Copy retirement 96 has an eleven-cycle gap on stock and zero on Pyrope. Different grouping, cache responses and speculation can cancel in the total. The conflicting-load and recursive-call programs still have large differences.
 
+The [retirement groups](retirement.csv) show a structural difference. In XiangShan, `backend/rename/CompressUnit.scala` can group simple operations and pair slots in a ROB entry. In `backend/rob/Rob.scala` the two slots per entry each have a DiffTest record with `nFused` extra instructions. The Pyrope [ROB](../../backend/pyrope2/IntRob.prp) currently maps each instruction to its own entry.
+
+| Program | Cycles with retirement, stock / Pyrope | Peak instructions per cycle, stock / Pyrope | Peak stock slots | Largest offset, Pyrope minus stock |
+|---|---:|---:|---:|---:|
+| Counter | 129 / 133 | 6 / 4 | 3 | −3 cycles at instruction 259 |
+| Copy | 20 / 40 | 20 / 8 | 16 | +11 cycles at instruction 25 |
+
+The offset compares the time of the same instruction relative to the first guest retirement on each core. A positive value means Pyrope is behind. The script checks that expanding the occupied DiffTest slots recovers the exact instruction count on each cycle. Pass additional program names to analyze other validated traces in the same directory.
+
 To collect stage data, use the stock build from [Reproduce](#reproduce). The separate probe and uninstrumented emulator produced identical decoded DiffTest traces for both programs.
 
 ```bash
@@ -69,6 +78,7 @@ python3 -B sim2/ipc/stage_probe.py "$NOOP_HOME/build/verilator-compile" "$work/p
 EMU="$work/probe/emu" sim2/ipc/check.sh counter copy
 # Set traces to the directory printed by check.sh.
 python3 -B sim2/ipc/stage_trace.py "$traces"
+python3 -B sim2/ipc/retirement.py "$traces"
 ```
 
 The tables below record earlier experiments through 356fdea0. Use [results.csv](results.csv) and [fetch-results.csv](fetch-results.csv) for current stock comparisons.

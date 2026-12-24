@@ -2,6 +2,7 @@
 import unittest
 
 from forward_trace import decisions
+from retirement import groups
 from fetch_trace import predictions
 from stage_trace import FIELDS, stock, windows
 from compare import BASE, annotate, check_reference, port_events, reference_events, upstream
@@ -13,6 +14,17 @@ STORE 12 {BASE+1024} 65280 0 2
 STORE 13 {BASE+1024} 255 1 0
 TRAP 14 {BASE+6} 3 0
 END 15 2'''
+
+
+class RetirementTest(unittest.TestCase):
+    def test_expanded_slots_and_relative_cycles(self):
+        trace = ['PC 1 268435456 0 0 0 0', f'PC 20 {BASE} 0 1 0 0',
+                 f'PC 20 {BASE+8} 0 0 0 0', f'PC 25 {BASE+12} 0 0 0 0']
+        rows = [dict(xs_cycle=x, port_cycle=y)
+                for x, y in [(20, 50), (20, 50), (20, 51), (25, 52)]]
+        self.assertEqual(groups(rows, trace), [2, 3, 2, 1, 3, 2, 4, -3])
+        with self.assertRaises(ValueError):
+            groups(rows, trace[:-1])
 
 
 class StageTest(unittest.TestCase):
