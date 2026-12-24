@@ -10,7 +10,7 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 | --- | --- | --- |
 | [core](core/pyrope2/) | `XSCore.scala` and the architectural interfaces | Wide and single-issue RV64 cores, shared commit unit and bare-metal test systems |
 | [common](common/pyrope2/) | `Parameters.scala`, tile fabric and speculative A buffer | Shared parameters, TileLink A payloads, per-slice arbitration, ordered commit and cancellation |
-| [frontend](frontend/pyrope2/) | `frontend/ifu`, `frontend/ibuffer` | Micro BTB, parcel boundaries, compaction, predecode, prediction correction, PC triggers, compressed expansion, cached S2 to decode |
+| [frontend](frontend/pyrope2/) | `frontend/bpu`, `frontend/ifu`, `frontend/ibuffer` | Three-stage fetch, micro BTB, speculative return prediction, parcel boundaries, compaction, predecode, prediction correction, PC triggers, compressed expansion, cached S2 to decode |
 | [backend](backend/pyrope2/) | `backend/fu`, `backend/decode`, `backend/vector/Decoder`, rename and ROB logic | Scalar execution, iterative division, machine CSRs, integer vector execution, snapshots, rename table, standard free list, integer scheduling, physical register file and ROB |
 | [cache](cache/pyrope2/) | L1I, L1D and XSCache coupledL2 | Banked caches, replacement, coalesced misses, refill, invalidation, dirty eviction and probes |
 | [mem](mem/pyrope2/) | `mem/lsqueue`, store buffer, `mem/mdp` | Speculative scalar loads, forwarding, dependency prediction, ordering checks, replay and atomic requests |
@@ -24,7 +24,9 @@ Start with [XSConfig](common/pyrope2/XSConfig.prp). The `standard` profile uses 
 
 ### Wide core
 
-[WideSystem](core/pyrope2/WideSystem.prp) connects [WideCore](core/pyrope2/WideCore.prp) to the program SRAM through split L1s and a banked inclusive L2. The wide path fetches a contiguous byte window, identifies mixed 16/32-bit instructions and sends them through the instruction buffer. [MicroBtb](frontend/pyrope2/MicroBtb.prp) implements the first prediction stage with registered associative lookup, partial targets, saturating usefulness counters and tree PLRU. The core trains on retired mispredictions. The later predictors and fast training input are unconnected.
+[WideSystem](core/pyrope2/WideSystem.prp) connects [WideCore](core/pyrope2/WideCore.prp) to the program SRAM through split L1s and a banked inclusive L2. The wide path fetches a contiguous byte window, identifies mixed 16/32-bit instructions and sends them through the instruction buffer. [MicroBtb](frontend/pyrope2/MicroBtb.prp) implements the first prediction stage with registered associative lookup, partial targets, saturating usefulness counters and tree PLRU. [FetchPipeline](frontend/pyrope2/FetchPipeline.prp) selects an S1 target, carries the packet through S2 and corrects direct jumps and returns at S3. An S3 correction discards the younger packets. A backend redirect takes priority and flushes the instruction buffer. S3 can train the micro BTB on jumps and returns with no earlier conditional in their packet. The backend trains on retired mispredictions.
+
+[MicroRas](frontend/pyrope2/MicroRas.prp) accounts for calls and returns in flight before [RasStack](frontend/pyrope2/RasStack.prp) updates its top. The default stack has 16 committed entries, 32 speculative entries and three-bit repetition counters. Configure `ras`, `rasDepth`, `rasQueue` and `rasCounter` in XSConfig. [Ras](frontend/pyrope2/Ras.prp) tracks the first discarded checkpoint after a retiring prefix and drains one committed stack operation per cycle. It stalls S3 before the ring can overwrite an outstanding checkpoint. This adapter relies on WideCore resolving redirects at retirement. XiangShan carries recovery state through its FTQ.
 
 [IntBackend](backend/pyrope2/IntBackend.prp) renames each group with intra-group bypass, allocates physical destinations, and distributes operations to two-enqueue issue queues. Age matrices select ready ALU and branch operations. Writebacks wake dependent instructions for register read after the edge. Multiplication reserves the following writeback slot. Scalar division blocks its ALU until the [SRT16](backend/pyrope2/SRT16.prp) result is available. Both scalar paths use the two-digit carry-save iteration, speculative quotient selection and special-case timing. [VectorDivide](backend/pyrope2/VectorDivide.prp) processes 128-bit groups in parallel. Each group drives eight byte lanes with non-restoring radix-four division and eight SRT lanes for the remaining bytes and for wider elements. The SRT lanes share the scalar arithmetic with four 16-bit, two 32-bit and two 64-bit instances per group, as in the pinned Yunsuan block. The ROB retires a ready prefix of the current line, restores the committed map on a redirect and discards younger operations. Scalar loads issue out of order. Stores resolve address and data independently and enter the store buffer at retirement. Atomics, vector and system operations wait for the ROB head. Unit-stride vector stores can join older buffered stores. Vector loads and register-only operations can execute while older stores drain. Other serial memory accesses wait for the buffer to drain.
 
@@ -92,7 +94,7 @@ The host refill delay `ramCycles` is 16 in the standard profile and 6 in the sma
 
 * Select `hasA`, `hasC`, `hasM`, `hasDiv`, `hasVPU`, `vlen`, `elen` and `resetVector` with `XSConfig.params`. The disabled-extension profile checks that attempted operations trap. The vector tests use VLEN 128 and 256 and ELEN 64.
 * Scalar execution includes RV64 integer, multiply/divide, compressed integer expansion, LR/SC, AMOs and machine-mode synchronous traps with direct entry and `mret`. Vector execution includes configuration, integer arithmetic with a separate vector divider, reductions, masks, permutations, unit-stride, strided and indexed memory operations, mask and whole-register transfers, segmented accesses, fault-only-first loads and restart at `vstart`. Moves, merges, index, same-width integer reductions and divide operations apply the mask and tail policies at register writeback. Comparison masks retain earlier results across group boundaries and set tail bits to one. Element-serial operations preserve undisturbed lanes. The V bit in `misa` remains clear pending complete support.
-* The wide core still needs the FTQ, later branch predictors, early redirect and ROB walk, ROB compression, physical register port arbitration, full multi-agent coherence, translation, interrupts, additional privilege levels, floating point and the remaining vector operations. The current system cannot boot an OS. The standalone SpecMissPath and FetchDecode blocks have separate tests. Timing and IPC remain unvalidated against Chisel.
+* The wide core still needs the full FTQ, ahead and main BTBs, history-based direction and indirect predictors, early backend redirect and ROB walk, ROB compression, physical register port arbitration, full multi-agent coherence, translation, interrupts, additional privilege levels, floating point and the remaining vector operations. The current system cannot boot an OS. The standalone SpecMissPath and FetchDecode blocks have separate tests. Timing and IPC remain unvalidated against Chisel.
 
 ## Verification
 
@@ -124,6 +126,8 @@ After building the DefaultConfig emulator below, run `sim2/reference/check_block
 
 | Block | Compared behavior | Extent |
 |---|---|---|
+| Micro return predictor | Held and usable targets, stalls, S2 and S3 overrides, redirects | 32,768 cycles with 1,473 redirects |
+| Return stack | Top, pointer snapshots, counter, overflow, speculative writes, commits and repairs | 32,768 cycles with 1,646 recoveries |
 | Vector integer divider | Input ready, latency pulse and count, output valid, quotient, remainder and flush | 3,661 completions and 435 cancellations |
 | Vector type decoder | Type before and after each slot, holds, commits, walk and recovery | 262,144 slots over 32,768 cycles |
 | Vector moves | One-register moves, masked merges and scalar broadcasts at every element width | 32,768 cases |
@@ -139,6 +143,7 @@ After building the DefaultConfig emulator below, run `sim2/reference/check_block
 Pass module names to rerun individual tests. For example, from this directory run
 
 ```sh
+sim2/reference/check_blocks.sh MicroRas RasStack
 sim2/reference/check_blocks.sh VTypeGen VectorMove VectorReduce VectorDivide
 sim2/reference/check_blocks.sh RenameTable StdFreeList
 sim2/reference/check_blocks.sh SSIT LFST LoadQueueRAR Forward StoreData
@@ -161,7 +166,7 @@ The block tests isolate these interfaces. They leave the timing of the surroundi
 
 ### Whole-core diagnostics
 
-[Run identical machine images on the upstream emulator and WideSystem](sim2/ipc/README.md). The comparison checks retirement order, breakpoints and signatures before reporting gaps and IPC. Sixteen of 21 images complete on stock XiangShan and Pyrope. Four stall at the vector index instruction and the scalar broadcast disagrees with NEMU. All 21 pass with the [experimental patch](sim2/ipc/vector.patch) in a separate reference build. See the [forwarding probes](sim2/ipc/README.md#load-and-store-forwarding) and [vector results](sim2/ipc/vector-results.csv) for the remaining timing gaps.
+[Run identical machine images on the upstream emulator and WideSystem](sim2/ipc/README.md). The comparison checks retirement order, breakpoints and signatures before reporting gaps and IPC. Nineteen of 24 images complete on stock XiangShan and Pyrope. Four stall at the vector index instruction and the scalar broadcast disagrees with NEMU. All 24 pass with the [experimental patch](sim2/ipc/vector.patch) in a separate reference build. See the [fetch diagnostics](sim2/ipc/README.md#call-and-return-prediction), [forwarding probes](sim2/ipc/README.md#load-and-store-forwarding) and [vector results](sim2/ipc/vector-results.csv) for the remaining timing gaps.
 
 ### Retirement timing within Pyrope
 

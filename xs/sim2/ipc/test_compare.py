@@ -2,6 +2,7 @@
 import unittest
 
 from forward_trace import decisions
+from fetch_trace import predictions
 from compare import BASE, annotate, check_reference, port_events, reference_events, upstream
 
 # addi, compressed nop, ebreak
@@ -11,6 +12,23 @@ STORE 12 {BASE+1024} 65280 0 2
 STORE 13 {BASE+1024} 255 1 0
 TRAP 14 {BASE+6} 3 0
 END 15 2'''
+
+
+class FetchTest(unittest.TestCase):
+    def test_predictions(self):
+        # A stalled transfer can still carry a redirect. The first CFI
+        # crosses a half-block boundary. The last is outside the image.
+        log = """FETCH 100 0 40000000 0 0 0 0 0 0 0 0 1 40000000
+FETCH 101 1 40000000 10 1 3 1 40000008 1 40000008 1 0 0
+FETCH 102 1 4000000f 1e 1 3 1 40000003 1 40000004 0 0 0"""
+        self.assertEqual(list(predictions(log, 40)), ['redirect', 'taken', 'return', 'micro', 'ahead'])
+        for bad in ('', log + '\n' + log, log.replace('1 40000008 1 0', '1 40000006 1 0')):
+            with self.assertRaises(ValueError):
+                list(predictions(bad, 40))
+
+    def test_fetch_events(self):
+        self.assertEqual(list(port_events([(5, 15 << 15)])),
+                         [(5, 'btbHit'), (5, 'microRas'), (5, 'fetchRedirect'), (5, 'rasReturn')])
 
 
 class ForwardTest(unittest.TestCase):

@@ -45,13 +45,13 @@ def probe(header):
     return '\n'.join(lines + ['}'])
 
 
-def build(directory, out):
+def build(directory, out, instrument=probe):
     out.mkdir(parents=True, exist_ok=False)
     source = (directory / 'VSimTop.cpp').read_text()
     anchor = '// Evaluate cleanup'
     if source.count(anchor) != 1:
         raise ValueError('Unexpected Verilator evaluation loop')
-    text = probe((directory / 'VSimTop___024root.h').read_text())
+    text = instrument((directory / 'VSimTop___024root.h').read_text())
     cpp = out / 'forward.cpp'
     cpp.write_text(source.replace(anchor, text + '\n' + anchor))
     # Reuse the exact flags and objects of this build. Never overwrite emu.
@@ -68,9 +68,13 @@ def build(directory, out):
     subprocess.run(ld + ['-o', str(out / 'emu')], cwd=directory, check=True)
 
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(instrument, description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument('directory', type=Path, help='build/verilator-compile')
     parser.add_argument('out', type=Path, help='new output directory')
     args = parser.parse_args()
-    build(args.directory.resolve(), args.out.resolve())
+    build(args.directory.resolve(), args.out.resolve(), instrument)
+
+
+if __name__ == '__main__':
+    main(probe, __doc__)

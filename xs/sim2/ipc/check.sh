@@ -41,7 +41,9 @@ if (($# == 0)); then
   mapfile -t programs < <(python3 -B -c 'from prepare import DEFAULT; print(*DEFAULT, sep="\n")')
   set -- "${programs[@]}"
 fi
-python3 -B prepare.py "$work" "$@"
+options=()
+if [[ ${RAS:-1} == 0 ]]; then options+=(--no-ras); fi
+python3 -B prepare.py "${options[@]}" "$work" "$@"
 "${CXX:-g++}" -std=c++17 -I"$NOOP_HOME/build/generated-src" read_trace.cpp -o "$work/read"
 "${LHD:-lhd}" sim "$work/xs/sim2/ipc/Monitor.prp" --set sim.vcd=false \
   --set sim.init_zero=true --set compile.unknown_zero=true --workdir "$work/build" \
@@ -53,6 +55,9 @@ python3 -B prepare.py "$work" "$@"
 failed=0
 for name in "$@"; do
   case "$name" in
+    calls) cycles=8449 ;;
+    nested) cycles=8498 ;;
+    recurse) cycles=8687 ;;
     dependent) cycles=8541 ;;
     throughput) cycles=8407 ;;
     hot) cycles=8565 ;;

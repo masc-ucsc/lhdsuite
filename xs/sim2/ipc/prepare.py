@@ -6,8 +6,9 @@ import shutil
 XS = Path(__file__).resolve().parents[2]
 IMAGES = XS / 'programs'
 FORWARD = ['s2s', 's2v', 'v2s', 'v2v', 'mixed', 'partial', 'lowpart', 'warm']
+BRANCH = ['calls', 'nested', 'recurse']
 DEFAULT = ['dependent', 'hot', 'conflict', 'throughput', 'divide', 'integer', 'replay', 'vector', 'vindex', 'vmove',
-           'vscalar', 'vmask', 'vquot', *FORWARD]
+           'vscalar', 'vmask', 'vquot', *FORWARD, *BRANCH]
 
 
 def source(name):
@@ -62,6 +63,7 @@ test Monitor.{name} {{
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--no-ras', action='store_true', help='disable both Pyrope return predictors')
     p.add_argument('work', type=Path)
     p.add_argument('names', nargs='*')
     args = p.parse_args()
@@ -75,7 +77,12 @@ def main():
     monitor = dest / 'sim2/ipc/Monitor.prp'
     monitor.parent.mkdir(exist_ok=True, parents=True)
     with monitor.open('w') as out:
-        out.write(Path(__file__).with_name('Monitor.prp').read_text())
+        driver = Path(__file__).with_name('Monitor.prp').read_text()
+        if args.no_ras:
+            if driver.count('cfg.standard') != 1:
+                raise ValueError('Unexpected Monitor system instantiation')
+            driver = driver.replace('cfg.standard', 'cfg.params(ras=false)')
+        out.write(driver)
         for name in args.names or DEFAULT:
             path = source(name)
             image = bytes.fromhex(path.read_text())
