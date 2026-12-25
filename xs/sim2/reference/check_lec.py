@@ -9,7 +9,10 @@ import re
 import subprocess
 import sys
 
+import ifu_swap
+import lsu_swap
 import lec_blocks
+import lec_recovery
 from rob_pointers_pair import bindings
 
 HERE = Path(__file__).resolve().parent
@@ -20,7 +23,7 @@ REV = "d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2"
 AGES = {"AgeDetector": (14, 1), "AgeDetector_6": (18, 1),
         "AgeDetector_10": (6, 4), "AgeDetector_11": (10, 2), "AgeDetector_16": (6, 3),
         "AgeDetector_17": (12, 1), "AgeDetector_28": (2, 3)}
-CASES = ["Branch", "Alu", "CompressUnit", "Grant", "RobPointers", *AGES, *lec_blocks.CASES]
+CASES = ["Branch", "Alu", "CompressUnit", "Grant", "RobPointers", *AGES, *lec_blocks.CASES, *lec_recovery.STOCK, *lsu_swap.STAGES]
 
 
 def instantiate(name, pins):
@@ -110,6 +113,8 @@ def age(name, work, sizes=None):
 
 
 def prepare(name, rtl, work, small=None):
+    if name in lec_recovery.STOCK or name in lec_recovery.REDUCED:
+        return lec_recovery.prepare(name, small if name in lec_recovery.REDUCED else rtl, work, instantiate)
     if name in lec_blocks.SMALL_AGES:
         text = (small / (name + ".sv")).read_text()
         impl, body = age("AgeDetector", work, lec_blocks.SMALL_AGES[name])
@@ -165,11 +170,19 @@ def prepare(name, rtl, work, small=None):
 def check(name, root, rtl, args):
     work = root / name
     work.mkdir()
-    ref, impl, top, bound = prepare(name, rtl, work, args.small)
+    ref_top = "Ref"
+    if name in lsu_swap.STAGES:
+        # Keep the surrounding stage intact and swap only its replay decisions.
+        impl = lsu_swap.emit(name, work, rtl, args.lhd, ifu_swap.interface, ifu_swap.write_swap, ifu_swap.namespace)
+        ref = rtl / (name + ".sv")
+        top = ref_top = name
+        bound = 6
+    else:
+        ref, impl, top, bound = prepare(name, rtl, work, args.small)
     if name == "ICacheReplacer":
         bound = args.cache_bound
     result = work / "result.json"
-    cmd = [args.lhd, "lec", "--ref", ref, "--ref-top", "Ref", "--impl", impl, "--impl-top", top,
+    cmd = [args.lhd, "lec", "--ref", ref, "--ref-top", ref_top, "--impl", impl, "--impl-top", top,
            "--workdir", work / "build", "--result-json", result,
            "--set", "formal.effort=proof", "--set", "formal.solver=cvc5"]
     if bound:
@@ -209,14 +222,17 @@ def main():
             ["git", "-C", args.noop_home, "rev-parse", "HEAD"], text=True).strip() != REV:
         parser.error(f"Set NOOP_HOME to the pinned XiangShan checkout at {REV}")
     rtl = args.rtl or args.noop_home / "build/rtl"
-    available = CASES + ([*lec_blocks.SMALL_ICACHE, *lec_blocks.SMALL_AGES, *lec_blocks.SMALL_TYPES] if args.small else [])
+    variants = [*lec_blocks.SMALL_ICACHE, *lec_blocks.SMALL_AGES, *lec_blocks.SMALL_TYPES, *lec_recovery.REDUCED]
+    available = CASES + (variants if args.small else [])
     cases = args.cases or available
     if set(cases) - set(available) or len(set(cases)) != len(cases):
         parser.error("Choose distinct cases from " + ", ".join(available))
     if args.small and args.cases:
         for family, variants in [("ICacheReplacer", lec_blocks.SMALL_ICACHE), ("VTypeGen", lec_blocks.SMALL_TYPES),
-                                 ("AgeDetector", lec_blocks.SMALL_AGES)]:
-            if family in cases or any(name.startswith(family + "_") for name in cases):
+                                 ("AgeDetector", lec_blocks.SMALL_AGES),
+                                 ("AgeDetector_36", ["ReplayAge3x1", "ReplayAge4x2"]),
+                                 ("SourceB", ["SourceB2", "ProbeBurst", "ProbeArb"])]:
+            if family in cases or (family == "AgeDetector" and set(cases).intersection(AGES)):
                 cases.extend(name for name in variants if name not in cases)
     root = args.work.resolve()
     root.mkdir(parents=True, exist_ok=True)

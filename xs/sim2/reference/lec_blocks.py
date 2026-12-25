@@ -18,7 +18,7 @@ CASES = ["RvcExpander", "InstrBoundary", "IfuUncacheUnit", "VectorMove", "VTypeG
          "MSHRSelector", "VSetFuncUnit", "CMOUnit", "ICacheReplacer"]
 
 
-def adapt(text, name, mapping):
+def adapt(text, name, mapping, debug=()):
     """Translate flat pins and check complete coverage in both directions."""
     _, inputs, outputs = ifu_swap.interface(text, name)
     pins = {}
@@ -37,6 +37,10 @@ def adapt(text, name, mapping):
             n = table[lane].width
             pins[lane] = key if n == width else f"{key}[{offset}+:{n}]"
             offset += n
+    for key in debug:
+        if key not in outputs or key in pins:
+            raise ValueError(f"{name}: unexpected debug output {key}")
+        pins[key] = ""
     missing = (inputs.keys() | outputs.keys()) - pins.keys()
     if missing:
         raise ValueError(f"{name}: unmapped ports {missing}")
@@ -50,9 +54,9 @@ def check_cache_ports(small, rtl):
         raise ValueError("Standalone ICacheReplacer ports disagree with DefaultConfig")
 
 
-def specialize(work, source, dependency, param, value):
+def specialize(work, source, *dependencies, **params):
     """Preserve relative imports and change only the standard configuration."""
-    for path in (source, dependency, XS / "common/pyrope2/XSConfig.prp"):
+    for path in (source, *dependencies, XS / "common/pyrope2/XSConfig.prp"):
         dest = work / path.relative_to(XS)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, dest)
@@ -61,7 +65,8 @@ def specialize(work, source, dependency, param, value):
     sig = "pub const standard = params()"
     if text.count(sig) != 1:
         raise ValueError("Review XSConfig parameters")
-    cfg.write_text(text.replace(sig, f"pub const standard = params({param}={value})"))
+    overrides = ",".join(f"{key}={value}" for key, value in params.items())
+    cfg.write_text(text.replace(sig, f"pub const standard = params({overrides})"))
     return work / source.relative_to(XS)
 
 
@@ -72,7 +77,7 @@ def prepare(name, rtl, work, instantiate):
     sets = SMALL_ICACHE.get(name, 256)
     width = SMALL_TYPES.get(name, 8)
     if name in SMALL_ICACHE:
-        impl = specialize(work, CACHE / "ICacheReplacer.prp", XS / "common/pyrope2/TreePLRU.prp", "iSets", sets)
+        impl = specialize(work, CACHE / "ICacheReplacer.prp", XS / "common/pyrope2/TreePLRU.prp", iSets=sets)
         name = "ICacheReplacer"
     elif name in SMALL_TYPES:
         name = "VTypeGen"
@@ -86,7 +91,7 @@ def prepare(name, rtl, work, instantiate):
             text += (rtl / "VSetFuncUnit.sv").read_text() + "\n"
             bound = 4
         else:
-            impl = specialize(work, impl, BACK / "VTypeGen.prp", "decodeWidth", width)
+            impl = specialize(work, impl, BACK / "VTypeGen.prp", decodeWidth=width)
             bound = 6
         pins.update(update="in_canUpdateVType", commit="in_commitVType_vtype_valid",
                     setVl="in_commitVType_hasVsetvl", walk="in_walkVType_valid", toArch="in_walkToArchVType")

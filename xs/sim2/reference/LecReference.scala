@@ -16,6 +16,7 @@ object EmitLecReference extends App {
     config.alterPartial {
       case XSCoreParamsKey => core.copy(DecodeWidth = width, frontendParameters = fe.copy(
         icacheParameters = fe.icacheParameters.copy(nSets = sets)))
+      case utility.LogUtilsOptionsKey => utility.LogUtilsOptions(false, false, true, false)
       case PerfCounterOptionsKey => PerfCounterOptions(false, false,
         XSPerfLevel.withName(config(xiangshan.DebugOptionsKey).PerfLevel), 0)
     }
@@ -37,5 +38,22 @@ object EmitLecReference extends App {
   for ((rows, ports) <- Seq((3, 2), (4, 1), (4, 2))) {
     implicit val p: Parameters = parameters(256)
     write(s"Age${rows}x$ports", new AgeDetector(rows, ports, 1))
+  }
+  // SourceB carries four probes. Reduce the payload to its slot number.
+  write("ProbeArb", new utility.TwoLevelRRArbiter(UInt(2.W), 4))
+  for ((rows, ports) <- Seq((3, 1), (4, 2))) {
+    implicit val p: Parameters = parameters(256)
+    write(s"ReplayAge${rows}x$ports", new xiangshan.mem.AgeDetector(rows, ports))
+  }
+  for (width <- Seq(1, 2)) {
+    import xiangshan.backend.rename.{Reg_I, RenameTable}
+    import xiangshan.backend.rename.freelist.StdFreeList
+    val entries = 4 * width
+    implicit val p: Parameters = parameters(256, width).alterPartial {
+      case XSCoreParamsKey => core.copy(DecodeWidth = width, RenameWidth = width,
+        RabCommitWidth = width, RenameSnapshotNum = 2)
+    }
+    write(s"RenameTable$width", new RenameTable(Reg_I, width))
+    write(s"StdFreeList$width", new StdFreeList(2 * entries - 1, 1, Reg_I, width, 32, false))
   }
 }

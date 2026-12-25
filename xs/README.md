@@ -97,8 +97,8 @@ differences between these isolated comparisons and the complete core.
 
 ### Block equivalence
 
-[The LEC regression](sim2/reference/check_lec.py) compares Pyrope directly
-to split DefaultConfig RTL using LiveHD 7ce2b7eea and cvc5. From lhdsuite/xs
+[The LEC regression](sim2/reference/check_lec.py) compares Pyrope with split
+DefaultConfig RTL and reduced Chisel elaborations using LiveHD 7ce2b7eea and cvc5. From lhdsuite/xs
 set NOOP_HOME to the pinned XiangShan checkout, RTL to its split RTL folder
 and LHD to the LiveHD executable. Use a fresh work directory on each run.
 
@@ -112,19 +112,20 @@ diff -u sim2/reference/block-lec.csv "$work/summary.csv"
 The optional emitter requires a clean, populated XiangShan source tree,
 Mill and the matching firtool. It elaborates the original Chisel modules
 at reduced sizes. The runner specializes the Pyrope parameters in private
-copies. Omit the emitter and `--small` for just the 24 stock cases. When
-selecting a stock age detector, vector type generator or cache replacer,
+copies. Omit the emitter and `--small` for the 31 cases using stock RTL. When
+selecting a stock age detector, vector type generator, SourceB or cache replacer,
 `--small` also runs the matching variants, keeping each verdict separate.
 Use `--cache-bound N` to vary the stock replacement check depth.
 
 Append block names such as `RobPointers Grant` to select cases. Each
-directory contains the reference wrapper, solver log and result JSON.
+directory contains the solver log, result JSON and any generated adapters.
 The runner reports budget or memory timeouts as inconclusive. Counterexamples,
 interface errors, unsupported designs, unrequested proof downgrades and
-ignored memories fail the run. The CSV comparison also flags changed verdicts.
+ignored memories fail the run. The optional CSV diff highlights every
+changed verdict, including a timeout that later becomes a proof.
 
 [Results](sim2/reference/block-lec.csv) include 11 full proofs,
-19 bounded passes and one budget timeout. The bounds count cycles after
+31 bounded passes and five budget timeouts. The bounds count cycles after
 reset. The checks cover the following interfaces.
 
 * Full proofs cover the branch decision and misprediction, all 128 ALU
@@ -169,6 +170,53 @@ The original two-entry age detector selected the opposite winner after
 one enqueue port wrote both rows. Stock asserts one-hot-or-zero for each
 enqueue port. Both cases now match without excluding those inputs.
 
+
+### L2 arbitration, replay and recovery
+
+The L2 cases request **ten cycles**. `SourceB` compares task acceptance,
+probe issue and the complete B-channel payload. `SourceB2` uses two
+GrantAck slots and one-bit set and tag inputs. The unused Chisel grants
+are tied idle and addresses are zero extended. Both runs exhausted their
+budgets. The following smaller checks passed.
+
+* `ProbeArb` compares the four-way winner against XiangShan's
+  `TwoLevelRRArbiter` carrying two-bit slot IDs. All request masks
+  and downstream stalls vary independently.
+* `ProbeBurst` fills four entries behind two grants. The grants clear
+  at cycles four and six counting from zero. Downstream readiness and
+  aliases remain symbolic. This checks delayed issue, arbitration and
+  payload routing within SourceB. The full L2 miss path is outside it.
+
+The cacheable forwarding check compares the two registered metadata
+stages, store queue precedence over buffered bytes, and all 128 shifted
+bits on valid responses. MSHR, uncached, split-tail and TileLink
+forwarding are disabled. The adapter uses the port's byte overlay
+function with masks supplied directly. The separate Verilator bench
+includes the store buffer and vector load pipeline. S2 and S3 LEC
+compare every stage output for six cycles before and after substituting
+the emitted Pyrope replay decisions into the original stage RTL.
+
+The 12-entry, three-enqueue replay age detector passed six cycles.
+Three entries with one port and four with two passed ten. The integrated
+queue now grants one retry per bank. A load at the head or in the next
+three positions has priority over miss-first age selection.
+`releaseOrder.prp` checks same-bank contention, including a younger
+allocation at the head. These checks leave full queue equivalence open.
+
+Rename checks retain all 32 logical integer registers and use two
+snapshots. Each lane has two read ports. The one-lane table passed four
+cycles, while two lanes exhausted the budget. Both timed out at six.
+`RatRecovery` drives a ten-cycle capture, overwrite, redirect and restore
+sequence with symbolic tags and recovery source. It timed out. Verilator
+matched all 128 directed recovery traces. The separate two-slot
+snapshot ring passed ten cycles. Comparisons omit differential debug
+outputs and performance counters.
+
+With one and two lanes, the seven- and fifteen-entry free lists initially
+diverged at cycles three and two. Chisel delays redirects by two edges,
+including reset. Verilator reproduced both failures and both fixes.
+The corrected lists passed six cycles. The full-size Verilator bench
+also covers the reset-edge redirect.
 
 ### Memory subsystem
 
