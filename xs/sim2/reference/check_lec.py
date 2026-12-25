@@ -189,6 +189,11 @@ def check(name, root, rtl, args):
         cmd.extend(["--set", "formal.engine=bmc", "--set", f"formal.bound={bound}"])
     with (work / "log").open("w") as out:
         proc = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT)
+    return assess(name, result, bound, proc.returncode)
+
+
+def assess(name, result, bound, returncode):
+    work = result.parent
     data = json.loads(result.read_text()) if result.exists() else {}
     lec = data.get("lec", {})
     verdict = lec.get("verdict", "error")
@@ -197,7 +202,7 @@ def check(name, root, rtl, args):
     timed_out = verdict in ("timeout-budget", "timeout-memory")
     # Timeout results omit the proof metadata. Successful proofs must report it.
     empty = [] if timed_out else None
-    ok = (proc.returncode == 0 and (passed or timed_out)
+    ok = (returncode == 0 and (passed or timed_out)
           and lec.get("trusted_definitions", empty) == [] and lec.get("ignored_memories", empty) == [])
     print(name, verdict, cycles or "", "" if ok else f"FAIL, see {work / 'log'}", flush=True)
     return ok, (name, verdict, cycles or "")

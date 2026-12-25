@@ -171,6 +171,72 @@ one enqueue port wrote both rows. Stock asserts one-hot-or-zero for each
 enqueue port. Both cases now match without excluding those inputs.
 
 
+### Hierarchical equivalence
+
+[The hierarchy runner](sim2/reference/hierarchy_lec.py) tests whether
+handwritten Pyrope blocks can replace logic inside the generated XiangShan
+parents. It compiles the replacements with LHD, then compares two split-RTL
+assemblies with LHD LEC and cvc5. Shared Chisel parents still implement
+the rest of the pipeline. These results apply to the substitutions in
+[the matrix](sim2/reference/hierarchy-lec.csv). They leave the independent
+WideCore implementation and whole-core timing open.
+
+Build from the same clean XiangShan revision as the block tests
+(`d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2`) with its submodules, Mill
+and matching firtool available. From `lhdsuite/xs` run
+
+```bash
+work=$(mktemp -d)
+for config in MinimalConfig DefaultConfig; do
+  make -C "$NOOP_HOME" sim-verilog CONFIG="$config" BUILD_DIR="$work/$config"
+  python3 -B sim2/reference/hierarchy_lec.py "$work/$config-check" \
+    --rtl "$work/$config/rtl" --jobs 4 --focused --wiring
+done
+```
+
+Pass an existing split RTL directory with `--rtl` to skip elaboration.
+Append module names to run selected cases. Use `--bound N` to change the
+number of cycles after reset for stateful substitutions. The integer
+checks request a full proof. As in the block runner, timeouts are
+inconclusive. An unexpected counterexample, a tool error, a weaker bound,
+a trusted definition or an ignored memory fails the check. In a fresh
+work directory `--mutations` adds three negative controls, each requiring a
+counterexample. They invert the FS-off, predicted-taken and fast-replay
+ready inputs separately. These controls are excluded from the matrix.
+
+Both presets have eight decode lanes. MinimalConfig reduces the ROB from
+160 to 48 entries and the physical store queue from 64 to 16. The runner
+specializes the replay logic in a private copy. It checks the following paths.
+
+* Frontend retains the IFU and instruction buffer. It replaces all 21
+  compressed expanders in MinimalConfig or 37 in DefaultConfig, the
+  uncached fetch unit and the eight-lane vector type generator.
+* Backend retains the integer region and execution block on the paths to
+  six ALUs, three branch units and vector setup. The Chisel side sees
+  the entire 12-bit function field. Only the Pyrope adapter slices it.
+* MemBlock keeps all three NewLoadUnit instances with their pipeline
+  stages, data paths, arbiters and triggers. The Pyrope decisions drive
+  S2 replay classification and S3 routing, including internal consumers.
+* XSCore connects all three parents. Outside these paths a cut child's
+  connected outputs become independent primary inputs shared between
+  the two designs. Each input to that child becomes an observed output.
+  A separate pin per instance prevents accidental sharing across lanes.
+  `pins.csv` maps these pins to instance paths. `replacements.json`
+  names the translated modules or stages. A zero cut count means all
+  descendants were included, some still implemented in Chisel.
+
+The optional `--focused` cases cut the instruction buffer and leave the
+ALU data path in Chisel. They retain IFU, branch, vector setup and load
+replay substitutions at the applicable interfaces. Results overlap
+across hierarchy levels and should not be added to leaf coverage.
+
+The separate `--wiring` check exposes the three immediate children of
+XSCore, emits just the interconnect as Pyrope with LHD, and reads it back
+for a combinational proof. This round-trip check covers 3,398 connected
+child pins in MinimalConfig and 3,563 in DefaultConfig. It exercises the
+compiler and the port map independently of the handwritten substitutions.
+
+
 ### L2 arbitration, replay and recovery
 
 The L2 cases request **ten cycles**. `SourceB` compares task acceptance,

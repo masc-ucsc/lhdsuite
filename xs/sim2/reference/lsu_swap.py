@@ -87,14 +87,22 @@ def stage3(text):
     for name in ("cause_5", "causeOrR", "eccReplay", "useS4HeadReplay", "lqWriteCauseOH_enc"):
         text = pull_wire(text, name)
     text = replace(text, r"^  wire +allowRRBankConflictFastReplay =[^;]*;", "")
+    # With performance counters enabled these decisions also feed internal consumers.
+    if re.search(r"^  wire +exception =", text, re.M):
+        pins["clean"] = "~exception"
     for name in ("direct", "enqueue", "required"):
-        text = replace(text, rf"^  assign {pins[name]} =[^;]*;", "")
+        alias = re.search(rf"^  assign {pins[name]} = (\w+);", text, re.M)
+        if alias:
+            pins[name] = alias[1]
+            text = pull_wire(text, alias[1])
+        else:
+            text = replace(text, rf"^  assign {pins[name]} =[^;]*;", "")
     return text, pins, ""
 
 
-def emit(block, work, rtl, lhd, interface, write_swap, namespace):
+def emit(block, work, rtl, lhd, interface, write_swap, namespace, source=None):
     name = STAGES[block]
-    source = Path(__file__).resolve().parents[2]/"mem"/"pyrope2"/f"{name}.prp"
+    source = source or Path(__file__).resolve().parents[2]/"mem"/"pyrope2"/f"{name}.prp"
     verilog = work/f"{name}.v"
     subprocess.run([lhd, "compile", source, "--workdir", work/f"compile_{name}", "--emit", verilog,
                     "--diag-fmt", "pretty"], check=True)

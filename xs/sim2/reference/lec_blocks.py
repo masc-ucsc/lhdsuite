@@ -70,6 +70,35 @@ def specialize(work, source, *dependencies, **params):
     return work / source.relative_to(XS)
 
 
+def vtype_pins(width):
+    pins = dict(clock="clock", reset="reset")
+    pins.update(update="in_canUpdateVType", commit="in_commitVType_vtype_valid",
+                setVl="in_commitVType_hasVsetvl", walk="in_walkVType_valid", toArch="in_walkToArchVType")
+    for key, suffix in (("inst", "bits"), ("valid", "valid")):
+        pins[key] = [f"in_insts_{i}_{suffix}" for i in range(width)]
+    fields = ("vlmul", "vsew", "vta", "vma", "illegal")
+    for key, prefix in (("walked", "in_walkVType_bits"), ("fromVl", "in_vsetvlVType"),
+                        ("committed", "in_commitVType_vtype_bits")):
+        pins[key] = [f"{prefix}_{field}" for field in fields]
+    for key, prefix in (("current", "out_vtype"), ("prior", "out_specvtype")):
+        pins[key] = [f"{prefix}_{i}_{field}" for i in range(width) for field in fields]
+    return pins
+
+
+def uncache_pins():
+    pins = dict(clock="clock", reset="reset")
+    pins.update(accept="io_toUncache_req_ready", empty="io_pipelineEmpty", first="io_isFirstInstr",
+                flush="io_flush", stall="io_ifuStall", valid="io_req_valid", addr="io_req_bits_paddr_addr",
+                mmio="io_req_bits_isMmio", pbmt="io_req_bits_pbmt", beat="io_fromUncache_resp_valid",
+                data="io_fromUncache_resp_bits_data", corrupt="io_fromUncache_resp_bits_corrupt",
+                denied="io_fromUncache_resp_bits_denied", retry="io_fromUncache_resp_bits_needResend",
+                address="io_toUncache_req_bits_addr_addr", memory="io_toUncache_req_bits_memBackTypeMM",
+                nc="io_toUncache_req_bits_memPageTypeNC", ready="io_req_ready", send="io_toUncache_req_valid",
+                response="io_resp_valid", bits="io_resp_bits_uncacheData",
+                exception="io_resp_bits_exception_value", resend="io_resp_bits_needResend")
+    return pins
+
+
 def prepare(name, rtl, work, instantiate):
     text = (rtl / f"{name}.sv").read_text() + "\n"
     impl = CACHE / (name + ".prp")
@@ -93,28 +122,11 @@ def prepare(name, rtl, work, instantiate):
         else:
             impl = specialize(work, impl, BACK / "VTypeGen.prp", decodeWidth=width)
             bound = 6
-        pins.update(update="in_canUpdateVType", commit="in_commitVType_vtype_valid",
-                    setVl="in_commitVType_hasVsetvl", walk="in_walkVType_valid", toArch="in_walkToArchVType")
-        for key, suffix in (("inst", "bits"), ("valid", "valid")):
-            pins[key] = [f"in_insts_{i}_{suffix}" for i in range(width)]
-        fields = ("vlmul", "vsew", "vta", "vma", "illegal")
-        for key, prefix in (("walked", "in_walkVType_bits"), ("fromVl", "in_vsetvlVType"),
-                            ("committed", "in_commitVType_vtype_bits")):
-            pins[key] = [f"{prefix}_{field}" for field in fields]
-        for key, prefix in (("current", "out_vtype"), ("prior", "out_specvtype")):
-            pins[key] = [f"{prefix}_{i}_{field}" for i in range(width) for field in fields]
+        pins = vtype_pins(width)
     elif name == "IfuUncacheUnit":
         impl = HERE / "UncacheCheck.prp"
         bound = 8
-        pins.update(accept="io_toUncache_req_ready", empty="io_pipelineEmpty", first="io_isFirstInstr",
-                    flush="io_flush", stall="io_ifuStall", valid="io_req_valid", addr="io_req_bits_paddr_addr",
-                    mmio="io_req_bits_isMmio", pbmt="io_req_bits_pbmt", beat="io_fromUncache_resp_valid",
-                    data="io_fromUncache_resp_bits_data", corrupt="io_fromUncache_resp_bits_corrupt",
-                    denied="io_fromUncache_resp_bits_denied", retry="io_fromUncache_resp_bits_needResend",
-                    address="io_toUncache_req_bits_addr_addr", memory="io_toUncache_req_bits_memBackTypeMM",
-                    nc="io_toUncache_req_bits_memPageTypeNC", ready="io_req_ready", send="io_toUncache_req_valid",
-                    response="io_resp_valid", bits="io_resp_bits_uncacheData",
-                    exception="io_resp_bits_exception_value", resend="io_resp_bits_needResend")
+        pins = uncache_pins()
     elif name == "InstrBoundary":
         impl = HERE / "BoundaryCheck.prp"
         ports = """module Ref(input [31:0] blockSel, maybeRvc, input [4:0] firstEnd, totalEnd,
