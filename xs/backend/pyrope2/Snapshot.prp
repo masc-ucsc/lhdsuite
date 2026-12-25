@@ -7,6 +7,8 @@ pub type Control<C> = (
   useSaved:U1,
   select:Unsigned(bits=std.clog2(C.snapshots)),
 )
+pub type Pointer<Bits> = (flag:U1, value:Unsigned(bits=Bits))
+
 pub mod Snapshot<C, T>(
   clock:Clock,
   reset:Reset,
@@ -23,27 +25,35 @@ pub mod Snapshot<C, T>(
 ) {
   comptime const n    = C.snapshots
   comptime const bits = std.clog2(n)
-  // Store two revolutions so equal slot indices still distinguish full and empty.
-  reg head:Unsigned(bits=bits + 1):[reset_pin=reset] = 0
-  reg tail:Unsigned(bits=bits + 1):[reset_pin=reset] = 0
-  reg live:Unsigned(bits=n):[reset_pin=reset]        = 0
-  reg rows:[n]T                                      = nil
-  entries = rows
-  valid  = live
-  saved  = rows[read%n]
-  enqPtr = (tail%n) | (U1(tail >= n) << bits)
-  deqPtr = (head%n) | (U1(head >= n) << bits)
-  const full = tail == (head + n)%(2*n)
-  mut next   = live
-  mut endPtr = tail
-  if redirect == 0 and control.enq != 0 and !full {
-    rows[tail%n]  = data
-    next#[tail%n] = 1
-    endPtr        = (tail + 1)%(2*n)
+  // Keep wrap and slot separate so the ring also handles odd depths.
+  reg take:Pointer<bits>:[reset_pin=reset] = 0
+  reg put:Pointer<bits>:[reset_pin=reset] = 0
+  const head = take.value + take.flag*n
+  const tail = put.value + put.flag*n
+  const full = take.value == put.value and take.flag != put.flag
+  const enqueue = redirect == 0 and control.enq != 0 and !full
+  const dequeue = redirect == 0 and control.deq != 0
+  enqPtr = (put.flag << bits) | put.value
+  deqPtr = (take.flag << bits) | take.value
+  mut live:Unsigned(bits=n) = 0
+  for i in 0..<n {
+    reg slot:T = nil
+    reg present:U1:[reset_pin=reset] = 0
+    entries[i] = slot
+    live#[i] = present
+    if enqueue and put.value == i {
+      slot = data
+      present = 1
+    }
+    if control.flush#[i] != 0 or (dequeue and take.value == i) {
+      present = 0
+    }
   }
-  if redirect == 0 and control.deq != 0 {
-    assert(reset or head != tail)
-    next#[head%n] = 0
+  saved = entries[read%n]
+  valid = live
+  mut endPtr:Unsigned(bits=bits + 1) = tail
+  if enqueue {
+    endPtr = (tail + 1)%(2*n)
   }
   if (live & control.flush) != 0 {
     // Snapshot.scala zips candidate.tail with candidate.drop(1).
@@ -57,9 +67,10 @@ pub mod Snapshot<C, T>(
       }
     }
   }
-  tail = endPtr
-  live = next & (control.flush ^ ((1 << n) - 1))
-  if redirect == 0 and control.deq != 0 {
-    head = (head + 1)%(2*n)
+  put = (flag=U1(endPtr >= n), value=endPtr%n)
+  if dequeue {
+    assert(reset or head != tail)
+    const advance = (head + 1)%(2*n)
+    take = (flag=U1(advance >= n), value=advance%n)
   }
 }
