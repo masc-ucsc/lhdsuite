@@ -10,6 +10,7 @@ import re
 import subprocess
 
 import check_lec
+import hierarchy_blocks as blocks
 import ifu_swap
 import lec_blocks
 import lsu_swap
@@ -126,14 +127,26 @@ def compiled_adapter(work, name, lhd, stock, source, pins, entry=None):
         if sum(stock_side[lane].width for lane in lanes) != prp_side[key].width:
             raise ValueError(f"Review {name}.{key} width")
         expr = lsu_swap.join(reversed(lanes)) if len(lanes) > 1 else lanes[0]
-        connections.append(f"    .{key}({expr})")
+        port = f"\\{key} " if "." in key else key
+        connections.append(f"    .{port}({expr})")
     return (ifu_swap.namespace(generated, name) + "\n" + header + f"\n  XsPrp{name}_{entry} translated(\n"
             + ",\n".join(connections) + "\n  );\nendmodule\n")
 
 
 def swap(rtl, work, name, lhd):
     stock = (rtl / f"{name}.sv").read_text()
-    if name == "AluDataModule":
+    if name.startswith("TwoLevelRRArbiter_"):
+        body = blocks.probe_arbiter(work, name, stock, rtl, lhd, compiled_adapter)
+    elif name.startswith("SnapshotGenerator"):
+        body = blocks.snapshot(name, work, stock, lhd, compiled_adapter)
+    elif name == "BusyTable":
+        body = blocks.scoreboard(work, stock, lhd)
+    elif name == "ICacheReplacer":
+        body = blocks.icache(work, stock, lhd, compiled_adapter)
+    elif name in blocks.CACHE:
+        source = blocks.source_b(work, stock) if name == "SourceB" else None
+        body = ifu_swap.emit(name, work, rtl, Path(os.getenv("LIVEHD", lec_blocks.XS.parents[1] / "livehd")), lhd, source).read_text()
+    elif name == "AluDataModule":
         body = compiled_adapter(work, name, lhd, stock, lec_blocks.BACK / "Alu.prp",
                                 dict(a="io_src_0", b="io_src_1", op="io_func", result="io_result"))
     elif name == "BranchModule":
@@ -166,14 +179,23 @@ def swap(rtl, work, name, lhd):
     return stock, body, []
 
 
-def assemble(rtl, work, root, lhd, focused=False):
+def assemble(rtl, work, root, lhd, focused=False, extended=False, cut_icache=False):
     """Keep one definition per type, but give each cut instance its own pins."""
     modules = {}
-    paths = PATHS.copy()
-    replacements = REPLACEMENTS.copy()
+    paths = PATHS | blocks.PATHS
+    replacements = REPLACEMENTS | blocks.SWAPS
+    if extended:
+        paths.update(blocks.PARENTS)
+        if cut_icache:
+            paths["Frontend"] = PATHS["Frontend"]
     if focused:
         paths["Frontend"] = ("Ifu",)
         replacements.remove("AluDataModule")
+        if root in blocks.L2:
+            replacements.remove("SourceB")
+            arb, = [child for child, inst, _ in INSTANCE.findall((rtl / "SourceB.sv").read_text()) if inst == "issueArb"]
+            paths["SourceB"] = (arb,)
+            replacements.add(arb)
 
     def build(name, intact=False):
         if name in modules:
@@ -187,7 +209,13 @@ def assemble(rtl, work, root, lhd, focused=False):
                 build(child, True)
             modules[name] = text, text, []
             return []
-        keep = paths[name]
+        if name in blocks.FREE:
+            snapshot, = [child for child, _, _ in INSTANCE.findall((rtl / f"{name}.sv").read_text())
+                         if child.startswith("SnapshotGenerator")]
+            replacements.add(snapshot)
+            keep = (snapshot,)
+        else:
+            keep = paths[name]
         children = {child: build(child) for child in keep}
         text, pins = boundary(rtl, name, children)
         modules[name] = text, text, pins
@@ -199,12 +227,13 @@ def assemble(rtl, work, root, lhd, focused=False):
         raise ValueError(f"No Pyrope block under {root}")
     # Include stock dependencies only on the reference side when the
     # implementation replaces their parent. The ALU and branch share SubModule.
-    for name in list(modules):
-        if name not in changed:
-            continue
+    def reference_children(name):
         for child, _, _ in INSTANCE.findall(modules[name][0]):
             if child not in modules:
                 modules[child] = (rtl / f"{child}.sv").read_text(), "", []
+                reference_children(child)
+    for name in changed:
+        reference_children(name)
     for index, side in enumerate(("ref", "impl")):
         (work / f"{side}.sv").write_text(chr(96) + "define SYNTHESIS\n" +
                                          "\n".join(mod[index] for mod in modules.values()))
@@ -247,12 +276,14 @@ def wiring(args):
 
 CASES = ("Ifu", "IBuffer", "Alu", "BranchUnit", "VSetUnit", "NewLoadUnit",
          "ExuBlock", "Frontend", "Backend", "MemBlock", "XSCore")
-FOCUSED = ("Frontend", "Backend", "XSCore")
+FOCUSED = ("Frontend", "Backend", "XSCore", *blocks.L2)
 
 
-# A negative control per major interface. Require an actual solver witness.
+# Invert one connection per path. Require an actual solver witness.
 MUTATIONS = {"Ifu": ".fsOff(io_fsIsOff)", "BranchUnit": ".predicted(io_predTaken)",
-             "NewLoadUnit": r".\ready (io_fastReplay_ready)"}
+             "NewLoadUnit": r".\ready (io_fastReplay_ready)", "LoadPipe": r".\valid (io_valid)",
+             "Dispatch": "assign io_read_0_resp = prpReady[0];",
+             "StdFreeList": ".enq(io_enq)", "MSHRCtl": ".ready(io_out_ready)"}
 
 
 def check(args, name, focused=False, mutate=False):
@@ -261,23 +292,37 @@ def check(args, name, focused=False, mutate=False):
         label += "-mutated"
     work = args.work / label
     work.mkdir()
-    count = assemble(args.rtl, work, name, args.lhd, focused)
+    count = assemble(args.rtl, work, name, args.lhd, focused, args.extended, args.cut_icache)
     if mutate:
         path = work / "impl.sv"
         net = MUTATIONS[name]
         text = path.read_text()
         if text.count(net) != 1:
             raise ValueError(f"Review mutation of {name}")
-        path.write_text(text.replace(net, net.replace("(", "(~")))
+        inverted = net.replace(" = ", " = ~") if net.startswith("assign ") else net.replace("(", "(~", 1)
+        path.write_text(text.replace(net, inverted))
     result = work / "result.json"
+    # A concrete trace suffices for an injected fault. Sampling finds a
+    # dispatch witness even when the exhaustive search hits its budget.
+    effort = "quick-check" if mutate and name == "Dispatch" else "proof"
     cmd = [args.lhd, "lec", "--ref", work / "ref.sv", "--impl", work / "impl.sv",
            "--ref-top", name, "--impl-top", name, "--workdir", work / "lec", "--result-json", result,
-           "--set", "formal.effort=proof", "--set", "formal.solver=cvc5"]
-    # Let the proof engine solve combinational substitutions just once.
-    bound = args.bound if name in {"Frontend", "Ifu", "IfuUncacheUnit", "IBuffer", "VTypeGen",
-                                   "LoadUnitS2", "LoadUnitS3", "NewLoadUnit", "MemBlock", "XSCore"} else None
-    if bound:
+           "--set", f"formal.effort={effort}", "--set", "formal.solver=cvc5"]
+    # Use auto for mixed sequential and combinational cones. Forcing BMC
+    # on the whole hierarchy also unrolls the combinational leaves.
+    bound = args.bound
+    if mutate and bound is None and name in {"Dispatch", "StdFreeList"}:
+        bound = 3
+    if bound is None and name in blocks.L2:
+        bound = 10
+    if bound is not None:
         cmd.extend(["--set", "formal.engine=bmc", "--set", f"formal.bound={bound}"])
+    elif name not in ("Alu", "BranchUnit", "ExuBlock", "VSetUnit", "BusyTable", "Dispatch", "LoadPipe",
+                      "AluDataModule", "BranchModule", "RvcExpander", "VSetFuncUnit", "MSHRSelector",
+                      "DCacheEccDetect_160") and (name != "Backend" or args.extended):
+        bound = 4
+    if args.budget:
+        cmd.extend(["--set", f"formal.work_budget={args.budget}"])
     with (work / "log").open("w") as out:
         proc = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT)
     if mutate:
@@ -292,28 +337,42 @@ def check(args, name, focused=False, mutate=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", type=Path)
-    parser.add_argument("cases", nargs="*", help=", ".join(CASES))
+    supported = set(CASES) | set(PATHS) | REPLACEMENTS | set(blocks.PATHS) | blocks.SWAPS | set(blocks.FREE)
+    parser.add_argument("cases", nargs="*", help=", ".join(sorted(supported)))
     parser.add_argument("--rtl", type=Path, required=True, help="Unmodified split MinimalConfig or DefaultConfig RTL")
     parser.add_argument("--lhd", default=os.getenv("LHD", "lhd"))
-    parser.add_argument("--bound", type=int, default=4)
+    parser.add_argument("--bound", type=int, help="Force a specific BMC depth instead of the automatic engine")
+    parser.add_argument("--budget", type=int, help="LHD work units per check")
     parser.add_argument("--jobs", type=int, default=1)
-    parser.add_argument("--focused", action="store_true", help="Also isolate IFU and branch/vector setup paths")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--focused", action="store_true", help="Also isolate IFU, branch/vector setup or L2 arbitration")
+    mode.add_argument("--focused-only", action="store_true", help="Run just the selected focused cases")
+    parser.add_argument("--extended", action="store_true",
+                        help="Include rename, dispatch and L1 cache paths inside their parent interfaces")
+    parser.add_argument("--cut-icache", action="store_true",
+                        help="Keep the original ICache boundary with extended backend and memory paths")
     parser.add_argument("--wiring", action="store_true", help="Also round-trip the XSCore interconnect through Pyrope")
-    parser.add_argument("--mutations", action="store_true", help="Also require three deliberately wrong adapters to refute")
+    parser.add_argument("--mutations", action="store_true", help="Require six control faults to refute, plus the scoreboard fault if Dispatch is selected")
     args = parser.parse_intermixed_args()
-    if args.jobs < 1 or args.bound < 1:
-        parser.error("jobs and bound must be positive")
-    cases = args.cases or CASES
-    if len(set(cases)) != len(cases) or set(cases) - (set(CASES) | set(PATHS) | REPLACEMENTS):
+    if args.cut_icache and not args.extended:
+        parser.error("--cut-icache requires --extended")
+    if min(v for v in (args.jobs, args.bound, args.budget) if v is not None) < 1:
+        parser.error("jobs, budget and bound must be positive")
+    cases = args.cases or (FOCUSED if args.focused_only else CASES)
+    if len(set(cases)) != len(cases) or set(cases) - supported:
         parser.error("Choose distinct module names from the supported hierarchy")
     args.work = args.work.resolve()
     args.rtl = args.rtl.resolve()
     args.work.mkdir(parents=True, exist_ok=True)
-    jobs = [(name, False) for name in cases]
-    if args.focused:
+    if args.focused_only and not set(cases) <= set(FOCUSED):
+        parser.error("Focused cases are " + ", ".join(FOCUSED))
+    jobs = [] if args.focused_only else [(name, False) for name in cases]
+    if args.focused or args.focused_only:
         jobs.extend((name, True) for name in FOCUSED if name in cases)
     if args.mutations:
-        jobs.extend((name, False, True) for name in MUTATIONS)
+        # The 224-entry dispatch counterexample is expensive. Request it
+        # explicitly with "Dispatch --mutations" in its own work directory.
+        jobs.extend((name, name in blocks.L2, True) for name in MUTATIONS if name != "Dispatch" or name in cases)
     success = True
     with (args.work / "summary.csv").open("x", newline="") as out, ThreadPoolExecutor(args.jobs) as workers:
         writer = csv.writer(out, lineterminator="\n")

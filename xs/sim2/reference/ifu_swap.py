@@ -139,7 +139,11 @@ def adapter(stock, generated, block="Ifu"):
                               ready="resp_to_lsq_ready", sleep="wfi_wfiReq", available="req_ready", send="req_chanA_valid",
                               command="req_chanA_bits_opcode", target="req_chanA_bits_address", receive="resp_chanD_ready",
                               response="resp_to_lsq_valid", reject="resp_to_lsq_bits_denied", poison="resp_to_lsq_bits_corrupt",
-                              safe="wfi_wfiSafe", channel="channel_sel"))
+                              safe="wfi_wfiSafe"))
+        if "io_channel_sel" in orig_out:
+            bind("channel", "io_channel_sel")
+        else:
+            bind("channel", "")
     elif block == "MSHRSelector":
         bind('idle', join("1'b0", *(f'io_idle_{i}' for i in reversed(range(15)))))
         bind('chosen', 'io_out_bits')
@@ -693,7 +697,7 @@ def emit_paths(work, rtl, livehd, lhd):
             write_swap(work/f"{variant}.sv", rtl, wrapper)
 
 
-def emit(block, work, rtl, livehd, lhd):
+def emit(block, work, rtl, livehd, lhd, source_path=None):
     if block in serial_swap.BLOCKS:
         return serial_swap.emit(block, work, rtl, lhd, interface, write_swap)
     if block in lsu_swap.STAGES:
@@ -705,9 +709,10 @@ def emit(block, work, rtl, livehd, lhd):
         return path
     area = "cache" if block.startswith(("ICache", "DCache")) or block in ("DataStorage", "MissEntry", "Directory", "CMOUnit", "SourceB", "MSHRSelector") else "frontend"
     source = {"Directory": "L2DirectoryPipe", "DataStorage": "L2DataPipe", "DCacheEccDetect_160": "DCacheTagDetect"}.get(block, block)
-    src = Path(__file__).resolve().parents[2] / f"{area}/pyrope2/{source}.prp"
+    src = source_path or Path(__file__).resolve().parents[2] / f"{area}/pyrope2/{source}.prp"
     verilog = work / f"{block}.v"
-    subprocess.run([lhd, "compile", src, "--workdir", work/f"compile_{block}", "--emit", verilog, "--diag-fmt", "pretty"], check=True)
+    top = ["--top", "SourceB.SourceB"] if block == "SourceB" else []
+    subprocess.run([lhd, "compile", src, *top, "--workdir", work/f"compile_{block}", "--emit", verilog, "--diag-fmt", "pretty"], check=True)
     stock = (rtl/f"{block}.sv").read_text()
     generated = verilog.read_text()
     if source != block:
