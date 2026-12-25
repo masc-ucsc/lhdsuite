@@ -4,6 +4,8 @@ This is a manual, partial port of [XiangShan kunminghu-v3](https://github.com/Op
 The source revision is `d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2`.
 The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
+See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
+
 ## Entry points
 
 | Directory | Chisel reference | Pyrope coverage |
