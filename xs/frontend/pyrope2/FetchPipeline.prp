@@ -9,7 +9,7 @@ const pd    = import("PreDecode")
 const ib    = import("IBuffer")
 const u     = import("../../backend/pyrope2/IntUop")
 const b     = import("Bpu")
-const ahead = import("AheadBtb.AheadBtb")
+const ahead = import("AheadBtb")
 const main  = import("MainBtb.MainBtb")
 const tage  = import("Tage")
 const q     = import("WideFtq")
@@ -19,8 +19,7 @@ type Block<C>      = (
   ptr:q.Ptr<C>,
   late:Prediction<C>,
   history:b.History<C>,
-  index:b.AheadIndex<C>,
-  linked:U1,
+  snapshot:ahead.Snapshot<C>,
   data:Unsigned(bits=32*C.decodeWidth),
   matches:q.Mask<C>,
   base:q.Mask<C>,
@@ -102,15 +101,13 @@ pub mod FetchPipeline<C=cfg.standard>(
 ) {
   comptime const w    = C.decodeWidth
   comptime const bits = std.clog2(C.halfwords)
-  reg ip:U64:[reset_pin=reset]                = C.resetVector
-  reg valid2:U1:[reset_pin=reset]             = 0
-  reg valid3:U1:[reset_pin=reset]             = 0
-  reg s2:Block<C>                             = nil
-  reg s3:Block<C>                             = nil
-  reg second:Prediction<C>                    = nil
-  reg history:b.History<C>:[reset_pin=reset]  = 0
-  reg index:b.AheadIndex<C>:[reset_pin=reset] = 0
-  reg linked:U1:[reset_pin=reset]             = 0
+  reg ip:U64:[reset_pin=reset]               = C.resetVector
+  reg valid2:U1:[reset_pin=reset]            = 0
+  reg valid3:U1:[reset_pin=reset]            = 0
+  reg s2:Block<C>                            = nil
+  reg s3:Block<C>                            = nil
+  reg second:Prediction<C>                   = nil
+  reg history:b.History<C>:[reset_pin=reset] = 0
   pc = ip
   wire fire1:U1                  = nil
   wire fire2:U1                  = nil
@@ -221,11 +218,9 @@ pub mod FetchPipeline<C=cfg.standard>(
     entries[i] = unpacked[i%w]
   }
 
-  const lookup = fire1 | override2 | override3 | flush | preview
-  const tiny   = btb.MicroBtb<C>(clock, reset, lookup=bp.lookup, consume=bp.produce, start=bp.upcoming, fast, resolve)
-  mut trainAhead:btb.Update<C> = fast
-  trainAhead.valid = fire3 & s3.linked
-  const abtb                 = ahead<C>(
+  const lookup               = fire1 | override2 | override3 | flush | preview
+  const tiny                 = btb.MicroBtb<C>(clock, reset, lookup=bp.lookup, consume=bp.produce, start=bp.upcoming, fast, resolve)
+  const abtb                 = ahead.AheadBtb<C>(
     clock,
     reset,
     start=bp.start,
@@ -233,8 +228,8 @@ pub mod FetchPipeline<C=cfg.standard>(
     enable=bp.linked,
     read=bp.produce,
     readIndex=b.ahead<C>(pc=bp.start, history=bp.history),
-    update=s3.index,
-    fast=trainAhead,
+    update=s3.snapshot,
+    fast,
   )
   const early:b.Candidate<C> = abtb.prediction
   const useStack             = ret.usable != 0 and (if early.hit != 0 { early.attr } else { tiny.attr })#[2..+2] == micro.pop
@@ -288,6 +283,7 @@ pub mod FetchPipeline<C=cfg.standard>(
     provided=U1(provided),
     stack=U1(useStack),
     ahead=early.hit,
+    snapshot=abtb.snapshot,
   )
   const saved = bp.out
   mut offset:Unsigned(bits=std.clog2(w*4 + 1)) = 0
@@ -328,8 +324,7 @@ pub mod FetchPipeline<C=cfg.standard>(
     ptr=queue.next,
     late=three,
     history=history,
-    index=index,
-    linked=linked,
+    snapshot=saved.snapshot,
     data=packet,
     matches=saved.matches,
     base=saved.base,
@@ -361,8 +356,6 @@ pub mod FetchPipeline<C=cfg.standard>(
   const taken = if override3 != 0 { taken3 } elif override2 != 0 { second.taken } else { one.taken }
   restored = if flush != 0 { queue.restore } else { b.advance<C>(history=old, start=source, position=pos, taken, target=upcoming) }
   if lookup != 0 {
-    index   = b.ahead<C>(pc=source, history=old)
-    linked  = flush ^ 1
     history = restored
     ip      = upcoming
   }

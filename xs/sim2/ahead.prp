@@ -1,0 +1,82 @@
+const cfg = import("../common/pyrope2/XSConfig")
+const ab  = import("../frontend/pyrope2/AheadBtb")
+const pd  = import("../frontend/pyrope2/PreDecode")
+
+// Look up a different row while the IFU holds a prediction. The delayed
+// update must use the saved set and way information, even with a busy bank.
+pub mod ahead(clock:Clock, reset:Reset, issue:U1, row:U4, save:U1, train:U1, taken:U1) -> (hit:U1@[], jump:U1@[], target:U64@[]) {
+  const C = cfg.params(abtbEntries=64)
+  reg last:U4:[reset_pin=reset]                 = 0
+  reg snapshot:ab.Snapshot<C>:[reset_pin=reset] = 0
+  const r = ab.AheadBtb<C>(
+    clock,
+    reset,
+    enable=1,
+    index=last,
+    read=issue,
+    readIndex=row,
+    fast=(attr=pd.conditional, position=3, start=0x100, taken=taken, target=0x1c0, valid=train),
+    start=0x100,
+    update=snapshot,
+  )
+  hit    = r.prediction.hit
+  jump   = r.prediction.taken
+  target = r.prediction.target
+  if issue != 0 {
+    last = row
+  }
+  if save != 0 {
+    snapshot = r.snapshot
+  }
+}
+
+test ahead.conflict {
+  mut d = ahead
+  d.reset = true
+  d.issue = 0
+  d.save  = 0
+  d.train = 0
+  d.taken = 1
+  d.row   = 5
+  step
+  d.reset = false
+  d.issue = 1
+  step
+  d.save = 1
+  d.row  = 9
+  step
+  d.save  = 0
+  d.train = 1
+  step
+  d.train = 0
+  tick 5 {
+    step
+    assert(d.hit == 0)
+  }
+  // Hold bank one busy even while revisiting the allocated row.
+  d.row = 5
+  step
+  step
+  assert(d.hit == 0)
+  d.row = 2
+  step
+  d.row = 5
+  step
+  step
+  assert(d.hit == 1 and d.jump == 1 and d.target == 0x1c0)
+  d.save = 1
+  d.row  = 9
+  step
+  d.save  = 0
+  d.train = 1
+  d.taken = 0
+  step
+  d.train = 0
+  step
+  step
+  assert(d.hit == 0)
+  d.row = 5
+  step
+  step
+  assert(d.hit == 1 and d.jump == 0)
+}

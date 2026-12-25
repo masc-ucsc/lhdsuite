@@ -10,7 +10,7 @@ and the WideCore LiveHD monitor. They leave the earlier guest set unchanged.
 | Guest | Retired before EBREAK | Stock cycles | WideCore cycles | Stock loop IPC | WideCore loop IPC |
 |---|---:|---:|---:|---:|---:|
 | widealu | 4,259 | 771 | 749 | 5.807 | 5.932 |
-| chaos | 1,922 | 3,882 | 3,547 | 0.497 | 0.544 |
+| chaos | 1,922 | 3,882 | 3,499 | 0.497 | 0.552 |
 | poison | 583 | 497 | 490 | 1.218 | 1.226 |
 
 The [stress results](stress.csv) require identical ordered retirement PCs,
@@ -23,12 +23,12 @@ cycle, which can exceed the number of ROB entries committed.
 * **widealu** executes 16 independent integer chains. The measured loop
   retires 4,158 instructions in 716 and 701 cycles.
 * **chaos** branches on the sign and low bit of a deterministic xorshift
-  stream. The 159 complete loop intervals differ by 335 cycles. Summing the
-  gaps immediately before the loop head at `0x80000018` accounts for 387
+  stream. The 159 complete loop intervals differ by 383 cycles. Summing the
+  gaps immediately before the loop head at `0x80000018` accounts for 379
   cycles of that difference. Each gap is assigned to its ending PC. This
   locates the difference without identifying which pipeline stage caused it.
   The stock FTQ observed 192 redirects into the guest after entry and
-  WideCore had 145 flushes and four provisional redirects through final retirement. The probes observe
+  WideCore had 142 flushes and four provisional redirects through final retirement. The probes observe
   different signals and cannot count direction mispredictions one for one.
 * **poison** places an illegal instruction, a signature overwrite, a load
   from zero and an ECALL behind guards. Both runs reached the breakpoint
@@ -39,9 +39,12 @@ cycle, which can exceed the number of ROB entries committed.
 the oldest correction across ROB wrap. A speculative redirect can steer
 fetch while older instructions are outstanding. Decode waits for the
 confirmed path and an older correction can supersede the pending one.
-The full chaos gap fell from 561 to 335 cycles across this checkpoint.
-The change also includes predictor banking and translation, so this
-difference does not isolate the cost of a redirect.
+The full chaos gap fell from 561 to 335 cycles at the guest
+translation checkpoint. After the ahead BTB started training from
+queued metadata, the gap grew to 383 cycles. The Pyrope monitor
+counted 665 taken ahead predictions and 572 S2 overrides, compared
+with 700 and 498 before this checkpoint. These observations cannot
+isolate the cause of the cycle difference.
 
 The [M/VS test](../../programs/exceptions/privilege.S) takes traps in an
 M-mode handler that advances MEPC by four bytes. Its [trace](privilege.csv)

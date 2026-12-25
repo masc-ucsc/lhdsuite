@@ -131,6 +131,14 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   mut writeTags:Unsigned(bits=W*width)     = 0
   mut dropTags:Unsigned(bits=W*width)      = 0
   mut lookupTags:[P]Unsigned(bits=W*width) = 0
+  // SplittedSRAM_4 stores one 16-bit coherence record per way.
+  // The origin bit has an independent mask and write enable.
+  wire metaWay:Unsigned(bits=b) = nil
+  wire nextMeta:U16             = nil
+  wire nextOrigin:U1            = nil
+  mut metadata:Unsigned(bits=W*16)    = 0
+  mut metaRead:[P]Unsigned(bits=W*16) = 0
+  mut reused:Unsigned(bits=W)         = 0
   if rrip {
     comptime const split = C.dirSetSplit
     comptime const depth = S/split
@@ -143,12 +151,20 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
       const fetch = read[0].valid != 0 and rows[0]%split == bank
       const row   = if write { dst } elif fetch { rows[0] } elif drop.valid != 0 { invalidate } else { rows[1] }
       reg policy:[depth]Unsigned(bits=2*W) = nil
-      const addr  = (row/split)%depth
-      const prior = policy[addr]
+      const addr = (row/split)%depth
+      reg meta:[depth]Unsigned(bits=16*W):[wensize=W] = nil
+      reg origin:[depth]Unsigned(bits=W):[wensize=W]  = nil
+      const values  = meta[addr]
+      const history = origin[addr]
+      const prior   = policy[addr]
       if policySet%split == bank {
+        metadata    = values
+        reused      = history
         policyValue = prior
         if changePolicy != 0 {
-          policy[addr] = nextPolicy
+          policy[addr]                 = nextPolicy
+          meta[addr]#[metaWay*16..+16] = nextMeta
+          origin[addr]#[metaWay]       = nextOrigin
         }
       }
       if dst%split == bank {
@@ -174,6 +190,7 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
       for j in 0..<P {
         if rows[j]%split == bank {
           lookupTags[j] = block
+          metaRead[j]   = values
         }
       }
     }
@@ -251,7 +268,7 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   mut cold                      = true
   mut invalid                   = false
   mut selected:Unsigned(bits=b) = 0
-  reg poison:[S*W]U1                               = nil
+  reg poison:Unsigned(bits=S*W)                    = nil
   reg valid:Unsigned(bits=S*W):[reset_pin=reset]   = 0
   reg changed:Unsigned(bits=S*W):[reset_pin=reset] = 0
   mut next = valid
@@ -280,7 +297,7 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
       if served#[j] != 0 and read[j].valid != 0 and valid#[a] != 0 and lookupTags[j]#[i*width..+n] == read[j].key#[lo..+n] {
         ways[j]           = i
         result[j].valid   = 1
-        result[j].corrupt = poison[a]
+        result[j].corrupt = if rrip { U1(metaRead[j]#[(i*16 + 2)..+2] != 0) } else { poison#[a] }
         const code = lookupTags[j]#[i*width..+width]
         if parity {
           result[j].corrupt |= code#^[..]
@@ -321,23 +338,6 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   mut previous:U512 = 0
   if rrip {
     cassert(P == 2 and S == C.l2Sets and W == C.l2Ways)
-    const ds = storage<C>(
-      clock,
-      addr=ways[0]*S + rows[0],
-      tap=ways[1]*S + rows[1],
-      wr=pick*S + dst,
-      enable=put.valid,
-      lookup=result[0].valid,
-      data=put.bits,
-    )
-    previous       = ds.old
-    result[0].bits = ds.read
-    // S3 metadata accompanies its data to S5.
-    reg errors:U2:[reset_pin=reset] = 0
-    const meta = result[0].corrupt
-    result[0].corrupt = errors#[1] | ds.error
-    errors            = ((errors << 1) | meta)#[0..+2]
-    result[1].bits    = ds.debug
   } else {
     comptime const banks = if hashed { C.dBanks } else { C.iBanks }
     // Unusually wide instruction windows can need both ends of one bank.
@@ -365,21 +365,24 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
     }
   }
   selectedWay = pick
-  const old    = writeTags#[pick*width..+width]
-  const oldTag = old#[0..<n]
-  const oldKey = (oldTag << lo) | (put.key & ((1 << lo) - 1))
-  mut bad = poison[loc]
+  const old     = writeTags#[pick*width..+width]
+  const oldTag  = old#[0..<n]
+  const oldKey  = (oldTag << lo) | (put.key & ((1 << lo) - 1))
+  const oldMeta = metadata#[pick*16..+16]
+  mut bad = if rrip { U1(oldMeta#[2..+2] != 0) } else { poison#[loc] }
   if ecc {
     bad |= U1(old != encode<H=h, N=n>(data=oldTag))
   }
   victim   = (corrupt=bad, key=oldKey, bits=previous, valid=U1(put.valid != 0 and !hit and valid#[loc] != 0))
-  modified = changed#[loc]
+  modified = if rrip { oldMeta#[15] & valid#[loc] } else { changed#[loc] }
   if put.valid != 0 {
-    next#[loc]    = 1
-    changed#[loc] = dirty
-    poison[loc]   = put.corrupt
-    way           = pick
-    access        = dst
+    next#[loc] = 1
+    if !rrip {
+      changed#[loc] = dirty
+      poison#[loc]  = put.corrupt
+    }
+    way    = pick
+    access = dst
   }
   valid = next
   mut updated = policyValue
@@ -388,31 +391,42 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   }
   if rrip {
     reg selector:U10:[reset_pin=reset]                 = 512
-    reg origin:[S*W]U1                                 = nil
-    reg prefetched:[S*W]U1                             = nil
     reg initialized:Unsigned(bits=S):[reset_pin=reset] = 0
     // Reuse and prefetch history belong to the touched way. The first
     // ReleaseData after an allocation differs from one after a demand hit.
-    const cell   = access*W + way
+    const entry  = metadata#[way*16..+16]
     const write  = put.valid != 0
     const found  = if write { U1(hit) } else { U1(touched) }
-    const reuse  = found & origin[cell]
-    const pf     = if !write { hint } elif dirty != 0 { prefetched[cell] & found } else { refillHint }
+    const reuse  = found & reused#[way]
+    const pf     = if !write { hint } elif dirty != 0 { entry#[9] & found } else { refillHint }
     const refill = U1(write and dirty == 0)
     const kind   = (reuse << 3) | (dirty << 2) | (pf << 1) | refill
     const prior  = if initialized#[access] != 0 { policyValue } else { 0 }
     const change = repl.update<S=S, W=W, dynamic=C.l2DynamicRRIP>(state=prior, way, row=access, hit=found, invalid=U1(invalid), kind, selector)
     updated = change.next
     if touched or write {
-      origin[cell]         = found
       initialized#[access] = 1
       selector             = change.psel
-      if refill != 0 {
-        prefetched[cell] = refillHint
-      } elif pf == 0 {
-        prefetched[cell] = 0
-      }
     }
+    // Stored order follows SplittedSRAM_4. A release owns dirty data
+    // (TIP), a clean refill can be shared (BRANCH). A demand consumes
+    // a prefetch. Preserve the stored error bits when reading a hit.
+    const pfNext = if refill != 0 { refillHint } else { entry#[9] & pf & found }
+    mut record:U16 = entry
+    if write {
+      record          = 0
+      record#[15]     = dirty
+      record#[13..+2] = if dirty != 0 { 3 } else { 1 }
+      record#[12]     = U1(dirty == 0 and refillHint == 0)
+      record#[2]      = put.corrupt
+    } elif hint == 0 {
+      record#[12] = 1
+    }
+    record#[9] = pfNext
+    record#[4] = found
+    nextMeta   = record
+    metaWay    = way
+    nextOrigin = found
   } else {
     for level in 0..<b {
       const node = (1 << level) - 1 + (way >> (b - level))
@@ -422,4 +436,61 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   policySet    = access
   nextPolicy   = updated
   changePolicy = U1((hashed or rrip) and (touched or put.valid != 0))
+}
+
+// Directory and DataStorage are siblings inside a slice. Only the data
+// response and its error status traverse S4 and S5. Way selection,
+// replacement and the displaced tag are available at S3.
+pub mod L2Arrays<C=cfg.standard>(
+  clock:Clock,
+  dirty:U1,
+  drop:line.Query,
+  hint:U1,
+  occupied:Unsigned(bits=C.l2Ways),
+  put:line.Block,
+  read:[2]line.Query,
+  refillHint:U1,
+  reset:Reset,
+) -> (
+  hitWay:Unsigned(bits=std.clog2(C.l2Ways))@[],
+  writeWay:Unsigned(bits=std.clog2(C.l2Ways))@[],
+  modified:U1@[],
+  result:[2]line.Block@[],
+  victim:line.Block@[],
+) {
+  comptime const s = C.l2Sets
+  const masks:[2]U64 = 0
+  const directory    = Directory<C=C, P=2, S=s, W=C.l2Ways, rrip=true>(
+    clock,
+    dirty,
+    drop,
+    hint,
+    masks,
+    occupied,
+    put,
+    read,
+    refillHint,
+    refillWay=0,
+    reset,
+  )
+  const ds           = storage<C>(
+    clock,
+    addr=directory.hitWay*s + (read[0].key/C.l2Banks)%s,
+    tap=directory.otherWay*s + (read[1].key/C.l2Banks)%s,
+    wr=directory.writeWay*s + (put.key/C.l2Banks)%s,
+    enable=put.valid,
+    lookup=directory.result[0].valid,
+    data=put.bits,
+  )
+  hitWay      = directory.hitWay
+  writeWay    = directory.writeWay
+  modified    = directory.modified
+  victim      = directory.victim
+  victim.bits = ds.old
+  result      = directory.result
+  reg errors:U2:[reset_pin=reset] = 0
+  result[0].bits    = ds.read
+  result[0].corrupt = errors#[1] | ds.error
+  errors            = ((errors << 1) | directory.result[0].corrupt)#[0..+2]
+  result[1].bits    = ds.debug
 }
