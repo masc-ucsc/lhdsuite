@@ -178,7 +178,8 @@ handwritten Pyrope blocks can replace logic inside the generated XiangShan
 parents. It compiles the replacements with LHD, then compares two split-RTL
 assemblies with LHD LEC and cvc5. Shared Chisel parents still implement
 the rest of the pipeline. These results apply to the substitutions in
-[the matrix](sim2/reference/hierarchy-lec.csv). They leave the independent
+[the original matrix](sim2/reference/hierarchy-lec.csv) and
+[the expanded matrix](sim2/reference/hierarchy-expanded.csv). They leave the independent
 WideCore implementation and whole-core timing open.
 
 Build from the same clean XiangShan revision as the block tests
@@ -195,14 +196,23 @@ done
 ```
 
 Pass an existing split RTL directory with `--rtl` to skip elaboration.
-Append module names to run selected cases. Use `--bound N` to change the
-number of cycles after reset for stateful substitutions. The integer
-checks request a full proof. As in the block runner, timeouts are
+Append module names to run selected cases. By default LHD chooses its
+engine per cone. Mixed paths require at least four cycles after reset.
+Use `--bound N` to force BMC and `--budget N` to change the solver work
+budget. L2 paths default to ten cycles. Combinational checks require a
+full proof in automatic mode. As in the block runner, timeouts are
 inconclusive. An unexpected counterexample, a tool error, a weaker bound,
 a trusted definition or an ignored memory fails the check. In a fresh
-work directory `--mutations` adds three negative controls, each requiring a
-counterexample. They invert the FS-off, predicted-taken and fast-replay
-ready inputs separately. These controls are excluded from the matrix.
+work directory `--mutations` adds six negative controls, each requiring a
+counterexample. They separately invert FS-off, predicted-taken, fast-replay
+ready, tag ECC valid, snapshot enqueue and probe ready. All six produced
+counterexamples in both presets. Naming `Dispatch` with `--mutations` adds
+a seventh control that inverts the first scoreboard response. The
+exhaustive search exhausted its budget on DefaultConfig. LHD's
+`quick-check` found concrete differences at issue queue inputs on step
+one in MinimalConfig and step three in DefaultConfig. Only this injected
+fault uses sampling. A timeout cannot satisfy a negative control.
+These controls are excluded from the matrix.
 
 Both presets have eight decode lanes. MinimalConfig reduces the ROB from
 160 to 48 entries and the physical store queue from 64 to 16. The runner
@@ -236,6 +246,78 @@ for a combinational proof. This round-trip check covers 3,398 connected
 child pins in MinimalConfig and 3,563 in DefaultConfig. It exercises the
 compiler and the port map independently of the handwritten substitutions.
 
+
+### Extended hierarchy
+
+The expanded matrix has 46 checks across two presets. Four have full
+proofs and 26 have bounded proofs. The remaining 16 are inconclusive.
+The `cycles` column reports the established depth. The `bmc_bound`
+column gives the requested depth when forcing bounded model checking.
+
+Use separate work directories for each comparison. Set `rtl` to either
+preset's unmodified split RTL directory. For example, run
+
+```bash
+run_lec() {
+  out=$1
+  shift
+  python3 -B sim2/reference/hierarchy_lec.py "$work/$out" --rtl "$rtl" --jobs 3 "$@"
+}
+run_lec vtype --budget 360 VTypeGen
+run_lec fetch IBuffer Frontend
+run_lec core --budget 600 XSCore
+run_lec narrow --focused-only --bound 4 --budget 600 XSCore
+run_lec replacement --bound 4 ICache
+run_lec short --bound 2 ICache
+run_lec frontend --extended --budget 24 Frontend
+run_lec dispatch --budget 360 BusyTable Dispatch CtrlBlock DCache
+run_lec recovery --budget 360 --bound 10 StdFreeList Rename
+run_lec parents --extended --budget 600 Backend MemBlock XSCore
+run_lec combined --extended --cut-icache --budget 360 XSCore
+run_lec larger --extended --cut-icache --budget 900 XSCore
+run_lec arb --focused-only MSHRCtl Slice
+run_lec queue --budget 60 MSHRCtl Slice
+run_lec controls --budget 360 --mutations BusyTable
+run_lec scoreboard --budget 360 --mutations Dispatch
+```
+
+* The standalone eight-lane VTypeGen passed six cycles after reset.
+  The reference and implementation files each matched byte for byte
+  across presets. Each run checked them independently. The instruction
+  buffer and Frontend passed independently at the same depth.
+* The integer BusyTable replacement computes every busy-bit update and
+  all 16 read responses, including same-cycle allocation bypass. The
+  Chisel register enables, masks and load dependency pipeline remain.
+  Both sizes (64 and 224 physical registers) passed full proofs at
+  BusyTable and Dispatch.
+* Rename includes four free lists and replaces their entire snapshot
+  rings. Two successive partial flushes exposed a difference on cycle eight.
+  After the head, an empty interior slot could incorrectly win the new
+  enqueue pointer. The fix matches the Chisel priority and fallback.
+  Verilator reproduced the mismatch before the fix and agreement after it.
+  The directed regression is in [snapshot.prp](sim2/snapshot.prp).
+  Both Rename checks then passed ten cycles. CtrlBlock combines these
+  rings with dispatch and passes six cycles inside Backend.
+* The DCache paths replace tag ECC detection, correction and the cache
+  management unit. MemBlock also includes the three load replay paths.
+  Both DCache and extended MemBlock passed six cycles. The ICache path
+  replaces the paired-bank replacement policy at 64 or 256 sets.
+  Even a two-cycle bound exhausted the budget on both presets.
+* The original XSCore substitutions passed six cycles in both presets.
+  The extended run includes CtrlBlock, ICache and DCache under the
+  three parent interfaces. Use `--cut-icache` with `--extended` to keep
+  IBuffer and IFU together while exposing ICache at the original boundary.
+  The combined path exhausted the budget in both presets with ICache
+  included. Keeping ICache outside the boundary also exhausted the
+  360-unit budget. DefaultConfig reached 26 of 54 definitions at 900
+  units. The corresponding MinimalConfig run was stopped after 30
+  minutes without a solver verdict. This is the one `wall-timeout` in
+  the expanded matrix. The parent checks overlap with these runs.
+* In CoupledL2 the focused MSHRCtl and Slice cases replace MSHR selection
+  and probe arbitration, including payload, valid and backpressure. They
+  retain the Chisel probe queue and pass ten cycles. The broader checks
+  replace SourceB including the queue. Missing cycle counts on timeout
+  indicate that no proof depth was established.
 
 ### L2 arbitration, replay and recovery
 
