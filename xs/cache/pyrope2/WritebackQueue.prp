@@ -1,38 +1,145 @@
 const line = import("Line")
 const cfg  = import("../../common/pyrope2/XSConfig")
 
-// Voluntary L1 releases keep ownership of the block until ReleaseAck.
-// The data already reaches L2 through the write-through store port.
-// Compare full physical lines, independently of the folded set index.
+pub type Source<C>   = Unsigned(bits=C.sourceBits)
+pub type Ack<C>      = (valid:U1, source:Source<C>)
+pub type Transfer<C> = (valid:U1, key:line.Key, source:Source<C>, last:U1, dirty:U1, data:Unsigned(bits=8*C.beatBytes))
+
+// WritebackEntry owns the line from allocation through ReleaseAck.
+// Data arrives one edge after allocation. TLArbiter.lowest locks a
+// multi-beat release even if a lower entry becomes ready meanwhile.
 pub mod WritebackQueue<C=cfg.standard, P=4>(
+  ack:[C.channels]Ack<C>,
   clock:Clock,
-  release:line.Query,
+  dirty:U1,
+  ready:Unsigned(bits=C.channels),
+  release:line.Block,
   request:[P]line.Query,
-  reserved:U1=0,
+  reserved:U1,
   reset:Reset,
-) -> (available:U1@[], blocked:Unsigned(bits=P)@[]) {
+) -> (
+  available:U1@[],
+  accepted:U1@[],
+  blocked:Unsigned(bits=P)@[],
+  send:[C.channels]Transfer<C>@[],
+  occupancy:Unsigned(bits=std.clog2(C.releaseEntries + 1))@[],
+) {
   comptime const n     = C.releaseEntries
-  comptime const delay = C.releaseCycles
-  reg keys:[n]line.Key                                              = nil
-  reg left:[n]Unsigned(bits=std.clog2(delay + 1)):[reset_pin=reset] = 0
+  comptime const b     = if n > 1 { std.clog2(n) } else { 1 }
+  comptime const beats = 64/C.beatBytes
+  comptime const width = 8*C.beatBytes
+  comptime const base  = C.misses + 1
+  cassert(base + n <= 1 << C.sourceBits)
+  reg keys:[n]line.Key                            = nil
+  reg payload:[n]U512                             = nil
+  reg live:Unsigned(bits=n):[reset_pin=reset]     = 0
+  reg waiting:Unsigned(bits=n):[reset_pin=reset]  = 0
+  reg prepare:Unsigned(bits=n):[reset_pin=reset]  = 0
+  reg modified:Unsigned(bits=n)                   = nil
+  reg held:U512                                   = nil
+  reg beat:[n]Unsigned(bits=std.clog2(beats + 1)) = nil
   mut free:Unsigned(bits=std.clog2(n + 1)) = 0
-  mut room                                 = false
+  mut duplicate                            = false
+  mut slot:Unsigned(bits=b)                = 0
   mut conflict:Unsigned(bits=P)            = 0
+  mut next                                 = live
+  mut responding                           = waiting
   for i in 0..<n {
-    if left[i] != 0 {
+    if live#[i] == 0 {
+      if free == 0 {
+        slot = i
+      }
+      free += 1
+    } else {
+      duplicate = duplicate or keys[i] == release.key
       for j in 0..<P {
         conflict#[j] |= request[j].valid & U1(request[j].key == keys[i])
       }
-      left[i] = (left[i] - 1)#[0..<std.clog2(delay + 1)]
-    } else {
-      free += 1
-      if !room and release.valid != 0 {
-        room    = true
-        keys[i] = release.key
-        left[i] = delay
+      for j in 0..<C.channels {
+        if waiting#[i] != 0 and ack[j].valid != 0 and ack[j].source == base + i and keys[i]%C.channels == j {
+          next#[i]       = 0
+          responding#[i] = 0
+        }
       }
     }
   }
-  available = U1(free > reserved + release.valid)
+  occupancy = (n - free)#[0..<std.clog2(n + 1)]
   blocked   = conflict
+  available = U1(free > reserved + release.valid)
+  accepted  = U1(release.valid != 0 and free != 0 and !duplicate)
+  for j in 0..<C.channels {
+    reg locked:U1:[reset_pin=reset] = 0
+    reg owner:Unsigned(bits=b)      = nil
+    mut found                  = false
+    mut index:Unsigned(bits=b) = 0
+    for i in 0..<n {
+      if !found and live#[i] != 0 and waiting#[i] == 0 and prepare#[i] == 0 and keys[i]%C.channels == j and (locked == 0 or owner == i) {
+        index = i
+        found = true
+      }
+    }
+    const last = modified#[index] == 0 or beat[index] == beats - 1
+    send[j] = (
+      valid=U1(found),
+      key=keys[index],
+      source=base + index,
+      last=U1(last),
+      dirty=modified#[index],
+      data=payload[index]#[beat[index]*width..+width],
+    )
+    if found {
+      owner  = index
+      locked = U1(!last or ready#[j] == 0)
+      if ready#[j] != 0 {
+        if last {
+          responding#[index] = 1
+        } else {
+          beat[index] = (beat[index] + 1)#[0..<std.clog2(beats + 1)]
+        }
+      }
+    }
+  }
+  for i in 0..<n {
+    if prepare#[i] != 0 {
+      payload[i] = held
+    }
+  }
+  prepare = 0
+  if accepted != 0 {
+    held            = release.bits
+    keys[slot]      = release.key
+    modified#[slot] = dirty
+    next#[slot]     = 1
+    prepare#[slot]  = 1
+    beat[slot]      = 0
+  }
+  live    = next
+  waiting = responding
+}
+
+// The host L1 writes through to L2. Only ownership and bus occupancy
+// travel here. A stalled D channel holds the acknowledgment by source.
+pub mod ReleasePath<C=cfg.standard>(
+  busy:Unsigned(bits=C.channels),
+  clock:Clock,
+  reset:Reset,
+  send:[C.channels]Transfer<C>,
+) -> (ack:[C.channels]Ack<C>@[], ready:Unsigned(bits=C.channels)@[]) {
+  comptime const depth = C.releaseCycles - 2
+  cassert(depth >= 1)
+  for j in 0..<C.channels {
+    reg valid:Unsigned(bits=depth):[reset_pin=reset] = 0
+    reg ids:[depth]Source<C>                         = nil
+    const advance = busy#[j] == 0 or valid#[depth - 1] == 0
+    ready#[j] = U1(advance)
+    ack[j]    = (valid=valid#[depth - 1] & (busy#[j] ^ 1), source=ids[depth - 1])
+    if advance {
+      valid = ((valid << 1) | (send[j].valid & send[j].last))#[0..<depth]
+      for i in 0..<(depth - 1) {
+        comptime const k = depth - 1 - i
+        ids[k] = ids[k - 1]
+      }
+      ids[0] = send[j].source
+    }
+  }
 }

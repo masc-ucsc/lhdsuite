@@ -1,0 +1,151 @@
+const cfg  = import("../common/pyrope2/XSConfig")
+const line = import("../cache/pyrope2/Line")
+const b    = import("../frontend/pyrope2/Bpu")
+const fdip = import("../frontend/pyrope2/PredictionQueue")
+const file = import("../cache/pyrope2/MissFile.MissFile")
+
+pub mod fdipTest(
+  clock:Clock,
+  reset:Reset,
+  pc:U64,
+  run:U1,
+  redirect:U1,
+  consume:U1,
+  ready:U1,
+  jump:U1,
+  target:U64,
+) -> (have:U1@[], hint:U58@[], issue:U1@[], pos:U5@[], predict:U64@[], valid:U1@[]) {
+  const C = cfg.params(ftqSize=4, ftqPrefetchDepth=3)
+  const candidate:b.Candidate<C> = (attr=1, hit=jump, position=20, strong=0, taken=jump, target=0x2000)
+  const prediction:fdip.Prediction<C> = (
+    ahead=0,
+    base=0,
+    full=candidate,
+    guess=candidate,
+    matches=0,
+    provided=0,
+    quick=candidate,
+    stack=0,
+    strong=0,
+  )
+  const q = fdip.PredictionQueue<C>(clock, reset, running=run, prediction, pfReady=ready, pc, consume, taken=0, redirect, target, restore=0)
+  reg oldpredict:U64 = nil
+  predict    = oldpredict
+  oldpredict = q.start
+  reg oldissue:U1 = nil
+  issue    = oldissue
+  oldissue = q.produce
+  reg oldvalid:U1 = nil
+  valid    = oldvalid
+  oldvalid = q.valid
+  reg oldhint:U58 = nil
+  hint    = oldhint
+  oldhint = q.hints[0].key
+  reg oldhave:U1 = nil
+  have    = oldhave
+  oldhave = q.hints[0].valid
+  reg oldpos:U5 = nil
+  pos    = oldpos
+  oldpos = q.out.full.position
+}
+
+test fdipTest.lookahead {
+  mut d = fdipTest
+  tick 13 {
+    d.reset    = clock == 0
+    d.run      = U1(clock != 0)
+    d.redirect = U1(clock == 1 or clock == 9)
+    d.target   = if clock == 1 { 0x1020 } elif clock == 9 { 0xfe0 } else { 0x1060 }
+    d.pc       = if clock == 7 { 0x1040 } else { 0x1020 }
+    d.jump     = U1(clock == 2)
+    d.consume  = U1(clock == 7)
+    d.ready    = U1(clock >= 5)
+    step
+    if clock == 2 {
+      assert(d.predict == 0x1020 and d.have == 1 and d.issue == 1)
+    }
+    if clock >= 3 and clock <= 5 {
+      assert(d.valid == 1 and d.have == 1 and d.hint == 64)
+      assert(d.predict == 0x2000 + 64*(clock - 3))
+    }
+    if clock == 6 {
+      assert(d.issue == 0 and d.hint == 65)
+    }
+    if clock == 7 {
+      assert(d.pos == 4 and d.hint == 128)
+    }
+    if clock == 8 {
+      assert(d.predict == 0x1060 and d.valid == 1)
+    }
+    if clock == 10 {
+      assert(d.predict == 0xfe0 and d.hint == 63)
+    }
+    if clock == 11 {
+      assert(d.predict == 0x1000 and d.hint == 64)
+    }
+    if clock == 12 {
+      assert(d.hint == 65)
+    }
+  }
+}
+
+pub mod cancelFetch(
+  clock:Clock,
+  reset:Reset,
+  offer:U1,
+  cancel:U1,
+  grant:U1,
+  demand:U1,
+) -> (accepted:U1@[], discard:U1@[], duplicate:U1@[], pending:U3@[], sent:U1@[]) {
+  mut miss:[1]line.Query = nil
+  miss[0] = (key=3, valid=demand)
+  const q = file<N=4, P=1, delay=2, pf=2, ports=1, separate=true>(
+    clock,
+    reset,
+    cancel,
+    grant=(key=3, valid=grant),
+    hint=(key=3, valid=offer),
+    miss,
+  )
+  reg oldsent:U1 = nil
+  sent    = oldsent
+  oldsent = q.issue[0].valid
+  reg oldpending:U3 = nil
+  pending    = oldpending
+  oldpending = q.pending
+  reg olddiscard:U1 = nil
+  discard    = olddiscard
+  olddiscard = q.discard
+  reg oldaccepted:U1 = nil
+  accepted    = oldaccepted
+  oldaccepted = q.handled
+  reg oldduplicate:U1 = nil
+  duplicate    = oldduplicate
+  oldduplicate = q.duplicateHint
+}
+
+test cancelFetch.outstanding {
+  mut d = cancelFetch
+  tick 14 {
+    d.reset  = clock == 0
+    d.offer  = U1(clock == 1 or clock == 3)
+    d.cancel = U1(clock == 2 or clock == 6 or clock == 10)
+    d.grant  = U1(clock == 8 or clock == 12)
+    d.demand = U1(clock >= 7 and clock <= 9)
+    step
+    if clock == 3 or clock == 9 or clock == 13 {
+      assert(d.pending == 0)
+    }
+    if clock == 5 {
+      assert(d.sent == 1 and d.duplicate != 0)
+    }
+    if clock == 7 or clock == 8 {
+      assert(d.sent != 0 and d.duplicate == 0 and d.accepted == 0)
+    }
+    assert(d.discard == U1(clock == 8))
+    assert(d.accepted == U1(clock == 9))
+    if clock == 11 {
+      assert(d.sent == 1)
+    }
+  }
+}

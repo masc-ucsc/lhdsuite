@@ -1,3 +1,4 @@
+const fdip  = import("PredictionQueue")
 const ifu   = import("IfuPipe.IfuPipe")
 const line  = import("../../cache/pyrope2/Line")
 const cfg   = import("../../common/pyrope2/XSConfig")
@@ -30,7 +31,7 @@ type Block<C>      = (
   override:U1,
   miss:U1,
 )
-type Lane<C>       = (position:b.Position<C>, endOffset:b.Position<C>, kind:U2, action:U2, direct:U64, fault:U1)
+type Lane<C>       = (last:U1, position:b.Position<C>, endOffset:b.Position<C>, kind:U2, action:U2, direct:U64, fault:U1)
 
 // Select the earliest taken branch. The same packet may have different
 // cut points in S1, S2 and S3. Always stop at an unconditional jump.
@@ -56,7 +57,7 @@ comb predict<C>(guess:b.Candidate<C>, lanes:[C.decodeWidth]Lane<C>, pc:U64, repa
           out.target = guess.target
         }
       }
-      stop = hit or jump or e.fault != 0
+      stop = hit or jump or e.fault != 0 or e.last != 0
     }
   }
   p = out
@@ -78,6 +79,8 @@ pub mod FetchPipeline<C=cfg.standard>(
   reset:Reset,
   ready:U1,
   fetchReady:U1,
+  running:U1=1,
+  pfReady:U1=1,
   packet:Unsigned(bits=32*C.decodeWidth),
   available:Unsigned(bits=std.clog2(C.decodeWidth*4 + 1)),
   arch:[C.retireWidth]u.Retire<C>,
@@ -113,13 +116,13 @@ pub mod FetchPipeline<C=cfg.standard>(
   wire override2:U1              = nil
   wire override3:U1              = nil
   wire first:micro.Prediction<C> = nil
-  const late:Prediction<C> = s3.late
-  const ret = ras<C>(clock, reset, arch, flush, first, second=second.cfi, third=late.cfi, fire1, fire2, fire3, override2, override3)
-  const returning = C.ras and late.cfi.action == micro.pop
-  const actual = if returning { ret.late } else { late.target }
-  const start = (late.cfi.start#sext[0..<C.vaBits] << 1)#[0..+64]
-  const taken3 = U1(returning or late.taken != 0)
-  const fast:btb.Update<C> = (
+  const late:Prediction<C>   = s3.late
+  const ret                  = ras<C>(clock, reset, arch, flush, first, second=second.cfi, third=late.cfi, fire1, fire2, fire3, override2, override3)
+  const returning            = C.ras and late.cfi.action == micro.pop
+  const actual               = if returning { ret.late } else { late.target }
+  const start                = (late.cfi.start#sext[0..<C.vaBits] << 1)#[0..+64]
+  const taken3               = U1(returning or late.taken != 0)
+  const fast:btb.Update<C>   = (
     attr=(late.cfi.action << 2) | late.kind,
     position=late.cfi.position,
     start=start,
@@ -127,7 +130,7 @@ pub mod FetchPipeline<C=cfg.standard>(
     target=actual,
     valid=fire3,
   )
-  const meta:q.Meta<C> = (
+  const meta:q.Meta<C>       = (
     base=s3.base,
     branch=fast,
     conditional=s3.conditional,
@@ -161,13 +164,30 @@ pub mod FetchPipeline<C=cfg.standard>(
     meta,
     packet=response,
   )
-  hints = queue.hints
+  wire upcoming:U64                  = nil
+  wire restored:b.History<C>         = nil
+  wire prediction:fdip.Prediction<C> = nil
+  wire firstTaken:U1                 = nil
+  const bp = fdip.PredictionQueue<C>(
+    clock,
+    reset,
+    running,
+    prediction,
+    pfReady,
+    pc=ip,
+    consume=fire1,
+    taken=firstTaken,
+    redirect=flush | override2 | override3,
+    target=upcoming,
+    restore=restored,
+  )
+  hints = bp.hints
   const advance = flush == 0 and (valid3 == 0 or (ret.ready != 0 and queue.space != 0))
   fire3     = U1(advance and valid3 != 0)
   override3 = U1(fire3 != 0 and (s3.override != 0 or actual != s3.previous))
   fire2     = U1(advance and valid2 != 0 and override3 == 0)
   override2 = fire2 & s2.override
-  fire1     = U1(advance and queue.predictReady != 0 and fetchReady != 0 and override3 == 0 and override2 == 0)
+  fire1     = U1(advance and bp.valid != 0 and queue.predictReady != 0 and fetchReady != 0 and override3 == 0 and override2 == 0)
   const responsePipe = ifu<C>(clock, reset, flush, ready, valid=queue.valid, packet=queue.out, tag=queue.tag)
   const delivered    = responsePipe.out
   availableSlot = responsePipe.accept
@@ -199,19 +219,18 @@ pub mod FetchPipeline<C=cfg.standard>(
     entries[i] = unpacked[i%w]
   }
 
-  wire upcoming:U64 = nil
   const lookup = fire1 | override2 | override3 | flush
-  const tiny   = btb.MicroBtb<C>(clock, reset, lookup, consume=fire1, start=upcoming, fast, resolve)
+  const tiny   = btb.MicroBtb<C>(clock, reset, lookup=bp.lookup, consume=bp.produce, start=bp.upcoming, fast, resolve)
   mut trainAhead:btb.Update<C> = fast
   trainAhead.valid = fire3 & s3.linked
   const abtb                 = ahead<C>(
     clock,
     reset,
-    start=ip,
-    index,
-    enable=linked,
-    read=fire1,
-    readIndex=b.ahead<C>(pc=ip, history),
+    start=bp.start,
+    index=bp.index,
+    enable=bp.linked,
+    read=bp.produce,
+    readIndex=b.ahead<C>(pc=bp.start, history=bp.history),
     update=s3.index,
     fast=trainAhead,
   )
@@ -224,8 +243,8 @@ pub mod FetchPipeline<C=cfg.standard>(
   if useStack {
     guess.target = ret.early
   }
-  const table = main<C>(clock, reset, start=ip, train=queue.train, hold)
-  const dir   = tage.Tage<C>(clock, reset, start=ip, history, lookup=fire1, train=queue.train, ways=table.ways)
+  const table = main<C>(clock, reset, start=bp.start, train=queue.train, hold)
+  const dir   = tage.Tage<C>(clock, reset, start=bp.start, history=bp.history, lookup=bp.produce, train=queue.train, ways=table.ways)
   hold = dir.conflict
   const empty:b.Candidate<C> = (attr=0, hit=0, position=0, strong=0, taken=0, target=0)
   mut quick:b.Candidate<C> = empty
@@ -257,6 +276,18 @@ pub mod FetchPipeline<C=cfg.standard>(
     quick = guess
     full  = guess
   }
+  prediction = (
+    guess=guess,
+    quick=quick,
+    full=full,
+    matches=matches,
+    base=base,
+    strong=strong,
+    provided=U1(provided),
+    stack=U1(useStack),
+    ahead=early.hit,
+  )
+  const saved = bp.out
   mut offset:Unsigned(bits=std.clog2(w*4 + 1)) = 0
   mut lanes:[w]Lane<C>                         = nil
   mut cond:q.Mask<C>                           = 0
@@ -271,6 +302,8 @@ pub mod FetchPipeline<C=cfg.standard>(
     offset += if short { 2 } else { 4 }
     const err = offset > available
     lanes[i]   = (
+      // A decode window must not consume a CFI belonging to the next prediction.
+      last=U1(ip + offset >= bp.endPC),
       action=info.ras,
       direct=(addr + info.offset#sext[0..+(C.vaBits + 1)])#[0..+64],
       endOffset=end#[0..<bits],
@@ -281,9 +314,9 @@ pub mod FetchPipeline<C=cfg.standard>(
     cond#[pos] = U1(info.kind == pd.conditional and !err)
     errors#[i] = U1(err)
   }
-  const one:Prediction<C>   = predict<C>(guess, lanes, pc=ip, repair=0).p
-  const two:Prediction<C>   = predict<C>(guess=quick, lanes, pc=ip, repair=0).p
-  const three:Prediction<C> = predict<C>(guess=full, lanes, pc=ip, repair=1).p
+  const one:Prediction<C>   = predict<C>(guess=saved.guess, lanes, pc=ip, repair=0).p
+  const two:Prediction<C>   = predict<C>(guess=saved.quick, lanes, pc=ip, repair=0).p
+  const three:Prediction<C> = predict<C>(guess=saved.full, lanes, pc=ip, repair=1).p
   const changed             = different<C>(a=one, other=two)
   const endPos              = ((ip%C.halfwords)/2 + three.endOffset)#[0..<bits]
   const selected            = if changed != 0 { two.target } else { one.target }
@@ -296,33 +329,35 @@ pub mod FetchPipeline<C=cfg.standard>(
     index=index,
     linked=linked,
     data=packet,
-    matches=matches,
-    base=base,
-    strong=strong,
+    matches=saved.matches,
+    base=saved.base,
+    strong=saved.strong,
     conditional=cond & ((1 << (endPos + 1)) - 1)#[0..<C.halfwords],
     faults=errors & ((1 << three.size) - 1)#[0..<C.halfwords],
     previous=selected,
     override=changed,
-    miss=U1(three.taken != 0 and (full.hit == 0 or full.position != three.cfi.position)),
+    miss=U1(three.taken != 0 and (saved.full.hit == 0 or saved.full.position != three.cfi.position)),
   )
-  first    = one.cfi
-  upcoming = if flush != 0 { restart } elif override3 != 0 { actual } elif override2 != 0 { second.target } else { one.target }
-  events   = (fire1 & one.taken)
-    | (U1(fire1 != 0 and one.taken != 0 and useStack) << 1)
+  firstTaken = one.taken
+  first      = one.cfi
+  upcoming   = if flush != 0 { restart } elif override3 != 0 { actual } elif override2 != 0 { second.target } else { one.target }
+  events     = (fire1 & one.taken)
+    | (U1(fire1 != 0 and one.taken != 0 and saved.stack != 0) << 1)
     | (override3 << 2)
     | (U1(fire3 != 0 and returning) << 3)
-    | (U1(fire1 != 0 and early.hit != 0 and one.taken != 0) << 4)
-    | (U1(fire1 != 0 and matches != 0) << 5)
-    | (U1(fire1 != 0 and provided) << 6)
+    | (U1(fire1 != 0 and saved.ahead != 0 and one.taken != 0) << 4)
+    | (U1(fire1 != 0 and saved.matches != 0) << 5)
+    | (U1(fire1 != 0 and saved.provided != 0) << 6)
     | (override2 << 7)
     | (hold << 8)
+  const old   = if override3 != 0 { s3.history } elif override2 != 0 { s2.history } else { history }
+  const pos   = if override3 != 0 { late.cfi.position } elif override2 != 0 { second.cfi.position } else { one.cfi.position }
+  const taken = if override3 != 0 { taken3 } elif override2 != 0 { second.taken } else { one.taken }
+  restored = if flush != 0 { queue.restore } else { b.advance<C>(history=old, start=source, position=pos, taken, target=upcoming) }
   if lookup != 0 {
-    const old   = if override3 != 0 { s3.history } elif override2 != 0 { s2.history } else { history }
-    const pos   = if override3 != 0 { late.cfi.position } elif override2 != 0 { second.cfi.position } else { one.cfi.position }
-    const taken = if override3 != 0 { taken3 } elif override2 != 0 { second.taken } else { one.taken }
     index   = b.ahead<C>(pc=source, history=old)
     linked  = flush ^ 1
-    history = if flush != 0 { queue.restore } else { b.advance<C>(history=old, start=source, position=pos, taken, target=upcoming) }
+    history = restored
     ip      = upcoming
   }
   if advance or flush != 0 {

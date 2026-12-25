@@ -11,6 +11,7 @@ pub mod SharedL2<C=cfg.standard, words=512>(
   load:U1,
   slot:Unsigned(bits=std.clog2(words)),
   word:U64,
+  inspect:U1=0,
   iHint:U1,
   dHint:Unsigned(bits=C.channels),
   fetch:line.Query,
@@ -23,6 +24,7 @@ pub mod SharedL2<C=cfg.standard, words=512>(
   conflict:U1@[],
   dFill:line.Block@[],
   hit:U1@[],
+  iAccepted:U1@[],
   iFill:line.Block@[],
   invalidate:line.Query@[],
   miss:U1@[],
@@ -41,14 +43,25 @@ pub mod SharedL2<C=cfg.standard, words=512>(
   wire allow:Unsigned(bits=n) = nil
   mut pending:Unsigned(bits=n) = 0
   wire ack:Unsigned(bits=2*n) = nil
+  mut last:Unsigned(bits=n)   = 0
   mut offers:Unsigned(bits=n) = 0
   mut owners:[n]U2            = 0
   mut blocks:[n]line.Block    = nil
   mut i:line.Block            = line.empty
   mut d:line.Block            = line.empty
 
+  // MemBlock.ICacheBuffer has two return stages. MissUnit installs
+  // the assembled line one edge after lastFire. Keep these slots in
+  // the duplicate check until delivery or cancellation.
+  reg flight:[3]line.Block        = nil
+  reg active:U3:[reset_pin=reset] = 0
+  mut returning = false
+  for j in 0..<3 {
+    returning = returning or (active#[j] != 0 and flight[j].key == fetch.key)
+  }
   const host:line.Key = ((C.resetVector >> 6) + (slot >> 3))#[0..+58]
   readback   = 0
+  iAccepted  = 0
   invalidate = probe
   snoop      = line.empty
   writeback  = 0
@@ -56,7 +69,7 @@ pub mod SharedL2<C=cfg.standard, words=512>(
   hit        = 0
   conflict   = 0
   for bank in 0..<n {
-    const wantI = fetch.valid != 0 and fetch.key%n == bank
+    const wantI = !returning and fetch.valid != 0 and fetch.key%n == bank
     mut hint:U1        = 0
     mut req:line.Query = line.idle
     for j in 0..<C.channels {
@@ -81,6 +94,7 @@ pub mod SharedL2<C=cfg.standard, words=512>(
       clock,
       reset,
       host,
+      inspect=U1(inspect != 0 and host%n == bank),
       word,
       allow=allow#[bank],
       request=req,
@@ -92,11 +106,13 @@ pub mod SharedL2<C=cfg.standard, words=512>(
       probe=drop,
       store=replace,
     )
+    iAccepted      |= U1(wantI and fetch.key == req.key) & part.accepted
     wake[bank]     = part.wake
     blocks[bank]   = part.response
     pending#[bank] = part.waiting
     offers#[bank]  = part.offer
     owners[bank]   = part.owners
+    last#[bank]    = part.finalBeat
     conflict       |= part.bankBusy
     if part.evict.valid != 0 {
       invalidate = part.evict
@@ -120,26 +136,58 @@ pub mod SharedL2<C=cfg.standard, words=512>(
       rank   = order
     }
   }
-  // Route the final beat by saved client, even after the L1 selector
-  // rotates to another pending request. Backpressure holds the last beat.
+  // TLArbiter.roundRobin masks indices at or above the last winner.
+  // Search down from the next lower index, wrapping to the top.
+  // Separate I and D arbiters lock a winning slice until its final
+  // beat. Arbitration uses the saved destination before cancellation.
   mut consumed:Unsigned(bits=2*n) = 0
-  // Arbitrate the destination before late cancellation by a store
-  // or probe. The data SRAM address must not depend on its ECC result.
-  mut selected = false
-  for k in 0..<n {
-    const bank = (cursor + k)%n
-    if owners[bank]#[1] != 0 and i.valid == 0 {
-      i                     = blocks[bank]
-      consumed#[bank*2 + 1] = iGrant
-    }
-    if offers#[bank] != 0 and !selected {
-      selected          = true
-      d                 = blocks[bank]
-      consumed#[bank*2] = dGrant
+  wire advance:U1 = nil
+  reserve = 0
+  for client in 0..<2 {
+    reg cursorD:Unsigned(bits=bits):[reset_pin=reset] = n - 1
+    reg locked:U1:[reset_pin=reset]                   = 0
+    const pointer = cursorD
+    const fixed   = locked
+    mut chosen = false
+    for k in 0..<n {
+      const bank = (pointer + n - k)%n
+      if !chosen and (k == 0 or fixed == 0) and owners[bank]#[client] != 0 {
+        chosen = true
+        const final     = last#[bank] != 0
+        const item      = blocks[bank]
+        const allowBeat = if client == 0 { dGrant } else { advance }
+        const accept    = !final or item.valid == 0 or allowBeat != 0
+        consumed#[bank*2 + client] = U1(accept)
+        if client == 0 {
+          d       = item
+          reserve = offers#[bank]
+        } else {
+          i = item
+        }
+        locked  = U1(!(final and accept))
+        cursorD = if final and accept { (bank + n - 1)%n } else { bank }
+      }
     }
   }
-  reserve = U1(selected)
-  ack     = consumed
+  ack = consumed
+  mut kept = active
+  for j in 0..<3 {
+    const key = flight[j].key
+    if (invalidate.valid != 0 and key == invalidate.key) or (store.valid != 0 and key == store.key) {
+      kept#[j] = 0
+    }
+  }
+  iFill       = flight[2]
+  iFill.valid = kept#[2]
+  advance     = (kept#[2] ^ 1) | iGrant
+  if advance != 0 {
+    flight[2] = flight[1]
+    flight[1] = flight[0]
+    flight[0] = i
+    active    = ((kept << 1) | i.valid)#[0..+3]
+  } else {
+    active = kept
+  }
   const take = occupied == 0 and probe.valid == 0 and store.valid == 0 and choose != 0
   allow = if take { choose } else { 0 }
   if take {
@@ -161,6 +209,5 @@ pub mod SharedL2<C=cfg.standard, words=512>(
   if conflict != 0 {
     turn = turn ^ 1
   }
-  iFill = i
   dFill = d
 }

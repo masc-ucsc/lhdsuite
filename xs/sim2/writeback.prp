@@ -1,0 +1,83 @@
+const cfg  = import("../common/pyrope2/XSConfig")
+const line = import("../cache/pyrope2/Line")
+const wb   = import("../cache/pyrope2/WritebackQueue")
+
+pub mod writeback(
+  clock:Clock,
+  reset:Reset,
+  enqueue:U1,
+  key:U58,
+  dirty:U1,
+  stall:U2,
+  busy:U2,
+) -> (accepted:U1@[], active:U2@[], blocked:U2@[], count:U3@[], done:U2@[], last:U1@[], payload:U8@[], source:U8@[]) {
+  const C = cfg.params(nReleaseEntries=4)
+  mut requests:[2]line.Query = nil
+  requests[0] = (key=10, valid=1)
+  requests[1] = (key=12, valid=1)
+  wire ack:[2]wb.Ack<C> = nil
+  wire ready:U2         = nil
+  const q = wb.WritebackQueue<C=C, P=2>(
+    clock,
+    reset,
+    request=requests,
+    release=(valid=enqueue, key=key, corrupt=0, bits=(35 << 256) | 21),
+    reserved=0,
+    dirty,
+    ready,
+    ack,
+  )
+  mut send = q.send
+  for i in 0..<2 {
+    send[i].valid &= stall#[i] ^ 1
+  }
+  const path = wb.ReleasePath<C>(clock, reset, send, busy)
+  ready = (stall ^ 3) & path.ready
+  ack   = path.ack
+  reg saved:U27 = nil
+  active   = saved#[0..+2]
+  blocked  = saved#[2..+2]
+  accepted = saved#[4]
+  count    = saved#[5..+3]
+  done     = saved#[8..+2]
+  last     = saved#[10]
+  source   = saved#[11..+8]
+  payload  = saved#[19..+8]
+  saved    = q.send[0].valid
+    | (q.send[1].valid << 1)
+    | (q.blocked << 2)
+    | (q.accepted << 4)
+    | (q.occupancy << 5)
+    | (path.ack[0].valid << 8)
+    | (path.ack[1].valid << 9)
+    | (q.send[0].last << 10)
+    | (q.send[0].source << 11)
+    | (q.send[0].data#[0..+8] << 19)
+}
+
+test writeback.arbitration {
+  mut d = writeback
+  tick 19 {
+    d.reset   = clock == 0
+    d.enqueue = U1(clock >= 1 and clock <= 4)
+    d.key     = if clock == 2 { 12 } elif clock == 3 { 11 } else { 10 }
+    d.dirty   = U1(clock == 1)
+    d.stall   = U2(clock == 3 or clock == 5)
+    d.busy    = U2(clock == 12 or clock == 13)
+    step
+    assert(d.accepted == U1(clock >= 1 and clock <= 3))
+    assert(d.blocked == (if clock == 2 { 1 } elif clock >= 3 and clock <= 14 { 3 } elif clock == 15 { 2 } else { 0 }))
+    assert(d.active == (if clock == 5 { 3 } elif clock >= 3 and clock <= 7 { 1 } else { 0 }))
+    if clock >= 3 and clock <= 6 {
+      assert(d.source == 17 and d.last == U1(clock >= 5))
+      assert(d.payload == (if clock >= 5 { 35 } else { 21 }))
+    }
+    if clock == 7 {
+      assert(d.source == 18 and d.last != 0)
+    }
+    assert(d.done == (if clock == 11 { 2 } elif clock == 14 or clock == 15 { 1 } else { 0 }))
+    if clock >= 16 {
+      assert(d.count == 0)
+    }
+  }
+}

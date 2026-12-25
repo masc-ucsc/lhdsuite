@@ -2,7 +2,66 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
-## Cache misses and load replay, December 24
+## Store visibility, release traffic and fetch lookahead, December 25
+
+The [retirement comparison](results.csv) covers 22 completed unmodified
+DefaultConfig guests. The port matched the ordered PC stream, breakpoint
+and requested signature bytes across 3,446 retirements. The reference
+also enabled 0xff00 outside the requested bytes in vmove and vquot.
+Five additional images still lack complete stock traces. The two Pyrope
+cores have a separate generated-Verilog check.
+
+[Forwarding](vector-replay.csv) uses cycles relative to the first S2
+attempt. Each mask identifies the bytes supplied by older stores. All
+six sequences of masks agree. Warm now sees the overlapping store on
+retry. The VSET result can wake a speculative load before retirement.
+
+| Guest | Stock attempts | WideCore attempts | Masks in order |
+|---|---|---|---|
+| s2v, v2v | 0, 30 | 0, 30 | 0000, ffff |
+| mixed | 0, 30 | 0, 29 | 0000, ffff |
+| partial | 0, 30, 38 | 0, 30, 38 | 0000, 00c0, 00c0 |
+| lowpart | 0, 21 | 0, 21 | 0000, 0003 |
+| warm | 0, 3 | 0, 3 | 0000, 0003 |
+
+The [stock return probe](return-timing.csv) observes the slice FIFO.
+For partial, two instruction beats precede the data grant on slice 1.
+The instruction response stalls for four edges between hint and grant.
+The [miss trace](miss-timing.csv) shows the same hint at +26 and last
+grant at +33 in both systems. Lowpart has no such stall and matches at
++17 and +20. The warm row in the miss trace measures the earlier scalar
+load that warms the line. The forwarding table measures its later vector
+load. The new observer reproduced the four previous decoded guest traces.
+
+In [conflict](writeback-timing.csv) all 36 clean victim addresses,
+two-cycle release delays and eight-cycle lifetimes agree. The start
+columns are relative to each design's first enqueue. They differ by
+four cycles at the last enqueue. The decoder includes the last guest
+acknowledgment even when it follows the final retirement and excludes
+later signature traffic. Its port events assume the serial clean chain.
+The standalone writeback test covers concurrent channels, stalls and
+dirty beats.
+
+Only 19 of 40 [dependent loads](replay-timing.csv) match every S2
+attempt, down from 22. The last completes at +1010 in stock and +1024
+in WideCore. The retirement span rose from 1032 to 1047 cycles against
+1018 in stock. Hot rose from 330 to 340 against 299. Stock misses two
+through five took 42 cycles from L2 request S3 to refill S3, so the
+host model uses 39 edges plus three in the slice. Contention can add
+more. That model still lacks the external cache and fabric scheduling.
+
+The [redirect stages](stages.csv) agree through dispatch for both
+redirects in each of counter and copy. Their full retirement spans
+are 177 and 78 cycles in stock and 174 and 88 in WideCore. The
+[predictor events](fetch-results.csv) still diverge. The lookahead
+queue computes all candidates together and uses separate packet
+verification. See the [implementation limits](../../README.md).
+
+Run the commands below to reproduce the traces. The following historical
+measurements use the previous source revision. CSV links refer to the
+current run.
+
+## Cache misses and load replay, December 24 at 5cdf8813
 
 [Retirement spans](results.csv) and [retirement groups](retirement.csv)
 use the same 22 completed DefaultConfig runs as the preceding checkpoint.
@@ -61,6 +120,8 @@ python3 -B sim2/ipc/miss_probe.py "$NOOP_HOME/build/verilator-compile" "$work/mi
 EMU="$work/miss/emu" sim2/ipc/check.sh s2v v2v v2s mixed partial lowpart warm s2s conflict hot replay
 python3 -B sim2/ipc/miss_trace.py "$traces"
 python3 -B sim2/ipc/replay_trace.py "$traces"
+python3 -B sim2/ipc/return_trace.py "$traces"
+python3 -B sim2/ipc/writeback_trace.py "$traces"
 python3 -B sim2/ipc/vector_replay.py "$traces"
 ```
 

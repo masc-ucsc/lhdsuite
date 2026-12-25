@@ -29,6 +29,7 @@ pub mod VectorLoad<C=cfg.standard>(
   checked:U1@[],
   conflict:U1@[],
   data:U128@[],
+  exclude:[C.loads]U8@[],
   faultByte:U4@[],
   forwarded:U16@[],
   full:U1@[],
@@ -72,15 +73,30 @@ pub mod VectorLoad<C=cfg.standard>(
   mut failed:Unsigned(bits=width)   = 0
   mut bytes:Unsigned(bits=8*width)  = 0
   mut supplied:Unsigned(bits=width) = 0
-  lookup = scalarLookup
-  reads  = scalar
-  reply  = result
+  // A store launching with the load reaches the address comparison
+  // at S1. Its matching bytes cannot be forwarded until the retry.
+  // Keep the mask relative to the line so the two ports can share it.
+  reg compared:U64:[reset_pin=reset] = 0
+  const launching = idle and enable and flush == 0
+  const sameLine  = beat.address#[6..+58] == mem.address#[6..+58]
+  const written   = (mask << mem.address#[0..+6])#[0..+64]
+  const touched   = (beat.mask << beat.address#[0..+6])#[0..+64]
+  if launching {
+    compared = if store != 0 and sameLine { written & touched } else { 0 }
+  }
+  exclude = 0
+  lookup  = scalarLookup
+  reads   = scalar
+  reply   = result
   for i in 0..<ports {
     const need = active#[8*i..+8]
     const addr = if packed { (base + 8*i)#[0..+64] } else { beat.address }
     // A canceled S1 lookup must leave the scalar word selected for S2.
     if sample and !wrong and need != 0 {
       lookup[i] = addr#[3..+61]
+      if C.dCycles > 1 {
+        exclude[i] = (compared >> (addr#[3..+3] << 3))#[0..+8]
+      }
     }
     if check and need != 0 {
       reads[i] = (address=addr, age=0, covered=if packed { need ^ 255 } else { 0 }, size=if packed { 3 } else { beat.size }, valid=1)
@@ -105,8 +121,8 @@ pub mod VectorLoad<C=cfg.standard>(
   const key = beat.address#[6..+58]
   // The S1 snapshot excludes writes on the sampling edge. A late
   // overlapping store or coherence release invalidates the saved bytes.
-  const overlap = ((mask << mem.address#[0..+6]) & (beat.mask << beat.address#[0..+6])) != 0
-  mut invalidate = store != 0 and key == mem.address#[6..+58] and overlap
+  const nuke = sample and C.dCycles > 1 and compared != 0
+  mut invalidate = nuke or (store != 0 and sameLine and (written & touched) != 0)
   for i in 0..<2 {
     invalidate = invalidate or (release[i].valid != 0 and release[i].key == key)
   }

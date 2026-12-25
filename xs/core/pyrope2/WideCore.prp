@@ -21,6 +21,8 @@ pub mod WideCore<C=cfg.standard>(
   clock:Clock,
   reset:Reset,
   fetchReady:U1,
+  running:U1=1,
+  pfReady:U1=1,
   packet:Unsigned(bits=32*C.decodeWidth),
   available:Unsigned(bits=std.clog2(C.decodeWidth*4 + 1)),
   memData:U128,
@@ -72,7 +74,21 @@ pub mod WideCore<C=cfg.standard>(
   wire commit:[C.retireWidth]u.Retire<C> = nil
   wire progress:u.Cursor<C>              = nil
   wire resolve:btb.Update<C>             = nil
-  const front = pipeFetch<C>(clock, reset, ready, fetchReady, packet, available, arch=commit, flush=redirect, restart, resolve, progress)
+  const front = pipeFetch<C>(
+    clock,
+    reset,
+    ready,
+    fetchReady,
+    running,
+    pfReady,
+    packet,
+    available,
+    arch=commit,
+    flush=redirect,
+    restart,
+    resolve,
+    progress,
+  )
   hints = front.hints
   // The redirect target drives the metadata lookup on the recovery edge.
   fetchPC    = if redirect != 0 { restart } else { front.pc }
@@ -183,15 +199,17 @@ pub mod WideCore<C=cfg.standard>(
   if modeChange != 0 {
     resumePC = back.next
   }
-  recovery    = (pending#[0] << 1) | modeChange
-  pc          = back.headPC
+  recovery = (pending#[0] << 1) | modeChange
+  pc       = back.headPC
+  const setup   = back.ordered.valid != 0 and op.inst.x#[0..+7] == 0x57 and op.inst.x#[12..+3] == 7
+  const forward = issue.forwarding != 0 and vt.isVSet(inst=op.inst.x) != 0 and unit.setupKind#[8] == 0
   ahead       = vec.preview<C>(
     candidate=back.ahead,
     base=back.vectorBase,
-    length=unit.vl,
-    kind=unit.kind,
-    start=unit.vstart,
-    enabled=unit.vectorEnabled,
+    length=if setup { unit.setupLength } else { unit.vl },
+    kind=if setup { unit.setupKind } else { unit.kind },
+    start=if setup { 0 } else { unit.vstart },
+    enabled=unit.vectorEnabled & U1(!setup or forward),
   )
   lookupWords = back.lookupWords
   owner       = op.slot

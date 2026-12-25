@@ -13,6 +13,7 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false>(
   clock:Clock,
   hint:U1,
   host:line.Key,
+  inspect:U1=0,
   load:U1,
   offset:U3,
   probe:line.Query,
@@ -25,6 +26,7 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false>(
   bankBusy:U1@[],
   evict:line.Query@[],
   fill:U1@[],
+  finalBeat:U1@[],
   hit:U1@[],
   miss:U1@[],
   offer:U1@[],
@@ -59,6 +61,11 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false>(
   reg returnSlot:Unsigned(bits=b):[reset_pin=reset]              = 0
   reg beat:Unsigned(bits=std.clog2(beats + 1)):[reset_pin=reset] = 0
   reg cursor:Unsigned(bits=b):[reset_pin=reset]                  = 0
+  // RequestBuffer clears waitMS when the MSHR frees, then selects
+  // the waiter. The fabric may still be draining the I-cache response.
+  // Retain its payload and source, but permit the D-cache read to enter.
+  reg posted:Unsigned(bits=m):[reset_pin=reset]   = 0
+  reg released:Unsigned(bits=m):[reset_pin=reset] = 0
   mut next                      = busy
   mut available                 = ready
   mut duplicate                 = false
@@ -73,7 +80,8 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false>(
         free = i
       }
     } elif keys[i] == request.key {
-      duplicate = true
+      const independent = linked and dest[i] == 2 and clients == 1 and released#[i] != 0
+      duplicate = duplicate or !independent
     }
     const age = (i + m - cursor)%m
     if ready#[i] != 0 and age < rank {
@@ -154,7 +162,7 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false>(
     todo#[first] = 0
   }
   retry = decision.retry
-  const preempt = store.valid != 0 or probe.valid != 0
+  const preempt = store.valid != 0 or probe.valid != 0 or inspect != 0
   // A younger store or invalidation can retire while we are waiting
   // for a way. Discard that snapshot before it can overwrite newer data.
   fill = U1(decision.response != 0 and stale#[f3] == 0 and retry == 0 and !preempt)
@@ -176,7 +184,10 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false>(
   const conflict = (store.valid != 0 and (store.key/C.l2Banks)%C.dataSetSplit == bankS3)
     or (probe.valid != 0 and (probe.key/C.l2Banks)%C.dataSetSplit == bankS3)
   const dirBank  = (tagKey/C.l2Banks)%C.dirSetSplit
-  const blocked  = conflict
+  // Host readback shares the physical tag and data banks. While the
+  // core is stopped a late speculative lookup must yield both ports.
+  const blocked = inspect != 0
+    or conflict
     or (store.valid != 0 and (store.key/C.l2Banks)%C.dirSetSplit == dirBank)
     or (probe.valid != 0 and (probe.key/C.l2Banks)%C.dirSetSplit == dirBank)
   if lookup#[1] != 0 and blocked {
@@ -257,25 +268,58 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false>(
   const chosen  = if beat != 0 { returnSlot } else { selected }
   const sending = beat != 0 or rank < m
   const last    = beat == beats - 1
-  const at      = chosen%m
-  const done    = sending and last and invalid#[chosen] == 0
-  offer    = U1(sending and last and stale#[chosen] == 0) & dest[at]#[0]
-  owners   = if done { dest[at] } else { 0 }
-  response = (bits=payload[at], corrupt=poison[at], key=keys[at], valid=U1(done))
-  if sending {
-    const left = dest[at] & (ack ^ 3)
-    if invalid#[chosen] != 0 or (last and left == 0) {
-      next#[chosen]      = 0
+  // CustomL1L2Fabric queues two D beats per slice before the
+  // crossbar. Hold the MSHR payload through the final dequeue.
+  mut head    = chosen
+  mut present = sending
+  mut ending  = last
+  wire pop:U1 = nil
+  mut accept = true
+  if linked {
+    reg count:U2:[reset_pin=reset] = 0
+    reg front:U1:[reset_pin=reset] = 0
+    reg ids:[2]Unsigned(bits=b)    = nil
+    reg ends:U2                    = nil
+    head    = ids[front]
+    present = count != 0
+    ending  = ends#[front] != 0
+    accept  = count < 2
+    const push = sending and accept
+    if push {
+      const tail = front ^ count#[0]
+      ids[tail]   = chosen
+      ends#[tail] = U1(last)
+    }
+    count = (count + U1(push) - pop)#[0..+2]
+    front = front ^ pop
+  }
+  const owner = dest[head%m]
+  const done  = present and ending and invalid#[head] == 0
+  finalBeat = U1(present and ending)
+  offer     = U1(present and ending and stale#[head] == 0) & owner#[0]
+  owners    = if linked { if present { owner } else { 0 } } elif done { owner } else { 0 }
+  response  = (bits=payload[head%m], corrupt=poison[head%m], key=keys[head%m], valid=U1(done))
+  const left = owner & (ack ^ 3)
+  pop = U1(present and (if linked { left == 0 } else { !ending or left == 0 or invalid#[head] != 0 }))
+  if present and ending {
+    if pop != 0 {
+      next#[head] = 0
+    } elif ack != 0 {
+      dest[head%m] = left
+    }
+  }
+  if linked {
+    released = (released | posted) & next
+    posted   = if sending and accept and last { (1 << chosen)#[0..<m] } else { 0 }
+  }
+  if sending and accept and (linked or pop != 0) {
+    if last {
       available#[chosen] = 0
       beat               = 0
       cursor             = (chosen + 1)%m
     } else {
       returnSlot = chosen
-      if last {
-        dest[at] = left
-      } else {
-        wrap beat += 1
-      }
+      wrap beat += 1
     }
   }
   mut outgoing:Unsigned(bits=m) = 0
@@ -292,20 +336,8 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false>(
   if valid#[stages - 1] != 0 {
     outgoing#[index[stages - 1]] = 1
   }
-  if linked {
-    // Keep data in its slot until the return path can deliver it.
-    // Both clients cross the D buffer. Instructions also cross the
-    // two ICacheBuffer queues and MissUnit's lastFireNext register.
-    for k in 0..<m {
-      reg transfer:U4:[reset_pin=reset] = 0
-      const depth = if dest[k] == 2 { 3 } else { 0 }
-      available#[k] |= transfer#[depth]
-      transfer      = if depth == 0 { outgoing#[k] } else { ((transfer << 1) | outgoing#[k])#[0..+4] }
-    }
-  } else {
-    available |= outgoing
-  }
-  valid = ((valid << 1) | hit)#[0..<stages]
+  available |= outgoing
+  valid     = ((valid << 1) | hit)#[0..<stages]
   for i in 0..<stages {
     comptime const j = stages - i - 1
     if j == 0 {
@@ -323,7 +355,7 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false>(
   const writeBusy = (put.valid != 0 and (put.key/C.l2Banks)%C.dirSetSplit == bank) or (hit != 0 and (tagKey/C.l2Banks)%C.dirSetSplit == bank)
   const want      = request.valid != 0 and !duplicate and free < m
   bankBusy  = U1(want and (hazard or writeBusy))
-  accepted  = U1(want and !hazard and !writeBusy and probe.valid == 0 and start == 0)
+  accepted  = U1(inspect == 0 and want and !hazard and !writeBusy and probe.valid == 0 and start == 0)
   allocated = accepted
   prev      = (key=request.key, valid=accepted)
   lookup    = ((lookup << 1) | accepted)#[0..+2]

@@ -1,5 +1,6 @@
+const stream    = import("Stream.Stream")
 const mt        = import("MissTrack")
-const wbq       = import("WritebackQueue.WritebackQueue")
+const wbq       = import("WritebackQueue")
 const l1        = import("L1Cache")
 const cfg       = import("../../common/pyrope2/XSConfig")
 const line      = import("Line")
@@ -40,6 +41,8 @@ pub mod DCache<C=cfg.standard, words=512>(
   release:line.Query@[],
   reply:[C.loads]line.Reply@[],
   request:[C.channels]line.Query@[],
+  wbKey:line.Key@[],
+  wbState:U4@[],
   write:line.Block@[],
 ) {
   comptime const p       = C.loads + 1
@@ -54,11 +57,12 @@ pub mod DCache<C=cfg.standard, words=512>(
   for i in 0..<C.loads {
     port[i + 1] = reads[i]
   }
-  mut read:[count]line.Query                 = nil
-  mut row:[p]Unsigned(bits=C.dBanks)         = nil
-  mut bad:Unsigned(bits=p)                   = 0
-  mut access:Unsigned(bits=p)                = 0
-  mut want:line.Query                        = line.idle
+  mut read:[count]line.Query         = nil
+  mut row:[p]Unsigned(bits=C.dBanks) = nil
+  mut bad:Unsigned(bits=p)           = 0
+  mut access:Unsigned(bits=p)        = 0
+  wire acceptedHint:U1 = nil
+  mut train:line.Query                       = line.idle
   mut setsRead:[p]Unsigned(bits=C.indexBits) = 0
   mut masks:[count]U64                       = 0
   mut full:Unsigned(bits=p)                  = 0
@@ -105,17 +109,43 @@ pub mod DCache<C=cfg.standard, words=512>(
   }
   conflict = U1(clash != 0)
   for i in 0..<p {
-    const addr   = port[i].address
-    const key    = addr#[6..+58]
-    const offset = (addr - C.resetVector)#[0..+64]
+    const addr = port[i].address
+    const key  = addr#[6..+58]
     if clash#[i] != 0 and oldest != i {
       access#[i] = 0
     }
     read[i]  = (key=key, valid=access#[i] & (bad#[i] ^ 1) & (full#[i] ^ 1))
     masks[i] = row[i]
-    if C.prefetch and read[i].valid != 0 and offset + 64 < 8*words and want.valid == 0 {
-      want = (valid=1, key=(key + 1)#[0..+58])
+    if i > 0 and read[i].valid != 0 and train.valid == 0 {
+      train = read[i]
     }
+  }
+  mut want:line.Query = line.idle
+  if C.prefetch and reserve > 0 {
+    const prediction = stream<C>(clock, reset, train)
+    // One speculative tag port. Queue both lines in increasing issue
+    // order and keep the oldest candidate until its lookup completes.
+    reg candidates:[4]line.Key       = nil
+    reg head:U2:[reset_pin=reset]    = 0
+    reg tail:U2:[reset_pin=reset]    = 0
+    reg countPf:U3:[reset_pin=reset] = 0
+    const key    = candidates[head]
+    const inside = (key - (C.resetVector >> 6))#[0..+58] < words/8
+    want = (key=key, valid=U1(countPf != 0 and inside))
+    const advance = U1(countPf != 0 and (!inside or acceptedHint != 0))
+    mut size     = countPf - advance
+    mut position = tail
+    for i in 0..<2 {
+      const entry = if i == 0 { prediction.first } else { prediction.second }
+      if entry.valid != 0 and size < 4 {
+        candidates[position] = entry.key
+        wrap position += 1
+        size += 1
+      }
+    }
+    wrap head += advance
+    countPf = size#[0..+3]
+    tail    = position
   }
   read[p] = want
   wire put:line.Block = nil
@@ -133,7 +163,7 @@ pub mod DCache<C=cfg.standard, words=512>(
     reloading=reservedPort,
     refillWay=0,
     occupied=0,
-    dirty=0,
+    dirty=reservedPort ^ 1,
     drop=snoop,
   )
   // Forward an accepted refill to a returning S2 load. A same-cycle
@@ -189,10 +219,34 @@ pub mod DCache<C=cfg.standard, words=512>(
   }
   // The refill pipeline enqueues the victim after the returning beat.
   // Keep the incoming transfer blocked through the enqueue register too.
-  reg replacing:line.Query:[reset_pin=reset] = (key=0, valid=0)
-  reg victim:line.Query                      = nil
-  reg sending:U1:[reset_pin=reset]           = 0
-  const wb   = wbq<C=C, P=p>(clock, reset, reserved=replacing.valid, release=(key=victim.key, valid=sending), request=misses)
+  reg replacing:line.Block:[reset_pin=reset] = (bits=0, corrupt=0, key=0, valid=0)
+  reg victim:line.Block:[reset_pin=reset]    = (bits=0, corrupt=0, key=0, valid=0)
+  reg dirty:U2                               = nil
+  wire responsesC:[C.channels]wbq.Ack<C> = nil
+  wire readyC:Unsigned(bits=C.channels)  = nil
+  const wb = wbq.WritebackQueue<C=C, P=p>(
+    clock,
+    reset,
+    reserved=replacing.valid,
+    release=victim,
+    dirty=dirty#[1],
+    request=misses,
+    ready=readyC,
+    ack=responsesC,
+  )
+  // A GrantData uses the D port ahead of a returning ReleaseAck.
+  const occupied = if offer != 0 { (1 << (fill.key%C.channels))#[0..<C.channels] } else { 0 }
+  const path     = wbq.ReleasePath<C>(clock, reset, send=wb.send, busy=occupied)
+  readyC     = path.ready
+  responsesC = path.ack
+  mut sending = false
+  mut acked   = false
+  for j in 0..<C.channels {
+    sending = sending or (wb.send[j].valid != 0 and path.ready#[j] != 0)
+    acked   = acked or path.ack[j].valid != 0
+  }
+  wbKey   = victim.key
+  wbState = wb.accepted | (U1(sending) << 1) | (U1(acked) << 2) | (U1(wb.blocked != 0) << 3)
   const room = wb.available != 0
 
   grant     = U1(room and fill.valid != 0 and offer != 0 and drop.valid == 0 and snoop.valid == 0)
@@ -200,15 +254,15 @@ pub mod DCache<C=cfg.standard, words=512>(
   release   = (key=tags.victim.key, valid=tags.victim.valid)
   mut requests = misses
   for i in 0..<p {
-    const enqueue = sending != 0 and misses[i].key == victim.key
+    const enqueue = victim.valid != 0 and misses[i].key == victim.key
     const replace = replacing.valid != 0 and misses[i].key == replacing.key
     if wb.blocked#[i] != 0 or enqueue or replace {
       requests[i].valid = 0
     }
   }
-  sending   = replacing.valid
+  dirty     = ((dirty << 1) | tags.modified)#[0..+2]
   victim    = replacing
-  replacing = release
+  replacing = tags.victim
   const fetched:line.Block = (bits=fill.bits, corrupt=fill.corrupt, key=fill.key, valid=grant)
   put = if reservedPort != 0 { fetched } else { write }
   const ack:line.Query  = (key=fill.key, valid=grant)
@@ -239,11 +293,12 @@ pub mod DCache<C=cfg.standard, words=512>(
     sampledKey     = lookup[j]#[3..+58]
   }
   const mq = file<N=C.misses, P=p, delay=2, pf=reserve, ports=C.channels>(clock, reset, grant=ack, hint, miss=requests, bypass)
-  handled  = mq.handled#[1..+C.loads]
-  hints    = mq.hints
-  request  = mq.issue
-  miss     = mq.allocated & (mq.prefetched ^ 1)
-  prefetch = mq.prefetched
-  merged   = mq.merged
-  snoop    = drop
+  acceptedHint = tags.accepted#[p] & (tags.result[p].valid | mq.duplicateHint | mq.prefetched)
+  handled      = mq.handled#[1..+C.loads]
+  hints        = mq.hints
+  request      = mq.issue
+  miss         = mq.allocated & (mq.prefetched ^ 1)
+  prefetch     = mq.prefetched
+  merged       = mq.merged
+  snoop        = drop
 }

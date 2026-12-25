@@ -14,21 +14,7 @@ pub mod sliceTiming(
   const C              = cfg.params(l2Banks=1, channels=1, l2Sets=8, l2Ways=2, l2Misses=8, ramCycles=4)
   const req:line.Query = (key=addr, valid=issue)
   const put:line.Block = (bits=addr*17 + 17, corrupt=U1(addr == 1), key=addr, valid=load)
-  const s              = slice<C>(
-    clock,
-    reset,
-    ack,
-    allow=1,
-    clients=3,
-    hint=0,
-    host=0,
-    load=0,
-    offset=0,
-    probe=line.idle,
-    request=req,
-    store=put,
-    word=0,
-  )
+  const s              = slice<C>(clock, reset, ack, allow=1, clients=3, hint=0, host=0, load=0, offset=0, probe=line.idle, request=req, store=put, word=0)
   // Four beats, one set bank, two payload lanes, two extra pipeline stages.
   const D     = cfg.params(
     l2Banks=1,
@@ -92,12 +78,7 @@ test sliceTiming.stages {
     d.reset = clock == 0
     d.load  = U1(clock >= 1 and clock <= 4)
     d.issue = U1(clock >= 5 and clock <= 10)
-    d.addr  = if clock == 0 { 0 }
-      elif clock <= 4 { (clock - 1)#[0..+4] }
-      elif clock == 5 { 0 }
-      elif clock <= 8 { 2 }
-      elif clock == 9 { 1 }
-      else { 3 }
+    d.addr  = if clock == 0 { 0 } elif clock <= 4 { (clock - 1)#[0..+4] } elif clock == 5 { 0 } elif clock <= 8 { 2 } elif clock == 9 { 1 } else { 3 }
     d.ack   = if clock == 11 { 1 } elif clock == 12 { 0 } else { 3 }
     step
     assert(d.corrupt == U1(clock == 17))
@@ -163,6 +144,138 @@ test sliceTiming.reserved {
       assert(d.dest == 3 and d.data == 153)
     } elif clock >= 35 {
       assert(d.dest == if clock == 49 { 3 } else { 0 })
+    }
+  }
+}
+
+// A stalled instruction response fills the slice D queue. A younger
+// data hit still sends its early hint, but cannot pass either beat.
+pub mod grantOrder(
+  clock:Clock,
+  reset:Reset,
+  addr:U1,
+  load:U1,
+  request:U1,
+  accept:U1,
+  same:U1=0,
+) -> (data:U8@[], end:U1@[], hint:U1@[], owner:U2@[]) {
+  const C = cfg.params(l2Banks=1, channels=1, l2Sets=8, l2Ways=2, l2Misses=4)
+  const s = slice<C=C, linked=true>(
+    clock,
+    reset,
+    ack=if accept != 0 { 3 } else { 0 },
+    allow=1,
+    clients=if addr == 0 { 2 } else { 1 },
+    hint=0,
+    host=0,
+    load=0,
+    offset=0,
+    probe=line.idle,
+    request=(key=if same != 0 { 0 } else { addr }, valid=request),
+    store=(bits=addr + 15, corrupt=0, key=addr, valid=load),
+    word=0,
+  )
+  reg observed:U12 = nil
+  owner    = observed#[0..+2]
+  end      = observed#[2]
+  hint     = observed#[3]
+  data     = observed#[4..+8]
+  observed = s.owners | (s.finalBeat << 2) | (s.wake.valid << 3) | (s.response.bits#[0..+8] << 4)
+}
+test grantOrder.stalled {
+  mut d = grantOrder
+  tick 20 {
+    d.same    = 0
+    d.reset   = clock == 0
+    d.load    = U1(clock == 1 or clock == 2)
+    d.request = U1(clock == 4 or clock == 7)
+    d.addr    = U1(clock == 2 or clock == 7)
+    d.accept  = U1(clock >= 13)
+    step
+    assert(d.hint == U1(clock == 11))
+    if clock >= 10 and clock <= 14 {
+      assert(d.owner == 2 and d.end == U1(clock == 14))
+      if clock == 14 {
+        assert(d.data == 15)
+      }
+    } elif clock == 15 or clock == 16 {
+      assert(d.owner == 1 and d.end == U1(clock == 16))
+      if clock == 16 {
+        assert(d.data == 16)
+      }
+    } else {
+      assert(d.owner == 0)
+    }
+  }
+}
+
+pub mod inspectSlice(clock:Clock, reset:Reset, put:U1, key:U4, issue:U1, inspect:U1) -> (hit:U1@[], view:U8@[]) {
+  const C = cfg.params(l2Banks=1, channels=1, l2Sets=8, l2Ways=2, l2Misses=4, dirSetSplit=1, dataSetSplit=1)
+  const s = slice<C>(
+    clock,
+    reset,
+    ack=3,
+    allow=1,
+    clients=2,
+    hint=1,
+    host=0,
+    inspect,
+    load=0,
+    offset=0,
+    probe=line.idle,
+    request=(key=key, valid=issue),
+    store=(bits=key + 41, corrupt=0, key=key, valid=put),
+    word=0,
+  )
+  reg data:U8  = nil
+  reg found:U1 = nil
+  hit   = found
+  view  = data
+  data  = s.readback#[0..+8]
+  found = s.hit
+}
+
+// A stopped core can have a speculative instruction lookup in S3
+// while the host checks an unrelated dirty signature in the same bank.
+test inspectSlice.immediate {
+  mut d = inspectSlice
+  tick 12 {
+    d.reset   = clock == 0
+    d.key     = if clock == 1 { 0 } else { 4 }
+    d.put     = U1(clock == 1 or clock == 2)
+    d.issue   = U1(clock == 4 or clock == 8)
+    d.inspect = U1(clock == 6 or clock == 7)
+    step
+    if clock == 6 or clock == 7 {
+      assert(d.view == 41 and d.hit == 0)
+    }
+    if clock == 10 {
+      assert(d.hit != 0)
+    }
+  }
+}
+
+// The instruction MSHR handed both beats to the fabric. A data
+// request to the same line can hit before either beat has drained.
+test grantOrder.sameLine {
+  mut d = grantOrder
+  tick 25 {
+    d.reset   = clock == 0
+    d.same    = 1
+    d.load    = U1(clock == 1)
+    d.request = U1(clock == 4 or (clock >= 5 and clock <= 15))
+    d.addr    = U1(clock > 4)
+    d.accept  = U1(clock >= 18)
+    step
+    assert(d.hint == U1(clock == 16))
+    if clock >= 10 and clock <= 19 {
+      assert(d.owner == 2 and d.end == U1(clock == 19))
+    }
+    if clock == 20 or clock == 21 {
+      assert(d.owner == 1 and d.end == U1(clock == 21))
+    }
+    if clock == 19 or clock == 21 {
+      assert(d.data == 15)
     }
   }
 }

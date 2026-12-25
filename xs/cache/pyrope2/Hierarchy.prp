@@ -8,6 +8,8 @@ const shared = import("SharedL2.SharedL2")
 pub type Events = (
   iLine:line.Key,
   dLine:line.Key,
+  wbKey:line.Key,
+  wbState:U4,
   iMiss:U1,
   dMiss:U1,
   merged:U1,
@@ -31,7 +33,7 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
   word:U64,
   pc:U64,
   predicted:[2]line.Query,
-  predictedTaken:U1=0,
+  cancel:U1=0,
   enable:U1,
   injectFault:U1,
   serial:U1,
@@ -41,6 +43,7 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
   lookup:[C.loads]U61=0,
   probe:line.Query,
 ) -> (
+  pfReady:U1@[],
   bankRetry:Unsigned(bits=C.loads)@[],
   handled:Unsigned(bits=C.loads)@[],
   reply:[C.loads]line.Reply@[],
@@ -55,6 +58,7 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
   ready:U1@[],
 ) {
   cassert(words == 1 << std.clog2(words) and C.resetVector%64 == 0 and C.beatBytes <= 64)
+  wire iAccepted:U1          = nil
   wire fetch:line.Block      = nil
   wire reserve:U1            = nil
   wire grant:line.Block      = nil
@@ -76,13 +80,15 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
     probe=probe.valid,
   )
   const code:line.Query = if d.write.valid != 0 { (key=d.write.key, valid=1) } else { invalidate }
-  const i               = iCache<C=C, words=words>(clock, reset, run, pc, predicted, predictedTaken, fill=fetch, drop=code)
-  const l2              = shared<C=C, words=words>(
+  const i               = iCache<C=C, words=words>(clock, reset, run, pc, predicted, cancel, iAccepted, fill=fetch, drop=code)
+  pfReady = i.pfReady
+  const l2 = shared<C=C, words=words>(
     clock,
     reset,
     slot,
     word,
     load=load & (run ^ 1),
+    inspect=U1(run == 0 and load == 0 and probe.valid == 0),
     fetch=i.request,
     iHint=i.hints,
     dHint=d.hints,
@@ -92,9 +98,10 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
     store=d.write,
     probe,
   )
-  fetch   = l2.iFill
-  reserve = l2.reserve
-  grant   = l2.dFill
+  iAccepted = l2.iAccepted
+  fetch     = l2.iFill
+  reserve   = l2.reserve
+  grant     = l2.dFill
   for bank in 0..<C.l2Banks {
     wake[bank] = l2.wake[bank]
   }
@@ -125,6 +132,8 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
     merged=d.merged,
     prefetch=i.prefetch | d.prefetch,
     sliceConflict=l2.conflict,
+    wbKey=d.wbKey,
+    wbState=d.wbState,
     writeback=l2.writeback,
   )
 }

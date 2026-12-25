@@ -1,6 +1,7 @@
-const cfg  = import("../common/pyrope2/XSConfig")
-const line = import("../cache/pyrope2/Line")
-const load = import("../mem/pyrope2/VectorLoad.VectorLoad")
+const serial = import("../backend/pyrope2/SerialIssue.SerialIssue")
+const cfg    = import("../common/pyrope2/XSConfig")
+const line   = import("../cache/pyrope2/Line")
+const load   = import("../mem/pyrope2/VectorLoad.VectorLoad")
 
 pub mod vectorIssue(
   clock:Clock,
@@ -167,5 +168,53 @@ test vectorIssue.byteOverlap {
       assert(d.low == sample and d.high == (sample ^ 1))
       assert(d.failed == 1 and d.offset == fault)
     }
+  }
+}
+
+// An older store and the speculative load launch together. At S1 the
+// address check races the CAM lookup. Replay only overlapping bytes.
+test vectorIssue.sameLaunch {
+  mut d = vectorIssue
+  tick 144 {
+    const phase   = clock%8
+    const offset  = clock/8
+    const overlap = offset > 0 and offset <= 16
+    d.reset   = phase == 0
+    d.ahead   = U1(phase == 1)
+    d.head    = U1(phase >= 2 and phase <= (if overlap { 7 } else { 4 }))
+    d.store   = U1(phase == 1)
+    d.address = if phase == 1 { 63 + offset } else { 64 }
+    d.flush   = 0
+    d.hit     = 1
+    d.data    = phase
+    d.inject  = 0
+    d.wakeKey = 0
+    step
+    assert(d.read == U1(phase == 3 or (overlap and phase == 6)))
+    assert(d.consumed == U1(phase == (if overlap { 7 } else { 4 })))
+    if d.consumed != 0 {
+      assert(d.low == (if overlap { 6 } else { 3 }))
+    }
+  }
+}
+
+pub mod setupWake(clock:Clock, reset:Reset, valid:U1, x:U32) -> (issue:U1@[], retire:U1@[]) {
+  const C = cfg.standard
+  const a = serial<C>(clock, reset, valid, x, slot=0, change=0)
+  reg saved:U2 = nil
+  issue  = saved#[0]
+  retire = saved#[1]
+  saved  = a.forwarding | (a.grant << 1)
+}
+
+test setupWake.vset {
+  mut d = setupWake
+  tick 9 {
+    d.reset = clock == 0
+    d.valid = U1(clock > 0 and clock <= 7)
+    d.x     = if clock == 7 { 0x5e01b157 } else { 0xc0087557 }
+    step
+    assert(d.issue == U1(clock >= 4 and clock <= 6))
+    assert(d.retire == U1(clock == 6))
   }
 }

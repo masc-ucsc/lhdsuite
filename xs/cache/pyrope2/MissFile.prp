@@ -4,7 +4,9 @@ const line = import("Line")
 // miss yields the port to another ready entry rather than blocking hits.
 // Retrying clients retain the load or fetch until the installed line hits.
 pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
+  accepted:U1=1,
   bypass:Unsigned(bits=P)=0,
+  cancel:U1=0,
   clock:Clock,
   grant:line.Query,
   hint:line.Query,
@@ -22,6 +24,7 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
   pending:Unsigned(bits=std.clog2(N + 1))@[],
   prefetched:U1@[],
   duplicateHint:U1@[],
+  discard:U1@[],
 ) {
   cassert(N >= 2 and delay > 0 and ports >= 1 and pf < N)
   comptime const n = std.clog2(N)
@@ -30,7 +33,15 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
   reg speculative:Unsigned(bits=N):[reset_pin=reset] = 0
   reg keys:[N]line.Key                               = nil
   reg rotate:Unsigned(bits=n):[reset_pin=reset]      = 0
+  reg issued:Unsigned(bits=N):[reset_pin=reset]      = 0
   reg offered:Unsigned(bits=N):[reset_pin=reset]     = 0
+  // ICacheMshr flushes unissued prefetches. An issued request still
+  // owns its source until the response drains. Suppress its refill and
+  // keep the new path at the same key until that source is free.
+  reg canceled:Unsigned(bits=N):[reset_pin=reset] = 0
+  mut blocked:Unsigned(bits=P + 1) = 0
+  mut dropping                     = canceled
+  discard   = 0
   candidate = 0
   filling   = 0
   mut used:Unsigned(bits=n + 1)            = 0
@@ -42,36 +53,47 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
   hints = 0
   for p in 0..<ports {
     issue[p]    = line.idle
-    priority[p] = N + 2
+    priority[p] = N + 4
   }
   wire add:U1               = nil
   wire idx:Unsigned(bits=n) = nil
   for i in 0..<N {
     reg wait:Unsigned(bits=t):[reset_pin=reset] = 0
-    const key = keys[i]
+    const key   = keys[i]
+    const kill  = separate and cancel != 0 and speculative#[i] != 0
+    const stale = U1(kill or canceled#[i] != 0)
     if valid#[i] == 0 {
       free = i
     } else {
+      if kill {
+        dropping#[i] = offered#[i]
+        next#[i]     = offered#[i]
+      }
       used  += 1
       extra += speculative#[i]
       for j in 0..<P {
         if key == miss[j].key {
           duplicates#[j] = 1
+          blocked#[j]    = stale
         }
       }
       if key == hint.key {
         duplicates#[P] = 1
+        blocked#[P]    = stale
       }
       if grant.valid != 0 and key == grant.key {
-        next#[i] = 0
-        filling  = i
+        next#[i]     = 0
+        filling      = i
+        discard      = stale
+        dropping#[i] = 0
       }
       const age = (if i >= rotate { i - rotate } else { i + N - rotate })#[0..<n]
-      // The I-cache prioritizes fetch over prefetch and issues a new
-      // acquire before revisiting a request stalled by the shared link.
-      const rank = if separate and offered#[i] == 0 { speculative#[i] } elif separate { age + 2 } else { age }
+      // Retry a stalled acquire before polling issued entries. The
+      // linked slice can revoke a prior acceptance on a snoop, so
+      // retain those entries at lowest priority until the actual fill.
+      const rank = if !separate { age } elif issued#[i] != 0 { age + 4 } elif offered#[i] != 0 { speculative#[i] } else { 2 + speculative#[i] }
       for p in 0..<ports {
-        if wait == 0 and key%ports == p and rank < priority[p] {
+        if (!kill or offered#[i] != 0) and wait == 0 and key%ports == p and rank < priority[p] {
           if separate and p == 0 {
             candidate = i
           }
@@ -90,11 +112,14 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
   firstIssue = 0
   if separate {
     cassert(ports == 1)
+    canceled = dropping
     if issue[0].valid != 0 {
       firstIssue            = offered#[candidate%N] ^ 1
+      issued#[candidate%N]  |= accepted
       offered#[candidate%N] = 1
     }
     if grant.valid != 0 {
+      issued#[filling%N]  = 0
       offered#[filling%N] = 0
     }
   }
@@ -114,7 +139,7 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
     }
   }
   const demand = found and (!separate or used < extra + (N - pf))
-  const pre    = !found and hint.valid != 0 and duplicates#[P] == 0 and extra < pf and used + 1 < N
+  const pre    = (!separate or cancel == 0) and !found and hint.valid != 0 and duplicates#[P] == 0 and extra < pf and used + 1 < N
   idx = free
   add = U1(used < N and (demand or pre))
   // The confirmed speculative acquire may use the same cycle as
@@ -134,7 +159,7 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
   // line losing allocation arbitration has no MSHR to wake it.
   for j in 0..<P {
     const joins = add != 0 and !pre and keyIn == miss[j].key
-    handled#[j] = miss[j].valid & (duplicates#[j] | U1(joins))
+    handled#[j] = miss[j].valid & (blocked#[j] ^ 1) & (duplicates#[j] | U1(joins))
   }
   if used != 0 {
     rotate = (rotate + 1)%N
@@ -143,6 +168,6 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
   pending       = used#[0..<std.clog2(N + 1)]
   allocated     = add
   merged        = U1(mergedAny)
-  duplicateHint = duplicates#[P]
+  duplicateHint = duplicates#[P] & (blocked#[P] ^ 1)
   prefetched    = U1(pre)
 }

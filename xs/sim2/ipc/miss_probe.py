@@ -19,6 +19,13 @@ def probe(header):
 
     for bank in range(4):
         base = tile + f'l2top__DOT__inner_l2cache__DOT__slices_{bank}__DOT__'
+        fabric = tile + f"l2top__DOT__inner_l1_l2_fabric__DOT__"
+        queue = f"arbitrationOutputs_{bank}_1_d_q"
+        transfer = fabric + queue + "__DOT__do_"
+        emit(f"DFIFO {bank}", fabric + "_" + queue + "_io_deq_valid",
+             [transfer + "enq", transfer + "deq", fabric + "_" + queue + "_io_deq_bits_opcode"])
+        emit(f"DQUEUE {bank}", transfer + "enq", [transfer + "deq"])
+        emit(f"SOURCED {bank}", base + "_mainPipe_io_toSourceD_valid", [transfer + "enq"])
         task = base + 'mainPipe__DOT__task_s3_'
         alloc = base + '_mainPipe_io_toMSHRCtl_mshr_alloc_s3_'
         emit(f'L2S3 {bank}', task + 'valid',

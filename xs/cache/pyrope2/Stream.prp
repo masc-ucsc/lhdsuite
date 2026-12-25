@@ -1,0 +1,79 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const line = import("Line")
+
+// L1PrefetchComponent.region_hash_tag.
+pub comb hash(tag:U54) -> (value:U15) {
+  value = ((tag#[10..+5] ^ tag#[15..+5] ^ tag#[20..+5]) << 10) | tag#[0..+10]
+}
+
+// StreamBitVectorArray trains on distinct blocks in 1 KiB regions.
+// A dense neighbor activates the next region in either direction.
+pub mod Stream<C=cfg.standard>(clock:Clock, reset:Reset, train:line.Query) -> (first:line.Query@[], second:line.Query@[]) {
+  comptime const n = C.streamEntries
+  comptime const b = std.clog2(n)
+  reg valid:Unsigned(bits=n):[reset_pin=reset]    = 0
+  reg plru:Unsigned(bits=n - 1):[reset_pin=reset] = 0
+  reg tags:[n]U15                                 = nil
+  reg seen:[n]U16                                 = nil
+  reg counts:[n]U5                                = nil
+  reg active:Unsigned(bits=n)                     = nil
+  reg reverse:Unsigned(bits=n)                    = nil
+  reg request:line.Query:[reset_pin=reset]        = (key=0, valid=0)
+  const tag     = request.key#[4..+54]
+  const current = hash(tag)
+  const above   = hash(tag=(tag + 1)#[0..+54])
+  const below   = hash(tag=(tag - 1)#[0..+54])
+  mut index:Unsigned(bits=b) = 0
+  for level in 0..<b {
+    const node = (1 << level) - 1 + index
+    index = ((index << 1) | plru#[node])#[0..<b]
+  }
+  mut hit        = false
+  mut inherit    = false
+  mut descending = false
+  for i in 0..<n {
+    if valid#[i] != 0 {
+      if tags[i] == current {
+        hit   = true
+        index = i
+      }
+      const upper = tags[i] == above
+      descending = descending or upper
+      inherit    = inherit or ((upper or tags[i] == below) and active#[i] != 0 and counts[i] >= C.streamThreshold)
+    }
+  }
+  const history   = if hit { seen[index] } else { 0 }
+  const lane      = request.key#[0..+4]
+  const fresh     = history#[lane] == 0
+  const count     = if hit { (counts[index] + U1(fresh))#[0..+5] } else { 1 }
+  const enable    = inherit or (hit and (active#[index] != 0 or count >= C.streamThreshold))
+  const backwards = descending or (hit and reverse#[index] != 0)
+  if request.valid != 0 {
+    valid#[index]   = 1
+    tags[index]     = current
+    seen[index]     = history | (1 << lane)
+    active#[index]  = U1(enable)
+    reverse#[index] = U1(backwards)
+    counts[index]   = count
+    for level in 0..<b {
+      const node = (1 << level) - 1 + (index >> (b - level))
+      plru#[node] = index#[b - level - 1] ^ 1
+    }
+  }
+
+  // S2 computes both destinations. S3 issues a clipped two-line mask.
+  reg target:line.Key                = nil
+  reg issue:U1:[reset_pin=reset]     = 0
+  reg down:U1                        = nil
+  reg a:line.Query:[reset_pin=reset] = (key=0, valid=0)
+  reg z:line.Query:[reset_pin=reset] = (key=0, valid=0)
+  first  = a
+  second = z
+  const neighbor = if down != 0 { (target - 1)#[0..+58] } else { (target + 1)#[0..+58] }
+  a       = (key=target, valid=issue)
+  z       = (key=neighbor, valid=issue & U1(neighbor >> 4 == target >> 4))
+  issue   = U1(request.valid != 0 and fresh and enable)
+  target  = if backwards { (request.key - C.streamDistance)#[0..+58] } else { (request.key + C.streamDistance)#[0..+58] }
+  down    = U1(backwards)
+  request = train
+}

@@ -1,5 +1,9 @@
 """Exercise trace rejection without an emulator or compiler build."""
 import unittest
+from unittest.mock import patch
+
+import writeback_trace as wb
+import return_trace as response
 
 import vector_replay as vector
 import miss_trace as miss
@@ -68,6 +72,30 @@ FETCH 102 1 4000000f 1e 1 3 1 40000003 1 40000004 0 0 0"""
         self.assertEqual(list(port_events([(5, 511 << 15)])),
                          [(5, 'btbHit'), (5, 'microRas'), (5, 'fetchRedirect'), (5, 'rasReturn'),
                           (5, 'aheadTaken'), (5, 'mainHit'), (5, 'tageHit'), (5, 's2Override'), (5, 'trainConflict')])
+
+
+class ReturnTest(unittest.TestCase):
+    def test_release_after_last_retirement(self):
+        events = [(1 << 128) | (336 << 132), 0, 1 << 129, 1 << 130, 1 << 128]
+        rows = [dict(cycle=t, design='port', event=event, next_retirement='1' if t < 3 else '')
+                for t, event in port_events(enumerate(events))]
+        self.assertEqual(list(wb.port(rows)), [('0x80005400', 1, 2, 3)])
+        with self.assertRaises(ValueError):
+            list(wb.port(rows[:3]))
+
+    def test_release_channel(self):
+        text = 'WBQ 10 0 1 80000040\nWBQ 12 0 2 80000040\nGRANT 1 17 11 6'
+        self.assertEqual(list(wb.stock(text)), [('0x80000040', 10, 11, 17)])
+        with self.assertRaises(ValueError):
+            list(wb.stock(text.replace('GRANT 1', 'GRANT 0')))
+
+    @patch.object(response, 'stock', return_value=('0x80000440', 0, 0, 1, 1, 5, []))
+    @patch.object(response, 'decisions', return_value=[(100,)])
+    def test_fifo_beats(self, *_):
+        text = 'DFIFO 1 101 0 0 1\nDFIFO 1 102 0 1 1\nDFIFO 1 104 0 1 5\nDFIFO 1 105 0 1 5'
+        self.assertEqual(response.backpressure(text), [1, 1, 1, 1, 5])
+        with self.assertRaises(ValueError):
+            response.backpressure(text.replace('104', '103'))
 
 
 class MissTest(unittest.TestCase):

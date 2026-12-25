@@ -158,6 +158,11 @@ def port_events(events):
         for bit, name in enumerate(SIGNALS):
             if flags >> bit & 1:
                 yield cycle, name
+        for bit, label in enumerate(('wbEnqueue', 'wbRelease', 'wbAck', 'wbBlock'), 128):
+            if flags >> bit & 1:
+                yield cycle, label
+        if flags >> 128 & 1:
+            yield cycle, f'wbLine@{BASE + ((flags >> 132) & 2047) * 64:#x}'
         if flags >> 41 & 1:
             yield cycle, f'vectorMask@{(flags >> 42) & 0xffff:#06x}'
 
