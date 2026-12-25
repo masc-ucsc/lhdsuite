@@ -18,10 +18,8 @@ comb word(a:U64, b:U64, lui:U64, op:U4) -> (result:U64) {
     == 7 { sum#sext[0..+16]#[0..+32] }
     == 8 { (x << n)#[0..+32] }
     == 9 { x >> n }
-    == 10 { (x#sext[0..+32] >> n)#[0..+32] }
-    == 12 { ((x << n) | (x >> back))#[0..+32] }
-    == 13 { ((x >> n) | (x << back))#[0..+32] }
-    else { 0 }
+    < 12 { (x#sext[0..+32] >> n)#[0..+32] }
+    else { if op#[0] == 0 { ((x << n) | (x >> back))#[0..+32] } else { ((x >> n) | (x << back))#[0..+32] } }
   }
   result = w#sext[0..+32]#[0..+64]
 }
@@ -46,7 +44,8 @@ comb logic(a:U64, b:U64, op:U7) -> (result:U64) {
     else { orcb }
   }
   const half = (b#[0..+16] << 16) | a#[0..+16]
-  result = match op {
+  // MiscResultSelect ignores bit 2 outside the logic group.
+  result = match op & 0x7b {
     == 0x48 { a#sext[0..+8]#[0..+64] }
     == 0x49 { (b#[0..+8] << 8) | a#[0..+8] }
     == 0x4a { a#sext[0..+16]#[0..+64] }
@@ -63,14 +62,28 @@ comb logic(a:U64, b:U64, op:U7) -> (result:U64) {
   }
 }
 
-pub mod Alu(a:U64, b:U64, op:U7) -> (result:U64@[0]) {
-  const n          = b#[0..+6]
-  const back       = (0 - n)#[0..+6]
-  const bit        = 1 << n
-  const lui        = ((b & 0xfffffffffffff000) + b#sext[0..+12])#[0..+64]
-  const shifted    = if op#[0] == 0 { a#[0..+32] } else { a }
+comb compare(a:U64, b:U64, op:U3) -> (result:U64) {
   const signedLess = bru.less(a, b)
-  const value      = match op {
+  result = match op {
+    == 0 { (a - b)#[0..+64] }
+    == 1 { U1(a < b) }
+    < 4 { signedLess }
+    == 4 { if a < b { b } else { a } }
+    == 5 { if a < b { a } else { b } }
+    == 6 { if signedLess != 0 { b } else { a } }
+    else { if signedLess != 0 { a } else { b } }
+  }
+}
+
+pub mod Alu(a:U64, b:U64, op:U7) -> (result:U64@[0]) {
+  const n       = b#[0..+6]
+  const back    = (0 - n)#[0..+6]
+  const bit     = 1 << n
+  const lui     = ((b & 0xfffffffffffff000) + b#sext[0..+12])#[0..+64]
+  const shifted = if op#[0] == 0 and op#[1..+2] != 3 { a#[0..+32] } else { a }
+  // Follow the RTL group selects even for opcode aliases that decode
+  // does not issue. Rotate uses only bit 1, compare uses bits 2:0.
+  const value = match op {
     == 0 { a#[0..+32] << n }
     == 1 { a << n }
     == 2 { a & (bit ^ 0xffffffffffffffff) }
@@ -79,28 +92,18 @@ pub mod Alu(a:U64, b:U64, op:U7) -> (result:U64@[0]) {
     == 5 { a >> n }
     == 6 { a#[n] }
     == 7 { (a#sext[0..+64] >> n)#[0..+64] }
-    == 9 { (a << n) | (a >> back) }
-    == 11 { (a >> n) | (a << back) }
+    < 16 { if op#[1] == 0 { (a << n) | (a >> back) } else { (a >> n) | (a << back) } }
+    < 0x20 { word(a, b, lui, op=op#[0..+4]) }
     == 0x20 { a#[0..+32] + b }
     == 0x21 { a#[0] + b }
     == 0x22 { a + b }
     == 0x23 { lui }
-    == 0x30 { (a - b)#[0..+64] }
-    == 0x31 { U1(a < b) }
-    == 0x32 { signedLess }
-    == 0x34 { if a < b { b } else { a } }
-    == 0x35 { if a < b { a } else { b } }
-    == 0x36 { if signedLess != 0 { b } else { a } }
-    == 0x37 { if signedLess != 0 { a } else { b } }
-    == 0x74 { if b == 0 { 0 } else { a } }
-    == 0x76 { if b != 0 { 0 } else { a } }
-    else {
-      if op#[4..+3] == 1 { word(a, b, lui, op=op#[0..+4]) }
-        elif op#[2..+5] == 9 { (a >> (29 + op#[0..+2])) + b }
-        elif op#[3..+4] == 5 { (shifted << (1 + op#[1..+2])) + b }
-        elif op >= 64 and op < 112 { logic(a, b, op) }
-        else { 0 }
-    }
+    < 0x28 { (a >> (29 + op#[0..+2])) + b }
+    < 0x30 { (shifted << (1 + op#[1..+2])) + b }
+    < 0x40 { compare(a, b, op=op#[0..+3]) }
+    < 0x70 { logic(a, b, op) }
+    < 0x78 { if (b != 0) == (op#[1] != 0) { 0 } else { a } }
+    else { 0 }
   }
   result = value#[0..+64]
 }

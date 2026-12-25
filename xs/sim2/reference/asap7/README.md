@@ -143,7 +143,8 @@ exercise simultaneous violations and a same-way invalidation and refill.
 
 ## Reproduce
 
-Use the stock DefaultConfig at XiangShan `d42c05513be1`, LiveHD
+The Pyrope mapping checkpoint is lhdsuite `2e4e224c`, before the ALU,
+queue-age and fetch startup changes. Use the stock DefaultConfig at XiangShan `d42c05513be1`, LiveHD
 `7ce2b7eea`, and Yosys 0.60+95 (`991e70489`) with slang and ABC.
 Run from `lhdsuite/xs` with the stock split RTL directory in `RTL`,
 the LiveHD checkout in `LIVEHD` and `lhd` on PATH. Use scratch space

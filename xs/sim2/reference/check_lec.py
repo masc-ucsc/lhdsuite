@@ -1,0 +1,204 @@
+"""Prove shared integer/ROB outputs against the pinned split XiangShan RTL."""
+import argparse
+import csv
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+from rob_pointers_pair import bindings
+
+HERE = Path(__file__).resolve().parent
+BACK = HERE.parents[1] / "backend/pyrope2"
+REV = "d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2"
+# Two enqueue ports in all seven issue-queue variants. AgeDetector_36
+# is a different design with dequeue and ready inputs.
+AGES = {"AgeDetector": (14, 1), "AgeDetector_6": (18, 1),
+        "AgeDetector_10": (6, 4), "AgeDetector_11": (10, 2), "AgeDetector_16": (6, 3),
+        "AgeDetector_17": (12, 1), "AgeDetector_28": (2, 3)}
+CASES = ["Branch", "Alu", "CompressUnit", "Grant", "RobPointers", *AGES]
+
+
+def instantiate(name, pins):
+    return name + " dut(\n" + ",\n".join(f"  .{k}({v})" for k, v in pins.items()) + ");\n"
+
+
+def inputs(text):
+    return re.findall(r"^  input\s+(?:\[\d+:0\]\s+)?(\w+)", text, re.M)
+
+
+def compression(text):
+    # Supply the same eligibility interface as CompressUnitPair. Unused
+    # instruction metadata must be zero here, never floating Verilog Xs.
+    pins = {key: "'0" for key in inputs(text)}
+    pins["io_forceNoCompress"] = "forceSingle"
+    for i in range(8):
+        root = f"io_in_{i}_"
+        pins[root + "valid"] = f"valid[{i}]"
+        pins[root + "bits_simple"] = f"simple[{i}]"
+        pins[root + "bits_debugSerial"] = f"solo[{i}]"
+        pins[root + "bits_firstUop"] = pins[root + "bits_lastUop"] = "1'b1"
+        pins[f"io_actualValid_{i}"] = f"actual[{i}] & valid[{i}]"
+        for field, port, width in [("isEntryHeadLane", "heads", 1), ("isEntryTailLane", "tails", 1),
+                                   ("formerSlotMask", "former", 8), ("latterSlotMask", "latter", 8),
+                                   ("entryPairType", "kinds", 2)]:
+            pins[f"io_out_{field}_{i}"] = f"{port}[{i * width}+:{width}]"
+    return """module Ref(input [7:0] valid, actual, simple, solo, input forceSingle,
+  output [7:0] heads, tails, output [63:0] former, latter, output [15:0] kinds);
+""" + instantiate("CompressUnit", pins)
+
+
+def grant():
+    # A common virtual head and arbitrary offsets reach both sides of the
+    # wrap. Within a half, late selects the priority group, then port order.
+    body = """module Ref(input clock, reset, input [2:0] valid, input [23:0] offset,
+  input [2:0] latter, late, input [7:0] head, output [2:0] grant);
+  wire [2:0] ready;
+  assign grant = ready & valid;
+"""
+    pins = {"clock": "clock", "reset": "reset"}
+    for i in range(3):
+        body += f"  wire [8:0] pos{i} = head % 8'd160 + offset[{8*i}+:8] % 8'd160;\n"
+        root = f"io_in_{i}_"
+        pins[root + "valid"] = f"valid[{i}]"
+        pins[root + "ready"] = f"ready[{i}]"
+        fields = dict(addr="'0", issueValid=f"valid[{i}]", robIdx_flag=f"pos{i} >= 160",
+                      robIdx_value=f"pos{i} % 160", robIdx_isFormer=f"!latter[{i}]",
+                      chanelIdx=f"{{late[{i}],2'd{i}}}")
+        for field, value in fields.items():
+            pins[root + "bits_" + field] = value
+    return body + instantiate("OldestArbiter_42", pins)
+
+
+def pointers(text):
+    _, enq, deq = bindings("destination")
+    deq.extend(f".{key}(1'b0)" for key in inputs(text) if "excpVec" in key)
+    # notCommit enters via replayInst, ORed with excpVec inside the RTL.
+    return """module Ref(input clock, reset, allow, blocked, blockCommit, exception, idle, interrupt,
+  input interruptSafe, noSpecExec, notCommit, onlyOne,
+  input [7:0] committed, enqueue, ready, valid, exc, target,
+  input excFlag, redirect, selfFlush, flag, former,
+  output [8:0] cond, output [239:0] ptr);
+  wire [7:0] destination = target % 8'd160;
+  wire [239:0] refPtr;
+  wire [8:0] refCond;
+  assign ptr = refPtr;
+  assign cond = refCond;
+  RobEnqPtrWrapper enq(""" + ",\n".join(enq) + ");\n" + (
+        "  RobDeqPtrWrapper deq(" + ",\n".join(deq) + ");\n")
+
+
+def age(name, work):
+    n, d = AGES[name]
+    src = (BACK / "AgeDetector.prp").read_text()
+    signature = "<N=18, E=2, D=2>"
+    if src.count(signature) != 1:
+        raise ValueError("Review AgeDetector parameters")
+    impl = work / "AgeDetector.prp"
+    impl.write_text(src.replace(signature, f"<N={n}, E=2, D={d}>"))
+    pins = {"clock": "clock", "reset": "reset"}
+    for src, dest, count in [("enq", "enq", 2), ("canIssue", "eligible", d), ("out", "oldest", d)]:
+        for i in range(count):
+            pins[f"io_{src}_{i}"] = f"{dest}[{i*n}+:{n}]"
+    return impl, f"""module Ref(input clock, reset, input [{n*d-1}:0] eligible,
+  input [{2*n-1}:0] enq, output [{n*d-1}:0] oldest);
+""" + instantiate(name, pins)
+
+
+def prepare(name, rtl, work):
+    def stock(module):
+        return (rtl / (module + ".sv")).read_text() + "\n"
+
+    bound = None
+    impl = BACK / (name + ".prp")
+    if name == "Alu":
+        text = stock("AluDataModule")
+        for sub in sorted(set(re.findall(r"^  ([A-Z]\w+) \w+ \(", text, re.M))):
+            text += stock(sub)
+        body = """module Ref(input [63:0] a, b, input [6:0] op, output [63:0] result);
+  AluDataModule dut(a, b, {5'b0,op}, result);
+"""
+    elif name == "Branch":
+        text = stock("BranchModule") + stock("SubModule")
+        body = """module Ref(input [63:0] a, b, input [5:0] func, input predicted,
+  output mispredict, taken);
+  BranchModule dut(a, b, {6'b0,func}, predicted, taken, mispredict);
+"""
+    elif name == "CompressUnit":
+        text = stock(name)
+        body = compression(text)
+    elif name == "Grant":
+        impl = HERE / "GrantCheck.prp"
+        text, body, bound = stock("OldestArbiter_42"), grant(), 6
+    elif name == "RobPointers":
+        impl = HERE / "RobCheck.prp"
+        text = stock("RobEnqPtrWrapper") + stock("RobDeqPtrWrapper")
+        body, bound = pointers(text), 4
+    else:
+        text = stock(name)
+        impl, body = age(name, work)
+        if name != "AgeDetector_28":
+            bound = 4
+    ref = work / "ref.sv"
+    ref.write_text("`define SYNTHESIS\n" + text + body + "endmodule\n")
+    module = "decide" if name == "Branch" else impl.stem
+    return ref, impl, impl.stem + "." + module, bound
+
+
+def check(name, root, rtl, args):
+    work = root / name
+    work.mkdir()
+    ref, impl, top, bound = prepare(name, rtl, work)
+    result = work / "result.json"
+    cmd = [args.lhd, "lec", "--ref", ref, "--ref-top", "Ref", "--impl", impl, "--impl-top", top,
+           "--workdir", work / "build", "--result-json", result,
+           "--set", "formal.effort=proof", "--set", "formal.solver=cvc5"]
+    if bound:
+        cmd.extend(["--set", "formal.engine=bmc", "--set", f"formal.bound={bound}"])
+    with (work / "log").open("w") as out:
+        proc = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT)
+    data = json.loads(result.read_text()) if result.exists() else {}
+    lec = data.get("lec", {})
+    verdict = lec.get("verdict", "error")
+    cycles = lec.get("bound", 0)
+    passed = verdict == "proven-full" or (bound is not None and verdict == "proven-bounded" and cycles >= bound)
+    timed_out = verdict in ("timeout-budget", "timeout-memory")
+    ok = (proc.returncode == 0 and (passed or timed_out)
+          and not lec.get("trusted_definitions") and not lec.get("ignored_memories"))
+    print(name, verdict, cycles or "", "" if ok else f"FAIL, see {work / 'log'}", flush=True)
+    return ok, (name, verdict, cycles or "")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("work", type=Path)
+    parser.add_argument("cases", nargs="*", help=", ".join(CASES))
+    parser.add_argument("--lhd", default=os.getenv("LHD", "lhd"))
+    parser.add_argument("--noop-home", type=Path, default=os.getenv("NOOP_HOME"))
+    parser.add_argument("--rtl", type=Path, default=os.getenv("RTL"))
+    args = parser.parse_args()
+    if not args.noop_home or subprocess.check_output(
+            ["git", "-C", args.noop_home, "rev-parse", "HEAD"], text=True).strip() != REV:
+        parser.error(f"Set NOOP_HOME to the pinned XiangShan checkout at {REV}")
+    rtl = args.rtl or args.noop_home / "build/rtl"
+    cases = args.cases or CASES
+    if set(cases) - set(CASES) or len(set(cases)) != len(cases):
+        parser.error("Choose distinct cases from " + ", ".join(CASES))
+    root = args.work.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    failed = False
+    with (root / "summary.csv").open("x", newline="") as out:
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow(["block", "verdict", "cycles"])
+        for name in cases:
+            ok, row = check(name, root, rtl, args)
+            writer.writerow(row)
+            out.flush()
+            failed |= not ok
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

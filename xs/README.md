@@ -95,6 +95,49 @@ bash sim2/reference/check_blocks.sh IntegerPair RobPointersPair CompressUnit Ren
 The [mapping report](sim2/reference/asap7/README.md) lists remaining
 differences between these isolated comparisons and the complete core.
 
+### Integer and ROB equivalence
+
+[The LEC regression](sim2/reference/check_lec.py) compares Pyrope directly
+to split DefaultConfig RTL using LiveHD 7ce2b7eea and cvc5. From lhdsuite/xs
+set NOOP_HOME to the pinned XiangShan checkout, RTL to its split RTL folder
+and LHD to the LiveHD executable. Use a fresh work directory on each run.
+
+```bash
+work=$(mktemp -d)
+python3 -B sim2/reference/check_lec.py "$work"
+diff -u sim2/reference/integer-lec.csv "$work/summary.csv"
+```
+
+Append block names such as `RobPointers Grant` to select cases. Each
+directory contains the reference wrapper, solver log and result JSON.
+The runner reports budget or memory timeouts as inconclusive. Counterexamples,
+interface errors, unsupported designs, unrequested proof downgrades and
+ignored memories fail the run. The CSV comparison also flags changed verdicts.
+
+[Results](sim2/reference/integer-lec.csv) cover these interfaces.
+
+* Full proofs cover the branch decision and misprediction, all 128 ALU
+  function codes with unrestricted operands, and all five compression
+  outputs. Compression compares single-uop lanes with shared valid, actual,
+  simple, solo and force-single inputs. Solo uses debug serialization.
+  Instruction classification and fusion remain outside this comparison.
+* The two-entry age detector has a full proof. The six other issue queue
+  variants cover four cycles after reset, including arbitrary enqueue masks.
+  Each copy specializes only the generic entry and dequeue counts.
+* The three-way arbiter compares granted requests for six cycles. Offsets
+  from a common head cover wraparound. Entry, half and channel order define
+  age. This isolates selection from data routing and the register file.
+* The ROB wrappers compare every enqueue, dequeue and next-dequeue pointer
+  and all nine commit priority bits for four cycles after reset. Redirect
+  indices range over 0 through 159. A separate six-cycle run also passed.
+  Neither check includes the integrated ROB payloads or recovery walk.
+
+The original ALU returned zero for function 8 where stock selected a rotate.
+The original two-entry age detector selected the opposite winner after
+one enqueue port wrote both rows. Stock asserts one-hot-or-zero for each
+enqueue port. Both cases now match without excluding those inputs.
+
+
 ### Memory subsystem
 
 | Resource | Standard | Small |

@@ -2,7 +2,49 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
-## Integer and ROB checkpoint
+## FTQ demand and predictor startup
+
+[Pipeline results](ftq-start.csv) use the same eleven binaries, pinned
+stock traces, LiveHD 7ce2b7eea and 39-cycle outer memory delay as the
+integer checkpoint. All 8,535 retirement PCs, signature bytes and
+breakpoints agreed. The ALU and issue queue LEC fixes alone reproduced
+the preceding summary byte for byte. Only the fetch changes alter these
+first-to-last retirement spans.
+
+| Guest | Stock | Pyrope 2e4e224c | Pyrope with FTQ gate |
+|---|---:|---:|---:|
+| chaos | 3882 | 3735 | 3894 |
+| widealu | 771 | 805 | 752 |
+| poison | 497 | 441 | 398 |
+| counter | 177 | 179 | 182 |
+| copy | 78 | 170 | 91 |
+| throughput | 143 | 181 | 152 |
+| dependent | 271 | 327 | 307 |
+| hot | 299 | 339 | 332 |
+| conflict | 1018 | 988 | 983 |
+| replay | 75 | 76 | 67 |
+| integer | 111 | 82 | 86 |
+
+Stock Ftq.scala requires the prediction pointer to lead the fetch
+pointer. The previous port issued a demand on the first active edge,
+during TAGE initialization. In `copy` the first line refilled 425
+cycles before retirement started. The next line missed after prediction
+started, behind the first demand. The revised cache may stage a preview
+address during a redirect but can use the result only for a queued
+prediction with FTQ capacity and no backend flush. Prefetch can still
+start on insertion. [The cold-start test](../fetchStart.prp) fails on
+the previous port at clock 1.
+
+The first instruction refill in `copy` now precedes retirement by 17
+cycles. [The first load](ftq-copy.csv) retires at +12 in both designs,
+down from +52 in Pyrope. The following store retires at +13 versus +12
+on stock. Instruction 46 dispatches at +56 versus +43 and retires at
++66 versus +53. Stage offsets use each stage's first instruction as zero.
+`poison` now finishes 99 cycles early. Its first dispatch difference
+is instruction 8 and its first retirement difference is instruction 6.
+The larger gaps on `poison`, `counter`, `conflict` and `replay` remain open.
+
+## Earlier integer and ROB checkpoint
 
 The [updated pipeline results](integer-pipeline.csv) and [replay trace](integer-replay.csv)
 use the same eleven guest binaries and saved stock DefaultConfig traces.
