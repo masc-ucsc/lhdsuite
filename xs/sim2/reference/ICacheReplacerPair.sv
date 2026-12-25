@@ -16,14 +16,24 @@ module ICacheReplacerPair;
   initial begin
     reset = 1;
     repeat (4) begin #2; clock = 1; #2; clock = 0; end
+    // A request on the last reset edge still updates the tree one cycle later.
+    allocate = 1; row = 7;
+    #2; clock = 1; #2; clock = 0;
+    allocate = 0;
     reset = 0;
+    #2; clock = 1; #2; clock = 0; #1;
+    if (victim !== refWay || refWay !== 2) $fatal(1, "delayed victim after reset");
+    // The first address routes both lanes, including same-parity pairs.
+    valid = 4'b0010; sets = 32'h00000202; ways = 0; row = 3;
+    #2; clock = 1; #2; clock = 0; #1;
+    if (victim !== refWay || refWay !== 2) $fatal(1, "paired touch routing");
     for (int n = 0; n < 32768; n++) begin
       valid = $urandom;
       ways = $urandom;
       sets[7:0] = n[0] ? row : $urandom;
-      sets[15:8] = sets[7:0] + 1;
+      sets[15:8] = n[3] ? sets[7:0] + 1 : $urandom;
       sets[23:16] = n[1] ? sets[7:0] : $urandom;
-      sets[31:24] = sets[23:16] + 1;
+      sets[31:24] = n[4] ? sets[23:16] + 1 : $urandom;
       overlaps += allocate && valid[2] && valid[0] && sets[7:0] == row && sets[23:16] == row;
       row = n[2] ? sets[7:0] : n[7:0];
       allocate = $urandom_range(1);

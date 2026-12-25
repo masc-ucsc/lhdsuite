@@ -95,7 +95,7 @@ bash sim2/reference/check_blocks.sh IntegerPair RobPointersPair CompressUnit Ren
 The [mapping report](sim2/reference/asap7/README.md) lists remaining
 differences between these isolated comparisons and the complete core.
 
-### Integer and ROB equivalence
+### Block equivalence
 
 [The LEC regression](sim2/reference/check_lec.py) compares Pyrope directly
 to split DefaultConfig RTL using LiveHD 7ce2b7eea and cvc5. From lhdsuite/xs
@@ -104,9 +104,18 @@ and LHD to the LiveHD executable. Use a fresh work directory on each run.
 
 ```bash
 work=$(mktemp -d)
-python3 -B sim2/reference/check_lec.py "$work"
-diff -u sim2/reference/integer-lec.csv "$work/summary.csv"
+python3 -B sim2/reference/emit_lec.py "$work/small"
+python3 -B sim2/reference/check_lec.py "$work" --small "$work/small" --jobs 4
+diff -u sim2/reference/block-lec.csv "$work/summary.csv"
 ```
+
+The optional emitter requires a clean, populated XiangShan source tree,
+Mill and the matching firtool. It elaborates the original Chisel modules
+at reduced sizes. The runner specializes the Pyrope parameters in private
+copies. Omit the emitter and `--small` for just the 24 stock cases. When
+selecting a stock age detector, vector type generator or cache replacer,
+`--small` also runs the matching variants, keeping each verdict separate.
+Use `--cache-bound N` to vary the stock replacement check depth.
 
 Append block names such as `RobPointers Grant` to select cases. Each
 directory contains the reference wrapper, solver log and result JSON.
@@ -114,7 +123,9 @@ The runner reports budget or memory timeouts as inconclusive. Counterexamples,
 interface errors, unsupported designs, unrequested proof downgrades and
 ignored memories fail the run. The CSV comparison also flags changed verdicts.
 
-[Results](sim2/reference/integer-lec.csv) cover these interfaces.
+[Results](sim2/reference/block-lec.csv) include 11 full proofs,
+19 bounded passes and one budget timeout. The bounds count cycles after
+reset. The checks cover the following interfaces.
 
 * Full proofs cover the branch decision and misprediction, all 128 ALU
   function codes with unrestricted operands, and all five compression
@@ -131,6 +142,27 @@ ignored memories fail the run. The CSV comparison also flags changed verdicts.
   and all nine commit priority bits for four cycles after reset. Redirect
   indices range over 0 through 159. A separate six-cycle run also passed.
   Neither check includes the integrated ROB payloads or recovery walk.
+* Full proofs also cover RVC expansion, all 32 instruction boundary slots,
+  both cache ECC detectors, MSHR selection, vector length/type calculation
+  and the move/merge datapath. The vector adapter expands predicates into
+  Yunsuan byte enables and checks the unmasked operand separately.
+* The uncached fetch unit covers eight cycles, including flush and retry.
+  Cache management and ECC correction cover six cycles each. Vector type
+  propagation covers four cycles across eight lanes and six across two
+  or four lanes. The additional three- and four-entry age checks cover
+  six cycles with one dequeue port and one or two enqueue ports.
+* The stock 256-set instruction-cache replacer exhausted its four-cycle
+  budget. Four sets passed six cycles and sixteen sets passed four.
+  Smaller instances cannot establish equivalence of the full array.
+
+The four-set comparison originally refuted replacement at cycle three.
+Verilator replay selected way 1 in Chisel and way 0 in Pyrope. Both now
+use the first address to route both touches in a pair, even when the
+second address has the same parity. The delayed victim update also
+samples requests on the last reset edge. The directed cases in
+`ICacheReplacerPair.sv` exercise both behaviors. The integrated fetch
+path supplies consecutive addresses and the eleven guest pipeline
+summaries in [ftq-start.csv](sim2/ipc/ftq-start.csv) were unchanged.
 
 The original ALU returned zero for function 8 where stock selected a rotate.
 The original two-entry age detector selected the opposite winner after

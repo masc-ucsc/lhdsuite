@@ -1,5 +1,6 @@
-"""Prove shared integer/ROB outputs against the pinned split XiangShan RTL."""
+"""Check XiangShan blocks against the pinned split XiangShan RTL."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import json
 import os
@@ -8,6 +9,7 @@ import re
 import subprocess
 import sys
 
+import lec_blocks
 from rob_pointers_pair import bindings
 
 HERE = Path(__file__).resolve().parent
@@ -18,7 +20,7 @@ REV = "d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2"
 AGES = {"AgeDetector": (14, 1), "AgeDetector_6": (18, 1),
         "AgeDetector_10": (6, 4), "AgeDetector_11": (10, 2), "AgeDetector_16": (6, 3),
         "AgeDetector_17": (12, 1), "AgeDetector_28": (2, 3)}
-CASES = ["Branch", "Alu", "CompressUnit", "Grant", "RobPointers", *AGES]
+CASES = ["Branch", "Alu", "CompressUnit", "Grant", "RobPointers", *AGES, *lec_blocks.CASES]
 
 
 def instantiate(name, pins):
@@ -90,24 +92,37 @@ def pointers(text):
         "  RobDeqPtrWrapper deq(" + ",\n".join(deq) + ");\n")
 
 
-def age(name, work):
-    n, d = AGES[name]
+def age(name, work, sizes=None):
+    n, d, e = (*AGES[name], 2) if sizes is None else sizes
     src = (BACK / "AgeDetector.prp").read_text()
     signature = "<N=18, E=2, D=2>"
     if src.count(signature) != 1:
         raise ValueError("Review AgeDetector parameters")
     impl = work / "AgeDetector.prp"
-    impl.write_text(src.replace(signature, f"<N={n}, E=2, D={d}>"))
+    impl.write_text(src.replace(signature, f"<N={n}, E={e}, D={d}>"))
     pins = {"clock": "clock", "reset": "reset"}
-    for src, dest, count in [("enq", "enq", 2), ("canIssue", "eligible", d), ("out", "oldest", d)]:
+    for src, dest, count in [("enq", "enq", e), ("canIssue", "eligible", d), ("out", "oldest", d)]:
         for i in range(count):
             pins[f"io_{src}_{i}"] = f"{dest}[{i*n}+:{n}]"
     return impl, f"""module Ref(input clock, reset, input [{n*d-1}:0] eligible,
-  input [{2*n-1}:0] enq, output [{n*d-1}:0] oldest);
+  input [{e*n-1}:0] enq, output [{n*d-1}:0] oldest);
 """ + instantiate(name, pins)
 
 
-def prepare(name, rtl, work):
+def prepare(name, rtl, work, small=None):
+    if name in lec_blocks.SMALL_AGES:
+        text = (small / (name + ".sv")).read_text()
+        impl, body = age("AgeDetector", work, lec_blocks.SMALL_AGES[name])
+        ref = work / "ref.sv"
+        ref.write_text("`define SYNTHESIS\n" + text + body + "endmodule\n")
+        return ref, impl, "AgeDetector.AgeDetector", 6
+    if name in lec_blocks.SMALL_ICACHE or name in lec_blocks.SMALL_TYPES:
+        if name in lec_blocks.SMALL_ICACHE:
+            lec_blocks.check_cache_ports(small, rtl)
+        return lec_blocks.prepare(name, small, work, instantiate)
+    if name in lec_blocks.CASES:
+        return lec_blocks.prepare(name, rtl, work, instantiate)
+
     def stock(module):
         return (rtl / (module + ".sv")).read_text() + "\n"
 
@@ -150,7 +165,9 @@ def prepare(name, rtl, work):
 def check(name, root, rtl, args):
     work = root / name
     work.mkdir()
-    ref, impl, top, bound = prepare(name, rtl, work)
+    ref, impl, top, bound = prepare(name, rtl, work, args.small)
+    if name == "ICacheReplacer":
+        bound = args.cache_bound
     result = work / "result.json"
     cmd = [args.lhd, "lec", "--ref", ref, "--ref-top", "Ref", "--impl", impl, "--impl-top", top,
            "--workdir", work / "build", "--result-json", result,
@@ -165,8 +182,10 @@ def check(name, root, rtl, args):
     cycles = lec.get("bound", 0)
     passed = verdict == "proven-full" or (bound is not None and verdict == "proven-bounded" and cycles >= bound)
     timed_out = verdict in ("timeout-budget", "timeout-memory")
+    # Timeout results omit the proof metadata. Successful proofs must report it.
+    empty = [] if timed_out else None
     ok = (proc.returncode == 0 and (passed or timed_out)
-          and not lec.get("trusted_definitions") and not lec.get("ignored_memories"))
+          and lec.get("trusted_definitions", empty) == [] and lec.get("ignored_memories", empty) == [])
     print(name, verdict, cycles or "", "" if ok else f"FAIL, see {work / 'log'}", flush=True)
     return ok, (name, verdict, cycles or "")
 
@@ -178,25 +197,40 @@ def main():
     parser.add_argument("--lhd", default=os.getenv("LHD", "lhd"))
     parser.add_argument("--noop-home", type=Path, default=os.getenv("NOOP_HOME"))
     parser.add_argument("--rtl", type=Path, default=os.getenv("RTL"))
-    args = parser.parse_args()
+    parser.add_argument("--small", type=Path, help="Include Chisel variants emitted by EmitLecReference")
+    parser.add_argument("--cache-bound", type=int, default=4, help="Cycles for the stock ICacheReplacer")
+    parser.add_argument("--jobs", type=int, default=1, help="Concurrent LEC processes")
+    args = parser.parse_intermixed_args()
+    if args.cache_bound < 1:
+        parser.error("--cache-bound must be positive")
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     if not args.noop_home or subprocess.check_output(
             ["git", "-C", args.noop_home, "rev-parse", "HEAD"], text=True).strip() != REV:
         parser.error(f"Set NOOP_HOME to the pinned XiangShan checkout at {REV}")
     rtl = args.rtl or args.noop_home / "build/rtl"
-    cases = args.cases or CASES
-    if set(cases) - set(CASES) or len(set(cases)) != len(cases):
-        parser.error("Choose distinct cases from " + ", ".join(CASES))
+    available = CASES + ([*lec_blocks.SMALL_ICACHE, *lec_blocks.SMALL_AGES, *lec_blocks.SMALL_TYPES] if args.small else [])
+    cases = args.cases or available
+    if set(cases) - set(available) or len(set(cases)) != len(cases):
+        parser.error("Choose distinct cases from " + ", ".join(available))
+    if args.small and args.cases:
+        for family, variants in [("ICacheReplacer", lec_blocks.SMALL_ICACHE), ("VTypeGen", lec_blocks.SMALL_TYPES),
+                                 ("AgeDetector", lec_blocks.SMALL_AGES)]:
+            if family in cases or any(name.startswith(family + "_") for name in cases):
+                cases.extend(name for name in variants if name not in cases)
     root = args.work.resolve()
     root.mkdir(parents=True, exist_ok=True)
     failed = False
     with (root / "summary.csv").open("x", newline="") as out:
         writer = csv.writer(out, lineterminator="\n")
         writer.writerow(["block", "verdict", "cycles"])
-        for name in cases:
-            ok, row = check(name, root, rtl, args)
-            writer.writerow(row)
-            out.flush()
-            failed |= not ok
+        with ThreadPoolExecutor(max_workers=args.jobs) as workers:
+            jobs = {name: workers.submit(check, name, root, rtl, args) for name in cases}
+            for name in cases:
+                ok, row = jobs[name].result()
+                writer.writerow(row)
+                out.flush()
+                failed |= not ok
     return int(failed)
 
 
