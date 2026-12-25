@@ -287,15 +287,17 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   mut cold                      = true
   mut invalid                   = false
   mut selected:Unsigned(bits=b) = 0
-  reg poison:Unsigned(bits=S*W)                    = nil
-  reg valid:Unsigned(bits=S*W):[reset_pin=reset]   = 0
+  reg poison:Unsigned(bits=S*W) = nil
+  mut resident:Unsigned(bits=W) = 0
   reg changed:Unsigned(bits=S*W):[reset_pin=reset] = 0
-  mut next = valid
   for k in 0..<W {
     comptime const i = W - 1 - k
-    const wr  = dst*W + i
-    const inv = invalidate*W + i
-    if valid#[wr] == 0 {
+    // Index each way with the set alone. A simultaneous fill wins
+    // over invalidation while all lookups see the original contents.
+    reg valid:Unsigned(bits=S):[reset_pin=reset] = 0
+    mut next = valid
+    resident#[i] = valid#[dst]
+    if resident#[i] == 0 {
       if !hashed {
         replace = i
       }
@@ -309,13 +311,13 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
         selected = i
       }
     }
-    if drop.valid != 0 and valid#[inv] != 0 and dropTags#[i*width..+n] == drop.key#[lo..+n] {
-      invalidated#[i] = 1
-      next#[inv]      = 0
+    if drop.valid != 0 and valid#[invalidate] != 0 and dropTags#[i*width..+n] == drop.key#[lo..+n] {
+      invalidated#[i]   = 1
+      next#[invalidate] = 0
     }
     for j in 0..<P {
       const a = rows[j]*W + i
-      if served#[j] != 0 and read[j].valid != 0 and valid#[a] != 0 and lookupTags[j]#[i*width..+n] == read[j].key#[lo..+n] {
+      if served#[j] != 0 and read[j].valid != 0 and valid#[rows[j]] != 0 and lookupTags[j]#[i*width..+n] == read[j].key#[lo..+n] {
         ways[j]           = i
         result[j].valid   = 1
         result[j].corrupt = if rrip { U1(metaRead[j]#[(i*16 + 2)..+2] != 0) } else { poison#[a] }
@@ -327,6 +329,10 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
         }
       }
     }
+    if put.valid != 0 and selectedWay == i {
+      next#[dst] = 1
+    }
+    valid = next
   }
   for j in 0..<P {
     if instruction and j < P - 1 {
@@ -422,10 +428,9 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   if ecc {
     bad |= U1(old != encode<H=h, N=n>(data=oldTag))
   }
-  victim   = (corrupt=bad, key=oldKey, bits=previous, valid=U1(put.valid != 0 and !hit and valid#[loc] != 0))
-  modified = if rrip { oldMeta#[15] & valid#[loc] } else { changed#[loc] }
+  victim   = (bits=previous, corrupt=bad, key=oldKey, valid=U1(put.valid != 0 and !hit and resident#[pick] != 0))
+  modified = if rrip { oldMeta#[15] & resident#[pick] } else { changed#[loc] }
   if put.valid != 0 {
-    next#[loc] = 1
     if !rrip {
       changed#[loc] = dirty
       poison#[loc]  = put.corrupt
@@ -433,7 +438,6 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
     way    = pick
     access = dst
   }
-  valid = next
   mut updated = policyValue
   if put.valid != 0 and cold {
     updated = 0

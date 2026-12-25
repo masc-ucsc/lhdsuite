@@ -1,3 +1,4 @@
+const raw    = import("../mem/pyrope2/LoadQueueRAW.LoadQueueRAW")
 const replay = import("../mem/pyrope2/LoadQueueReplay.LoadQueueReplay")
 const cfg    = import("../common/pyrope2/XSConfig")
 const line   = import("../cache/pyrope2/Line")
@@ -185,6 +186,45 @@ test replayLine.secondBeat {
       assert(d.defer == 8)
     } else {
       assert(d.defer == 0)
+    }
+  }
+}
+
+// Both store ports conflict with the same two loads. The upper slot tests
+// the end of a non-power-of-two ROB. Store 1 wins training priority.
+pub mod storeOrder(clock:Clock, reset:Reset, flush:U1, take:U1, send:U1, mask:U8) -> (failed:U24@[], winner:U5@[]) {
+  mut watch:[2]order.Watch<cfg.small>      = nil
+  mut resolved:[2]order.Address<cfg.small> = nil
+  for i in 0..<2 {
+    watch[i]    = (entry=(mask=1 << i, slot=if i == 0 { 2 } else { 23 }, word=10), pending=3, valid=take)
+    resolved[i] = (entry=(slot=i, word=10, mask=mask), idx=i, valid=send)
+  }
+  const checks = raw<C=cfg.small>(clock, reset, flush, watch, resolved)
+  failed = checks.poison
+  reg previous:U5 = 0
+  winner   = previous
+  previous = checks.train.st
+}
+
+test storeOrder.overlap {
+  mut d = storeOrder
+  tick 15 {
+    const cycle = clock%5
+    d.reset = clock == 0
+    d.flush = U1(cycle == 0)
+    d.take  = U1(cycle == 1)
+    d.send  = U1(cycle == 3)
+    d.mask  = if clock < 5 { 3 } elif clock < 10 { 1 } else { 4 }
+    step
+    if cycle < 3 or clock >= 10 {
+      assert(d.failed == 0)
+    } elif clock < 5 {
+      assert(d.failed == 0x800004)
+      if cycle == 3 {
+        assert(d.winner == 1)
+      }
+    } else {
+      assert(d.failed == 4)
     }
   }
 }

@@ -1,7 +1,9 @@
-const cfg     = import("../common/pyrope2/XSConfig")
-const miss    = import("../cache/pyrope2/ICacheMissUnit")
-const storage = import("../cache/pyrope2/L2DataPipe")
-const ecc     = import("../cache/pyrope2/DCacheEccDetect")
+const directory = import("../cache/pyrope2/Directory")
+const line      = import("../cache/pyrope2/Line")
+const cfg       = import("../common/pyrope2/XSConfig")
+const miss      = import("../cache/pyrope2/ICacheMissUnit")
+const storage   = import("../cache/pyrope2/L2DataPipe")
+const ecc       = import("../cache/pyrope2/DCacheEccDetect")
 
 pub mod cacheSwap(
   clock:Clock,
@@ -111,4 +113,42 @@ test cacheSwap.refill {
   d.beat = 0
   step
   assert(d.reply == 0 and d.safe == 1)
+}
+
+pub mod directoryRace(clock:Clock, reset:Reset, put:U1, drop:U1, key:U58) -> (hit:U1@[]) {
+  const C = cfg.small
+  mut query:[2]line.Query = nil
+  query[0] = (key=key, valid=1)
+  query[1] = line.idle
+  const l2 = directory.L2Arrays<C>(
+    clock,
+    reset,
+    read=query,
+    dirty=0,
+    hint=0,
+    refillHint=0,
+    occupied=0,
+    put=(key=key, valid=put, bits=0, corrupt=0),
+    drop=(key=key, valid=drop),
+  )
+  hit = l2.result[0].valid
+}
+
+// An invalidation and a refill for the same way leave the new line valid.
+// Repeat at both ends of the set index, then invalidate without a refill.
+test directoryRace.refillWins {
+  mut d = directoryRace
+  tick 12 {
+    const cycle = clock%6
+    d.reset = clock == 0
+    d.key   = if clock < 6 { 0 } else { 255 }
+    d.put   = U1(cycle == 1 or cycle == 3)
+    d.drop  = U1(cycle == 3 or cycle == 5)
+    step
+    if cycle == 2 or cycle == 4 {
+      assert(d.hit == 1)
+    } elif cycle == 0 or cycle == 5 {
+      assert(d.hit == 0)
+    }
+  }
 }
