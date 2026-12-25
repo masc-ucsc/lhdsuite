@@ -29,6 +29,11 @@ The stock dispatch probe observes registered ROB enqueue one edge later,
 so the script subtracts that edge. Commit taps are at different distances
 from the ROB, so compare retirement intervals. Absolute pipeline depth needs aligned ROB taps.
 
+The last four stage deltas give the relative cycle on the last instruction
+in Pyrope minus stock. The final column measures the longest completed
+hold from the first provisional redirect until the next Pyrope flush,
+through the last retirement. Overlapping redirects share one interval.
+
 The probe relinks a copy of the emulator and the monitor instruments only
 the temporary Pyrope tree. Before reporting timings we expand DiffTest
 groups by the instruction lengths in the binary and verify the commit
@@ -39,6 +44,13 @@ Decode has only a PC. The most recent eligible lane wins when a redirect
 reuses a tag. These are reconstructed associations. They cannot distinguish
 all speculative copies of a repeated PC.
 
+* In `conflict` the final PC at `0x80000094` reaches decode 544 cycles
+  later in Pyrope, dispatch 530 later, and retirement only 15 later.
+  The Pyrope monitor records a provisional redirect at tick 512 and
+  a flush at 1088. [WideCore](../../core/pyrope2/WideCore.prp) keeps
+  decode clear throughout that interval. Stock dispatches that PC while
+  the older loads are outstanding. Matching this overlap requires recovery
+  at the branch with the older ROB and queue entries still live.
 * In `replay` stock accepts the second store before its paired load
   completes. Pyrope used to retire them at +11 and +59. Holding the
   accepted store in the ROB put both at +59 without a second SQ transfer.
@@ -583,7 +595,12 @@ In `pattern`, measure from one retirement of the loop head at 0x80000014 to the 
 
 ### Reproduce fetch observations
 
-Use the stock checkout from [Reproduce](#reproduce). The probe relinks the generated Verilator model separately. These runs gave identical decoded DiffTest traces with and without the probe.
+Use the stock checkout from [Reproduce](#reproduce). The last four stage deltas give the relative cycle on the last instruction
+in Pyrope minus stock. The final column measures the longest completed
+hold from the first provisional redirect until the next Pyrope flush,
+through the last retirement. Overlapping redirects share one interval.
+
+The probe relinks the generated Verilator model separately. These runs gave identical decoded DiffTest traces with and without the probe.
 
 ```bash
 work=$(mktemp -d)

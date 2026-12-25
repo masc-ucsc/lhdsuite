@@ -14,7 +14,7 @@ from forward_trace import decisions
 from retirement import groups
 from fetch_trace import predictions
 from stage_trace import FIELDS, stock, windows
-from compare import BASE, annotate, check_reference, extra_mask, port_events, reference_events, upstream
+from compare import BASE, SIGNALS, annotate, check_reference, extra_mask, port_events, reference_events, upstream
 
 # addi, compressed nop, ebreak
 IMAGE = bytes.fromhex('13 05 10 00 01 00 73 00 10 00')
@@ -26,6 +26,14 @@ END 15 2'''
 
 
 class PipelineTests(unittest.TestCase):
+    def test_recovery_window(self):
+        redirect = 1 << 143
+        flush = 1 << SIGNALS.index('flush')
+        events = [(8, redirect), (9, redirect), (14, flush), (16, redirect), (32, flush)]
+        self.assertEqual(pipeline.longest_recovery(events, 15), 6)
+        self.assertEqual(pipeline.longest_recovery(events, 31), 6)
+        self.assertEqual(pipeline.longest_recovery(events, 32), 16)
+
     def test_squash_and_reuse(self):
         events = [('D', 10, 0, BASE, 0), ('R', 11, 0, BASE, 1),
                   ('E', 12, 0, BASE, 1), ('D', 19, 0, BASE, 0),

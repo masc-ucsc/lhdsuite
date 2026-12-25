@@ -5,7 +5,7 @@ import csv
 from pathlib import Path
 import re
 
-from compare import BASE, compare, instruction, pyrope
+from compare import BASE, compare, instruction, port_events, pyrope
 
 
 def stock(log, image):
@@ -64,6 +64,21 @@ def correlate(events, commits):
     return rows[::-1]
 
 
+def longest_recovery(events, last):
+    """Measure completed speculative holds through the last retirement."""
+    start = None
+    longest = 0
+    for t, event in port_events(events):
+        if t > last:
+            break
+        if event == 'provisional' and start is None:
+            start = t
+        elif event == 'flush' and start is not None:
+            longest = max(longest, t - start)
+            start = None
+    return longest
+
+
 def analyze(work, reference, log, name):
     # Run the same image, signature, exception and expanded-PC checks as compare.py.
     for suffix in ('log', 'txt'):
@@ -76,7 +91,7 @@ def analyze(work, reference, log, name):
                 dst.write_bytes(src.read_bytes())
     result = compare(work, name, log)
     image = (work / f'{name}.bin').read_bytes()
-    commits, _, _ = pyrope(log, name)
+    commits, events, _ = pyrope(log, name)
     with (work / f'{name}.csv').open() as f:
         golden = [(int(r['xs_cycle']), int(r['pc'], 16)) for r in csv.DictReader(f)]
     rtl = correlate(stock((reference / f'{name}.log').read_text(), image), golden)
@@ -100,7 +115,8 @@ def analyze(work, reference, log, name):
                     first[j] = f'{n}@{pc:#x}({x}/{y})'
                 values.extend([x, y])
             writer.writerow([n, hex(pc), *values, *a, *b])
-    return result[:6] + [complete, *first]
+    last = [None if x is None or y is None else y - x for x, y in zip(values[::2], values[1::2])]
+    return result[:6] + [complete, *first, *last, longest_recovery(events, commits[-1][0])]
 
 
 def main():
@@ -113,7 +129,9 @@ def main():
     with (args.work / 'pipeline.csv').open('w') as out:
         writer = csv.writer(out, lineterminator='\n')
         writer.writerow(['program', 'retired', 'xs_span', 'port_span', 'xs_ipc', 'port_ipc', 'complete',
-                         'first_decode', 'first_rename', 'first_dispatch', 'first_commit'])
+                         'first_decode', 'first_rename', 'first_dispatch', 'first_commit',
+                         'last_decode_delta', 'last_rename_delta', 'last_dispatch_delta', 'last_commit_delta',
+                         'port_longest_completed_hold'])
         for name in args.names:
             writer.writerow(analyze(args.work, args.reference, log, name))
 
