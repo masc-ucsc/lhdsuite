@@ -3,7 +3,46 @@ const cfg     = import("../../common/pyrope2/XSConfig")
 const u       = import("IntUop")
 const execute = import("IntExecute.IntExecute")
 
-// Physical register file and integer busy table. A completion wakes
+// RegfileBank interleaves successive physical tags. Read addresses for
+// issued instructions are already captured in pipeOps. Keep the LSU and
+// retirement reads distinct from execution reads until port arbitration.
+mod Bank<C, I>(
+  address:Unsigned(bits=C.wbPorts*C.tagBits),
+  clock:Clock,
+  data:Unsigned(bits=C.wbPorts*64),
+  enable:Unsigned(bits=C.wbPorts),
+  issue:[C.exus]u.Op<C>,
+  loadTags:Unsigned(bits=C.loads*C.tagBits),
+  ordered:u.Op<C>,
+  storeTags:[C.storePipes]order.Tag<C>,
+  vectorBase:u.Tag<C>,
+) -> (a:[C.exus]U64@[], b:[C.exus]U64@[], loads:[C.loads]U64@[], stores:[C.storePipes]order.Data@[], vector:U64@[], x:U64@[], y:U64@[]) {
+  comptime const banks = C.intBanks
+  comptime const depth = C.intPregs/banks
+  reg rows:[depth]U64 = nil
+  for j in 0..<C.exus {
+    a[j] = rows[(issue[j].a/banks)%depth]
+    b[j] = rows[(issue[j].b/banks)%depth]
+  }
+  for j in 0..<C.loads {
+    const tag = loadTags#[j*C.tagBits..+C.tagBits]
+    loads[j] = rows[(tag/banks)%depth]
+  }
+  for j in 0..<C.storePipes {
+    stores[j] = (base=rows[(storeTags[j].base/banks)%depth], data=rows[(storeTags[j].data/banks)%depth])
+  }
+  x      = rows[(ordered.a/banks)%depth]
+  y      = rows[(ordered.b/banks)%depth]
+  vector = rows[(vectorBase/banks)%depth]
+  for j in 0..<C.wbPorts {
+    const tag = address#[j*C.tagBits..+C.tagBits]
+    if enable#[j] != 0 and tag%banks == I {
+      rows[(tag/banks)%depth] = data#[j*64..+64]
+    }
+  }
+}
+
+// Integer busy table. A completion wakes
 // dependents for selection now. They read the updated file after the edge.
 // Allocation wins over writeback. Physical zero always reads as zero.
 pub mod IntDatapath<C=cfg.standard>(
@@ -31,22 +70,67 @@ pub mod IntDatapath<C=cfg.standard>(
   vectorValue:U64@[],
   wb:[C.exus]u.Result<C>@[],
 ) {
-  reg bank:[C.intPregs]U64                                = nil
+  comptime const banks = C.intBanks
+  wire address:Unsigned(bits=C.wbPorts*C.tagBits) = nil
+  wire data:Unsigned(bits=C.wbPorts*64)           = nil
+  wire enable:Unsigned(bits=C.wbPorts)            = nil
+  reg pipeOps:[C.exus]u.Op<C> = nil
+  mut left:[C.exus]U64  = 0
+  mut right:[C.exus]U64 = 0
+  orderedA    = 0
+  orderedB    = 0
+  vectorValue = 0
+  loadValues  = 0
+  for j in 0..<C.storePipes {
+    storeValues[j] = (base=0, data=0)
+  }
+  for i in 0..<banks {
+    const bank = Bank<C=C, I=i>(address, clock, data, enable, issue=pipeOps, loadTags, ordered=ordered.op, storeTags, vectorBase)
+    if ordered.op.a != 0 and ordered.op.a%banks == i {
+      orderedA = bank.x
+    }
+    if ordered.op.b != 0 and ordered.op.b%banks == i {
+      orderedB = bank.y
+    }
+    if vectorBase != 0 and vectorBase%banks == i {
+      vectorValue = bank.vector
+    }
+    for j in 0..<C.exus {
+      const op = pipeOps[j]
+      if op.a != 0 and op.a%banks == i {
+        left[j] = bank.a[j]
+      }
+      if op.b != 0 and op.b%banks == i {
+        right[j] = bank.b[j]
+      }
+    }
+    for j in 0..<C.loads {
+      const tag = loadTags#[j*C.tagBits..+C.tagBits]
+      if tag != 0 and tag%banks == i {
+        loadValues[j] = bank.loads[j]
+      }
+    }
+    for j in 0..<C.storePipes {
+      const tag = storeTags[j]
+      if tag.base != 0 and tag.base%banks == i {
+        storeValues[j].base = bank.stores[j].base
+      }
+      if tag.data != 0 and tag.data%banks == i {
+        storeValues[j].data = bank.stores[j].data
+      }
+    }
+  }
   reg waiting:Unsigned(bits=C.intPregs):[reset_pin=reset] = 0
   comptime const divPort = if C.alus == 1 { 0 } else { 1 }
-  vectorValue = if vectorBase == 0 { 0 } else { bank[vectorBase%C.intPregs] }
-  orderedA    = if ordered.op.a == 0 { 0 } else { bank[ordered.op.a%C.intPregs] }
-  orderedB    = if ordered.op.b == 0 { 0 } else { bank[ordered.op.b%C.intPregs] }
-  mut done:[C.wbPorts]u.Result<C> = nil
-  reg pipeOps:[C.exus]u.Op<C> = nil
+  mut done:[C.wbPorts]u.Result<C>   = nil
   mut capture:Unsigned(bits=C.exus) = 0
   for i in 0..<C.exus {
     comptime const multiply = i < C.alus and i + C.muls >= C.alus
     comptime const divider  = i == divPort
     reg valid:U1:[reset_pin=reset] = 0
     const op = pipeOps[i]
-    const a  = if op.a == 0 { 0 } else { bank[op.a%C.intPregs] }
-    const b  = if op.b == 0 { 0 } else { bank[op.b%C.intPregs] }
+    const a  = left[i]
+    const b  = right[i]
     const ex = execute<C=C, withDiv=divider, withMul=multiply>(clock, reset, flush, op=op, valid=valid, a=a, b=b)
     if flush != 0 {
       valid = 0
@@ -68,25 +152,26 @@ pub mod IntDatapath<C=cfg.standard>(
   }
   pending = waiting
   for i in 0..<C.loads {
-    const r = loadTags#[i*C.tagBits..+C.tagBits]
-    loadValues[i]    = if r == 0 { 0 } else { bank[r%C.intPregs] }
     done[C.exus + i] = loads[i]
   }
-  for i in 0..<C.storePipes {
-    const a = storeTags[i].base
-    const d = storeTags[i].data
-    storeValues[i] = (base=if a == 0 { 0 } else { bank[a%C.intPregs] }, data=if d == 0 { 0 } else { bank[d%C.intPregs] })
-  }
   done[C.completions] = serial
-  mut wake:Unsigned(bits=C.intPregs)      = 0
-  mut allocated:Unsigned(bits=C.intPregs) = 0
+  mut wake:Unsigned(bits=C.intPregs)          = 0
+  mut allocated:Unsigned(bits=C.intPregs)     = 0
+  mut tags:Unsigned(bits=C.wbPorts*C.tagBits) = 0
+  mut results:Unsigned(bits=C.wbPorts*64)     = 0
+  mut enables:Unsigned(bits=C.wbPorts)        = 0
   for i in 0..<C.wbPorts {
     const r = done[i]
+    tags#[i*C.tagBits..+C.tagBits] = r.dst
+    results#[i*64..+64]            = r.value
     if r.valid != 0 and r.trap == 0 and r.dst != 0 {
-      bank[r.dst%C.intPregs] = r.value
-      wake#[r.dst]           = 1
+      enables#[i]  = 1
+      wake#[r.dst] = 1
     }
   }
+  address = tags
+  data    = results
+  enable  = enables
   for i in 0..<C.renameWidth {
     const dst = ops[i].dst
     if fire#[i] != 0 and dst != 0 {

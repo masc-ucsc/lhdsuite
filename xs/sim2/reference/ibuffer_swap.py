@@ -28,7 +28,6 @@ def connect(bind, fields, join, pair, wires, used):
         bind(key+'pc', join(PACKET+f'pc_{i}_addr', "1'b0"))
         bind(key+'ftq', pair(PACKET+f'ftqPtr_{i}_'))
         bind(key+'predTaken', PACKET+f'instrEndOffset_{i}_predTaken' if i < 35 else "1'b0")
-        bind(key+'predTarget', "64'b0")
         bind(key+'last', "1'b0")
     fields('control.', BACK, dict(setVl='commitVType_hasVsetvl', commit='commitVType_vtype_valid',
                                   walk='walkVType_valid', toArch='walkToArchVType'))
@@ -43,7 +42,6 @@ def connect(bind, fields, join, pair, wires, used):
                                        predTaken='predTaken', endOffset='ftqOffset', trigger='trigger'))
         bind(key+'entry.ftq', pair(dst+'ftqPtr_'))
         bind(key+'entry.last', '')
-        bind(key+'entry.predTarget', '')
         bind(key+'before', vtype(dst+'specvtype_'))
         bind(key+'after', vtype(dst+'vtype_'))
         fields(key+'fault.', dst, dict(backend='backendException', crossPage='crossPageIPFFix'))

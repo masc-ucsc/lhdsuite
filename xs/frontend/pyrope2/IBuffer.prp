@@ -8,7 +8,6 @@ pub type Entry<C> = (
   foldpc:Unsigned(bits=std.clog2(C.waitTableSize)),
   rvc:U1,
   predTaken:U1,
-  predTarget:U64,
   ftq:Unsigned(bits=C.ftqBits),
   endOffset:bounds.Position<C>,
   trigger:U4,
@@ -25,7 +24,9 @@ comb advance<C>(count:Size<C>, ptr:Pointer<C>) -> (result:Pointer<C>) {
   comptime const p = std.clog2(C.ibufSize)
   const sum   = ptr#[0..<p] + count
   const wraps = U1(sum >= C.ibufSize)
-  result = ((ptr#[p] ^ wraps) << p) | (sum%C.ibufSize)
+  // A packet is shorter than the ring, so at most one wrap is possible.
+  const pos = if wraps != 0 { sum - C.ibufSize } else { sum }
+  result = ((ptr#[p] ^ wraps) << p) | pos#[0..<p]
 }
 
 // The IFU pre-aligns the first enabled lane to the tail's write bank.
@@ -117,16 +118,20 @@ pub mod IBuffer<C=cfg.standard>(
       if line == row {
         reads[bank] = entry
       }
+      const distance = if slot >= wr { slot - wr } else { slot + n - wr }
+      const write    = fire != 0 and flush == 0 and (!bypass or distance >= w)
       mut matches  = false
       mut conflict = false
       for j in 0..<(C.fetchWidth/banks) {
         comptime const i = slot%banks + j*banks
-        if active#[i] != 0 and (base + i)%n == slot {
+        // Each input reaches this slot from exactly one aligned tail.
+        comptime const origin = (slot + n - i)%n
+        if active#[i] != 0 and base == origin {
           if matches {
             conflict = true
           }
           matches = true
-          if fire != 0 and flush == 0 and (!bypass or (slot + n - wr)%n >= w) {
+          if write {
             entry = fetch[i]
           }
         }
@@ -136,7 +141,7 @@ pub mod IBuffer<C=cfg.standard>(
     if flush != 0 {
       line = 0
     } elif (bank + r - start)%r < take {
-      line = (line + 1)%depth
+      line = if line == depth - 1 { 0 } else { (line + 1)#[0..<std.clog2(depth + 1)] }
     }
   }
 
@@ -157,6 +162,7 @@ pub mod IBuffer<C=cfg.standard>(
     const index = (start + i + r - keep)%r
     incoming[i] = reads[index]
     faults[i]   = clear
+    const pos = rd + i - keep
     if bypass {
       for j in 0..<banks {
         if shift == j {
@@ -167,7 +173,7 @@ pub mod IBuffer<C=cfg.standard>(
           }
         }
       }
-    } elif add and pending != 0 and (rd + i + n - keep)%n == location#[0..<p] {
+    } elif add and pending != 0 and (pos == location#[0..<p] or pos == location#[0..<p] + n) {
       faults[i] = saved
     }
     inst[i]   = incoming[i].inst

@@ -3,6 +3,7 @@ const b   = import("Bpu")
 const tk  = import("TageKey")
 const pd  = import("PreDecode")
 
+type Sweep<C>        = (init:U1, clear:U1, row:Unsigned(bits=std.clog2(C.tageEntries/(C.tageBanks*C.tageWays) + 1)))
 type Counter<C>      = Unsigned(bits=C.tageCounter)
 type Entry<C>        = (tag:Unsigned(bits=C.tageTag), counter:Counter<C>, valid:U1)
 type Hit<C>          = (valid:U1, counter:Counter<C>, table:U3)
@@ -17,11 +18,10 @@ comb weak<C>(counter:Counter<C>) -> (yes:U1) {
 // TageTable.scala. Each (table, bank, way) owns one tagged entry
 // RAM and one folded useful-counter RAM. Both share the set index.
 mod Bank<C>(
-  clear:U1,
   clock:Clock,
   counter:Unsigned(bits=C.tageUseful),
   fetch:tk.Key<C>,
-  reset:Reset,
+  sweep:Sweep<C>,
   train:tk.Key<C>,
   update:U1,
   usefulKey:tk.Key<C>,
@@ -29,32 +29,27 @@ mod Bank<C>(
   write:U1,
 ) -> (prediction:Entry<C>@[], useful:Unsigned(bits=C.tageUseful)@[]) {
   comptime const n     = C.tageEntries/(C.tageBanks*C.tageWays)
-  comptime const folds = if n < 8 { n } else { 8 }
+  comptime const folds = if n < C.tageFolds { n } else { C.tageFolds }
   comptime const k     = C.tageCounter
   comptime const u     = C.tageUseful
   comptime const t     = C.tageTag
-  reg entries:[n]Unsigned(bits=1 + t + k)                     = nil
-  reg history:[n/folds]Unsigned(bits=u*folds):[wensize=folds] = nil
-  // Keep reset validity separate so a cold read never observes an
-  // uninitialized SRAM and clearing useful bits leaves tags untouched.
-  reg warm:Unsigned(bits=n):[reset_pin=reset]                            = 0
-  reg seen:Unsigned(bits=n):[reset_pin=reset]                            = 0
+  reg entries:[n]Unsigned(bits=1 + t + k)                                = nil
+  reg history:[n/folds]Unsigned(bits=u*folds):[wensize=folds]            = nil
   reg rd:Unsigned(bits=if n > 1 { std.clog2(n) } else { 1 })             = nil
   reg fold:Unsigned(bits=if n > folds { std.clog2(n/folds) } else { 1 }) = nil
-  const wr       = train.index/C.tageBanks
-  const a        = entries[rd]
-  const position = (wr%folds)*u
-  prediction = (counter=a#[0..<k], tag=a#[k..+t], valid=warm#[rd] & a#[k + t])
-  useful     = if seen#[wr] != 0 { history[fold]#[position..+u] } else { 0 }
-  if write != 0 {
-    warm#[wr]   = 1
-    entries[wr] = (value.valid << (t + k)) | (value.tag << k) | value.counter
+  const wr = train.index/C.tageBanks
+  const a  = entries[rd]
+  prediction = (counter=a#[0..<k], tag=a#[k..+t], valid=(sweep.init ^ 1) & a#[k + t])
+  useful     = if sweep.clear == 0 { history[fold]#[(wr%folds)*u..+u] } else { 0 }
+  // The power-on walk clears valid bits in the entry SRAM. Aging
+  // reuses only the masked useful-counter port, preserving trained tags.
+  if sweep.init != 0 or write != 0 {
+    const index = if sweep.init != 0 { sweep.row%n } else { wr }
+    entries[index] = if sweep.init != 0 { 0 } else { (value.valid << (t + k)) | (value.tag << k) | value.counter }
   }
-  if clear != 0 {
-    seen = 0
-  } elif update != 0 {
-    seen#[wr]                        = 1
-    history[wr/folds]#[position..+u] = counter
+  if sweep.clear != 0 or update != 0 {
+    const index = if sweep.clear != 0 { sweep.row%n } else { wr }
+    history[index/folds]#[(index%folds)*u..+u] = if sweep.clear != 0 { 0 } else { counter }
   }
   rd   = fetch.index/C.tageBanks
   fold = usefulKey.index/(folds*C.tageBanks)
@@ -66,7 +61,6 @@ type Row<C> = Unsigned(bits=C.tageWays*(1 + C.tageTag + C.tageCounter))
 
 mod Table<C>(
   allocate:U1,
-  clear:U1,
   clock:Clock,
   fetch:tk.Key<C>,
   incoming:tk.Key<C>,
@@ -75,6 +69,7 @@ mod Table<C>(
   reset:Reset,
   reward:U1,
   saved:Row<C>,
+  sweep:Sweep<C>,
   train:b.Train<C>,
   update:tk.Key<C>,
   usefulKey:tk.Key<C>,
@@ -114,11 +109,10 @@ mod Table<C>(
       const trainBank = update.index%C.tageBanks == bank
       const selected  = trainBank and destWay == way
       const ram       = Bank<C>(
-        clear,
         clock,
         counter=nextUseful,
         fetch=if reread != 0 and incoming.index%C.tageBanks == bank { incoming } else { fetch },
-        reset,
+        sweep,
         train=update,
         update=U1(selected and (allocate != 0 or reward != 0)),
         usefulKey,
@@ -206,7 +200,7 @@ pub mod Tage<C=cfg.standard>(
   start:U64,
   train:b.Train<C>,
   ways:[2*(C.mbtbWays + 1)]b.Candidate<C>,
-) -> (conflict:U1@[], decisions:[2*(C.mbtbWays + 1)]Decision<C>@[], snapshot:b.TaggedRows<C>@[]) {
+) -> (conflict:U1@[], decisions:[2*(C.mbtbWays + 1)]Decision<C>@[], ready:U1@[], snapshot:b.TaggedRows<C>@[]) {
   comptime const m    = 2*(C.mbtbWays + 1)
   comptime const a    = C.tageAlt
   comptime const sign = 1 << (a - 1)
@@ -220,6 +214,25 @@ pub mod Tage<C=cfg.standard>(
   reg t2:b.Train<C>              = nil
   reg t3:b.Train<C>              = nil
   reg valid:U3:[reset_pin=reset] = 0
+  // All banks have the same depth and accept one reset write per cycle.
+  // The BPU starts one edge after all power-on walks have completed.
+  comptime const depth = C.tageEntries/(C.tageWays*C.tageBanks)
+  reg cursor:Unsigned(bits=std.clog2(depth + 1)):[reset_pin=reset] = 0
+  reg boot:U1:[reset_pin=reset]                                    = 1
+  reg started:U1:[reset_pin=reset]                                 = 0
+  const walking        = cursor != depth
+  const clear          = valid#[2] != 0 and failures == (1 << C.tageReset) - 1 and !walking
+  const sweep:Sweep<C> = (init=boot, clear=U1(walking or clear), row=cursor)
+  ready   = if C.tage { started } else { 1 }
+  started = boot ^ 1
+  if walking {
+    if cursor == depth - 1 {
+      boot = 0
+    }
+    wrap cursor += 1
+  } elif clear {
+    cursor = 0
+  }
   const x         = t3.branch
   const query     = tk.TageKey<C>(pc=start, history)
   const fetch     = tk.TageKey<C>(pc=readPC, history=nextHistory)
@@ -234,12 +247,11 @@ pub mod Tage<C=cfg.standard>(
       collision = true
     }
   }
-  const request = C.tage and train.branch.valid != 0 and train.hit != 0 and train.branch.attr#[0..+2] == pd.conditional
+  const request = C.tage and ready != 0 and train.branch.valid != 0 and train.hit != 0 and train.branch.attr#[0..+2] == pd.conditional
   const retry   = request and (train.miss != 0 or train.lookup.directions#[train.branch.position] != train.branch.taken)
   conflict = U1(lookup != 0 and retry and collision)
   comptime const width = C.tageWays*(C.tageTag + C.tageCounter + 1)
   snapshot = 0
-  const clear       = failures == (1 << C.tageReset) - 1
   const none:Hit<C> = (counter=0, table=0, valid=0)
   mut pairs:[m]Choices<C> = nil
   for j in 0..<m {
@@ -250,7 +262,6 @@ pub mod Tage<C=cfg.standard>(
   for i in 0..<C.tageTables {
     const row = Table<C>(
       allocate=alloc#[i],
-      clear=U1(clear),
       clock,
       fetch=fetch.keys[i],
       incoming=incoming.keys[i],
@@ -259,6 +270,7 @@ pub mod Tage<C=cfg.standard>(
       reset,
       reward=rewards#[i],
       saved=t3.lookup.tagged#[i*width..+width],
+      sweep,
       train=t3,
       update=update.keys[i],
       usefulKey=usefulKey.keys[i],
@@ -310,7 +322,7 @@ pub mod Tage<C=cfg.standard>(
   random = ((random << 1) | (random#[14] ^ random#[13]))#[0..+15]
   if clear {
     failures = 0
-  } elif need and eligible == 0 {
+  } elif need and eligible == 0 and !walking {
     wrap failures += 1
   }
   if trainAlt {

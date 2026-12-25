@@ -6,7 +6,8 @@ module BranchTablesPair;
   bit [4:0] position;
   wire [48:0] second = {pc[49:5] + 45'd1, 4'b0};
   wire hit, base, provider, quick, late;
-  wire used;
+  wire used, ready;
+  bit started;
   wire [2:0] selected, idx[10];
   wire [9:0] useProvider;
   bit [7:0] tables;
@@ -24,7 +25,12 @@ module BranchTablesPair;
     reset = 1;
     repeat (4) tick();
     reset = 0;
-    repeat (1024) tick();
+    repeat (1024) begin
+      started = tage.io_sramResetDone;
+      tick();
+      if (ready !== started) $fatal(1, "TAGE startup mismatch at %0t, Pyrope=%b stock registered=%b", $time, ready, started);
+    end
+    if (!ready) $fatal(1, "TAGE never ready");
     for (int n = 0; n < 4096; n++) begin
       pc = 64'h80000000 + (n & 31)*128 + (n[0] ? 32 : 0);
       target = pc + (n[1] ? 64'h200 : -64'h120);
