@@ -14,8 +14,8 @@ DEFAULT = ['dependent', 'hot', 'conflict', 'throughput', 'divide', 'integer', 'r
 
 
 def source(name):
-    if name == 'privilege':
-        return IMAGES / 'exceptions' / 'privilege.hex'
+    if name in ('privilege', 'nestedvm'):
+        return IMAGES / 'exceptions' / f'{name}.hex'
     if name not in DEFAULT + STRESS:
         raise ValueError(f'Unsupported IPC program {name}')
     return next(p for p in [IMAGES / f'{name}.hex', IMAGES / 'ipc' / f'{name}.hex'] if p.is_file())
@@ -36,8 +36,8 @@ test Monitor.{name} {{
     for i in range(0, len(image), 8):
         word = int.from_bytes(image[i:i+8], 'little')
         print(f'  d.slot={i//8}\n  d.word={word:#x}\n  step', file=out)
-    if name == 'privilege':
-        # The architectural test ends at the first unsupported CSR.
+    if name in ('privilege', 'nestedvm'):
+        # Stop at the guest breakpoint. The handler spins on the stock model.
         print('''  d.load=0
   d.run=1
   mut done=false
@@ -54,7 +54,7 @@ test Monitor.{name} {{
     }
     if !done and d.trap!=0 {
       puts("FAULT {clock} {d.trapPC} {d.cause}")
-      done=d.cause==3 or (d.trapPC==0x80000020 and d.cause==2)
+      done=d.cause==3
     }
   }
   assert(done)
@@ -118,7 +118,7 @@ def main():
             path = source(name)
             image = bytes.fromhex(path.read_text())
             (args.work / f'{name}.bin').write_bytes(image)
-            emit(out, name, image, [] if name == 'privilege' else path.with_suffix('.sig').read_text().split())
+            emit(out, name, image, [] if name in ('privilege', 'nestedvm') else path.with_suffix('.sig').read_text().split())
 
 
 if __name__ == '__main__':

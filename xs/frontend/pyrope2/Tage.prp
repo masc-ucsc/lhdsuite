@@ -4,7 +4,7 @@ const tk  = import("TageKey")
 const pd  = import("PreDecode")
 
 type Counter<C>      = Unsigned(bits=C.tageCounter)
-type Entry<C>        = (tag:Unsigned(bits=C.tageTag), counter:Counter<C>)
+type Entry<C>        = (tag:Unsigned(bits=C.tageTag), counter:Counter<C>, valid:U1)
 type Hit<C>          = (valid:U1, counter:Counter<C>, table:U3)
 type Choices<C>      = (provider:Hit<C>, alternate:Hit<C>)
 pub type Decision<C> = (fast:U1, finalTaken:U1, provider:U1, used:U1, table:U3, alternate:U1, index:U4)
@@ -12,6 +12,50 @@ pub type Decision<C> = (fast:U1, finalTaken:U1, provider:U1, used:U1, table:U3, 
 comb weak<C>(counter:Counter<C>) -> (yes:U1) {
   comptime const mid = 1 << (C.tageCounter - 1)
   yes = U1(counter == mid or counter == mid - 1)
+}
+
+// TageTable.scala. Each (table, bank, way) owns one tagged entry
+// RAM and one folded useful-counter RAM. Both share the set index.
+mod Bank<C>(
+  clear:U1,
+  clock:Clock,
+  counter:Unsigned(bits=C.tageUseful),
+  fetch:tk.Key<C>,
+  reset:Reset,
+  train:tk.Key<C>,
+  update:U1,
+  value:Entry<C>,
+  write:U1,
+) -> (prediction:Entry<C>@[], prior:Entry<C>@[], useful:Unsigned(bits=C.tageUseful)@[]) {
+  comptime const n     = C.tageEntries/(C.tageBanks*C.tageWays)
+  comptime const folds = if n < 8 { n } else { 8 }
+  comptime const k     = C.tageCounter
+  comptime const u     = C.tageUseful
+  comptime const t     = C.tageTag
+  reg entries:[n]Unsigned(bits=1 + t + k)                     = nil
+  reg history:[n/folds]Unsigned(bits=u*folds):[wensize=folds] = nil
+  // Keep reset validity separate so a cold read never observes an
+  // uninitialized SRAM and clearing useful bits leaves tags untouched.
+  reg warm:Unsigned(bits=n):[reset_pin=reset] = 0
+  reg seen:Unsigned(bits=n):[reset_pin=reset] = 0
+  const rd       = fetch.index/C.tageBanks
+  const wr       = train.index/C.tageBanks
+  const a        = entries[rd]
+  const b0       = entries[wr]
+  const position = (wr%folds)*u
+  prediction = (counter=a#[0..<k], tag=a#[k..+t], valid=warm#[rd] & a#[k + t])
+  prior      = (counter=b0#[0..<k], tag=b0#[k..+t], valid=warm#[wr] & b0#[k + t])
+  useful     = if seen#[wr] != 0 { history[wr/folds]#[position..+u] } else { 0 }
+  if write != 0 {
+    warm#[wr]   = 1
+    entries[wr] = (value.valid << (t + k)) | (value.tag << k) | value.counter
+  }
+  if clear != 0 {
+    seen = 0
+  } elif update != 0 {
+    seen#[wr]                        = 1
+    history[wr/folds]#[position..+u] = counter
+  }
 }
 
 // One tagged table. All ways share a bank/set address. Position only
@@ -29,13 +73,14 @@ mod Table<C>(
   write:U1,
 ) -> (canAllocate:U1@[], hits:[2*(C.mbtbWays + 1)]Hit<C>@[], old:Hit<C>@[]) {
   comptime const w   = C.tageWays
-  comptime const n   = C.tageEntries
   comptime const k   = C.tageCounter
   comptime const mid = 1 << (k - 1)
   comptime const u   = C.tageUseful
-  reg data:[n]Entry<C>                            = nil
-  reg live:Unsigned(bits=n):[reset_pin=reset]     = 0
-  reg useful:Unsigned(bits=n*u):[reset_pin=reset] = 0
+  wire destWay:Unsigned(bits=std.clog2(w)) = nil
+  wire newValue:Entry<C>                   = nil
+  wire nextUseful:Unsigned(bits=u)         = nil
+  mut prior:[w]Entry<C>          = nil
+  mut useful:[w]Unsigned(bits=u) = 0
   const x   = train.branch
   const tag = (update.tag ^ x.position)#[0..<C.tageTag]
   mut row:[w]Entry<C>                    = nil
@@ -43,20 +88,44 @@ mod Table<C>(
   mut dest:Unsigned(bits=std.clog2(w))   = 0
   mut choice:Unsigned(bits=std.clog2(w)) = 0
   mut best:U2                            = 0
+  for way in 0..<w {
+    prior[way] = (counter=0, tag=0, valid=0)
+    row[way]   = prior[way]
+    for bank in 0..<C.tageBanks {
+      const trainBank = update.index%C.tageBanks == bank
+      const selected  = trainBank and destWay == way
+      const ram       = Bank<C>(
+        clear,
+        clock,
+        counter=nextUseful,
+        fetch=key,
+        reset,
+        train=update,
+        update=U1(selected and (allocate != 0 or reward != 0)),
+        value=newValue,
+        write=U1(selected and (allocate != 0 or write != 0)),
+      )
+      if trainBank {
+        prior[way]  = ram.prior
+        useful[way] = ram.useful
+      }
+      if key.index%C.tageBanks == bank {
+        row[way] = ram.prediction
+      }
+    }
+  }
   for j in 0..<w {
     comptime const i = w - 1 - j
-    const addr = update.index*w + i
-    const e    = data[addr]
-    const rank = if live#[addr] == 0 { 3 } elif useful#[addr*u..+u] != 0 { 0 } elif weak<C>(counter=e.counter) != 0 { 2 } else { 1 }
+    const e    = prior[i]
+    const rank = if e.valid == 0 { 3 } elif useful[i] != 0 { 0 } elif weak<C>(counter=e.counter) != 0 { 2 } else { 1 }
     if rank >= best {
       best   = rank
       choice = i
     }
-    if live#[addr] != 0 and e.tag == tag {
+    if e.valid != 0 and e.tag == tag {
       found = (counter=e.counter, table=0, valid=1)
       dest  = i
     }
-    row[i] = data[key.index*w + i]
   }
   old         = found
   canAllocate = U1(best != 0)
@@ -65,25 +134,15 @@ mod Table<C>(
     hits[j] = (counter=0, table=0, valid=0)
     for r in 0..<w {
       comptime const i = w - 1 - r
-      if live#[key.index*w + i] != 0 and row[i].tag == expected {
+      if row[i].valid != 0 and row[i].tag == expected {
         hits[j] = (counter=row[i].counter, table=0, valid=1)
       }
     }
   }
-  const id    = update.index*w + (if allocate != 0 { choice } else { dest })
-  const cnt   = if allocate != 0 { if x.taken != 0 { mid } else { mid - 1 } } else { b.adjust<k>(value=found.counter, up=x.taken) }
-  const prior = useful#[id*u..+u]
-  if clear != 0 {
-    useful = 0
-  } elif allocate != 0 {
-    useful#[id*u..+u] = 0
-  } elif reward != 0 {
-    useful#[id*u..+u] = b.adjust<u>(value=prior, up=1)
-  }
-  if allocate != 0 or write != 0 {
-    live#[id] = 1
-    data[id]  = (tag=tag, counter=cnt)
-  }
+  destWay = if allocate != 0 { choice } else { dest }
+  const cnt = if allocate != 0 { if x.taken != 0 { mid } else { mid - 1 } } else { b.adjust<k>(value=found.counter, up=x.taken) }
+  nextUseful = if allocate != 0 { 0 } else { b.adjust<u>(value=useful[dest], up=1) }
+  newValue   = (valid=1, tag=tag, counter=cnt)
 }
 
 comb select<C>(base:U1, pair:Choices<C>, policy:Unsigned(bits=16*C.tageAlt), strong:U1) -> (d:Decision<C>) {

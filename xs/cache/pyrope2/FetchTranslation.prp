@@ -1,0 +1,65 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const ptw = import("PageWalk.PageWalk")
+
+pub type Context = (mode:U2, satp:U64, hgatp:U64)
+
+// Hold the virtual page during the walk. A redirect or a translation
+// fence discards its response. Cache the resulting 4 KiB subpage until
+// replacement, including a fault so the corresponding fetch can retire.
+pub mod FetchTranslation<C=cfg.standard>(
+  bad:U1,
+  cancel:U1,
+  clock:Clock,
+  ctx:Context,
+  data:U64,
+  pc:U64,
+  ready:U1,
+  reset:Reset,
+  run:U1,
+) -> (enabled:U1@[], fault:U1@[], hit:U1@[], physical:U64@[], pte:U64@[], request:U1@[]) {
+  reg active:U1:[reset_pin=reset] = 0
+  reg valid:U1:[reset_pin=reset]  = 0
+  reg vpn:U52                     = nil
+  reg ppn:U52                     = nil
+  reg failed:U1                   = nil
+  const bare = ctx.satp#[60..+4] == 0 and ctx.hgatp#[60..+4] == 0
+  const same = vpn == pc#[12..+52]
+  const tx   = ptw<C>(
+    clock,
+    reset,
+    active,
+    addr=vpn << 12,
+    cmd=2,
+    mode=ctx.mode,
+    sum=0,
+    mxr=0,
+    guestMxr=0,
+    hlvx=0,
+    satp=ctx.satp,
+    hgatp=ctx.hgatp,
+    data,
+    ready,
+    bad,
+  )
+  enabled  = U1(!bare)
+  request  = active & tx.request
+  pte      = tx.pte
+  hit      = U1(bare or (valid != 0 and same))
+  fault    = U1(!bare and same and valid != 0 and failed != 0)
+  physical = if bare { pc } elif hit != 0 and fault == 0 { (ppn << 12) | pc#[0..+12] } else { 0 }
+  if cancel != 0 or bare or run == 0 {
+    active = 0
+    valid  = 0
+  } elif active != 0 {
+    if tx.done != 0 {
+      active = 0
+      valid  = 1
+      failed = U1(tx.cause != 0)
+      ppn    = tx.physical#[12..+52]
+    }
+  } elif hit == 0 {
+    active = 1
+    valid  = 0
+    vpn    = pc#[12..+52]
+  }
+}

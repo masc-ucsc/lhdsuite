@@ -1,0 +1,151 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const tlb = import("TlbAccessCheck")
+
+// A serialized walk through the cache commit port. The requester holds
+// the original operation until the translated access completes. In a nested
+// walk each VS PTE address is itself translated through the G-stage root.
+comb levels(root:U64) -> (level:U2) {
+  level = if root#[60..+4] == 9 { 3 } else { 2 }
+}
+
+comb pteAddress(base:U64, level:U2, target:U64, wide:U1) -> (address:U64) {
+  const index = (target >> (12 + 9*level)) & (if wide != 0 { 2047 } else { 511 })
+  address = (base + (index << 3))#[0..+64]
+}
+
+pub mod PageWalk<C=cfg.standard>(
+  active:U1,
+  addr:U64,
+  bad:U1,
+  clock:Clock,
+  cmd:U3,
+  data:U64,
+  guestMxr:U1,
+  hgatp:U64,
+  hlvx:U1,
+  mode:U2,
+  mxr:U1,
+  ready:U1,
+  reset:Reset,
+  satp:U64,
+  sum:U1,
+) -> (cause:U6@[], done:U1@[], gpa:U64@[], physical:U64@[], pte:U64@[], request:U1@[]) {
+  // phases 1, 2, 3 read a VS PTE, translate a VS PTE address, or
+  // translate the final GPA. Phase 4 holds the result under backpressure.
+  reg phase:U3:[reset_pin=reset] = 0
+  reg depth:U2                   = nil
+  reg vsDepth:U2                 = nil
+  reg cursor:U64                 = nil
+  reg guest:U64                  = nil
+  reg resolved:U64               = nil
+  reg fault:U6                   = nil
+  const first               = satp#[60..+4] != 0
+  const second              = C.hasH and hgatp#[60..+4] != 0
+  const table               = (hgatp#[0..+44] << 12)#[0..+64]
+  const page                = (satp#[0..+44] << 12)#[0..+64]
+  const firstPte            = pteAddress(base=page, target=addr, level=levels(root=satp), wide=0)
+  const start               = if first { firstPte } else { addr }
+  const top                 = levels(root=hgatp)
+  const guestStep           = phase == 2 or phase == 3
+  const level               = if guestStep { depth } else { vsDepth }
+  const target              = if guestStep { guest } else { addr }
+  const load                = phase == 2
+  const perm:tlb.Permission = (accessed=data#[6], af=bad, dirty=data#[7], execute=data#[3], pf=0, read=data#[1], write=data#[2])
+  const check               = tlb.check(
+    page=perm,
+    guest=perm,
+    user=data#[4],
+    valid=data#[0],
+    guestPbmt=0,
+    pbmt=0,
+    req=(
+      cmd=if load { 0 } else { cmd },
+      fetch=U1(cmd == 2),
+      guestMxr=guestMxr,
+      hlvx=if load { 0 } else { hlvx },
+      hyper=0,
+      mode=mode,
+      mxr=mxr,
+      stages=if guestStep { 2 } else { 1 },
+      sum=sum,
+      translate=1,
+    ),
+  )
+  const base                = (data#[10..+44] << 12)#[0..+64]
+  const mask                = ((1 << (12 + 9*level)) - 1)#[0..+64]
+  const leaf                = data#[1] != 0 or data#[3] != 0
+  const invalid             = data#[0] == 0 or data#[54..+10] != 0 or (data#[2] != 0 and data#[1] == 0)
+  const fail                = invalid
+    or (
+      if leaf { (base & mask) != 0 or (if guestStep { data#[4] == 0 or check.guestFault != 0 } else { check.pageFault != 0 }) }
+        else { level == 0 or (data & 0xd0) != 0 }
+    )
+  const translated          = base | (target & mask)
+  const down                = (level - 1)#[0..+2]
+  const child               = pteAddress(base, level=down, target, wide=0)
+  const ga                  = if leaf { translated } else { child }
+  const pageFault           = if cmd == 2 { 12 } elif cmd == 1 { 15 } else { 13 }
+  const guestFault          = if cmd == 2 { 20 } elif cmd == 1 { 23 } else { 21 }
+  const accessFault         = if cmd == 2 { 1 } elif cmd == 1 { 7 } else { 5 }
+  const canonical           = if satp#[60..+4] == 9 { addr#sext[0..+48]#[0..+64] } else { addr#sext[0..+39]#[0..+64] }
+  const high                = if top == 3 { 50 } else { 41 }
+  const overflow            = guestStep and (guest >> high) != 0
+  const bypass              = !first and !second
+  request  = U1(active != 0 and phase >= 1 and phase <= 3 and !overflow)
+  pte      = cursor
+  physical = if bypass { addr } else { resolved }
+  done     = U1(bypass or phase == 4)
+  cause    = if !bypass and phase == 4 { fault } else { 0 }
+  gpa      = if cause == 20 or cause == 21 or cause == 23 { guest } else { 0 }
+  if active == 0 {
+    phase = 0
+  } elif phase == 0 and !bypass {
+    fault   = 0
+    guest   = start
+    vsDepth = levels(root=satp)
+    depth   = top
+    if first and canonical != addr {
+      phase = 4
+      fault = pageFault
+    } elif second {
+      phase  = if first { 2 } else { 3 }
+      cursor = pteAddress(base=table, level=top, target=start, wide=1)
+    } else {
+      phase  = 1
+      cursor = firstPte
+    }
+  } elif overflow {
+    phase = 4
+    fault = guestFault
+  } elif phase == 4 {
+    if fault != 0 or ready != 0 {
+      phase = 0
+    }
+  } elif request != 0 and ready != 0 {
+    if bad != 0 or ((!first or !second or guestStep) and (base >> C.paBits) != 0 and !invalid) {
+      phase = 4
+      fault = accessFault
+    } elif fail {
+      phase = 4
+      fault = if guestStep { guestFault } else { pageFault }
+    } elif guestStep and !leaf {
+      cursor = child
+      depth  = down
+    } elif load {
+      phase  = 1
+      cursor = translated
+    } elif !guestStep and second {
+      phase   = if leaf { 3 } else { 2 }
+      guest   = ga
+      vsDepth = down
+      depth   = top
+      cursor  = pteAddress(base=table, level=top, target=ga, wide=1)
+    } elif !leaf {
+      cursor  = child
+      vsDepth = down
+    } else {
+      phase    = 4
+      resolved = translated
+    }
+  }
+}

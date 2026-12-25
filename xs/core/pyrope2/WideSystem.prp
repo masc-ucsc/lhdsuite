@@ -1,3 +1,4 @@
+const itlb   = import("../../cache/pyrope2/FetchTranslation")
 const vload  = import("../../mem/pyrope2/VectorLoad.VectorLoad")
 const buffer = import("../../mem/pyrope2/StoreBuffer.StoreBuffer")
 const lsu    = import("../../mem/pyrope2/ScalarAccess")
@@ -27,6 +28,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   issued:Unsigned(bits=C.exus)@[],
   occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
   flush:U1@[],
+  provisional:U1@[],
   prediction:U9@[],
   stages:U8@[],
   events:memory.Events@[],
@@ -98,7 +100,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     memFault=response.bad,
     faultByte,
   )
-  const loadVector = U1(cpu.request != 0 and cpu.mem.command == 0)
+  const loadVector = U1(cpu.request != 0 and cpu.mem.command == 0 and cpu.direct == 0)
   wire merged:[C.loads]line.Reply      = nil
   wire covered:[C.loads]line.Read      = nil
   wire accepted:Unsigned(bits=C.loads) = nil
@@ -141,9 +143,30 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   drained  = sb.empty
   drainAll = cpu.drainAll | probe
   combined = sb.merged
-  const direct          = cpu.request & (cpu.plainStore ^ 1) & (loadVector ^ 1)
-  const req:lsu.Request = if sb.empty != 0 { cpu.mem } else { sb.drain }
-  const cache           = memory.Hierarchy<C=C, words=words>(
+  const direct = cpu.request & (cpu.plainStore ^ 1) & (loadVector ^ 1)
+  // Instruction walks share the commit port with data walks, AMOs
+  // and stores. An outstanding data operation always has priority.
+  wire ptReply:line.Reply = nil
+  const page            = itlb.FetchTranslation<C>(
+    clock,
+    reset,
+    run,
+    pc=cpu.fetchPC,
+    ctx=cpu.context,
+    cancel=cancel,
+    data=ptReply.data,
+    ready=ptReply.ready,
+    bad=ptReply.bad,
+  )
+  const service         = sb.empty & page.request & (cpu.request ^ 1)
+  const req:lsu.Request = if sb.empty == 0 { sb.drain } elif service != 0 { (address=page.pte, command=0, data=0, size=3, store=0) } else { cpu.mem }
+  mut hints = cpu.hints
+  if page.enabled != 0 {
+    for i in 0..<2 {
+      hints[i].valid = 0
+    }
+  }
+  const cache = memory.Hierarchy<C=C, words=words>(
     clock,
     reset,
     run,
@@ -152,20 +175,21 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     word,
     enable=dataEnable,
     injectFault=injectFault#[0] & sb.empty & (loadVector ^ 1),
-    serial=if sb.empty != 0 { direct } else { sb.draining & (done ^ 1) },
+    serial=if sb.empty != 0 { direct | service } else { sb.draining & (done ^ 1) },
     mem=req,
     update=sb.update,
-    pc=cpu.fetchPC,
-    predicted=cpu.hints,
+    pc=page.physical,
+    predicted=hints,
     cancel,
     reads=sb.request,
     lookup=vlane.lookup,
     probe=(key=probeKey, valid=probe),
   )
+  ptReply  = (bad=cache.commit.bad, data=cache.commit.data, ready=cache.commit.ready & service)
   cancel   = cpu.flush
   pfReady  = cache.pfReady
   accepted = cache.handled
-  packet   = cache.packet
+  packet   = if page.fault != 0 { 0 } else { cache.packet }
   mut selected:Unsigned(bits=C.loads) = 0
   for i in 0..<C.loads {
     // Vector accesses can borrow a scalar lane. Never park the
@@ -195,7 +219,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   wake          = cache.wake
   lsq           = cpu.memory
   lsq.forwarded = cpu.memory.forwarded | sb.forwarded
-  available     = cache.available
+  available     = if page.fault != 0 { 0 } else { cache.available }
   // A drain response belongs to the buffer. Direct requests wait
   // for their own turn even during a multi-element store.
   response  = if loadVector != 0 { (bad=vlane.bad, data=0, ready=vlane.ready) }
@@ -204,7 +228,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     else { (bad=0, data=0, ready=0) }
   faultByte = if loadVector != 0 { vlane.faultByte } else { 0 }
   payload   = if loadVector != 0 { vlane.data } else { response.data }
-  fetched   = cache.ready
+  fetched   = page.hit & (page.fault | cache.ready)
   events    = cache.events
   readback  = cache.readback
   pc        = cpu.pc
@@ -220,12 +244,13 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   address   = cpu.mem.address
   store     = cpu.mem.store
 
-  retired    = cpu.retired
-  issued     = cpu.issued
-  occupancy  = cpu.occupancy
-  prediction = cpu.prediction
-  stages     = cpu.stages
-  flush      = cpu.flush
+  retired     = cpu.retired
+  issued      = cpu.issued
+  occupancy   = cpu.occupancy
+  provisional = cpu.provisional
+  prediction  = cpu.prediction
+  stages      = cpu.stages
+  flush       = cpu.flush
   for i in 0..<C.retireWidth {
     pcs#[i*64..+64]    = cpu.arch[i].pc
     values#[i*64..+64] = cpu.arch[i].value

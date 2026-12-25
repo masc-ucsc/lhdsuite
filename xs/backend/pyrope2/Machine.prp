@@ -1,13 +1,96 @@
-const csr = import("../../../chipyard/pyrope2/CSRMap.address")
+const permit = import("CsrPermit")
+const csr    = import("../../../chipyard/pyrope2/CSRMap.address")
 
-pub type State = (status:U64, vec:U64, scratch:U64, epc:U64, cause:U64, tval:U64, cycles:U64, retired:U64, vc:U3)
-pub const initial:State = (cause=0, cycles=0, epc=0, retired=0, scratch=0, status=0x1800, tval=0, vc=0, vec=0)
+pub type State = (
+  mode:U2,
+  guest:U1,
+  hstatus:U64,
+  hgatp:U64,
+  medeleg:U64,
+  hedeleg:U64,
+  mtval2:U64,
+  htval:U64,
+  satp:U64,
+  vsatp:U64,
+  vsstatus:U64,
+  pmpaddr:U64,
+  pmpcfg:U64,
+  svec:U64,
+  vsvec:U64,
+  sepc:U64,
+  vsepc:U64,
+  scause:U64,
+  vscause:U64,
+  stval:U64,
+  vstval:U64,
+  sscratch:U64,
+  vsscratch:U64,
+  status:U64,
+  vec:U64,
+  scratch:U64,
+  epc:U64,
+  cause:U64,
+  tval:U64,
+  cycles:U64,
+  retired:U64,
+  vc:U3,
+)
+pub const initial:State = (
+  cause=0,
+  cycles=0,
+  epc=0,
+  guest=0,
+  hedeleg=0,
+  hgatp=0,
+  hstatus=0x200000000,
+  htval=0,
+  medeleg=0,
+  mode=3,
+  mtval2=0,
+  pmpaddr=0,
+  pmpcfg=0,
+  retired=0,
+  satp=0,
+  scause=0,
+  scratch=0,
+  sepc=0,
+  sscratch=0,
+  status=0x1800,
+  stval=0,
+  svec=0,
+  tval=0,
+  vc=0,
+  vec=0,
+  vsatp=0,
+  vscause=0,
+  vsepc=0,
+  vsscratch=0,
+  vsstatus=0,
+  vstval=0,
+  vsvec=0,
+)
 pub const vstart        = 0x008
 pub const vxsat         = 0x009
 pub const vxrm          = 0x00a
 pub const vcsr          = 0x00f
 
-// Machine-only execution with direct synchronous trap entry. All CSR
+pub comb alias(addr:U12, state:State) -> (index:U12) {
+  index = if state.guest != 0 and addr#[8..+4] == 1 { 0x200 | addr#[0..+8] } else { addr }
+}
+
+// NewCSR/TrapHandleModule.scala, synchronous exception routing.
+comb route(cause:U64, prior:State) -> (dest:U2) {
+  const index = cause#[0..+6]
+  dest = if prior.mode == 3 or prior.medeleg#[index] == 0 { 0 } elif prior.guest != 0 and prior.hedeleg#[index] != 0 { 2 } else { 1 }
+}
+
+pub comb handler(cause:U64, prior:State) -> (target:U64) {
+  const dest   = route(cause, prior)
+  const vector = if dest == 2 { prior.vsvec } elif dest == 1 { prior.svec } else { prior.vec }
+  target = vector & 0xfffffffffffffffc
+}
+
+// Explicit VS CSRs and the guest aliases share one backing register. All CSR
 // transactions read the pre-instruction value, including CSRRW rd==rs1.
 pub comb access<C>(
   a:U64,
@@ -16,19 +99,69 @@ pub comb access<C>(
   state:State,
   vl:Unsigned(bits=C.vlBits),
   x:U32,
-) -> (legal:U1, operand:U64, value:U64, write:U1) {
-  const id         = x#[20..+12]
+) -> (legal:U1, operand:U64, value:U64, virtual:U1, write:U1) {
+  const addr   = x#[20..+12]
+  const id     = alias(addr, state)
+  const active = x#[0..+7] == 0x73 and x#[12..+2] != 0
+  const check  = permit.privilege(addr, state=(debug=0, guest=state.guest, mode=state.mode))
+  const vs     = state.guest != 0 and state.mode == 1
+  const block  = state.mode == 1 and state.guest == 0 and state.status#[20] != 0 and (addr == 0x180 or addr == 0x680)
+  virtual = U1(active and C.hasH and (check.virtual != 0 or (vs and state.hstatus#[20] != 0 and addr == 0x180)))
   const rs         = x#[15..+5]
   const mode       = x#[12..+2]
   const src        = if x#[14] != 0 { rs } else { a }
   const wr         = mode == 1 or rs != 0
   const vector     = (id >= vstart and id <= vxrm) or id == vcsr or (id >= csr.vl and id <= csr.vlenb)
   const enabled    = C.hasVPU and state.status#[9..+2] != 0
-  const extensions = 0x8000000000000100 | U1(C.hasA) | (U1(C.hasM and C.hasDiv) << 12) | (U1(C.hasC) << 2)
+  const extensions = 0x8000000000000100 | (if C.hasH { 0x140080 } else { 0 }) | U1(C.hasA) | (U1(C.hasM and C.hasDiv) << 12) | (U1(C.hasC) << 2)
   mut supported = true
   mut old:U64   = 0
   if id == csr.mstatus {
     old = state.status
+  } elif id == 0x302 {
+    old = state.medeleg
+  } elif id == 0x34b and C.hasH {
+    old = state.mtval2
+  } elif id == 0x600 and C.hasH {
+    old = state.hstatus
+  } elif id == 0x602 and C.hasH {
+    old = state.hedeleg
+  } elif id == 0x643 and C.hasH {
+    old = state.htval
+  } elif id == 0x680 and C.hasH {
+    old = state.hgatp
+  } elif id == 0x180 {
+    old = state.satp
+  } elif id == 0x280 and C.hasH {
+    old = state.vsatp
+  } elif id == 0x200 and C.hasH {
+    old = state.vsstatus
+  } elif id == 0x3a0 {
+    old = state.pmpcfg
+  } elif id == 0x3b0 {
+    old = state.pmpaddr
+  } elif id == 0x140 {
+    old = state.sscratch
+  } elif id == 0x240 and C.hasH {
+    old = state.vsscratch
+  } elif id == 0x141 {
+    old = state.sepc
+  } elif id == 0x241 and C.hasH {
+    old = state.vsepc
+  } elif id == 0x142 {
+    old = state.scause
+  } elif id == 0x242 and C.hasH {
+    old = state.vscause
+  } elif id == 0x143 {
+    old = state.stval
+  } elif id == 0x243 and C.hasH {
+    old = state.vstval
+  } elif id == 0x105 {
+    old = state.svec
+  } elif id == 0x205 and C.hasH {
+    old = state.vsvec
+  } elif id == 0x100 {
+    old = state.status & 0x80000000000c6722
   } elif id == csr.misa {
     old = extensions
   } elif id == csr.mtvec {
@@ -62,7 +195,7 @@ pub comb access<C>(
   } else {
     supported = id == csr.mhartid or id == csr.mvendorid or id == csr.marchid or id == csr.mimpid
   }
-  legal   = U1(x#[0..+7] == 0x73 and mode != 0 and supported and (!vector or enabled) and !(wr and id#[10..+2] == 3))
+  legal   = U1(active and check.illegal == 0 and virtual == 0 and !block and supported and (!vector or enabled) and !(wr and id#[10..+2] == 3))
   write   = U1(legal != 0 and wr)
   value   = old
   operand = if mode == 1 { src } elif mode == 2 { old | src } else { old & (src ^ 0xffffffffffffffff) }
@@ -84,6 +217,9 @@ pub comb update<C>(
   pc:U64,
   prior:State,
   ret:U1,
+  sret:U1,
+  guestAddr:U64,
+  gva:U1,
   trap:U1,
   tval:U64,
   write:U1,
@@ -108,7 +244,51 @@ pub comb update<C>(
       } elif id == csr.minstret {
         next.retired = data
       } elif id == csr.mstatus {
-        next.status = (data & (if C.hasVPU { 0x688 } else { 0x88 })) | 0x1800
+        next.status = data & ((if C.hasH { 0xc000000000 } else { 0 }) | (if C.hasVPU { 0x7e7faa } else { 0x7e79aa }))
+      } elif id == 0x302 {
+        next.medeleg = data & 0xf7b7ff
+      } elif id == 0x34b and C.hasH {
+        next.mtval2 = data
+      } elif id == 0x600 and C.hasH {
+        next.hstatus = (data & 0x7003e0) | 0x200000000
+      } elif id == 0x602 and C.hasH {
+        next.hedeleg = data & 0xb1ff
+      } elif id == 0x643 and C.hasH {
+        next.htval = data
+      } elif id == 0x680 and C.hasH {
+        next.hgatp = if data#[60..+4] == 0 or data#[60..+4] == 8 or (C.sv48 and data#[60..+4] == 9) { data & 0xfffffffffffffffc } else { prior.hgatp }
+      } elif id == 0x180 {
+        next.satp = if data#[60..+4] == 0 or data#[60..+4] == 8 or (C.sv48 and data#[60..+4] == 9) { data } else { prior.satp }
+      } elif id == 0x280 and C.hasH {
+        next.vsatp = if data#[60..+4] == 0 or data#[60..+4] == 8 or (C.sv48 and data#[60..+4] == 9) { data } else { prior.vsatp }
+      } elif id == 0x200 and C.hasH {
+        next.vsstatus = data & 0xc6722
+      } elif id == 0x3a0 {
+        next.pmpcfg = data
+      } elif id == 0x3b0 {
+        next.pmpaddr = data
+      } elif id == 0x140 {
+        next.sscratch = data
+      } elif id == 0x240 and C.hasH {
+        next.vsscratch = data
+      } elif id == 0x141 {
+        next.sepc = data & 0xfffffffffffffffe
+      } elif id == 0x241 and C.hasH {
+        next.vsepc = data & 0xfffffffffffffffe
+      } elif id == 0x142 {
+        next.scause = data
+      } elif id == 0x242 and C.hasH {
+        next.vscause = data
+      } elif id == 0x143 {
+        next.stval = data
+      } elif id == 0x243 and C.hasH {
+        next.vstval = data
+      } elif id == 0x105 {
+        next.svec = data & 0xfffffffffffffffe
+      } elif id == 0x205 and C.hasH {
+        next.vsvec = data & 0xfffffffffffffffe
+      } elif id == 0x100 {
+        next.status = (prior.status & 0xfffffffffff398dd) | (data & 0xc6722)
       } elif id == vcsr {
         next.vc = data#[0..+3]
       } elif id == vxrm {
@@ -118,8 +298,30 @@ pub comb update<C>(
       }
     }
     if ret != 0 {
+      next.mode            = prior.status#[11..+2]
+      next.guest           = prior.status#[39] & U1(next.mode != 3)
+      next.status#[39]     = 0
+      next.status#[11..+2] = 0
+      if next.mode != 3 {
+        next.status#[17] = 0
+      }
       next.status#[3] = prior.status#[7]
       next.status#[7] = 1
+    } elif sret != 0 {
+      next.status#[17] = 0
+      if prior.guest != 0 {
+        next.mode         = prior.vsstatus#[8]
+        next.vsstatus#[1] = prior.vsstatus#[5]
+        next.vsstatus#[5] = 1
+        next.vsstatus#[8] = 0
+      } else {
+        next.mode        = prior.status#[8]
+        next.guest       = prior.hstatus#[7]
+        next.hstatus#[7] = 0
+        next.status#[1]  = prior.status#[5]
+        next.status#[5]  = 1
+        next.status#[8]  = 0
+      }
     }
   }
   if dirty != 0 {
@@ -127,11 +329,43 @@ pub comb update<C>(
   }
   next.status#[63] = U1(next.status#[9..+2] == 3)
   if trap != 0 {
-    next.epc        = pc
-    next.cause      = cause
-    next.tval       = tval
-    next.status#[7] = prior.status#[3]
-    next.status#[3] = 0
+    const dest = route(cause, prior)
+    if dest == 2 {
+      next.vsepc        = pc
+      next.vscause      = cause
+      next.vstval       = tval
+      next.vsstatus#[8] = prior.mode#[0]
+      next.vsstatus#[5] = prior.vsstatus#[1]
+      next.vsstatus#[1] = 0
+      next.mode         = 1
+    } elif dest == 1 {
+      next.sepc        = pc
+      next.scause      = cause
+      next.stval       = tval
+      next.htval       = guestAddr >> 2
+      next.hstatus#[6] = gva
+      next.hstatus#[7] = prior.guest
+      if prior.guest != 0 {
+        next.hstatus#[8] = prior.mode#[0]
+      }
+      next.status#[8] = prior.mode#[0]
+      next.status#[5] = prior.status#[1]
+      next.status#[1] = 0
+      next.mode       = 1
+      next.guest      = 0
+    } else {
+      next.epc             = pc
+      next.cause           = cause
+      next.tval            = tval
+      next.mtval2          = guestAddr >> 2
+      next.status#[11..+2] = prior.mode
+      next.status#[38]     = gva
+      next.status#[39]     = prior.guest
+      next.status#[7]      = prior.status#[3]
+      next.status#[3]      = 0
+      next.mode            = 3
+      next.guest           = 0
+    }
   }
   state = next
 }

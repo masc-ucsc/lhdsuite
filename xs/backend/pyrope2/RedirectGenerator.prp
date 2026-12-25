@@ -1,0 +1,45 @@
+const cfg   = import("../../common/pyrope2/XSConfig")
+const order = import("../../mem/pyrope2/Order")
+const u     = import("IntUop")
+
+// Region.delayedOldestExuRedirect and CtrlBlock.RedirectGenerator.
+// Choose by age, not by writeback lane number. An older correction can
+// supersede an earlier one while both branches are still in the ROB.
+pub type Redirect<C> = (valid:U1, slot:u.Index<C>, target:U64)
+
+pub mod RedirectGenerator<C=cfg.standard>(
+  clear:U1,
+  clock:Clock,
+  head:u.Index<C>,
+  reset:Reset,
+  wb:[C.completions]u.Result<C>,
+) -> (exu:Redirect<C>@[], frontend:Redirect<C>@[]) {
+  reg selected:Redirect<C>:[reset_pin=reset] = 0
+  reg issued:Redirect<C>:[reset_pin=reset]   = 0
+  reg oldest:Redirect<C>:[reset_pin=reset]   = 0
+  mut winner:Redirect<C>                 = (slot=0, target=0, valid=0)
+  mut minAge:Unsigned(bits=C.opBits + 1) = C.opSlots
+  for i in 0..<C.exus {
+    const r   = wb[i]
+    const age = order.distance<C>(head, slot=r.slot)
+    if r.valid != 0 and r.trap == 0 and r.redirect != 0 and age < minAge {
+      winner = (slot=r.slot, target=r.next, valid=1)
+      minAge = age
+    }
+  }
+  const earlier = order.distance<C>(head, slot=selected.slot) < order.distance<C>(head, slot=oldest.slot)
+  const allow   = selected.valid != 0 and (oldest.valid == 0 or earlier)
+  exu          = selected
+  frontend     = issued
+  issued       = selected
+  issued.valid = U1(allow)
+  if allow {
+    oldest = selected
+  }
+  selected = winner
+  if clear != 0 {
+    selected.valid = 0
+    issued.valid   = 0
+    oldest.valid   = 0
+  }
+}

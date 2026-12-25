@@ -9,9 +9,9 @@ and the WideCore LiveHD monitor. They leave the earlier guest set unchanged.
 
 | Guest | Retired before EBREAK | Stock cycles | WideCore cycles | Stock loop IPC | WideCore loop IPC |
 |---|---:|---:|---:|---:|---:|
-| widealu | 4,259 | 771 | 747 | 5.807 | 5.940 |
-| chaos | 1,922 | 3,882 | 3,321 | 0.497 | 0.581 |
-| poison | 583 | 497 | 481 | 1.218 | 1.247 |
+| widealu | 4,259 | 771 | 749 | 5.807 | 5.932 |
+| chaos | 1,922 | 3,882 | 3,547 | 0.497 | 0.544 |
+| poison | 583 | 497 | 490 | 1.218 | 1.226 |
 
 The [stress results](stress.csv) require identical ordered retirement PCs,
 signature bytes and final breakpoint. Whole-guest spans include the first
@@ -21,29 +21,49 @@ Peak and eight-or-more counts use expanded architectural retirements per
 cycle, which can exceed the number of ROB entries committed.
 
 * **widealu** executes 16 independent integer chains. The measured loop
-  retires 4,158 instructions in 716 and 700 cycles.
+  retires 4,158 instructions in 716 and 701 cycles.
 * **chaos** branches on the sign and low bit of a deterministic xorshift
-  stream. The 159 complete loop intervals differ by 558 cycles. Summing the
-  gaps immediately before the loop head at `0x80000018` accounts for 401
+  stream. The 159 complete loop intervals differ by 335 cycles. Summing the
+  gaps immediately before the loop head at `0x80000018` accounts for 387
   cycles of that difference. Each gap is assigned to its ending PC. This
   locates the difference without identifying which pipeline stage caused it.
   The stock FTQ observed 192 redirects into the guest after entry and
-  WideCore had 137 flushes through final retirement. The probes observe
+  WideCore had 145 flushes and four provisional redirects through final retirement. The probes observe
   different signals and cannot count direction mispredictions one for one.
 * **poison** places an illegal instruction, a signature overwrite, a load
   from zero and an ECALL behind guards. Both runs reached the breakpoint
   with the sentinel intact. The test checks architectural effects. It does
   not require every wrong-path operation to issue.
 
+[RedirectGenerator](../../backend/pyrope2/RedirectGenerator.prp) chooses
+the oldest correction across ROB wrap. A speculative redirect can steer
+fetch while older instructions are outstanding. Decode waits for the
+confirmed path and an older correction can supersede the pending one.
+The full chaos gap fell from 561 to 335 cycles across this checkpoint.
+The change also includes predictor banking and translation, so this
+difference does not isolate the cost of a redirect.
+
 The [M/VS test](../../programs/exceptions/privilege.S) takes traps in an
 M-mode handler that advances MEPC by four bytes. Its [trace](privilege.csv)
-matches the first 38 retirements and five fault PCs and causes with zero DiffTest skips.
-The M-mode HSTATUS read at `0x80000020` retires on stock and raises illegal
-instruction on WideCore. The monitor stops at this boundary.
-Only stock reached HLV.D and HSV.D with an invalid Sv39x4 root entry
-(causes 21 and 23), VS interception of HSTATUS, SATP, SFENCE.VMA and SRET
-(cause 22), illegal VS access to MSTATUS, VS ECALL and EBREAK. The two
-clock columns include different boot and image loading protocols.
+agrees through all 14 exceptions and the successful M-mode HSTATUS read.
+The comparator checks every intervening retirement PC, including handlers
+and returns, and rejects DiffTest skips. Both cores reach HLV.D and HSV.D
+with an invalid Sv39x4 root entry (causes 21 and 23), VS interception of
+HSTATUS, SATP, SFENCE.VMA and SRET (cause 22), illegal VS access to MSTATUS,
+VS ECALL and EBREAK.
+
+The [nested guest](../../programs/exceptions/nestedvm.S) runs code at
+0x40000100 stored at 0x80000100. It exercises guest memory accesses,
+then routes illegal instruction, ECALL and breakpoint to VS, HS and M
+respectively. See the [three traps](nestedvm.csv). Cycle columns include
+different boot and image loading protocols.
+
+The wide path uses a serialized [walker](../../cache/pyrope2/PageWalk.prp)
+for scalar data and [one cached translation](../../cache/pyrope2/FetchTranslation.prp)
+for instruction fetch. The tests cover selected Sv39/Sv48 and x4 cases.
+Concurrent page walks, full TLB capacity, cross-page fetch, translated
+vector accesses, PMP enforcement, hardware A/D updates and virtual
+interrupts remain outside this checkpoint.
 The test derives its targets from [RVA23S64](https://docs.riscv.org/reference/rva23/rva23-profiles.html)
 and the [H extension](https://docs.riscv.org/reference/isa/priv/hypervisor).
 It covers selected exceptions and cannot establish profile compliance.
@@ -57,8 +77,7 @@ and write enables. Other pins vary by a fixed pseudorandom sequence,
 including raw pin combinations, translation stages, HLVX, SUM, MXR,
 walker errors and PTE permissions. All [27 outputs](../reference/exception-coverage.csv)
 took both values and agreed across the three implementations. The TLB
-test supplies translated permissions directly. Page walks, trap selection,
-delegation and integration of these blocks into WideCore remain separate work.
+test supplies translated permissions directly. The wide-core runs above exercise the integrated path separately.
 
 From `xs/`, set `NOOP_HOME` and `LHD` as in the stock emulator instructions.
 Use the generated stock RTL directory containing `TlbAccessCheck.sv`.
@@ -72,13 +91,14 @@ python3 -B sim2/ipc/fetch_probe.py "$NOOP_HOME/build/verilator-compile" "$work/p
 EMU="$work/probe/emu" sim2/ipc/check.sh widealu chaos poison
 python3 -B sim2/ipc/stress.py "$traces"
 sim2/ipc/check.sh privilege
+sim2/ipc/check.sh nestedvm
+lhd sim sim2/translation.prp --set sim.init_zero=true
+lhd sim sim2/redirect.prp --set sim.init_zero=true
 ```
 
-The last command fails on the current divergence. To check the exact
-known boundary while still rejecting an earlier or different fault,
-run `ALLOW_HSTATUS_GAP=1 sim2/ipc/check.sh privilege`. To recheck saved
-logs, run `python3 -B sim2/ipc/trap_trace.py "$traces" --allow-hstatus-gap`
-on the privilege run directory.
+Run each exception guest separately. To recheck saved traces, use
+`python3 -B sim2/ipc/trap_trace.py "$traces" nestedvm` or substitute
+`privilege` for its log directory.
 
 ## Store visibility, release traffic and fetch lookahead, December 25
 

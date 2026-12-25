@@ -1,8 +1,11 @@
+const itlb   = import("../../cache/pyrope2/FetchTranslation")
+const walk   = import("../../cache/pyrope2/PageWalk.PageWalk")
 const line   = import("../../cache/pyrope2/Line")
 const srt    = import("../../backend/pyrope2/SRT16.SRT16")
 const cfg    = import("../../common/pyrope2/XSConfig")
 const scalar = import("../../backend/pyrope2/Scalar.Scalar")
 const vector = import("../../backend/pyrope2/Vector.Vector")
+const permit = import("../../backend/pyrope2/CsrPermit")
 const mach   = import("../../backend/pyrope2/Machine")
 const lsu    = import("../../mem/pyrope2/ScalarAccess")
 
@@ -32,10 +35,13 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   cause:U64@[],
   change:U1@[],
   commit:U1@[],
+  context:itlb.Context@[],
+  direct:U1@[],
   finalBeat:U1@[],
   fragment:line.Fragment@[],
   handler:U64@[],
   kind:U9@[],
+  mapped:U1@[],
   mem:lsu.Request@[],
   next:U64@[],
   rd:U5@[],
@@ -51,7 +57,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   vstart:Unsigned(bits=C.vlBits)@[],
 ) {
   reg state:mach.State:[reset_pin=reset] = mach.initial
-  handler = state.vec
+  handler = mach.handler(prior=state, cause=code)
   const good      = busy != 0 and fault == 0 and illegal == 0
   const dst       = x#[7..+5]
   const op        = x#[0..+7]
@@ -91,30 +97,108 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   kind          = vec.vtype
   vl            = vec.vl
   vstart        = vec.vstart
-  const csr        = mach.access<C>(x, a, state, kind=vec.vtype, start=vec.vstart, vl=vec.vl)
-  const id         = x#[20..+12]
-  const ret        = x == 0x30200073
-  const breakpoint = x == 0x00100073
-  const ecall      = x == 0x73
-  const okay       = calc.legal != 0 or access.legal != 0 or csr.legal != 0 or ret or breakpoint or ecall or (vecEnable and vec.legal != 0)
-  const unaligned  = access.legal != 0 and access.misaligned != 0
-  request = if vop { vec.request } else { U1(good and access.legal != 0 and !unaligned) }
-  mem     = access.req
-  if vop {
+  const csr                  = mach.access<C>(x, a, state, kind=vec.vtype, start=vec.vstart, vl=vec.vl)
+  const id                   = mach.alias(addr=x#[20..+12], state)
+  const mret                 = x == 0x30200073
+  const sret                 = x == 0x10200073
+  const ret                  = mret or sret
+  const back                 = permit.returns(
+    op=(U1(mret) << 1) | (U1(sret) << 2),
+    state=(debug=0, guest=state.guest, mode=state.mode),
+    tsr=state.status#[22],
+    vtsr=state.hstatus#[22],
+  )
+  const sfence               = (x & 0xfe007fff) == 0x12000073
+  const hfence               = C.hasH and ((x & 0xfe007fff) == 0x62000073 or (x & 0xfe007fff) == 0x22000073)
+  const hs                   = state.mode == 1 and state.guest == 0
+  const fence                = (sfence or hfence) and state.mode != 0 and !(hs and state.status#[20] != 0 and (sfence or x#[30] != 0))
+  const hyper                = C.hasH and op == 0x73 and x#[12..+3] == 4 and x#[28..+4] == 6
+  const size                 = x#[26..+2]
+  const store                = x#[25]
+  const ext                  = x#[20..+5]
+  const hlvx                 = ext == 3 and store == 0
+  const encoding             = if store != 0 { dst == 0 } else { ext == 0 or (size != 3 and (ext == 1 or (hlvx and size != 0))) }
+  const hyp                  = hyper and encoding and (state.mode != 0 or state.hstatus#[9] != 0)
+  const virtual              = (hyper and encoding and state.guest != 0)
+    or csr.virtual != 0
+    or back.ex.virtual != 0
+    or (state.guest != 0 and (hfence or (sfence and (state.mode == 0 or state.hstatus#[20] != 0))))
+  const breakpoint           = x == 0x00100073
+  const ecall                = x == 0x73
+  const okay                 = calc.legal != 0
+    or access.legal != 0
+    or csr.legal != 0
+    or back.legal != 0
+    or hyp
+    or fence
+    or breakpoint
+    or ecall
+    or (vecEnable and vec.legal != 0)
+  const scalarMem            = access.legal != 0 or hyp
+  const transfer:lsu.Request = if hyp { (address=a, command=store, data=b, size=size, store=store) } else { access.req }
+  const unaligned            = if hyp { (a & ((1 << size) - 1)) != 0 } else { access.legal != 0 and access.misaligned != 0 }
+  const override             = state.mode == 3 and state.status#[17] != 0
+  const privilege            = if override { state.status#[11..+2] } else { state.mode }
+  const guest                = hyp or (if override { state.status#[39] != 0 and privilege != 3 } else { state.guest != 0 })
+  const first                = if guest { state.vsatp } elif privilege != 3 { state.satp } else { 0 }
+  const second               = if guest { state.hgatp } else { 0 }
+  context = (
+    hgatp=if state.guest != 0 { state.hgatp } else { 0 },
+    mode=state.mode,
+    satp=if state.guest != 0 { state.vsatp } elif state.mode != 3 { state.satp } else { 0 },
+  )
+  const retryFetch = fault != 0 and busy != 0 and (context.satp#[60..+4] != 0 or context.hgatp#[60..+4] != 0)
+  const translated = first#[60..+4] != 0 or second#[60..+4] != 0
+  mapped = U1(
+    (
+      state.guest != 0 and (state.vsatp#[60..+4] != 0 or state.hgatp#[60..+4] != 0)
+    ) or (state.guest == 0 and privilege != 3 and (state.satp#[60..+4] != 0 or override))
+  )
+  const valid            = good and scalarMem and !unaligned and !virtual
+  const pt               = walk<C>(
+    clock,
+    reset,
+    active=U1(valid or retryFetch),
+    addr=if retryFetch { current } else { transfer.address },
+    cmd=if retryFetch { 2 } else { transfer.store },
+    mode=if retryFetch { state.mode } elif hyp { state.hstatus#[8] } else { privilege },
+    sum=if guest { state.vsstatus#[18] } else { state.status#[18] },
+    mxr=state.status#[19] | (U1(guest) & state.vsstatus#[19]),
+    guestMxr=state.status#[19],
+    hlvx=U1(hyp and hlvx),
+    satp=if retryFetch { context.satp } else { first },
+    hgatp=if retryFetch { context.hgatp } else { second },
+    data=memData#[0..+64],
+    ready=memReady,
+    bad=memFault,
+  )
+  const translationFault = valid and pt.done != 0 and pt.cause != 0
+  direct  = U1(retryFetch or (!vop and (hyp or translated or op == 3)))
+  request = if retryFetch { pt.request } elif vop { vec.request } else { pt.request | U1(valid and pt.done != 0 and pt.cause == 0) }
+  mut physical = transfer
+  physical.address = pt.physical
+  mem              = physical
+  if pt.request != 0 {
+    mem = (address=pt.pte, command=0, data=0, size=3, store=0)
+  }
+  if vop and !retryFetch {
     mem = (address=vec.address, command=vec.store, data=vec.data, size=vec.size, store=vec.store)
   }
-  const badMem   = request != 0 and memReady != 0 and memFault != 0 and !(vop and vec.done != 0)
-  const badInst  = !good or !okay
-  const taken    = busy != 0 and (badInst or unaligned or badMem or calc.misaligned != 0 or ecall or breakpoint)
-  const complete = if vop { vec.done != 0 } elif access.legal != 0 { memReady != 0 } elif calc.divide != 0 { finished } else { true }
-  const retire   = busy != 0 and !taken and complete
+  const badMem   = translationFault or (request != 0 and memReady != 0 and memFault != 0 and pt.request == 0 and !(vop and vec.done != 0))
+  const badInst  = !good or !okay or virtual
+  const taken    = busy != 0 and (!retryFetch or pt.done != 0) and (badInst or unaligned or badMem or calc.misaligned != 0 or ecall or breakpoint)
+  const complete = if vop { vec.done != 0 } elif scalarMem { pt.done != 0 and memReady != 0 } elif calc.divide != 0 { finished } else { true }
+  const retire   = busy != 0 and !retryFetch and !taken and complete
   commit = U1(retire)
   trap   = U1(taken)
-  cause  = if fault != 0 { 1 }
+  cause  = if retryFetch and pt.cause != 0 { pt.cause }
+    elif fault != 0 { 1 }
+    elif virtual { 22 }
     elif badInst { 2 }
     elif calc.misaligned != 0 { 0 }
-    elif ecall { 11 }
+    elif ecall { if state.mode == 0 { 8 } elif state.mode == 3 { 11 } elif state.guest != 0 { 10 } else { 9 } }
     elif breakpoint { 3 }
+    elif translationFault { pt.cause }
     elif mem.store != 0 { if unaligned { 6 } else { 7 } }
     else { if unaligned { 4 } else { 5 } }
   tval   = if fault != 0 { current }
@@ -122,17 +206,23 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     elif calc.misaligned != 0 { calc.next }
     elif breakpoint { current }
     elif ecall { 0 }
+    elif scalarMem { transfer.address }
     else { (mem.address + faultByte)#[0..+64] }
   result = if csr.legal != 0 { csr.value }
     elif vop { vec.value }
+    elif hyp { lsu.extend(f=(U1(ext != 0) << 2) | size, readData=memData#[0..+64]) }
     elif access.legal != 0 { access.loaded }
     elif calc.divide != 0 { quotient }
     else { calc.value }
-  const writes = calc.write != 0 or op == 3 or op == 0x2f or (vop and vec.write != 0) or csr.legal != 0
+  const writes = (hyp and store == 0) or calc.write != 0 or op == 3 or op == 0x2f or (vop and vec.write != 0) or csr.legal != 0
   rd = if retire and writes { dst } else { 0 }
 
   change     = mach.changeMode<C>(id, old=csr.value, data=csr.operand, write=csr.write)
-  restart    = U1((change != 0 and retire) or ret or (op == 0x0f and x#[12..+3] == 1))
+  restart    = U1(
+    (
+      change != 0 and retire
+    ) or ret or fence or (csr.write != 0 and (id == 0x180 or id == 0x280 or id == 0x680)) or (op == 0x0f and x#[12..+3] == 1)
+  )
   setStart   = U1(retire and csr.write != 0 and id == mach.vstart)
   startValue = csr.operand
   const dirty  = (vecEnable and vec.legal != 0) or (retire and csr.write != 0 and id >= 8 and id <= 15)
@@ -146,9 +236,15 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     cause=if single { cause } else { code },
     tval=if single { tval } else { badAddr },
     pc=current,
-    ret=U1(ret and retire),
+    ret=U1(mret and retire),
+    sret=U1(sret and retire),
+    guestAddr=if translationFault or retryFetch { pt.gpa } else { 0 },
+    gva=U1((guest and scalarMem and (badMem or unaligned)) or (retryFetch and state.guest != 0)),
     dirty=U1(dirty),
   )
-  next  = if taken { state.vec } elif ret { state.epc } else { calc.next }
+  next  = if taken { mach.handler(prior=state, cause) }
+    elif mret { state.epc }
+    elif sret { if state.guest != 0 { state.vsepc } else { state.sepc } }
+    else { calc.next }
   state = update
 }

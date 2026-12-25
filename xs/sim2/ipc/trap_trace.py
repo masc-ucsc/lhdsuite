@@ -1,4 +1,4 @@
-"""Check the M/VS trap sequence and report the first unsupported instruction."""
+"""Check the M/VS trap sequence including all retirements before the final breakpoint."""
 import argparse
 import csv
 from pathlib import Path
@@ -19,8 +19,12 @@ PROBES = [
 ]
 
 
-def reference(trace, image):
+NESTED = [(0x118, 'VS illegal to VS', 2), (0x11c, 'VS ecall to HS', 10), (0x120, 'VS ebreak to M', 3)]
+
+
+def reference(trace, image, probes=PROBES):
     traps, reads, history = [], [], []
+    start = 0x40000000 if probes is NESTED else BASE
     for line in trace.splitlines():
         op, cycle, *fields = line.split()
         if op == 'TRAP':
@@ -36,29 +40,33 @@ def reference(trace, image):
             if 0x10000000 <= pc < 0x10100000:
                 continue
             for i in range(fused + 1):
-                opcode, size = instruction(image, pc)
+                # The VS loop runs at 1 GiB, its handlers at 2 GiB.
+                physical = BASE + pc - start if start <= pc < start + len(image) else pc
+                opcode, size = instruction(image, physical)
                 if size != 4 or compressed or (i == 0 and opcode != bits):
                     raise ValueError(f'Instruction mismatch at {pc:#x}')
                 history.append((pc, None))
-                if pc == BASE + 0x20:
+                if probes is PROBES and pc == BASE + 0x20:
                     reads.append((int(cycle), pc, None))
                 pc += size
     actual = sorted(traps + reads, key=lambda x: x[0])
-    if [(pc, cause) for _, pc, cause in actual] != [(BASE + off, cause) for off, _, cause in PROBES]:
+    if [(pc, cause) for _, pc, cause in actual] != [(start + off, cause) for off, _, cause in probes]:
         raise ValueError(f'Unexpected stock privilege sequence {actual}')
     return actual, history
 
 
-def check(work, allow_gap):
-    image = bytes.fromhex(source('privilege').read_text())
-    if (work / 'privilege.bin').read_bytes() != image:
+def check(work, name):
+    probes = PROBES if name == 'privilege' else NESTED
+    image = bytes.fromhex(source(name).read_text())
+    if (work / f'{name}.bin').read_bytes() != image:
         raise ValueError('Wrong privilege image')
-    trace = (work / 'privilege.txt').read_text()
-    check_reference((work / 'privilege.log').read_text(), trace)
-    stock, history = reference(trace, image)
+    trace = (work / f'{name}.txt').read_text()
+    check_reference((work / f'{name}.log').read_text(), trace)
+    stock, history = reference(trace, image, probes)
     run = (work / 'run').read_text()
-    if 'PASS Monitor.privilege\n' not in run or 'lhd sim pyrope: pass' not in run:
+    if f'PASS Monitor.{name}\n' not in run or 'lhd sim pyrope: pass' not in run:
         raise ValueError('Missing LiveHD completion')
+    run = run.split(f"PASS Monitor.{name}\n", 1)[0].rsplit("PASS Monitor.", 1)[-1]
     observed = []
     events = {}
     for op, cycle, pc, value in re.findall(r'puts:(COMMIT|FAULT) (\d+) (\d+)(?: (\d+))?', run):
@@ -67,26 +75,19 @@ def check(work, allow_gap):
         events[int(pc)] = (int(cycle), cause if cause is not None else 'retired')
     # Compare all intervening handler instructions and returns. Ignore
     # the final stock handler spin after the VS breakpoint.
-    boundary = history.index((BASE + 0x20, None))
-    gap = observed == history[:boundary] + [(BASE + 0x20, 2)]
-    prefix = history[:history.index((BASE + 0xd8, 3)) + 1]
-    if not gap and observed != prefix:
+    prefix = history[:history.index((stock[-1][1], 3)) + 1]
+    if observed != prefix:
         raise ValueError(f'Wrong retirement/trap history, expected {prefix}, got {observed}')
     out = csv.writer(sys.stdout, lineterminator='\n')
     out.writerow(['probe', 'pc', 'xs_cycle', 'xs_result', 'port_cycle', 'port_result'])
-    for (_, label, _), (cycle, pc, cause) in zip(PROBES, stock):
-        result = events.get(pc, ('', 'unreached'))
+    for (_, label, _), (cycle, pc, cause) in zip(probes, stock):
+        result = events[pc]
         out.writerow([label, hex(pc), cycle, cause if cause is not None else 'retired', *result])
-    if gap:
-        message = 'WideCore diverges at 0x80000020 (M read hstatus raises cause 2)'
-        if not allow_gap:
-            raise SystemExit(message)
-        print(message, file=sys.stderr)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('work', type=Path)
-    parser.add_argument('--allow-hstatus-gap', action='store_true', help='accept the exact known partial trace')
+    parser.add_argument('name', choices=['privilege', 'nestedvm'], nargs='?', default='privilege')
     args = parser.parse_args()
-    check(args.work, args.allow_hstatus_gap)
+    check(args.work, args.name)

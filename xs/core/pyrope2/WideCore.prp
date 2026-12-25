@@ -1,3 +1,4 @@
+const itlb        = import("../../cache/pyrope2/FetchTranslation")
 const vec         = import("../../mem/pyrope2/VectorAccess")
 const serialIssue = import("../../backend/pyrope2/SerialIssue.SerialIssue")
 const order       = import("../../mem/pyrope2/Order")
@@ -37,6 +38,9 @@ pub mod WideCore<C=cfg.standard>(
   handled:Unsigned(bits=C.loads),
   wake:[C.l2Banks + 1]line.Query,
 ) -> (
+  provisional:U1@[],
+  context:itlb.Context@[],
+  direct:U1@[],
   fetchPC:U64@[],
   hints:[2]line.Query@[],
   prediction:U9@[],
@@ -74,7 +78,11 @@ pub mod WideCore<C=cfg.standard>(
   wire commit:[C.retireWidth]u.Retire<C> = nil
   wire progress:u.Cursor<C>              = nil
   wire resolve:btb.Update<C>             = nil
+  wire steer:U1                          = nil
+  wire earlyPC:U64                       = nil
   const front = pipeFetch<C>(
+    preview=steer,
+    provisional=earlyPC,
     clock,
     reset,
     ready,
@@ -91,7 +99,7 @@ pub mod WideCore<C=cfg.standard>(
   )
   hints = front.hints
   // The redirect target drives the metadata lookup on the recovery edge.
-  fetchPC    = if redirect != 0 { restart } else { front.pc }
+  fetchPC    = if redirect != 0 { restart } elif steer != 0 { earlyPC } else { front.pc }
   prediction = front.events
   const control:vt.Control = (commit=0, committed=0, fromVl=0, setVl=0, toArch=0, walk=0, walked=0)
   const fault:ib.Fault     = (backend=0, crossPage=0, kind=if front.faults != 0 { 1 } else { 0 }, satpFlush=0)
@@ -129,7 +137,25 @@ pub mod WideCore<C=cfg.standard>(
     )
   }
   wire serial:u.Result<C> = nil
-  const back = engine<C>(sharedBeat, drained, release, wake, handled, bankRetry, reply, clock, reset, inst, serial, valid=q.valid)
+  wire mapped:U1          = nil
+  // A younger redirect can arrive while older work is still pending.
+  // Fetch its target, but withhold decode until the ROB confirms recovery.
+  reg speculative:U1:[reset_pin=reset] = 0
+  const back = engine<C>(
+    mapped,
+    sharedBeat,
+    drained,
+    release,
+    wake,
+    handled,
+    bankRetry,
+    reply,
+    clock,
+    reset,
+    inst,
+    serial,
+    valid=if speculative != 0 { 0 } else { q.valid },
+  )
   stages = (back.dispatched << 7) | (back.renamed << 6) | ((q.valid#[0] & back.accept) << 5) | front.stages
   accept = back.accept
   const op = back.ordered.op
@@ -156,8 +182,11 @@ pub mod WideCore<C=cfg.standard>(
     code=back.cause,
     badAddr=back.tval,
   )
-  change = unit.change
-  serial = (
+  mapped  = unit.mapped
+  context = unit.context
+  direct  = unit.direct
+  change  = unit.change
+  serial  = (
     cause=unit.cause,
     dst=op.dst,
     next=unit.next,
@@ -171,12 +200,12 @@ pub mod WideCore<C=cfg.standard>(
   )
   // Train on a retiring misprediction. The position names the last parcel
   // relative to a half-block boundary, including 32-bit straddlers.
-  const branch = back.correction
-  const endPC  = (branch.pc + 2*U1(branch.rvc == 0))#[0..+64]
-  const start  = (endPC - 2*branch.offset)#[0..+64]
-  const where  = (start%C.halfwords)/2 + branch.offset
-  const kind   = pd.decode<C>(inst=branch.x, rvc=0, valid=1)
-  resolve  = (
+  const branch                 = back.correction
+  const endPC                  = (branch.pc + 2*U1(branch.rvc == 0))#[0..+64]
+  const start                  = (endPC - 2*branch.offset)#[0..+64]
+  const where                  = (start%C.halfwords)/2 + branch.offset
+  const kind                   = pd.decode<C>(inst=branch.x, rvc=0, valid=1)
+  const resolved:btb.Update<C> = (
     valid=U1(back.flush != 0 and back.trap == 0 and back.progress.valid != 0 and kind.kind != 0 and where < C.halfwords),
     start=start,
     target=back.next,
@@ -184,8 +213,17 @@ pub mod WideCore<C=cfg.standard>(
     attr=(kind.ras << 2) | kind.kind,
     taken=back.progress.taken,
   )
-  progress = back.progress
-  commit   = back.arch
+  reg held:btb.Update<C>           = nil
+  reg cursor:u.Cursor<C>           = nil
+  reg delayed:U1:[reset_pin=reset] = 0
+  const waitBranch = resolved.valid & back.delay
+  resolve     = if delayed != 0 { held } else { resolved }
+  progress    = if delayed != 0 { cursor } elif waitBranch != 0 { (offset=0, tag=0, taken=0, valid=0) } else { back.progress }
+  provisional = steer
+  steer       = back.early.valid & (back.flush ^ 1)
+  earlyPC     = back.early.target
+  speculative = if back.flush != 0 { 0 } else { speculative | provisional }
+  commit      = back.arch
   // A mode-change flush invalidates decode immediately. The redirect
   // traverses the backend and FTQ registers before restarting prediction.
   reg recovery:U2:[reset_pin=reset] = 0
@@ -193,9 +231,14 @@ pub mod WideCore<C=cfg.standard>(
   const modeChange = back.flush & unit.change & unit.commit
   const pending    = recovery
   const target     = resumePC
-  clear    = back.flush | U1(pending != 0)
-  redirect = (back.flush & (modeChange ^ 1)) | pending#[1]
-  restart  = if pending#[1] != 0 { target } elif back.trap != 0 { unit.handler } else { back.next }
+  clear    = back.flush | U1(pending != 0) | delayed | provisional | speculative
+  redirect = (back.flush & (modeChange ^ 1) & (waitBranch ^ 1)) | pending#[1] | delayed
+  restart  = if delayed != 0 { held.target } elif pending#[1] != 0 { target } elif back.trap != 0 { unit.handler } else { back.next }
+  delayed  = waitBranch
+  if waitBranch != 0 {
+    held   = resolved
+    cursor = back.progress
+  }
   if modeChange != 0 {
     resumePC = back.next
   }
@@ -219,7 +262,7 @@ pub mod WideCore<C=cfg.standard>(
   finalBeat   = unit.finalBeat
   fragment    = unit.fragment
   drainAll    = back.drainAll
-  plainStore  = U1(op.inst.x#[0..+7] == 0x23) | (unit.fragment.valid & unit.mem.store)
+  plainStore  = U1(op.inst.x#[0..+7] == 0x23 and unit.direct == 0) | (unit.fragment.valid & unit.mem.store)
   mem         = unit.mem
   vl          = unit.vl
   vstart      = unit.vstart

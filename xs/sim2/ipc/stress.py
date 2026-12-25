@@ -38,7 +38,7 @@ def summarize(work, name, run):
     if len(entry) != 1 or not xs['redirect']:
         raise ValueError(f'Missing or ambiguous guest entry for {name}')
     pcs, events, _ = pyrope(run, name)
-    port = sum(label == 'flush' and cycle <= pcs[-1][0] for cycle, label in port_events(events))
+    port = Counter(label for cycle, label in port_events(events) if cycle <= pcs[-1][0])
     # Attribute each interval to the PC at its end. This partitions the
     # elapsed time without implying that the instruction caused the stall.
     gaps = Counter()
@@ -48,7 +48,7 @@ def summarize(work, name, run):
         raise ValueError(f'Incomplete loop timing for {name}')
     pc, delta = gaps.most_common(1)[0]
     return [*comparison[:6], last - first, *cycles, *(f'{(last-first)/n:.3f}' for n in cycles),
-            xs['redirect'] - 1, port, *pressure(rows, 'xs'), *pressure(rows, 'port'), pc, delta]
+            xs['redirect'] - 1, port['flush'], port['provisional'], *pressure(rows, 'xs'), *pressure(rows, 'port'), pc, delta]
 
 
 def main():
@@ -59,7 +59,7 @@ def main():
     out = csv.writer(sys.stdout, lineterminator='\n')
     out.writerow(['program', 'retired', 'xs_span', 'port_span', 'xs_ipc', 'port_ipc',
                   'loop_instructions', 'xs_loop_cycles', 'port_loop_cycles', 'xs_loop_ipc', 'port_loop_ipc',
-                  'xs_guest_redirects', 'port_guest_flushes',
+                  'xs_guest_redirects', 'port_guest_flushes', 'port_provisional',
                   'xs_peak', 'xs_cycles_ge8', 'port_peak', 'port_cycles_ge8',
                   'loop_largest_xs_excess_pc', 'loop_excess_cycles_at_pc'])
     for name in STRESS:

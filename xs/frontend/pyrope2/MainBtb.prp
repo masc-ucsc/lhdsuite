@@ -27,6 +27,56 @@ comb decode<C>(e:Entry<C>, pc:U64, second:U1, valid:U1) -> (choice:b.Candidate<C
   )
 }
 
+comb unpack<C, width>(bits:Unsigned(bits=width), count:Unsigned(bits=C.mbtbCounter)) -> (e:Entry<C>) {
+  comptime const a = std.clog2(C.halfwords/2)
+  comptime const t = C.mbtbTarget
+  comptime const h = t + a + 4
+  e = (
+    attr=bits#[(t + a)..+4],
+    carry=if C.mbtbFix { bits#[(h + C.mbtbTag)..+2] } else { 0 },
+    counter=count,
+    low=bits#[0..<t],
+    offset=bits#[t..+a],
+    tag=bits#[h..+C.mbtbTag],
+  )
+}
+
+// MainBtbInternalBank. A counter-only update suppresses payload writes.
+mod InternalBank<C>(
+  clock:Clock,
+  rd:Index<C>,
+  wr:Index<C>,
+  value:Entry<C>,
+  dest:Unsigned(bits=std.clog2(C.mbtbWays)),
+  update:U1,
+  allocate:U1,
+) -> (lookup:[C.mbtbWays]Entry<C>@[], prior:[C.mbtbWays]Entry<C>@[]) {
+  comptime const w     = C.mbtbWays
+  comptime const depth = C.mbtbEntries/(2*w*C.mbtbBanks)
+  comptime const k     = C.mbtbCounter
+  comptime const t     = C.mbtbTarget
+  comptime const h     = t + std.clog2(C.halfwords/2) + 4
+  comptime const top   = h + C.mbtbTag
+  comptime const width = top + (if C.mbtbFix { 2 } else { 0 })
+  reg counts:[depth]Unsigned(bits=w*k):[wensize=w] = nil
+  const fetch      = rd/C.mbtbBanks
+  const train      = wr/C.mbtbBanks
+  const prediction = counts[fetch]
+  const old        = counts[train]
+  const bits       = (value.low | (value.offset << t) | (value.attr << (h - 4)) | (value.tag << h) | (value.carry << top))#[0..<width]
+  if update != 0 {
+    counts[train]#[dest*k..+k] = value.counter
+  }
+  for i in 0..<w {
+    reg entries:[depth]Unsigned(bits=width) = nil
+    lookup[i] = unpack<C=C, width=width>(bits=entries[fetch], count=prediction#[i*k..+k])
+    prior[i]  = unpack<C=C, width=width>(bits=entries[train], count=old#[i*k..+k])
+    if update != 0 and allocate != 0 and dest == i {
+      entries[train] = bits
+    }
+  }
+}
+
 // The low bits of each row address select the internal bank. A victim
 // lookup exposes one additional candidate per physical alignment bank.
 mod AlignBank<C>(
@@ -46,7 +96,10 @@ mod AlignBank<C>(
   comptime const h = l + std.clog2(n)
   comptime const k = C.mbtbCounter
   comptime const a = std.clog2(C.halfwords/2)
-  reg data:[n*w]Entry<C>                                     = nil
+  wire payload:Entry<C>                     = nil
+  wire replaceEntry:U1                      = nil
+  wire store:U1                             = nil
+  wire writeWay:Unsigned(bits=std.clog2(w)) = nil
   reg live:Unsigned(bits=n*w):[reset_pin=reset]              = 0
   reg order:[n/C.mbtbBanks]Unsigned(bits=w*w)                = nil
   reg touched:Unsigned(bits=n/C.mbtbBanks):[reset_pin=reset] = 0
@@ -66,13 +119,32 @@ mod AlignBank<C>(
   if C.mbtbPlru {
     dest = plru.victim<w>(tree=age#[0..<(w - 1)])
   }
+  mut lookup:[w]Entry<C> = nil
+  mut prior:[w]Entry<C>  = nil
+  for j in 0..<C.mbtbBanks {
+    const ram = InternalBank<C>(
+      allocate=replaceEntry,
+      clock,
+      dest=writeWay,
+      rd,
+      update=U1(store != 0 and wr%C.mbtbBanks == j),
+      value=payload,
+      wr,
+    )
+    if j == 0 or rd%C.mbtbBanks == j {
+      lookup = ram.lookup
+    }
+    if j == 0 or wr%C.mbtbBanks == j {
+      prior = ram.prior
+    }
+  }
   mut found = false
   for j in 0..<w {
     comptime const i = w - 1 - j
-    const e   = data[rd*w + i]
+    const e   = lookup[i]
     const hit = enable != 0 and live#[rd*w + i] != 0 and e.tag == pc#[h..+C.mbtbTag]
     ways[i] = decode<C>(e, pc, second, valid=U1(hit))
-    const old = data[wr*w + i]
+    const old = prior[i]
     if !found and ((!C.mbtbPlru and age#[i*w..+w] == 0) or mask#[i] == 0) {
       dest = i
     }
@@ -101,7 +173,7 @@ mod AlignBank<C>(
     }
   }
   ways[w] = extra
-  const previous = data[wr*w + dest]
+  const previous = prior[dest]
   const inPlace  = resident and !found
   const old      = if inPlace { spill[victim].entry } else { previous }
   const allocate = train.miss != 0 and x.taken != 0 and (!(found or inPlace) or old.attr != x.attr or x.attr == pd.indirect)
@@ -118,6 +190,10 @@ mod AlignBank<C>(
   } elif x.attr#[0..+2] == pd.conditional {
     next.counter = b.adjust<k>(value=old.counter, up=x.taken)
   }
+  payload      = next
+  writeWay     = dest
+  replaceEntry = U1(allocate)
+  store        = U1(write != 0 and !inPlace and (allocate or (found and x.attr#[0..+2] == pd.conditional)))
   if write != 0 and (allocate or found or inPlace) {
     if inPlace {
       spill[victim] = (entry=next, index=wr)
@@ -128,7 +204,6 @@ mod AlignBank<C>(
         present#[victim] = 1
         tree             = plru.touch<v>(tree, way=victim)
       }
-      data[wr*w + dest]  = next
       live#[wr*w + dest] = 1
       if x.taken != 0 {
         for i in 0..<w {

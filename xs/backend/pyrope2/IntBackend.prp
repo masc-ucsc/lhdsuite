@@ -1,15 +1,16 @@
-const rarQ      = import("../../mem/pyrope2/LoadQueueRAR.LoadQueueRAR")
-const order     = import("../../mem/pyrope2/Order")
-const line      = import("../../cache/pyrope2/Line")
-const stores    = import("../../mem/pyrope2/StoreQueue.StoreQueue")
-const loads     = import("../../mem/pyrope2/LoadQueue.LoadQueue")
-const track     = import("../../mem/pyrope2/LoadQueueRAW.LoadQueueRAW")
-const cfg       = import("../../common/pyrope2/XSConfig")
-const u         = import("IntUop")
-const rename    = import("IntRename.IntRename")
-const scheduler = import("IntScheduler.IntScheduler")
-const execute   = import("IntDatapath.IntDatapath")
-const rob       = import("IntRob.IntRob")
+const redirectGen = import("RedirectGenerator")
+const rarQ        = import("../../mem/pyrope2/LoadQueueRAR.LoadQueueRAR")
+const order       = import("../../mem/pyrope2/Order")
+const line        = import("../../cache/pyrope2/Line")
+const stores      = import("../../mem/pyrope2/StoreQueue.StoreQueue")
+const loads       = import("../../mem/pyrope2/LoadQueue.LoadQueue")
+const track       = import("../../mem/pyrope2/LoadQueueRAW.LoadQueueRAW")
+const cfg         = import("../../common/pyrope2/XSConfig")
+const u           = import("IntUop")
+const rename      = import("IntRename.IntRename")
+const scheduler   = import("IntScheduler.IntScheduler")
+const execute     = import("IntDatapath.IntDatapath")
+const rob         = import("IntRob.IntRob")
 
 // The decode interface transfers an ordered prefix. The ROB owns side
 // effects. Stores transfer only within a retiring prefix.
@@ -19,6 +20,7 @@ pub mod IntBackend<C=cfg.standard>(
   drained:U1,
   handled:Unsigned(bits=C.loads),
   inst:[C.renameWidth]u.Inst,
+  mapped:U1=0,
   release:[2]line.Query,
   reply:[C.loads]line.Reply,
   reset:Reset,
@@ -43,6 +45,8 @@ pub mod IntBackend<C=cfg.standard>(
   flush:U1@[],
   next:U64@[],
   correction:u.Inst@[],
+  early:redirectGen.Redirect<C>@[],
+  delay:U1@[],
   progress:u.Cursor<C>@[],
   trap:U1@[],
   cause:U64@[],
@@ -166,6 +170,11 @@ pub mod IntBackend<C=cfg.standard>(
   }
   ldTags = bases
   wb     = complete
+  const recovery = redirectGen.RedirectGenerator<C>(clock, reset, head=ring.head, wb, clear=ring.flush)
+  early = recovery.frontend
+  // If a branch retires immediately after writeback, its redirect still
+  // has to cross the second register on the way to the FTQ.
+  delay = U1(recovery.exu.valid != 0 and ring.count != 0 and (ring.head + ring.count)%C.opSlots == (recovery.exu.slot + 1)%C.opSlots)
   const queues = scheduler<C>(clock, reset, ops, fire, busy=dp.busy, block=dp.block, reserve=dp.reserve, flush=ring.flush)
   // CtrlBlock.renamePipeDispatch holds a complete renamed group until
   // all destination queues can accept it. Replay and redirect discard it.
@@ -178,7 +187,7 @@ pub mod IntBackend<C=cfg.standard>(
   for i in 0..<C.renameWidth {
     count += issue#[i]
   }
-  const rat = rename<C>(clock, reset, inst, valid, arch=ring.arch, tail=(ring.tail + count)%C.opSlots, flush=ring.flush, space=advance)
+  const rat = rename<C>(clock, reset, inst, valid, mapped, arch=ring.arch, tail=(ring.tail + count)%C.opSlots, flush=ring.flush, space=advance)
   fire       = issue
   dispatched = issue#[0]
   ops        = dispatch

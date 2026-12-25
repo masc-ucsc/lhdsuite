@@ -139,8 +139,8 @@ ownership and channel occupancy. The outer delay models aggregate miss service. 
 still lacks the complete coherence protocol and outer cache.
 
 See the [compiled memory inventory](sim2/reference/memories/README.md)
-for the stock leaf interfaces and Pyrope arrays, including outstanding
-port and mask differences. The stock/Pyrope DataStorage bench passed
+for the XSTile and WideSystem hierarchy diff, including read address
+registration, write masks and remaining port differences. The stock/Pyrope DataStorage bench passed
 8,448 S3 to S5 comparisons and 1,096 injected ECC faults.
 
 ### Running programs
@@ -155,7 +155,7 @@ port and mask differences. The stock/Pyrope DataStorage bench passed
 
 ## Verification
 
-See [stress loops and privilege exceptions](sim2/ipc/README.md#stress-loops-and-privilege-exceptions-december-25) for high-IPC, branch recovery, wrong-path and M/VS tests, including the first unsupported HSTATUS read and isolated CSR and TLB differential checks.
+See [stress loops and privilege exceptions](sim2/ipc/README.md#stress-loops-and-privilege-exceptions-december-25) for high-IPC, branch recovery, wrong-path and M/VS tests, including nested translation, M/HS/VS trap delegation and isolated CSR and TLB differential checks.
 
 Run from the suite root with the pinned LiveHD revision.
 

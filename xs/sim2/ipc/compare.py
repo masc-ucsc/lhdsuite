@@ -161,6 +161,8 @@ def port_events(events):
         for bit, label in enumerate(('wbEnqueue', 'wbRelease', 'wbAck', 'wbBlock'), 128):
             if flags >> bit & 1:
                 yield cycle, label
+        if flags >> 143 & 1:
+            yield cycle, 'provisional'
         if flags >> 128 & 1:
             yield cycle, f'wbLine@{BASE + ((flags >> 132) & 2047) * 64:#x}'
         if flags >> 41 & 1:

@@ -22,12 +22,14 @@ mod Bank<S, W, width, extra, packed, ecc, codeBits>(
   write:Unsigned(bits=W),
   value:Unsigned(bits=width),
 ) -> (errors:Unsigned(bits=W)@[], more:Unsigned(bits=W)@[], next:Unsigned(bits=W*width)@[], q:Unsigned(bits=W*width)@[]) {
-  reg rows:[S]Unsigned(bits=W*codeBits) = nil
+  // XiangShan's packed data SRAM has a bit write mask. The controller
+  // drives each codeword as a group, including its ECC bits.
+  comptime const lanes = if packed { W*codeBits } else { 1 }
+  reg rows:[S]Unsigned(bits=W*codeBits):[wensize=lanes] = nil
   // Updates of an existing line already use its address. Refill has
   // priority over reads of this bank. Reuse that read for preserved ways.
   const port  = if refill != 0 { dst } else { address }
   const prior = rows[port]
-  mut row = prior
   next = 0
   more = 0
   const incoming = protect<codeBits=codeBits, ecc=ecc, packed=packed, width=width>(payload=value)
@@ -37,16 +39,13 @@ mod Bank<S, W, width, extra, packed, ecc, codeBits>(
     q#[w*width..+width] = data
     errors#[w]          = U1(bits != protect<codeBits=codeBits, ecc=ecc, packed=packed, width=width>(payload=data))
     if write#[w] != 0 {
-      row#[w*codeBits..+codeBits] = incoming
+      rows[port]#[w*codeBits..+codeBits] = incoming
     }
   }
   if extra {
     const bits = rows[other]
     next = bits#[0..<width]
     more = U1(bits != protect<codeBits=codeBits, ecc=ecc, packed=packed, width=width>(payload=next))
-  }
-  if write != 0 {
-    rows[port] = row
   }
 }
 
@@ -59,12 +58,7 @@ pub mod L1Data<S, W, P, banks, packed, extra, ecc, padding>(
   write:Unsigned(bits=W),
   data:U512,
   refill:U1,
-) -> (
-  bad:Unsigned(bits=W*banks)@[],
-  lines:Unsigned(bits=W*512)@[],
-  more:Unsigned(bits=W*banks)@[],
-  second:Unsigned(bits=W*512)@[],
-) {
+) -> (bad:Unsigned(bits=W*banks)@[], lines:Unsigned(bits=W*512)@[], more:Unsigned(bits=W*banks)@[], second:Unsigned(bits=W*512)@[]) {
   comptime const width    = 512/banks
   comptime const group    = if packed { W } else { 1 }
   comptime const check    = if !ecc { 0 } elif packed { std.clog2(width) + 2 } else { 1 }
