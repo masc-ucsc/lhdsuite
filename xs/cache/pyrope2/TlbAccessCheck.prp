@@ -1,0 +1,43 @@
+// cache/mmu/TLB.scala, TlbAccessCheck. These permissions are the
+// result of a translation. A walk or TLB supplies the PTEs and faults.
+pub type Permission = (read:U1, write:U1, execute:U1, accessed:U1, dirty:U1, af:U1, pf:U1)
+pub type Request    = (cmd:U3, mode:U2, sum:U1, mxr:U1, guestMxr:U1, fetch:U1, hlvx:U1, translate:U1, stages:U2, hyper:U1)
+
+// Bit order is load, store (including AMO), instruction.
+comb fault(cmd:U3, deny:Bool, hlvx:U1, mxr:U1, perm:Permission) -> (bits:U3) {
+  const read = if hlvx != 0 { perm.execute } else { perm.read | (mxr & perm.execute) }
+  const fail = deny or perm.pf != 0 or perm.accessed == 0
+  const op   = cmd#[0..+2]
+  bits = U1(op == 0 and (fail or read == 0))
+    | (U1(op == 1 and (fail or perm.write == 0 or perm.dirty == 0)) << 1)
+    | (U1(op == 2 and (fail or perm.execute == 0)) << 2)
+}
+
+pub comb check(
+  guest:Permission,
+  guestPbmt:U2,
+  page:Permission,
+  pbmt:U2,
+  req:Request,
+  user:U1,
+  valid:U1,
+) -> (access:U3, guestFault:U3, hyper:U1, implicit:U1, memoryType:U2, pageFault:U3) {
+  const first   = req.stages != 2
+  const second  = req.stages >= 2
+  const af      = (first and page.af != 0) or (second and guest.af != 0)
+  const deny    = (req.mode == 0 and user == 0) or (req.mode == 1 and user != 0 and (req.sum == 0 or req.fetch != 0))
+  const fake    = valid == 0 and first
+  const pointer = valid != 0 and (page.read | page.write | page.execute) == 0
+  const walk    = (fake or pointer) and page.af == 0 and page.pf == 0
+  const enabled = req.translate != 0
+  const pf      = fault(cmd=req.cmd, deny, hlvx=req.hlvx, mxr=req.mxr, perm=page)
+  const gpf     = fault(cmd=req.cmd, deny=false, hlvx=req.hlvx, mxr=req.guestMxr, perm=guest)
+  // A failed walk supersedes permission checks. A VS fault wins
+  // over a guest fault unless this was an implicit page-table access.
+  access     = if enabled and af { (1 << req.cmd#[0..+2])#[0..+3] } else { 0 }
+  pageFault  = if enabled and first and !af and !walk { pf } else { 0 }
+  guestFault = if enabled and second and !af and pageFault == 0 { gpf } else { 0 }
+  hyper      = req.hyper
+  implicit   = U1(walk)
+  memoryType = if !enabled { 0 } elif second and (!first or pbmt == 0) { guestPbmt } else { pbmt }
+}

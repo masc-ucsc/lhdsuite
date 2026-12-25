@@ -2,6 +2,84 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Stress loops and privilege exceptions, December 25
+
+These opt-in tests use the pinned stock DefaultConfig, NEMU DiffTest
+and the WideCore LiveHD monitor. They leave the earlier guest set unchanged.
+
+| Guest | Retired before EBREAK | Stock cycles | WideCore cycles | Stock loop IPC | WideCore loop IPC |
+|---|---:|---:|---:|---:|---:|
+| widealu | 4,259 | 771 | 747 | 5.807 | 5.940 |
+| chaos | 1,922 | 3,882 | 3,321 | 0.497 | 0.581 |
+| poison | 583 | 497 | 481 | 1.218 | 1.247 |
+
+The [stress results](stress.csv) require identical ordered retirement PCs,
+signature bytes and final breakpoint. Whole-guest spans include the first
+and last retiring cycles. Loop IPC uses the instruction and cycle differences
+between the first and last retirement of label 1, excluding the last iteration.
+Peak and eight-or-more counts use expanded architectural retirements per
+cycle, which can exceed the number of ROB entries committed.
+
+* **widealu** executes 16 independent integer chains. The measured loop
+  retires 4,158 instructions in 716 and 700 cycles.
+* **chaos** branches on the sign and low bit of a deterministic xorshift
+  stream. The 159 complete loop intervals differ by 558 cycles. Summing the
+  gaps immediately before the loop head at `0x80000018` accounts for 401
+  cycles of that difference. Each gap is assigned to its ending PC. This
+  locates the difference without identifying which pipeline stage caused it.
+  The stock FTQ observed 192 redirects into the guest after entry and
+  WideCore had 137 flushes through final retirement. The probes observe
+  different signals and cannot count direction mispredictions one for one.
+* **poison** places an illegal instruction, a signature overwrite, a load
+  from zero and an ECALL behind guards. Both runs reached the breakpoint
+  with the sentinel intact. The test checks architectural effects. It does
+  not require every wrong-path operation to issue.
+
+The [M/VS test](../../programs/exceptions/privilege.S) takes traps in an
+M-mode handler that advances MEPC by four bytes. Its [trace](privilege.csv)
+matches the first 38 retirements and five fault PCs and causes with zero DiffTest skips.
+The M-mode HSTATUS read at `0x80000020` retires on stock and raises illegal
+instruction on WideCore. The monitor stops at this boundary.
+Only stock reached HLV.D and HSV.D with an invalid Sv39x4 root entry
+(causes 21 and 23), VS interception of HSTATUS, SATP, SFENCE.VMA and SRET
+(cause 22), illegal VS access to MSTATUS, VS ECALL and EBREAK. The two
+clock columns include different boot and image loading protocols.
+The test derives its targets from [RVA23S64](https://docs.riscv.org/reference/rva23/rva23-profiles.html)
+and the [H extension](https://docs.riscv.org/reference/isa/priv/hypervisor).
+It covers selected exceptions and cannot establish profile compliance.
+
+The [block test](../reference/check_exceptions.py) compares five CSR
+permission modules and TlbAccessCheck in isolation. It runs 21 directed
+LiveHD assertions and replays 81,920 deterministic input vectors against
+both generated Pyrope Verilog and stock RTL in Verilator. Each CSR
+address is tested in U, HS, M, VU and VS with both values of the debug
+and write enables. Other pins vary by a fixed pseudorandom sequence,
+including raw pin combinations, translation stages, HLVX, SUM, MXR,
+walker errors and PTE permissions. All [27 outputs](../reference/exception-coverage.csv)
+took both values and agreed across the three implementations. The TLB
+test supplies translated permissions directly. Page walks, trap selection,
+delegation and integration of these blocks into WideCore remain separate work.
+
+From `xs/`, set `NOOP_HOME` and `LHD` as in the stock emulator instructions.
+Use the generated stock RTL directory containing `TlbAccessCheck.sv`.
+The first check prints a temporary trace directory on stderr.
+
+```sh
+python3 -B programs/assemble.py --qemu
+python3 -B sim2/reference/check_exceptions.py "$rtl"
+work=$(mktemp -d)
+python3 -B sim2/ipc/fetch_probe.py "$NOOP_HOME/build/verilator-compile" "$work/probe"
+EMU="$work/probe/emu" sim2/ipc/check.sh widealu chaos poison
+python3 -B sim2/ipc/stress.py "$traces"
+sim2/ipc/check.sh privilege
+```
+
+The last command fails on the current divergence. To check the exact
+known boundary while still rejecting an earlier or different fault,
+run `ALLOW_HSTATUS_GAP=1 sim2/ipc/check.sh privilege`. To recheck saved
+logs, run `python3 -B sim2/ipc/trap_trace.py "$traces" --allow-hstatus-gap`
+on the privilege run directory.
+
 ## Store visibility, release traffic and fetch lookahead, December 25
 
 The [retirement comparison](results.csv) covers 22 completed unmodified

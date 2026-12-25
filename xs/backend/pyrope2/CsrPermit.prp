@@ -1,0 +1,135 @@
+// NewCSR/CSRPermitModule.scala. These are individual permission votes.
+// CSR existence, read-only checks, delegation and trap selection are separate.
+pub type Privilege = (mode:U2, guest:U1, debug:U1)
+pub type Exception = (illegal:U1, virtual:U1)
+
+pub comb privilege(addr:U12, state:Privilege) -> (ex:Exception) {
+  const required = addr#[8..+2]
+  const host     = state.guest == 0
+  const regular  = (state.mode == 3 and host)
+    or (state.mode == 1 and (required < 2 or (host and required == 2)))
+    or (state.mode == 0 and required == 0)
+  const deny     = state.debug == 0 and (!regular or addr >> 4 == 0x7b)
+  const virtual  = !host and required != 3
+  ex = (illegal=U1(deny and !virtual), virtual=U1(deny and virtual))
+}
+
+// Bits from low to high are MNRET, MRET, SRET and DRET.
+pub comb returns(op:U4, state:Privilege, tsr:U1, vtsr:U1) -> (ex:Exception, legal:U4) {
+  const machine    = state.mode == 3
+  const user       = state.mode == 0
+  const supervisor = state.mode == 1
+  const deny       = state.guest == 0 and (user or (supervisor and tsr != 0))
+  const intercept  = state.guest != 0 and (user or (supervisor and vtsr != 0))
+  legal = op & ((state.debug << 3) | (U1(!deny and !intercept) << 2) | (if machine { 3 } else { 0 }))
+  ex    = (
+    illegal=U1((!machine and op#[0..+2] != 0) or (deny and op#[2] != 0) or (state.debug == 0 and op#[3] != 0)),
+    virtual=op#[2] & U1(intercept),
+  )
+}
+
+pub type Controls = (
+  vtvm:U1,
+  vgein:U6,
+  vti:U1,
+  stce:U1,
+  cde:U1,
+  hcounteren:U32,
+  scounteren:U32,
+  custom:U1,
+  supervisorCustom:U1,
+  stateEnable:U4,
+  envcfg:U1,
+  indirect:U1,
+  aia:U1,
+  imsic:U1,
+  context:U1,
+)
+
+pub comb virtualLevel<guestFiles=7>(addr:U12, ctrl:Controls, state:Privilege, write:U1) -> (ex:Exception) {
+  const vs               = state.mode == 1 and state.guest != 0
+  const vu               = state.mode == 0 and state.guest != 0
+  const hs               = state.mode == 1 and state.guest == 0
+  const invalid          = ctrl.vgein == 0 or ctrl.vgein > guestFiles
+  const counter          = addr#[5..+7] == 0x60
+  const index            = addr#[0..+5]
+  const timeBlocked      = ctrl.hcounteren#[1] == 0 or ctrl.stce == 0 or (write != 0 and ctrl.vti != 0)
+  const trapVS           = (addr == 0x180 and ctrl.vtvm != 0)
+    or (addr == 0x15c and invalid)
+    or ((addr == 0x144 or addr == 0x104) and ctrl.vti != 0)
+    or (addr == 0x14d and timeBlocked)
+  const userCustom       = addr >> 8 == 8 or addr >> 6 == 0x33
+  const supervisorCustom = addr >> 10 != 0 and addr#[8..+2] == 1 and addr#[6..+2] == 3
+  const disabled         = (addr >> 2 == 0x43 and ctrl.stateEnable#[addr#[0..+2]] == 0)
+    or (addr == 0x10a and ctrl.envcfg == 0)
+    or (addr >= 0x150 and addr <= 0x157 and addr != 0x154 and ctrl.indirect == 0)
+    or (addr == 0xdb0 and ctrl.aia == 0)
+    or (addr == 0x15c and ctrl.imsic == 0)
+    or (addr == 0x5a8 and ctrl.context == 0)
+    or ((userCustom or supervisorCustom) and ctrl.custom == 0)
+    or ((addr == 0xda0 or addr == 0x120) and ctrl.cde != 0)
+  const blocked          = (counter and (((vs or vu) and ctrl.hcounteren#[index] == 0) or (vu and ctrl.scounteren#[index] == 0)))
+    or (vu and userCustom and ctrl.supervisorCustom == 0)
+  ex = (
+    illegal=U1((hs or state.mode == 3) and addr == 0x25c and invalid),
+    virtual=U1((vs and trapVS) or (state.guest != 0 and disabled) or blocked),
+  )
+}
+
+pub type Machine = (
+  tvm:U1,
+  fsOff:U1,
+  guestFsOff:U1,
+  vsOff:U1,
+  guestVsOff:U1,
+  stce:U1,
+  counteren:U32,
+  seie:U1,
+  stateEnable:U4,
+  custom:U1,
+  envcfg:U1,
+  indirect:U1,
+  aia:U1,
+  imsic:U1,
+  context:U1,
+)
+
+pub comb levels(addr:U12, ctrl:Controls, m:Machine, state:Privilege, write:U1) -> (fcsr:U1, machine:U1, supervisor:U1, vcsr:U1) {
+  const hs          = state.mode == 1 and state.guest == 0
+  const hu          = state.mode == 0 and state.guest == 0
+  const index       = addr#[0..+5]
+  const count       = addr >> 5 == 0x60
+  const userCustom  = addr >> 8 == 8 or addr >> 6 == 0x33
+  const upperCustom = addr >> 10 != 0 and (addr#[8..+2] == 1 or addr#[8..+2] == 2) and addr#[6..+2] == 3
+  supervisor = U1(hu and ((count and ctrl.scounteren#[index] == 0) or (userCustom and ctrl.supervisorCustom == 0)))
+
+  const fp    = addr >= 1 and addr <= 3
+  const vec   = (addr >= 8 and addr <= 10) or addr == 15
+  const noFp  = m.fsOff != 0 or (state.guest != 0 and m.guestFsOff != 0)
+  const noVec = m.vsOff != 0 or (state.guest != 0 and m.guestVsOff != 0)
+  fcsr = U1(write != 0 and fp and !noFp)
+  vcsr = U1(write != 0 and vec and !noVec)
+  const illegal = (write != 0 and addr >> 10 == 3)
+    or (fp and noFp)
+    or ((vec or addr == 0xc21) and noVec)
+    or (addr == 0x120 and ctrl.cde == 0)
+    or (hs and m.tvm != 0 and (addr == 0x180 or addr == 0x680))
+    or (hs and m.seie != 0 and addr == 0x15c)
+
+  // State-enable entries protect both the S and H aliases.
+  const timer    = ((addr == 0x14d or addr == 0x24d) and m.counteren#[1] == 0) or (addr == 0x14d and m.stce == 0)
+  const level    = addr >> 8 == 1 or addr >> 8 == 6
+  const low      = addr#[0..+8]
+  const indirect = (addr >> 8 == 1 or addr >> 8 == 2) and low >= 0x50 and low <= 0x57 and low != 0x54
+  const aia      = addr == 0x608 or addr == 0x609 or addr == 0x646 or addr == 0x647 or addr == 0xeb0 or addr == 0xdb0
+  const disabled = timer
+    or (count and m.counteren#[index] == 0)
+    or (level and low >> 2 == 3 and m.stateEnable#[addr#[0..+2]] == 0)
+    or (level and low == 0x0a and m.envcfg == 0)
+    or (indirect and m.indirect == 0)
+    or (aia and m.aia == 0)
+    or ((addr == 0x15c or addr == 0x25c) and m.imsic == 0)
+    or ((addr == 0x6a8 or addr == 0x5a8) and m.context == 0)
+    or ((userCustom or upperCustom) and m.custom == 0)
+  machine = U1(illegal or (state.mode != 3 and disabled))
+}

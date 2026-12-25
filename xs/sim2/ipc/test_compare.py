@@ -2,6 +2,7 @@
 import unittest
 from unittest.mock import patch
 
+import trap_trace
 import writeback_trace as wb
 import return_trace as response
 
@@ -21,6 +22,22 @@ STORE 12 {BASE+1024} 65280 0 2
 STORE 13 {BASE+1024} 255 1 0
 TRAP 14 {BASE+6} 3 0
 END 15 2'''
+
+
+class PrivilegeTest(unittest.TestCase):
+    def test_traps_and_successful_hstatus(self):
+        image = bytes.fromhex(trap_trace.source('privilege').read_text())
+        rows = []
+        for i, (offset, _, cause) in enumerate(trap_trace.PROBES):
+            pc = BASE + offset
+            bits = int.from_bytes(image[offset:offset+4], 'little')
+            rows.append(f'TRAP {i} {pc} {cause} 0' if cause else f'PC {i} {pc} {bits} 0 0 0')
+        trace = '\n'.join(rows)
+        self.assertEqual(len(trap_trace.reference(trace, image)[0]), 15)
+        for bad in (trace.replace(' 21 0', ' 13 0'), trace.replace(' 23 0', ' 23 1'),
+                    trace.replace(' 0 0 0', ' 0 0 1'), trace.replace(rows[5] + '\n', '')):
+            with self.assertRaises(ValueError):
+                trap_trace.reference(bad, image)
 
 
 class RetirementTest(unittest.TestCase):

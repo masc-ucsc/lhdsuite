@@ -41,6 +41,10 @@ if (($# == 0)); then
   mapfile -t programs < <(python3 -B -c 'from prepare import DEFAULT; print(*DEFAULT, sep="\n")')
   set -- "${programs[@]}"
 fi
+if [[ " $* " == *" privilege "* && $# -ne 1 ]]; then
+  echo "Run privilege separately from IPC guests" >&2
+  exit 1
+fi
 options=()
 if [[ ${RAS:-1} == 0 ]]; then options+=(--no-ras); fi
 if [[ ${ABTB:-1} == 0 ]]; then options+=(--no-abtb); fi
@@ -58,6 +62,10 @@ failed=0
 for name in "$@"; do
   case "$name" in
     counter) cycles=8445 ;;
+    widealu) cycles=9035 ;;
+    chaos) cycles=12147 ;;
+    poison) cycles=8761 ;;
+    privilege) cycles=10000 ;;  # Includes the M-mode trap handler and final spin.
     copy) cycles=8353 ;;
     pattern) cycles=8829 ;;
     calls) cycles=8449 ;;
@@ -100,5 +108,11 @@ for name in "$@"; do
   mapfile -t traces < <(find "$work/$name" -name '*.bin' | sort -V)
   "$work/read" "${traces[@]}" >"$work/$name.txt" || failed=1
 done
-python3 -B compare.py "$work" "$@" | tee "$work/summary.csv" || failed=1
+if [[ $1 == privilege ]]; then
+  args=()
+  if [[ ${ALLOW_HSTATUS_GAP:-0} == 1 ]]; then args+=(--allow-hstatus-gap); fi
+  python3 -B trap_trace.py "$work" "${args[@]}" | tee "$work/privilege.csv" || failed=1
+else
+  python3 -B compare.py "$work" "$@" | tee "$work/summary.csv" || failed=1
+fi
 exit "$failed"

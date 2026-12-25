@@ -18,7 +18,7 @@ def tool(name):
 
 def build(src, work, vlen=None, train=False):
     obj, elf = work / 'program.o', work / 'program.elf'
-    size = 8 * len(src.with_suffix('.sig').read_text().split())
+    size = 8 * len(src.with_suffix('.sig').read_text().split()) if vlen else 0
     define = f'.set USER, 1\n.set BYTES, {size}\n' if vlen else ''
     if train:
         define += f'.set {train}, 1\n'
@@ -55,6 +55,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         cases = [(src, False) for src in sorted(ROOT.glob('*.S'))]
         cases.extend((src, False) for src in sorted((ROOT / 'ipc').glob('*.S')))
+        cases.extend((src, False) for src in sorted((ROOT / 'exceptions').glob('*.S')))
         cases.extend((ROOT / 'replay.S', mode) for mode in ('TRAIN', 'LONG'))
         for src, train in cases:
             dest = src.with_suffix('.hex')
@@ -66,7 +67,7 @@ def main():
                 dest.write_text(''.join(data[i:i+16].hex(' ') + '\n' for i in range(0, len(data), 16)))
             if data != bytes.fromhex(dest.read_text()):
                 raise SystemExit(f'Stale image {dest}')
-            if args.qemu and not src.stem.startswith('machine'):
+            if args.qemu and src.parent.name != 'exceptions' and not src.stem.startswith('machine'):
                 for vlen in (128, 256):
                     actual = build(src, Path(directory), vlen, train=train)
                     expected = b''.join((vlen // 8 if word == 'VLENB' else int(word, 16)).to_bytes(8, 'little')

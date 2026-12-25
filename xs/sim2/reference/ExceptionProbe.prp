@@ -1,0 +1,193 @@
+const tlb = import("../../cache/pyrope2/TlbAccessCheck")
+const csr = import("../../backend/pyrope2/CsrPermit")
+
+comb decode(value:U7) -> (perm:tlb.Permission) {
+  perm = (accessed=value#[3], af=value#[5], dirty=value#[4], execute=value#[2], pf=value#[6], read=value#[0], write=value#[1])
+}
+
+// Each field is wired independently in ExceptionPair.sv. Compare the
+// votes before the CSR and memory pipelines combine or prioritize them.
+pub mod ExceptionProbe(access:U64, control:U64, counters:U64) -> (votes:U27@[]) {
+  const state:csr.Privilege = (debug=control#[15], guest=control#[14], mode=control#[12..+2])
+  const addr                = control#[0..+12]
+  const ctrl:csr.Controls   = (
+    aia=control#[41],
+    cde=control#[32],
+    context=control#[43],
+    custom=control#[33],
+    envcfg=control#[39],
+    hcounteren=counters#[0..+32],
+    imsic=control#[42],
+    indirect=control#[40],
+    scounteren=counters#[32..+32],
+    stateEnable=control#[35..+4],
+    stce=control#[31],
+    supervisorCustom=control#[34],
+    vgein=control#[24..+6],
+    vti=control#[30],
+    vtvm=control#[23],
+  )
+  const privilege           = csr.privilege(addr, state)
+  const guest               = csr.virtualLevel<guestFiles=7>(addr, state, write=control#[22], ctrl)
+  const ret                 = csr.returns(state, op=control#[16..+4], tsr=control#[20], vtsr=control#[21])
+  const req:tlb.Request     = (
+    cmd=access#[0..+3],
+    fetch=access#[8],
+    guestMxr=access#[7],
+    hlvx=access#[9],
+    hyper=access#[13],
+    mode=access#[3..+2],
+    mxr=access#[6],
+    stages=access#[11..+2],
+    sum=access#[5],
+    translate=access#[10],
+  )
+  const mem                 = tlb.check(
+    req,
+    page=decode(access#[16..+7]),
+    guest=decode(access#[23..+7]),
+    valid=access#[14],
+    user=access#[15],
+    pbmt=access#[30..+2],
+    guestPbmt=control#[61..+2],
+  )
+  const m:csr.Machine       = (
+    aia=control#[58],
+    context=control#[60],
+    counteren=access#[32..+32],
+    custom=control#[55],
+    envcfg=control#[56],
+    fsOff=control#[45],
+    guestFsOff=control#[46],
+    guestVsOff=control#[48],
+    imsic=control#[59],
+    indirect=control#[57],
+    seie=control#[50],
+    stateEnable=control#[51..+4],
+    stce=control#[49],
+    tvm=control#[44],
+    vsOff=control#[47],
+  )
+  const levels              = csr.levels(addr, state, ctrl, m, write=control#[22])
+  votes = privilege.illegal
+    | (privilege.virtual << 1)
+    | (guest.illegal << 2)
+    | (guest.virtual << 3)
+    | (ret.ex.illegal << 4)
+    | (ret.ex.virtual << 5)
+    | (ret.legal << 6)
+    | (mem.access << 10)
+    | (mem.pageFault << 13)
+    | (mem.guestFault << 16)
+    | (mem.memoryType << 19)
+    | (mem.implicit << 21)
+    | (mem.hyper << 22)
+    | (levels.machine << 23)
+    | (levels.supervisor << 24)
+    | (levels.fcsr << 25)
+    | (levels.vcsr << 26)
+}
+
+test ExceptionProbe.sweep {
+  mut d = ExceptionProbe
+  // Cover every CSR at each privilege, with and without debug and
+  // with and without write enable. Mix fresh permissions for each.
+  mut bits:U64 = 0x2c71a8be9d325
+  tick 81920 {
+    const group = clock >> 12
+    const state = group%5
+    const mode  = if state == 0 { 0 } elif state == 1 { 1 } elif state == 2 { 3 } elif state == 3 { 4 } else { 5 }
+    bits       = bits ^ ((bits << 13) & 0xffffffffffffffff)
+    bits       = bits ^ (bits >> 7)
+    bits       = bits ^ ((bits << 17) & 0xffffffffffffffff)
+    d.control  = (bits & 0xffffffffffbf0000) | ((group/10) << 22) | (((group/5)%2) << 15) | (mode << 12) | (clock%4096)
+    bits       = bits ^ ((bits << 13) & 0xffffffffffffffff)
+    bits       = bits ^ (bits >> 7)
+    bits       = bits ^ ((bits << 17) & 0xffffffffffffffff)
+    d.counters = bits
+    bits       = bits ^ ((bits << 13) & 0xffffffffffffffff)
+    bits       = bits ^ (bits >> 7)
+    bits       = bits ^ ((bits << 17) & 0xffffffffffffffff)
+    // Mix well-formed leaf accesses with fault injection and raw pins.
+    const leaf = (bits & 0xffffffffcf9fffff) | 0x4000
+    d.access = if clock%4 == 0 { bits } elif clock%4 == 1 { leaf } else { leaf | 0x0400 }
+    step
+    puts("CASE {d.control} {d.counters} {d.access} {d.votes}")
+  }
+}
+
+// Independent checks of selected permission rules. Each CSR vote is
+// tested at its source, before instruction decode combines the votes.
+test ExceptionProbe.directed {
+  mut d = ExceptionProbe
+  d.counters = 0
+  d.access   = 0
+  d.control  = 0x5600
+  step
+  assert(d.votes#[0..+2] == 2, "HSTATUS from VS")
+  d.control = 0x5300
+  step
+  assert(d.votes#[0..+2] == 1, "MSTATUS from VS")
+  d.control = (1 << 23) | 0x5180
+  step
+  assert(d.votes#[3] == 1, "guest SATP with VTVM")
+  d.control = (1 << 44) | 0x1680
+  step
+  assert(d.votes#[23] == 1, "HGATP from HS with TVM")
+  d.control = (1 << 22) | 0x3f14
+  step
+  assert(d.votes#[23] == 1, "write to read-only MHARTID")
+  d.control = (1 << 21) | (1 << 18) | 0x5000
+  step
+  assert(d.votes#[4..+6] == 2, "SRET with VTSR")
+  d.control = (1 << 18) | 0x5000
+  step
+  assert(d.votes#[4..+6] == 16, "legal VS return")
+  d.control = (1 << 17) | 0x5000
+  step
+  assert(d.votes#[4..+6] == 1, "MRET outside M")
+  d.control = 0x0c01
+  step
+  assert(d.votes#[24] == 1, "user time counter disabled")
+
+  // Two stages, supervisor access, valid S page. R W X A D occupy
+  // the five low bits of each seven-bit permission field.
+  const base = 0x5c08
+  const full = (31 << 16) | (31 << 23)
+  d.access = base | full
+  step
+  assert(d.votes#[10..+9] == 0, "translated load")
+  d.access = base | full | (1 << 15)
+  step
+  assert(d.votes#[10..+9] == 8, "user page without SUM")
+  d.access = base | full | (1 << 15) | (1 << 5)
+  step
+  assert(d.votes#[10..+9] == 0, "SUM permits data")
+  d.access = base | full | (1 << 15) | (1 << 5) | (1 << 8) | 2
+  step
+  assert(d.votes#[10..+9] == 32, "SUM never permits instruction fetch")
+  d.access = base | (9 << 16) | (31 << 23) | (1 << 9)
+  step
+  assert(d.votes#[10..+9] == 8, "HLVX requires execute")
+  d.access = base | (12 << 16) | (31 << 23) | (1 << 6)
+  step
+  assert(d.votes#[10..+9] == 0, "MXR permits execute-only read")
+  d.access = base | (15 << 16) | (15 << 23) | 5
+  step
+  assert(d.votes#[10..+9] == 16, "VS dirty-bit fault wins over guest fault")
+  d.access = base | (31 << 16) | (15 << 23) | 1
+  step
+  assert(d.votes#[10..+9] == 128, "guest dirty-bit fault")
+  d.access = base | (31 << 16) | (7 << 23) | 2
+  step
+  assert(d.votes#[10..+9] == 256, "guest fetch without accessed bit")
+  d.access = base | (1 << 29)
+  step
+  assert(d.votes#[21] == 1 and d.votes#[10..+9] == 64, "implicit VS page-table read")
+  d.access = base | (1 << 22) | (1 << 28) | 1
+  step
+  assert(d.votes#[10..+9] == 2, "walker access fault")
+  d.access = 0x1802 | (1 << 22) | (1 << 28)
+  step
+  assert(d.votes#[10..+9] == 0, "translation disabled")
+}

@@ -8,12 +8,15 @@ IMAGES = XS / 'programs'
 FORWARD = ['s2s', 's2v', 'v2s', 'v2v', 'mixed', 'partial', 'lowpart', 'warm']
 BRANCH = ['calls', 'nested', 'recurse', 'pattern']
 REGULAR = ['counter', 'copy']
+STRESS = ['widealu', 'chaos', 'poison']
 DEFAULT = ['dependent', 'hot', 'conflict', 'throughput', 'divide', 'integer', 'replay', 'vector', 'vindex', 'vmove',
            'vscalar', 'vmask', 'vquot', *FORWARD, *BRANCH, *REGULAR]
 
 
 def source(name):
-    if name not in DEFAULT:
+    if name == 'privilege':
+        return IMAGES / 'exceptions' / 'privilege.hex'
+    if name not in DEFAULT + STRESS:
         raise ValueError(f'Unsupported IPC program {name}')
     return next(p for p in [IMAGES / f'{name}.hex', IMAGES / 'ipc' / f'{name}.hex'] if p.is_file())
 
@@ -33,6 +36,30 @@ test Monitor.{name} {{
     for i in range(0, len(image), 8):
         word = int.from_bytes(image[i:i+8], 'little')
         print(f'  d.slot={i//8}\n  d.word={word:#x}\n  step', file=out)
+    if name == 'privilege':
+        # The architectural test ends at the first unsupported CSR.
+        print('''  d.load=0
+  d.run=1
+  mut done=false
+  tick 3072 {
+    d.run=U1(!done)
+    step
+    if !done {
+      for i in 0..<64 {
+        if i<d.count {
+          const pc=d.pcs#[64*i..+64]
+          puts("COMMIT {clock} {pc}")
+        }
+      }
+    }
+    if !done and d.trap!=0 {
+      puts("FAULT {clock} {d.trapPC} {d.cause}")
+      done=d.cause==3 or (d.trapPC==0x80000020 and d.cause==2)
+    }
+  }
+  assert(done)
+}''', file=out)
+        return
     print(f'''  d.load=0
   mut done=false
   tick 4096 {{
@@ -91,7 +118,7 @@ def main():
             path = source(name)
             image = bytes.fromhex(path.read_text())
             (args.work / f'{name}.bin').write_bytes(image)
-            emit(out, name, image, path.with_suffix('.sig').read_text().split())
+            emit(out, name, image, [] if name == 'privilege' else path.with_suffix('.sig').read_text().split())
 
 
 if __name__ == '__main__':
