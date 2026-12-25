@@ -1,3 +1,4 @@
+const line   = import("Line")
 const encode = import("DataECC.encode")
 
 // Pack four SECDED-protected words per D-cache row. I-cache ways
@@ -18,7 +19,6 @@ mod Bank<S, W, width, extra, packed, ecc, codeBits>(
   address:Unsigned(bits=std.clog2(S)),
   other:Unsigned(bits=std.clog2(S)),
   dst:Unsigned(bits=std.clog2(S)),
-  refill:U1,
   write:Unsigned(bits=W),
   value:Unsigned(bits=width),
 ) -> (errors:Unsigned(bits=W)@[], more:Unsigned(bits=W)@[], next:Unsigned(bits=W*width)@[], q:Unsigned(bits=W*width)@[]) {
@@ -26,10 +26,7 @@ mod Bank<S, W, width, extra, packed, ecc, codeBits>(
   // drives each codeword as a group, including its ECC bits.
   comptime const lanes = if packed { W*codeBits } else { 1 }
   reg rows:[S]Unsigned(bits=W*codeBits):[wensize=lanes] = nil
-  // Updates of an existing line already use its address. Refill has
-  // priority over reads of this bank. Reuse that read for preserved ways.
-  const port  = if refill != 0 { dst } else { address }
-  const prior = rows[port]
+  const prior = rows[address]
   next = 0
   more = 0
   const incoming = protect<codeBits=codeBits, ecc=ecc, packed=packed, width=width>(payload=value)
@@ -39,46 +36,65 @@ mod Bank<S, W, width, extra, packed, ecc, codeBits>(
     q#[w*width..+width] = data
     errors#[w]          = U1(bits != protect<codeBits=codeBits, ecc=ecc, packed=packed, width=width>(payload=data))
     if write#[w] != 0 {
-      rows[port]#[w*codeBits..+codeBits] = incoming
+      rows[dst]#[w*codeBits..+codeBits] = incoming
     }
   }
   if extra {
-    const bits = rows[other]
-    next = bits#[0..<width]
-    more = U1(bits != protect<codeBits=codeBits, ecc=ecc, packed=packed, width=width>(payload=next))
+    reg second:Unsigned(bits=std.clog2(S)) = nil
+    const bits = rows[second]
+    second = other
+    next   = bits#[0..<width]
+    more   = U1(bits != protect<codeBits=codeBits, ecc=ecc, packed=packed, width=width>(payload=next))
   }
 }
 
 pub mod L1Data<S, W, P, banks, packed, extra, ecc, padding>(
   clock:Clock,
   rows:[P]Unsigned(bits=std.clog2(S)),
-  masks:[P]U64,
+  early:[P]line.Read,
+  exclusive:U1,
+  split:U6,
   valid:Unsigned(bits=P),
   dst:Unsigned(bits=std.clog2(S)),
   write:Unsigned(bits=W),
   data:U512,
-  refill:U1,
-) -> (bad:Unsigned(bits=W*banks)@[], lines:Unsigned(bits=W*512)@[], more:Unsigned(bits=W*banks)@[], second:Unsigned(bits=W*512)@[]) {
+) -> (
+  selected:[banks]Unsigned(bits=std.clog2(S))@[],
+  bad:Unsigned(bits=W*banks)@[],
+  lines:Unsigned(bits=W*512)@[],
+  more:Unsigned(bits=W*banks)@[],
+  second:Unsigned(bits=W*512)@[],
+) {
   comptime const width    = 512/banks
   comptime const group    = if packed { W } else { 1 }
   comptime const check    = if !ecc { 0 } elif packed { std.clog2(width) + 2 } else { 1 }
   comptime const codeBits = width + check + padding
   lines  = 0
   second = 0
+  mut masks:[P]Unsigned(bits=banks) = 0
+  for j in 0..<P {
+    masks[j] = line.banks<N=banks>(offset=early[j].address#[0..+6], size=early[j].size)
+  }
+  // One address register per physical bank. A refill or full-line
+  // update wins, otherwise use the oldest request touching the bank.
   for i in 0..<banks {
+    reg request:Unsigned(bits=std.clog2(S)) = nil
+    selected[i] = request
+    mut age:U17                             = if valid#[0] != 0 and masks[0]#[i] != 0 { 0 } else { 65536 }
     mut address:Unsigned(bits=std.clog2(S)) = rows[0]
     for j in 1..<(P - 1) {
-      if !extra and valid#[j] != 0 and masks[j]#[i] != 0 {
+      const wins = exclusive == 0 and masks[j]#[i] != 0 and early[j].age < age
+      if !extra and valid#[j] != 0 and (if packed { wins } else { i < split }) {
+        age     = early[j].age
         address = rows[j]
       }
     }
     for k in 0..<(W/group) {
       const ram = Bank<S=S, W=group, codeBits=codeBits, ecc=ecc, extra=extra, packed=packed, width=width>(
-        address,
+        address=request,
         clock,
         dst,
         other=rows[1],
-        refill=if packed { refill } else { write#[k] },
         value=data#[i*width..+width],
         write=write#[k*group..+group],
       )
@@ -90,5 +106,6 @@ pub mod L1Data<S, W, P, banks, packed, extra, ecc, padding>(
         second#[start..+width] = ram.next#[w*width..+width]
       }
     }
+    request = address
   }
 }

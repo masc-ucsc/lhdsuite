@@ -2,6 +2,62 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Following instructions through both pipelines
+
+[Pipeline results](pipeline.csv) cover eleven stock DefaultConfig guests.
+Both monitors agree on all 8,535 retirement PCs, the checked signature
+bytes and the final breakpoint. Of these, 8,533 have corresponding
+accepted decode, rename and dispatch lanes on both sides. The other two
+are fused in stock at `throughput` instruction 13 and `replay` instruction
+14. Missing lanes stay blank. [Replay](replay.pipeline.csv) shows all
+19 retirements, including the fused instruction.
+
+Use a stock emulator build with its original Verilator objects and headers.
+From `lhdsuite/xs`, set NOOP_HOME and LHD as in the reproduction section.
+
+```bash
+work=$(mktemp -d)
+python3 -B sim2/ipc/pipeline_probe.py "$NOOP_HOME/build/verilator-compile" "$work/probe"
+PIPELINE=1 EMU="$work/probe/emu" sim2/ipc/check.sh chaos widealu poison counter copy throughput dependent hot conflict replay integer
+```
+
+The checker prints the log directory. Each `NAME.pipeline.csv` contains
+the raw monitor ticks and cycles relative to the first guest instruction
+at **each stage**. The summary reports the first unequal relative cycle as
+`instruction@PC(stock/port)`. A dash means all comparable points agree.
+The stock dispatch probe observes registered ROB enqueue one edge later,
+so the script subtracts that edge. Commit taps are at different distances
+from the ROB, so compare retirement intervals. Absolute pipeline depth needs aligned ROB taps.
+
+The probe relinks a copy of the emulator and the monitor instruments only
+the temporary Pyrope tree. Before reporting timings we expand DiffTest
+groups by the instruction lengths in the binary and verify the commit
+probe against that order and timing. For each retirement we walk backwards
+through dispatch, rename and decode in program order. Within a design the
+PC and ROB index (Pyrope instruction slot) constrain dispatch and rename.
+Decode has only a PC. The most recent eligible lane wins when a redirect
+reuses a tag. These are reconstructed associations. They cannot distinguish
+all speculative copies of a repeated PC.
+
+* In `replay` stock accepts the second store before its paired load
+  completes. Pyrope used to retire them at +11 and +59. Holding the
+  accepted store in the ROB put both at +59 without a second SQ transfer.
+  After registering the cache addresses both retire at +54 against +52
+  in stock. Instruction 17 reaches decode at +3 against +15. The guest
+  ends eleven cycles early despite the load completing later.
+* `widealu` also reaches the second line at +3 versus +15. In `poison`
+  the first taken target at the same address reaches decode at +20
+  versus +32. The 12-cycle difference is already present at decode.
+  The next comparison should follow the FTQ request, tag response,
+  miss allocation and returning I-cache beat for that line.
+* `counter` matches in total cycles but first diverges at retirement six.
+  `copy` takes ten extra cycles. The [22-guest run](results.csv) also
+  includes scalar and vector forwarding. In particular `v2s` now takes
+  95 cycles against 72. This regression needs a separate LSU trace.
+  As before, the reference store masks for `vmove` and `vquot` extend
+  past the checked signature. The extra bytes are outside this check.
+
+
 ## Stress loops and privilege exceptions, December 25
 
 These opt-in tests use the pinned stock DefaultConfig, NEMU DiffTest
@@ -9,9 +65,9 @@ and the WideCore LiveHD monitor. They leave the earlier guest set unchanged.
 
 | Guest | Retired before EBREAK | Stock cycles | WideCore cycles | Stock loop IPC | WideCore loop IPC |
 |---|---:|---:|---:|---:|---:|
-| widealu | 4,259 | 771 | 749 | 5.807 | 5.932 |
-| chaos | 1,922 | 3,882 | 3,499 | 0.497 | 0.552 |
-| poison | 583 | 497 | 490 | 1.218 | 1.226 |
+| widealu | 4,259 | 771 | 749 | 5.807 | 5.923 |
+| chaos | 1,922 | 3,882 | 3,836 | 0.497 | 0.503 |
+| poison | 583 | 497 | 403 | 1.218 | 1.508 |
 
 The [stress results](stress.csv) require identical ordered retirement PCs,
 signature bytes and final breakpoint. Whole-guest spans include the first
@@ -21,15 +77,13 @@ Peak and eight-or-more counts use expanded architectural retirements per
 cycle, which can exceed the number of ROB entries committed.
 
 * **widealu** executes 16 independent integer chains. The measured loop
-  retires 4,158 instructions in 716 and 701 cycles.
+  retires 4,158 instructions in 716 and 702 cycles.
 * **chaos** branches on the sign and low bit of a deterministic xorshift
-  stream. The 159 complete loop intervals differ by 383 cycles. Summing the
-  gaps immediately before the loop head at `0x80000018` accounts for 379
-  cycles of that difference. Each gap is assigned to its ending PC. This
-  locates the difference without identifying which pipeline stage caused it.
-  The stock FTQ observed 192 redirects into the guest after entry and
-  WideCore had 142 flushes and four provisional redirects through final retirement. The probes observe
-  different signals and cannot count direction mispredictions one for one.
+  stream. The 159 complete loop intervals differ by 51 cycles. At the
+  loop head alone the stock gaps exceed Pyrope by 454 cycles. Other PCs
+  offset much of that difference. The stock FTQ observed 192 redirects
+  into the guest after entry. WideCore had 161 flushes and three provisional
+  redirects. These signals count different events.
 * **poison** places an illegal instruction, a signature overwrite, a load
   from zero and an ECALL behind guards. Both runs reached the breakpoint
   with the sentinel intact. The test checks architectural effects. It does
@@ -39,12 +93,12 @@ cycle, which can exceed the number of ROB entries committed.
 the oldest correction across ROB wrap. A speculative redirect can steer
 fetch while older instructions are outstanding. Decode waits for the
 confirmed path and an older correction can supersede the pending one.
-The full chaos gap fell from 561 to 335 cycles at the guest
-translation checkpoint. After the ahead BTB started training from
-queued metadata, the gap grew to 383 cycles. The Pyrope monitor
-counted 665 taken ahead predictions and 572 S2 overrides, compared
-with 700 and 498 before this checkpoint. These observations cannot
-isolate the cause of the cycle difference.
+The full chaos gap changed from 383 cycles at the previous checkpoint
+to 179 with saved main BTB and TAGE rows. Including data-bank lookahead
+and the register changes gave a gap of 312. Registering the I-cache tag
+reads reduced it to 46. At the same time the wrong-path test moved from
+seven cycles early to 94 early. The changes affect the order of predictor
+updates as well as the delivery of instructions.
 
 The [M/VS test](../../programs/exceptions/privilege.S) takes traps in an
 M-mode handler that advances MEPC by four bytes. Its [trace](privilege.csv)
@@ -103,7 +157,7 @@ Run each exception guest separately. To recheck saved traces, use
 `python3 -B sim2/ipc/trap_trace.py "$traces" nestedvm` or substitute
 `privilege` for its log directory.
 
-## Store visibility, release traffic and fetch lookahead, December 25
+## Earlier store visibility, release traffic and fetch lookahead, December 25
 
 The [retirement comparison](results.csv) covers 22 completed unmodified
 DefaultConfig guests. The port matched the ordered PC stream, breakpoint

@@ -29,7 +29,7 @@ pub mod IntBackend<C=cfg.standard>(
   valid:Unsigned(bits=C.renameWidth),
   wake:[C.l2Banks + 1]line.Query,
 ) -> (
-  lookupWords:[C.loads]U61@[],
+  sample:[C.loads]line.Read@[],
   ahead:u.Issue<C>@[],
   vectorBase:U64@[],
   reads:[C.loads]line.Read@[],
@@ -136,11 +136,9 @@ pub mod IntBackend<C=cfg.standard>(
     resolving=raw.resolving,
     barrierDone=U1(!st and ring.ordered.valid != 0 and ring.arch[0].valid != 0),
   )
-  ahead      = (op=ring.ahead.op, valid=ring.ahead.valid & (dp.pending#[ring.ahead.op.a] ^ 1))
-  vectorBase = dp.vectorValue
-  for i in 0..<C.loads {
-    lookupWords[i] = lq.lookup[i].word
-  }
+  ahead       = (op=ring.ahead.op, valid=ring.ahead.valid & (dp.pending#[ring.ahead.op.a] ^ 1))
+  vectorBase  = dp.vectorValue
+  sample      = lq.sample
   lookup      = lq.lookup
   matches     = lq.loads
   watch       = lq.watch
@@ -178,7 +176,7 @@ pub mod IntBackend<C=cfg.standard>(
   const queues = scheduler<C>(clock, reset, ops, fire, busy=dp.busy, block=dp.block, reserve=dp.reserve, flush=ring.flush)
   // CtrlBlock.renamePipeDispatch holds a complete renamed group until
   // all destination queues can accept it. Replay and redirect discard it.
-  reg dispatch:[C.renameWidth]u.Op<C>                        = nil
+  mut dispatch:[C.renameWidth]u.Op<C> = nil
   reg pending:Unsigned(bits=C.renameWidth):[reset_pin=reset] = 0
   const space   = ring.space & queues.accept & sq.space & lq.space
   const advance = U1(pending == 0 or space != 0)
@@ -188,14 +186,20 @@ pub mod IntBackend<C=cfg.standard>(
     count += issue#[i]
   }
   const rat = rename<C>(clock, reset, inst, valid, mapped, arch=ring.arch, tail=(ring.tail + count)%C.opSlots, flush=ring.flush, space=advance)
+  for i in 0..<C.renameWidth {
+    reg lane:u.Op<C> = nil
+    dispatch[i] = lane
+    if advance != 0 and ring.flush == 0 {
+      lane = rat.ops[i]
+    }
+  }
   fire       = issue
   dispatched = issue#[0]
   ops        = dispatch
   if ring.flush != 0 {
     pending = 0
   } elif advance != 0 {
-    pending  = rat.fire
-    dispatch = rat.ops
+    pending = rat.fire
   }
   if rat.accept != 0 {
     for i in 0..<C.decodeWidth {

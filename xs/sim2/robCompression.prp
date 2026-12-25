@@ -4,14 +4,7 @@ const rob = import("../backend/pyrope2/IntRob.IntRob")
 
 // Two two-instruction groups fit in one row. The first group has
 // a late member. Redirecting its head must not wait for that member.
-pub mod robCompression(
-  clock:Clock,
-  reset:Reset,
-  put:U1,
-  base:U5,
-  ready:U4,
-  redirect:U1,
-) -> (count:U3@[], flush:U1@[], pc:U64@[], used:U4@[]) {
+pub mod robCompression(clock:Clock, reset:Reset, put:U1, base:U5, ready:U4, redirect:U1) -> (count:U3@[], flush:U1@[], pc:U64@[], used:U4@[]) {
   const C = cfg.small
   mut ops:[C.renameWidth]u.Op<C>    = nil
   mut wb:[C.completions]u.Result<C> = nil
@@ -21,18 +14,7 @@ pub mod robCompression(
     ops[i] = (inst=inst, rd=0, unit=if x == 0x63 { u.branch } else { u.alu }, a=0, b=0, dst=0, slot=(base + i)%C.opSlots)
   }
   for i in 0..<C.completions {
-    wb[i] = (
-      valid=U1(i < 4) & ready#[i%4],
-      slot=i,
-      dst=0,
-      value=0,
-      next=44,
-      redirect=redirect & U1(i == 0),
-      taken=0,
-      trap=0,
-      cause=0,
-      tval=0,
-    )
+    wb[i] = (valid=U1(i < 4) & ready#[i%4], slot=i, dst=0, value=0, next=44, redirect=redirect & U1(i == 0), taken=0, trap=0, cause=0, tval=0)
   }
   const r = rob<C=C>(clock, reset, ops, fire=if put != 0 { 3 } else { 0 }, wb, serial=wb[0], poison=0)
   count = r.count
@@ -63,6 +45,45 @@ test robCompression.row {
     }
     if clock == 9 {
       assert(d.used == 0)
+    }
+  }
+}
+
+// The older store is accepted before the miss returns. It must not
+// drain twice or retire separately from the paired load.
+pub mod storePair(clock:Clock, reset:Reset, put:U1, accept:U1, returned:U1) -> (count:U3@[], request:U1@[]) {
+  const C = cfg.small
+  mut ops:[C.renameWidth]u.Op<C>    = nil
+  mut wb:[C.completions]u.Result<C> = nil
+  for i in 0..<C.renameWidth {
+    const inst:u.Inst = (fault=0, ftq=0, offset=0, pc=i*4, predTaken=0, predicted=0, rvc=0, x=if i == 0 { 0x23 } else { 3 })
+    ops[i] = (inst=inst, rd=0, unit=if i == 0 { u.ordered } else { u.load }, a=0, b=0, dst=0, slot=i)
+  }
+  const serial:u.Result<C> = (cause=0, dst=0, next=0, redirect=0, slot=0, taken=0, trap=0, tval=0, valid=accept, value=0)
+  for i in 0..<C.completions {
+    wb[i] = (cause=0, dst=0, next=0, redirect=0, slot=1, taken=0, trap=0, tval=0, valid=returned & U1(i == 0), value=0)
+  }
+  const r = rob<C=C>(clock, reset, ops, fire=if put != 0 { 3 } else { 0 }, wb, serial, poison=0)
+  count   = r.count
+  request = r.ordered.valid
+}
+test storePair.miss {
+  mut d = storePair
+  tick 7 {
+    d.reset    = clock == 0
+    d.put      = U1(clock == 1)
+    d.accept   = U1(clock == 3)
+    d.returned = U1(clock == 5)
+    step
+    if clock == 1 or clock == 2 {
+      assert(d.request != 0)
+    } elif clock >= 3 {
+      assert(d.request == 0)
+    }
+    if clock == 5 {
+      assert(d.count == 2)
+    } else {
+      assert(d.count == 0)
     }
   }
 }

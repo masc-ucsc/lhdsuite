@@ -19,6 +19,7 @@ type Block<C>      = (
   ptr:q.Ptr<C>,
   late:Prediction<C>,
   history:b.History<C>,
+  banks:b.Lookup<C>,
   snapshot:ahead.Snapshot<C>,
   data:Unsigned(bits=32*C.decodeWidth),
   matches:q.Mask<C>,
@@ -96,6 +97,7 @@ pub mod FetchPipeline<C=cfg.standard>(
   hints:[2]line.Query@[],
   pc:U64@[],
   prior:ib.Size<C>@[],
+  requestPC:U64@[],
   size:ib.Size<C>@[],
   stages:U5@[],
 ) {
@@ -130,6 +132,7 @@ pub mod FetchPipeline<C=cfg.standard>(
     valid=fire3,
   )
   const meta:q.Meta<C>       = (
+    banks=s3.banks,
     base=s3.base,
     branch=fast,
     conditional=s3.conditional,
@@ -240,13 +243,24 @@ pub mod FetchPipeline<C=cfg.standard>(
   if useStack {
     guess.target = ret.early
   }
-  const table = main<C>(clock, reset, start=bp.start, train=queue.train, hold)
-  const dir   = tage.Tage<C>(clock, reset, start=bp.start, history=bp.history, lookup=bp.produce, train=queue.train, ways=table.ways)
+  const table = main<C>(clock, reset, start=bp.start, readPC=bp.upcoming, train=queue.train, hold)
+  const dir   = tage.Tage<C>(
+    clock,
+    reset,
+    start=bp.start,
+    history=bp.history,
+    nextHistory=bp.nextHistory,
+    readPC=bp.upcoming,
+    lookup=bp.lookup,
+    train=queue.train,
+    ways=table.ways,
+  )
   hold = dir.conflict
   const empty:b.Candidate<C> = (attr=0, hit=0, position=0, strong=0, taken=0, target=0)
   mut quick:b.Candidate<C> = empty
   mut full:b.Candidate<C>  = empty
   mut provided             = false
+  mut directions:q.Mask<C> = 0
   mut matches:q.Mask<C>    = 0
   mut base:q.Mask<C>       = 0
   mut strong:q.Mask<C>     = 0
@@ -255,10 +269,11 @@ pub mod FetchPipeline<C=cfg.standard>(
     const d    = dir.decisions[j]
     const jump = e.attr#[0..+2] != pd.conditional
     if e.hit != 0 {
-      matches#[e.position] = 1
-      provided             = provided or (!jump and d.provider != 0)
-      base#[e.position]    = e.taken
-      strong#[e.position]  = e.strong
+      directions#[e.position] = d.finalTaken
+      matches#[e.position]    = 1
+      provided                = provided or (!jump and d.provider != 0)
+      base#[e.position]       = e.taken
+      strong#[e.position]     = e.strong
       if (jump or d.fast != 0) and (quick.hit == 0 or e.position < quick.position) {
         quick       = e
         quick.taken = 1
@@ -283,6 +298,7 @@ pub mod FetchPipeline<C=cfg.standard>(
     provided=U1(provided),
     stack=U1(useStack),
     ahead=early.hit,
+    banks=(even=table.even, odd=table.odd, tagged=dir.snapshot, directions=directions),
     snapshot=abtb.snapshot,
   )
   const saved = bp.out
@@ -324,6 +340,7 @@ pub mod FetchPipeline<C=cfg.standard>(
     ptr=queue.next,
     late=three,
     history=history,
+    banks=saved.banks,
     snapshot=saved.snapshot,
     data=packet,
     matches=saved.matches,
@@ -354,7 +371,8 @@ pub mod FetchPipeline<C=cfg.standard>(
   const old   = if override3 != 0 { s3.history } elif override2 != 0 { s2.history } else { history }
   const pos   = if override3 != 0 { late.cfi.position } elif override2 != 0 { second.cfi.position } else { one.cfi.position }
   const taken = if override3 != 0 { taken3 } elif override2 != 0 { second.taken } else { one.taken }
-  restored = if flush != 0 { queue.restore } else { b.advance<C>(history=old, start=source, position=pos, taken, target=upcoming) }
+  restored  = if flush != 0 { queue.restore } else { b.advance<C>(history=old, start=source, position=pos, taken, target=upcoming) }
+  requestPC = if lookup != 0 { upcoming } else { ip }
   if lookup != 0 {
     history = restored
     ip      = upcoming

@@ -19,14 +19,15 @@ pub mod DCache<C=cfg.standard, words=512>(
   enable:U1,
   fill:line.Block,
   injectFault:U1,
-  lookup:[C.loads]U61=0,
   mem:lsu.Request,
   offer:U1,
   probe:U1,
   reads:[C.loads]line.Read,
   reset:Reset,
   run:U1,
+  sample:[C.loads]line.Read,
   serial:U1,
+  upcoming:line.Query,
   update:line.Update,
 ) -> (
   bankRetry:Unsigned(bits=C.loads)@[],
@@ -150,13 +151,34 @@ pub mod DCache<C=cfg.standard, words=512>(
   read[p] = want
   wire put:line.Block = nil
   comptime const sets = 1 << C.indexBits
-  const reservedPort = offer & (snoop.valid ^ 1)
+  // Port zero reads the serial request, or all banks of a returning
+  // line. A one-beat or retried grant must also wait for the victim.
+  reg reservedLine:line.Query:[reset_pin=reset] = (key=0, valid=0)
+  const primed       = reservedLine.valid != 0 and reservedLine.key == fill.key
+  const reservedPort = offer & (snoop.valid ^ 1) & U1(primed)
+  reservedLine = upcoming
+  mut early:[count]line.Read = nil
+  early[0] = port[0]
+  if upcoming.valid != 0 {
+    early[0] = (address=upcoming.key << 6, age=0, covered=0, size=3, valid=1)
+  }
+  for i in 0..<C.loads {
+    early[i + 1] = sample[i]
+    const needed = ((1 << (1 << sample[i].size)) - 1)#[0..+8]
+    if (needed & sample[i].covered) == needed {
+      early[i + 1].valid = 0
+    }
+  }
+  early[p] = (address=want.key << 6, age=0, covered=0, size=3, valid=want.valid)
   wire installed:U1 = nil
   const tags = directory<C=C, P=count, S=sets, W=C.ways, hashed=true>(
     clock,
     reset,
     read,
     masks,
+    early,
+    invalidateNext=drop,
+    exclusive=upcoming.valid | (serial & mem.store),
     put,
     hint=0,
     refillHint=0,
@@ -180,14 +202,16 @@ pub mod DCache<C=cfg.standard, words=512>(
     }
     // An installing refill owns the shared data ports. A load can
     // consume that beat directly or bypass completely from the stores.
-    const collision = reservedPort != 0 and (i == 0 or fill.key != read[i].key or installed == 0) and hit.valid != 0 and full#[i] == 0
+    const displaced = tags.displaced#[i] != 0 and tags.result[i].valid != 0
+    const collision = displaced
+      or (reservedPort != 0 and (i == 0 or fill.key != read[i].key or installed == 0) and hit.valid != 0 and full#[i] == 0)
     const ready     = U1(!collision and access#[i] != 0 and enable != 0 and (full#[i] != 0 or bad#[i] != 0 or hit.valid != 0))
     const data      = (hit.bits >> (port[i].address#[0..+6] << 3))#[0..+64]
     responses[i] = (ready=ready, bad=bad#[i] | injectFault | hit.corrupt, data=data)
     misses[i]    = (key=read[i].key, valid=read[i].valid & tags.accepted#[i] & (hit.valid ^ 1))
   }
   for i in 0..<C.loads {
-    bankRetry#[i] = clash#[i + 1] & U1(oldest != i + 1)
+    bankRetry#[i] = (clash#[i + 1] & U1(oldest != i + 1)) | (tags.displaced#[i + 1] & tags.result[i + 1].valid)
     reply[i]      = responses[i + 1]
   }
   reg reserved:U1:[reset_pin=reset] = 0
@@ -197,7 +221,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   const owns    = reserved != 0 and lrAddr == mem.address and lrSize == mem.size
   const done    = responses[0].ready
   const fault   = responses[0].bad
-  const success = access#[0] != 0 and enable != 0 and tags.result[0].valid != 0 and fault == 0
+  const success = access#[0] != 0 and tags.displaced#[0] == 0 and enable != 0 and tags.result[0].valid != 0 and fault == 0
   const modify  = success and mem.store != 0 and (!sc or owns)
   const prior   = responses[0].data
   commit = (bad=fault, data=if sc { U1(!owns) } else { prior }, ready=done)
@@ -249,7 +273,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   wbState = wb.accepted | (U1(sending) << 1) | (U1(acked) << 2) | (U1(wb.blocked != 0) << 3)
   const room = wb.available != 0
 
-  grant     = U1(room and fill.valid != 0 and offer != 0 and drop.valid == 0 and snoop.valid == 0)
+  grant     = U1(room and fill.valid != 0 and reservedPort != 0 and drop.valid == 0 and snoop.valid == 0)
   installed = grant
   release   = (key=tags.victim.key, valid=tags.victim.valid)
   mut requests = misses
@@ -275,7 +299,7 @@ pub mod DCache<C=cfg.standard, words=512>(
     const h = tags.result[j + 1]
     probes[j] = (
       hit=(va=(h.key << 6)#[0..<C.vaBits], valid=h.valid, way=1 << tags.readWays[j + 1]),
-      va=(lookup[j] << 3)#[0..<C.vaBits],
+      va=sample[j].address#[0..<C.vaBits],
       valid=run,
     )
   }
@@ -290,7 +314,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   for j in 0..<C.loads {
     reg sampledKey:line.Key = nil
     bypass#[j + 1] = track.spec#[j] & U1(sampledKey == requests[j + 1].key)
-    sampledKey     = lookup[j]#[3..+58]
+    sampledKey     = sample[j].address#[6..+58]
   }
   const mq = file<N=C.misses, P=p, delay=2, pf=reserve, ports=C.channels>(clock, reset, grant=ack, hint, miss=requests, bypass)
   acceptedHint = tags.accepted#[p] & (tags.result[p].valid | mq.duplicateHint | mq.prefetched)

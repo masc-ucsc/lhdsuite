@@ -2,6 +2,7 @@
 import unittest
 from unittest.mock import patch
 
+import pipeline_trace as pipeline
 import trap_trace
 import writeback_trace as wb
 import return_trace as response
@@ -22,6 +23,26 @@ STORE 12 {BASE+1024} 65280 0 2
 STORE 13 {BASE+1024} 255 1 0
 TRAP 14 {BASE+6} 3 0
 END 15 2'''
+
+
+class PipelineTests(unittest.TestCase):
+    def test_squash_and_reuse(self):
+        events = [('D', 10, 0, BASE, 0), ('R', 11, 0, BASE, 1),
+                  ('E', 12, 0, BASE, 1), ('D', 19, 0, BASE, 0),
+                  ('R', 20, 0, BASE, 1), ('E', 21, 0, BASE, 1),
+                  ('D', 22, 0, BASE, 0), ('R', 23, 0, BASE, 2),
+                  ('E', 24, 0, BASE, 2), ('C', 25, 0, BASE, 1), ('C', 29, 0, BASE, 2)]
+        self.assertEqual(pipeline.correlate(events, [(4, BASE), (8, BASE)]),
+                         [[19, 20, 21, 25], [22, 23, 24, 29]])
+        with self.assertRaises(ValueError):
+            pipeline.correlate(events, [(4, BASE), (9, BASE)])
+
+    def test_fused_and_missing_lane(self):
+        log = ('PIPE 1 D 0 80000000 0 0\nPIPE 2 R 0 80000000 7 0\n'
+               'PIPE 4 E 0 80000000 7 0\nPIPE 7 C 0 80000000 7 1\n')
+        rows = pipeline.correlate(pipeline.stock(log, bytes.fromhex('010013000000')),
+                                  [(20, BASE), (20, BASE + 2)])
+        self.assertEqual(rows, [[1, 2, 3, 7], [None, None, None, 7]])
 
 
 class PrivilegeTest(unittest.TestCase):

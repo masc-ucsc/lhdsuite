@@ -81,6 +81,11 @@ pub mod IntRob<C=cfg.standard>(
       permit = false
     }
   }
+  // A store can reach the SQ before the paired load completes. Once
+  // accepted it is irrevocable and will be at the head on the next
+  // cycle. Keep its response until both halves can retire together.
+  reg issued:U1:[reset_pin=reset] = 0
+  reg saved:u.Result<C>           = nil
   const first   = window[0]
   const special = used != 0 and first.unit == u.ordered
   // Select before consulting the store response. Poison, exception and
@@ -98,24 +103,26 @@ pub mod IntRob<C=cfg.standard>(
     eligibleRow#[i] = U1(i < used and span < C.commitWidth)
     wrap span += endOf#[i]
   }
-  mut readySuffix = false
+  mut paired:Unsigned(bits=r) = 0
+  mut readySuffix             = false
   for k in 0..<r {
     comptime const i = r - 1 - k
     const id     = (start + i)%n
     const cut    = poison#[id] != 0 or window[i].unit == u.ordered
     const status = statusWindow[i]
+    paired#[i]  = U1(endOf#[i] == 0 and !readySuffix)
     readySuffix = cut or (completed#[id] != 0 and (endOf#[i] != 0 or readySuffix or status.trap != 0 or status.redirect != 0))
     full#[i]    = U1(readySuffix)
   }
   mut select = first
-  mut active = special
+  mut active = special and issued == 0
   mut prefix = true
   for i in 0..<r {
     const slot     = (start + i)%n
     const entry    = window[i]
     const result   = statusWindow[i]
     const eligible = prefix and eligibleRow#[i] != 0 and full#[i] != 0 and poison#[slot] == 0
-    if eligible and entry.unit == u.ordered and entry.inst.x#[0..+7] == 0x23 {
+    if eligible and issued == 0 and entry.unit == u.ordered and entry.inst.x#[0..+7] == 0x23 {
       select = entry
       active = true
     }
@@ -137,17 +144,21 @@ pub mod IntRob<C=cfg.standard>(
   mut target:U64                                       = 0
   correction = first.inst
   progress   = (offset=0, tag=0, taken=0, valid=0)
-  const oldest = if special { serial } else { statusWindow[0] }
+  const oldest = if issued != 0 { saved } elif special { serial } else { statusWindow[0] }
+  mut hold = false
   cause = oldest.cause
   tval  = oldest.tval
   for i in 0..<r {
     const slot      = (start + i)%n
     const entry     = window[i]
     const slow      = entry.unit == u.ordered
-    const status    = if slow { serial } else { statusWindow[i] }
-    const ready     = if slow { active and slot == select.slot and serial.valid != 0 } else { completed#[slot] != 0 }
+    const prior     = i == 0 and issued != 0
+    const status    = if prior { saved } elif slow { serial } else { statusWindow[i] }
+    const ready     = if slow { prior or (active and slot == select.slot and serial.valid != 0) } else { completed#[slot] != 0 }
     const available = !stop and eligibleRow#[i] != 0 and full#[i] != 0 and ready and poison#[slot] == 0
-    const take      = available and status.trap == 0
+    const defer     = available and slow and entry.inst.x#[0..+7] == 0x23 and status.trap == 0 and paired#[i] != 0
+    hold = hold or defer
+    const take = available and status.trap == 0 and !defer
     arch[i] = (dst=entry.dst, pc=entry.inst.pc, rd=entry.rd, valid=U1(take), value=status.value, x=entry.inst.x)
     if i == 0 and available and status.trap != 0 {
       exception = true
@@ -164,10 +175,14 @@ pub mod IntRob<C=cfg.standard>(
     done     += U1(take)
     released += U1(take) & endOf#[i]
   }
-  trap  = U1(exception)
-  flush = U1(exception or redirect or redo)
-  next  = if redo { first.inst.pc } else { target }
-  count = done
+  if hold and issued == 0 {
+    saved = serial
+  }
+  issued = U1(hold and !exception and !redirect and !redo)
+  trap   = U1(exception)
+  flush  = U1(exception or redirect or redo)
+  next   = if redo { first.inst.pc } else { target }
+  count  = done
   mut readyBits = completed
   for i in 0..<C.completions {
     const result = wb[i]

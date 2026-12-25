@@ -13,8 +13,10 @@ pub mod ICache<C=cfg.standard, words=512>(
   drop:line.Query,
   fill:line.Block,
   iAccepted:U1=1,
+  lookahead:U1=0,
   pc:U64,
   predicted:[2]line.Query,
+  preview:U64=0,
   reset:Reset,
   run:U1,
 ) -> (
@@ -37,34 +39,54 @@ pub mod ICache<C=cfg.standard, words=512>(
   const key   = pc#[6..+58]
   const other = (key + 1)#[0..+58]
   const cross = pc#[0..+6] + width > 64 and other < limit
-  // The two interleaved metadata ports look up consecutive lines at S0.
-  // A later decode window can consume either result at S1. A redirect
-  // outside the pair pays the configured pipeline latency.
-  reg pipeline:[C.iCycles]line.Key                      = nil
+  // At S0 issue one read per bank, wrapping at the requested bank
+  // into the next line. S1 may reuse that window for a new PC only
+  // when every requested bank came from the right line.
+  comptime const bankBytes = 64/C.iBanks
+  comptime const double    = width + bankBytes > 65
+  reg pipeline:[C.iCycles]U64                           = nil
   reg active:Unsigned(bits=C.iCycles):[reset_pin=reset] = 0
-  const prior   = pipeline[C.iCycles - 1]
-  const covered = prior == key or (!cross and (prior + 1)#[0..+58] == key)
-  const lookup  = U1(run != 0 and active#[C.iCycles - 1] != 0 and covered)
+  const issue    = if lookahead != 0 { preview } else { pc }
+  const prior    = pipeline[C.iCycles - 1]
+  const readPC   = if C.iCycles == 1 { issue } else { pipeline[C.iCycles - 2] }
+  const start    = if double { 0 } else { prior#[0..+6]/bankBytes*bankBytes }
+  const span     = if double { 128 } else { 64 }
+  const distance = (pc - prior + prior#[0..+6] - start)#[0..+64]
+  const covered  = distance < span and distance + width <= span
+  const lookup   = U1(run != 0 and active#[C.iCycles - 1] != 0 and covered)
   active = ((active << 1) | run)#[0..<C.iCycles]
   for i in 0..<C.iCycles {
     comptime const j = C.iCycles - 1 - i
     if j == 0 {
-      pipeline[j] = key
+      pipeline[j] = issue
     } else {
       pipeline[j] = pipeline[j - 1]
     }
   }
-  const sameBank = drop.valid != 0 and fill.key%C.iMetaBanks == drop.key%C.iMetaBanks
+  // The invalidation compares its registered tag on the next edge.
+  // Block the affected demand immediately as well as during the compare.
+  reg snoop:line.Query:[reset_pin=reset] = (key=0, valid=0)
+  const sameBank = (drop.valid != 0 and fill.key%C.iMetaBanks == drop.key%C.iMetaBanks)
+    or (snoop.valid != 0 and fill.key%C.iMetaBanks == snoop.key%C.iMetaBanks)
   grant = U1(fill.valid != 0 and !sameBank)
   mut read:[3]line.Query = nil
   read[0] = (valid=U1(valid and lookup != 0), key=key)
   read[1] = (valid=U1(valid and cross and lookup != 0), key=other)
   // A demand with a live MSHR needs no second tag lookup until fill.
   // Release that bank to the next FTQ hint while waiting for the bytes.
-  mut waiting = false
+  mut early:[3]line.Read = nil
+  mut waiting            = false
   wire taken:U2 = nil
   for i in 0..<2 {
     reg pending:line.Query:[reset_pin=reset] = (key=0, valid=0)
+    const address = ((readPC >> 6) + i)#[0..+58]
+    const need    = i == 0 or readPC#[0..+6] + width > 64
+    const held    = pending.valid != 0 and pending.key == address and cancel == 0
+    early[i] = (address=address << 6, age=0, covered=0, size=0, valid=U1(need and !held))
+    if drop.valid != 0 and drop.key == read[i].key and read[i].valid != 0 {
+      waiting       = true
+      read[i].valid = 0
+    }
     if pending.valid != 0 and pending.key == read[i].key and read[i].valid != 0 {
       waiting       = true
       read[i].valid = 0
@@ -85,6 +107,7 @@ pub mod ICache<C=cfg.standard, words=512>(
   read[2] = (key=next, valid=U1(activeHint))
   wire discard:U1 = nil
   const put:line.Block = (bits=fill.bits, corrupt=fill.corrupt, key=fill.key, valid=grant & (discard ^ 1))
+  early[2] = (address=next << 6, age=0, covered=0, size=0, valid=read[2].valid)
   mut masks:[3]U64 = 0
   masks[0] = ((1 << C.iBanks) - 1) & (0xffffffffffffffff << (pc#[0..+6]/(64/C.iBanks)))
   masks[1] = masks[0] ^ ((1 << C.iBanks) - 1)
@@ -98,8 +121,11 @@ pub mod ICache<C=cfg.standard, words=512>(
     reset,
     read,
     masks,
+    early,
+    preview=readPC,
     put,
-    drop,
+    drop=snoop,
+    invalidateNext=drop,
     hint=0,
     refillHint=0,
     occupied=0,
@@ -107,6 +133,7 @@ pub mod ICache<C=cfg.standard, words=512>(
     refillWay,
     dirty=0,
   )
+  snoop = drop
   mut misses:[2]line.Query = nil
   for i in 0..<2 {
     misses[i] = (key=read[i].key, valid=read[i].valid & tags.accepted#[i] & (tags.result[i].valid ^ 1))
@@ -151,8 +178,7 @@ pub mod ICache<C=cfg.standard, words=512>(
   prefetch = mq.prefetched
   const both   = (tags.result[1].bits << 512) | tags.result[0].bits
   const offset = pc#[0..+6]
-  comptime const bankBytes = 64/C.iBanks
-  comptime const lanes     = (width + bankBytes - 2)/bankBytes + 1
+  comptime const lanes = (width + bankBytes - 2)/bankBytes + 1
   mut window:Unsigned(bits=lanes*bankBytes*8) = 0
   for i in 0..<lanes {
     const bank = offset/bankBytes + i

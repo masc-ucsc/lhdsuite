@@ -30,8 +30,8 @@ The driver runs `lhd tool memory` on both graphs, then
 on the two lg directories. Keeping hierarchy avoids expanding unmatched
 modules into a flat comparison. The [summary](top-summary.csv) reports
 zero direct matches. There are 338 stock and 352 Pyrope records in
-candidate groups, plus 185 stock-only and 385 Pyrope-only records.
-The previous checkpoint had 201 and 438 one-sided records. These are
+candidate groups, plus 185 stock-only and 357 Pyrope-only records.
+The previous checkpoint had 185 and 385 one-sided records. These are
 records outside shape groups. A group can contain different numbers
 of instances on each side.
 
@@ -44,7 +44,7 @@ ahead and main BTB, main BTB counters and TAGE entries and useful bits.
 
 Stock has 520 inferred RAMs (26,906,206 bits) plus three unclassified
 records. Eight DiffTest RAT buffers alone account for 3,973,120 bits.
-Pyrope has 728 inferred RAMs (23,381,442 bits) and 3,184 combinational
+Pyrope has 700 inferred RAMs (23,456,176 bits) and 2,977 combinational
 arrays. The diff includes nine of those arrays. Neither total is a
 physical SRAM area estimate.
 
@@ -87,13 +87,26 @@ Register implementations and unclassified cells are outside this count.
   errors. Full protocol behavior, alias tracking and prefetch source
   propagation remain incomplete. See `sim2/tagTiming.prp` for masked
   writes and dirty eviction.
-* The reference cache banks register the read address. Pyrope addresses
-  remain combinational at the memory boundary. Both can have graph
-  latency zero because the address register is outside the memory node.
-  The registered address and write address can have separate IDs even
-  on a single physical RW interface. TAGE entries, main BTB payloads
-  and counters still read prediction and training rows in Pyrope.
-  Stock has one read per bank.
+* The 128 TAGE banks and 40 main BTB payload and counter banks now
+  agree on the full signature. The FTQ carries prediction-time rows
+  through to training. Incorrect directions or mispredictions trigger
+  TAGE rereads with bank arbitration. The remaining main BTB arrays
+  differ, including replacement and repair state.
+* All 36 stock I-cache and 40 stock D-cache bank signatures occur in
+  Pyrope. I-cache uses the next fetch address and checks the range
+  covered by each registered request. D-cache selects the oldest S1
+  user per bank and checks the returned set at S2. The locked D grant
+  supplies the victim read address before installation. There are five
+  additional inferred RAMs in I-cache and fifteen in D-cache.
+* Including the ahead BTB, 252 of the 324 selected banks match these
+  signatures. L2 still uses combinational addresses for the 72 selected
+  directory and data banks. The remaining L2 arrays also differ. The
+  register can sit outside the memory node even at graph latency zero.
+* Backend inferred RAMs decreased from 224 to 188. Each RAW and RAR
+  cell now has local registers for parallel comparison. Neither side
+  reports RAMs for those two blocks. The per-lane decode and dispatch
+  registers also no longer infer arrays. The ROB, queues, register
+  files and stock instrumentation still need separate reconciliation.
 
 Matching RAM signatures alone does not prove corresponding contents,
 cycle behavior, or physical port sharing.

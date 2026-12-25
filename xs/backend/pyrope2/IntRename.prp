@@ -24,22 +24,38 @@ pub mod IntRename<C=cfg.standard>(
   cassert(w == C.rabWidth and C.commitWidth == w)
   reg recovery:U2:[reset_pin=reset]           = 0
   reg held:Unsigned(bits=w):[reset_pin=reset] = 0
-  reg decoded:[w]u.Decode                     = nil
-  reg old:[w]u.Tag<C>                         = nil
+  mut decoded:[w]u.Decode = nil
   const ctrl:snap.Control<C> = (deq=0, enq=0, flush=0, select=0, useSaved=0)
-  wire reads:[2*w]rat.Read<32> = nil
+  mut nextReads:[2*w]rat.Read<32> = nil
   wire spec:[w]rat.Write<32,b> = nil
   const rab = buffer<C>(clock, reset, flush, arch, add=spec)
+  wire update:U1 = nil
   mut commit:Unsigned(bits=w)  = 0
   mut request:Unsigned(bits=w) = 0
   for i in 0..<w {
+    reg lane:u.Decode = nil
+    decoded[i] = lane
+    mut input = u.decode(inst=inst[i])
+    // Translated loads wait for the shared cache walk port at the ROB head.
+    if mapped != 0 and input.unit == u.load {
+      input.unit = u.ordered
+    }
+    nextReads[2*i]     = (addr=input.rs1, hold=update ^ 1)
+    nextReads[2*i + 1] = (addr=input.rs2, hold=update ^ 1)
+    if update != 0 {
+      lane = input
+    }
     commit#[i]  = rab.write[i].enable
     request#[i] = held#[i] & U1(decoded[i].rd != 0)
   }
-  const table = rat.RenameTable<B=b, C=C>(clock, reset, reads, spec, control=ctrl, arch=rab.write, redirect=rab.restore)
+  const table = rat.RenameTable<B=b, C=C>(clock, reset, reads=nextReads, spec, control=ctrl, arch=rab.write, redirect=rab.restore)
+  mut previous:[w]u.Tag<C>     = nil
   mut release:Unsigned(bits=w) = 0
   for i in 0..<w {
-    release#[i] = table.free#[i] & U1(old[i] != 0)
+    reg old:u.Tag<C> = nil
+    previous[i] = old
+    release#[i] = table.free#[i] & U1(old != 0)
+    old         = table.old[i]
   }
   wire allocate:U1 = nil
   const tags = free.StdFreeList<B=b, C=C, physical=C.intPregs>(
@@ -52,7 +68,7 @@ pub mod IntRename<C=cfg.standard>(
     archAlloc=commit,
     request,
     release,
-    tags=old,
+    tags=previous,
     walk=recovery#[1],
     walkReq=0,
   )
@@ -68,8 +84,7 @@ pub mod IntRename<C=cfg.standard>(
   } elif accept != 0 {
     held = valid
   }
-  old = table.old
-  mut nextReads:[2*w]rat.Read<32> = nil
+  update = accept
   mut nextSpec:[w]rat.Write<32,b> = nil
   for i in 0..<w {
     const d = decoded[i]
@@ -87,18 +102,5 @@ pub mod IntRename<C=cfg.standard>(
     nextSpec[i] = (addr=d.rd, data=dest, enable=U1(send) & request#[i])
     ops[i]      = (inst=d.inst, unit=d.unit, rd=d.rd, a=a, b=bTag, dst=dest, slot=(tail + i)%C.opSlots)
   }
-  for i in 0..<w {
-    // Translated loads wait for the shared cache walk port at the ROB head.
-    mut input = u.decode(inst=inst[i])
-    if mapped != 0 and input.unit == u.load {
-      input.unit = u.ordered
-    }
-    nextReads[2*i]     = (addr=input.rs1, hold=accept ^ 1)
-    nextReads[2*i + 1] = (addr=input.rs2, hold=accept ^ 1)
-    if accept != 0 {
-      decoded[i] = input
-    }
-  }
-  reads = nextReads
-  spec  = nextSpec
+  spec = nextSpec
 }

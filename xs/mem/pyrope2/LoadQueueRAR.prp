@@ -27,20 +27,12 @@ pub mod LoadQueueRAR<C=cfg.standard>(
   query:Unsigned(bits=C.loads),
   release:[2]line.Query,
   reset:Reset,
-) -> (
-  full:U1@[],
-  nuke:Unsigned(bits=C.loads)@[],
-  poison:Unsigned(bits=C.opSlots)@[],
-  space:Unsigned(bits=C.loads)@[],
-  violation:U1@[],
-) {
+) -> (full:U1@[], nuke:Unsigned(bits=C.loads)@[], poison:Unsigned(bits=C.opSlots)@[], space:Unsigned(bits=C.loads)@[], violation:U1@[]) {
   comptime const n = C.rarEntries
   cassert(n >= 2*C.loads)
-  reg entries:[n]Entry<C>                               = nil
   reg live:Unsigned(bits=n):[reset_pin=reset]           = 0
   reg released:Unsigned(bits=n):[reset_pin=reset]       = 0
   reg pending:Unsigned(bits=n):[reset_pin=reset]        = 0
-  reg previous:[2]line.Query                            = nil
   reg response:Unsigned(bits=C.loads):[reset_pin=reset] = 0
   reg failed:Unsigned(bits=C.opSlots):[reset_pin=reset] = 0
   poison    = failed
@@ -56,8 +48,12 @@ pub mod LoadQueueRAR<C=cfg.standard>(
   mut dropped:[2]U16              = nil
   mut lost:Unsigned(bits=C.loads) = 0
   mut need:Unsigned(bits=C.loads) = 0
+  mut previous:[2]line.Query      = nil
   for k in 0..<2 {
-    dropped[k] = partial<C>(key=release[k].key)
+    reg last:line.Query = nil
+    previous[k] = last
+    last        = if reset or flush != 0 { line.idle } else { release[k] }
+    dropped[k]  = partial<C>(key=release[k].key)
   }
   for j in 0..<C.loads {
     const key = loads[j].word#[3..+58]
@@ -72,9 +68,11 @@ pub mod LoadQueueRAR<C=cfg.standard>(
   space = free.ready
   mut occupied:Unsigned(bits=std.clog2(n + 1)) = 0
   for i in 0..<n {
+    // All CAM cells compare in parallel, each with its own write enable.
+    reg entry:Entry<C> = nil
     occupied += live#[i]
     if live#[i] != 0 {
-      const prior = entries[i]
+      const prior = entry
       const age   = order.distance<C>(head, slot=prior.slot)
       next#[i] = U1(age > oldest)
       for k in 0..<2 {
@@ -89,15 +87,12 @@ pub mod LoadQueueRAR<C=cfg.standard>(
     } else {
       for j in 0..<C.loads {
         if need#[j] != 0 and free.ready#[j] != 0 and free.slot[j] == i {
-          entries[i] = (slot=loads[j].slot, tag=tags[j])
-          next#[i]   = 1
-          stale#[i]  = lost#[j]
+          entry     = (slot=loads[j].slot, tag=tags[j])
+          next#[i]  = 1
+          stale#[i] = lost#[j]
         }
       }
     }
-  }
-  for k in 0..<2 {
-    previous[k] = if reset or flush != 0 { line.idle } else { release[k] }
   }
   // Reserve room for both halves of a split access before waking retries.
   full     = U1(occupied + 2*C.loads > n)

@@ -13,6 +13,7 @@ mod TagBank<D, W, width, slices>(
   clock:Clock,
   address:Unsigned(bits=if D > 1 { std.clog2(D) } else { 1 }),
   value:Unsigned(bits=width),
+  dst:Unsigned(bits=if D > 1 { std.clog2(D) } else { 1 }),
   write:Unsigned(bits=W),
 ) -> (data:Unsigned(bits=W*width)@[]) {
   comptime const part = width/slices
@@ -22,7 +23,7 @@ mod TagBank<D, W, width, slices>(
     for way in 0..<W {
       data#[(way*width + lane*part)..+part] = old#[way*part..+part]
       if write#[way] != 0 {
-        tags[address%D]#[way*part..+part] = value#[lane*part..+part]
+        tags[dst%D]#[way*part..+part] = value#[lane*part..+part]
       }
     }
   }
@@ -51,6 +52,10 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   drop:line.Query,
   hint:U1,
   masks:[P]U64,
+  preview:U64=0,
+  early:[P]line.Read,
+  invalidateNext:line.Query=line.idle,
+  exclusive:U1=0,
   occupied:Unsigned(bits=W),
   refillWay:Unsigned(bits=std.clog2(W)),
   put:line.Block,
@@ -60,6 +65,7 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
   reset:Reset,
 ) -> (
   accepted:Unsigned(bits=P)@[],
+  displaced:Unsigned(bits=P)@[],
   otherWay:Unsigned(bits=std.clog2(W))@[],
   readWays:[P]Unsigned(bits=std.clog2(W))@[],
   invalidated:Unsigned(bits=W)@[],
@@ -125,6 +131,13 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
       knownWay#[j] = U1(seen#[j] != 0 and read[j].key == savedKey#[j*58..+58] and drop.valid == 0 and (put.valid == 0 or dst != rows[j]))
     }
   }
+  displaced = 0
+  mut sampleRows:[P]Unsigned(bits=s) = 0
+  if !rrip {
+    for j in 0..<P {
+      sampleRows[j] = index<C=C, S=S, hashed=hashed, sliced=false>(key=early[j].address#[6..+58])
+    }
+  }
   mut served:Unsigned(bits=P)              = (1 << P) - 1
   mut state:Unsigned(bits=2*W)             = 0
   mut policyValue:Unsigned(bits=2*W)       = 0
@@ -176,6 +189,7 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
         const bankTags = TagBank<D=depth, W=group, slices=lanes, width=width>(
           address=row/split,
           clock,
+          dst=dst/split,
           value=encoded,
           write=mask#[half*group..+group],
         )
@@ -214,23 +228,28 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
       for port in 0..<copies {
         const snoop  = if hashed and port != 1 { false } else { drop.valid != 0 and invalidate/depth == bank }
         const reload = reloading != 0 and dst/depth == bank
-        mut row = rows[P - 1]
+        reg request:Unsigned(bits=s) = nil
+        const row = request
+        // Reserve the snoop bank before the invalidation arrives.
+        // A demand takes precedence over the prefetch address.
+        mut planned = sampleRows[P - 1]
         for j in 0..<(P - 1) {
-          if (!hashed or port == j) and knownWay#[j] == 0 and read[j].valid != 0 and rows[j]/depth == bank {
-            row = rows[j]
+          if (!hashed or port == j) and early[j].valid != 0 and sampleRows[j]/depth == bank {
+            planned = sampleRows[j]
           }
         }
-        if snoop {
-          row = invalidate
-        } elif reload {
-          row = dst
+        const inv = index<C=C, S=S, hashed=hashed, sliced=false>(key=invalidateNext.key)
+        if (!hashed or port == 1) and invalidateNext.valid != 0 and inv/depth == bank {
+          planned = inv
         }
+        request = planned
         mut block:Unsigned(bits=W*width) = 0
         const mask = if reload and put.valid != 0 { (1 << selectedWay)#[0..<W] } else { 0 }
         for half in 0..<2 {
           const part = TagBank<D=depth, W=group, slices=1, width=width>(
             address=row%depth,
             clock,
+            dst=dst%depth,
             value=encoded,
             write=mask#[half*group..+group],
           )
@@ -283,7 +302,9 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
       invalid = true
     } else {
       cold = false
-      if writeTags#[i*width..+n] == tag {
+      // I-cache fills already have an assigned way from MissFile.
+      // Its S1 demand read can refer to a different set.
+      if !instruction and writeTags#[i*width..+n] == tag {
         hit      = true
         selected = i
       }
@@ -342,9 +363,17 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
     comptime const banks = if hashed { C.dBanks } else { C.iBanks }
     // Unusually wide instruction windows can need both ends of one bank.
     comptime const extra = !hashed and 4*C.decodeWidth + 64/banks > 65
-    mut ports:Unsigned(bits=P) = 0
-    for j in 0..<P {
-      ports#[j] = read[j].valid
+    mut dataRows:[P]Unsigned(bits=s) = sampleRows
+    mut ports:Unsigned(bits=P)       = 0
+    if hashed {
+      for j in 0..<P {
+        ports#[j] = early[j].valid
+      }
+    } else {
+      const first = preview#[6..+58]
+      dataRows[0] = index<C=C, S=S, hashed=false, sliced=false>(key=first)
+      dataRows[1] = index<C=C, S=S, hashed=false, sliced=false>(key=(first + 1)#[0..+58])
+      ports       = 3
     }
     const ram = l1data<
       P=P,
@@ -355,7 +384,27 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
       extra=extra,
       packed=hashed,
       padding=if hashed { 0 } else { C.iDataPadding },
-    >(clock, rows, masks, valid=ports, refill=reloading, dst, write=(put.valid << pick)#[0..<W], data=put.bits)
+    >(
+      clock,
+      rows=dataRows,
+      early,
+      exclusive,
+      split=preview#[0..+6]/(64/banks),
+      valid=ports,
+      dst,
+      write=(put.valid << pick)#[0..<W],
+      data=put.bits,
+    )
+    if hashed {
+      previous = ram.lines#[pick*512..+512]
+      for j in 0..<(P - 1) {
+        for i in 0..<banks {
+          if masks[j]#[i] != 0 and ram.selected[i] != rows[j] {
+            displaced#[j] = 1
+          }
+        }
+      }
+    }
     for j in 0..<(P - 1) {
       const data     = if extra and j == 1 { ram.second } else { ram.lines }
       const errors   = if extra and j == 1 { ram.more } else { ram.bad }
@@ -459,11 +508,16 @@ pub mod L2Arrays<C=cfg.standard>(
   victim:line.Block@[],
 ) {
   comptime const s = C.l2Sets
+  mut early:[2]line.Read = nil
+  for i in 0..<2 {
+    early[i] = (address=0, age=0, covered=0, size=0, valid=0)
+  }
   const masks:[2]U64 = 0
   const directory    = Directory<C=C, P=2, S=s, W=C.l2Ways, rrip=true>(
     clock,
     dirty,
     drop,
+    early,
     hint,
     masks,
     occupied,

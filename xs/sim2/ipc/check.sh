@@ -50,6 +50,9 @@ if [[ ${RAS:-1} == 0 ]]; then options+=(--no-ras); fi
 if [[ ${ABTB:-1} == 0 ]]; then options+=(--no-abtb); fi
 if [[ ${TAGE:-1} == 0 ]]; then options+=(--no-tage); fi
 python3 -B prepare.py "${options[@]}" "$work" "$@"
+if [[ ${PIPELINE:-0} == 1 ]]; then
+  python3 -B pipeline_monitor.py "$work"
+fi
 "${CXX:-g++}" -std=c++17 -I"$NOOP_HOME/build/generated-src" read_trace.cpp -o "$work/read"
 "${LHD:-lhd}" sim "$work/xs/sim2/ipc/Monitor.prp" --set sim.vcd=false \
   --set sim.init_zero=true --set compile.unknown_zero=true --workdir "$work/build" \
@@ -113,5 +116,9 @@ if [[ $1 == privilege || $1 == nestedvm ]]; then
   python3 -B trap_trace.py "$work" "$1" | tee "$work/$1.csv" || failed=1
 else
   python3 -B compare.py "$work" "$@" | tee "$work/summary.csv" || failed=1
+  if [[ ${PIPELINE:-0} == 1 && $failed == 0 ]]; then
+    python3 -B pipeline_trace.py "$work" "$work" "$@"
+    cat "$work/pipeline.csv"
+  fi
 fi
 exit "$failed"

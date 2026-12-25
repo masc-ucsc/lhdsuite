@@ -50,7 +50,7 @@ mod InternalBank<C>(
   dest:Unsigned(bits=std.clog2(C.mbtbWays)),
   update:U1,
   allocate:U1,
-) -> (lookup:[C.mbtbWays]Entry<C>@[], prior:[C.mbtbWays]Entry<C>@[]) {
+) -> (lookup:[C.mbtbWays]Entry<C>@[]) {
   comptime const w     = C.mbtbWays
   comptime const depth = C.mbtbEntries/(2*w*C.mbtbBanks)
   comptime const k     = C.mbtbCounter
@@ -58,11 +58,10 @@ mod InternalBank<C>(
   comptime const h     = t + std.clog2(C.halfwords/2) + 4
   comptime const top   = h + C.mbtbTag
   comptime const width = top + (if C.mbtbFix { 2 } else { 0 })
-  reg counts:[depth]Unsigned(bits=w*k):[wensize=w] = nil
-  const fetch      = rd/C.mbtbBanks
+  reg counts:[depth]Unsigned(bits=w*k):[wensize=w]                      = nil
+  reg fetch:Unsigned(bits=if depth > 1 { std.clog2(depth) } else { 1 }) = nil
   const train      = wr/C.mbtbBanks
   const prediction = counts[fetch]
-  const old        = counts[train]
   const bits       = (value.low | (value.offset << t) | (value.attr << (h - 4)) | (value.tag << h) | (value.carry << top))#[0..<width]
   if update != 0 {
     counts[train]#[dest*k..+k] = value.counter
@@ -70,11 +69,11 @@ mod InternalBank<C>(
   for i in 0..<w {
     reg entries:[depth]Unsigned(bits=width) = nil
     lookup[i] = unpack<C=C, width=width>(bits=entries[fetch], count=prediction#[i*k..+k])
-    prior[i]  = unpack<C=C, width=width>(bits=entries[train], count=old#[i*k..+k])
     if update != 0 and allocate != 0 and dest == i {
       entries[train] = bits
     }
   }
+  fetch = rd/C.mbtbBanks
 }
 
 // The low bits of each row address select the internal bank. A victim
@@ -83,12 +82,14 @@ mod AlignBank<C>(
   clock:Clock,
   enable:U1,
   pc:U64,
+  readPC:U64,
   reset:Reset,
+  saved:b.MainRow<C>,
   second:U1,
   source:U64,
   train:b.Train<C>,
   write:U1,
-) -> (ways:[C.mbtbWays + 1]b.Candidate<C>@[]) {
+) -> (snapshot:b.MainRow<C>@[], ways:[C.mbtbWays + 1]b.Candidate<C>@[]) {
   comptime const w = C.mbtbWays
   comptime const v = C.mbtbVictims/2
   comptime const n = C.mbtbEntries/(2*w)
@@ -106,12 +107,12 @@ mod AlignBank<C>(
   reg spill:[v]Spill<C>                                      = nil
   reg present:Unsigned(bits=v):[reset_pin=reset]             = 0
   reg tree:Unsigned(bits=v - 1):[reset_pin=reset]            = 0
-  const rd                          = pc#[l..<h]
-  const wr                          = source#[l..<h]
-  const tag                         = source#[h..+C.mbtbTag]
-  const x                           = train.branch
-  const offset                      = x.position#[0..<a]
-  const mask                        = live#[wr*w..+w]
+  const rd     = pc#[l..<h]
+  const wr     = source#[l..<h]
+  const tag    = source#[h..+C.mbtbTag]
+  const x      = train.branch
+  const offset = x.position#[0..<a]
+  mut mask:Unsigned(bits=w) = 0
   const replace                     = wr%(n/C.mbtbBanks)
   const oldOrder:Unsigned(bits=w*w) = if touched#[replace] == 0 { 0 } else { order[replace] }
   mut age:Unsigned(bits=w*w)           = oldOrder
@@ -126,7 +127,7 @@ mod AlignBank<C>(
       allocate=replaceEntry,
       clock,
       dest=writeWay,
-      rd,
+      rd=readPC#[l..<h],
       update=U1(store != 0 and wr%C.mbtbBanks == j),
       value=payload,
       wr,
@@ -134,9 +135,21 @@ mod AlignBank<C>(
     if j == 0 or rd%C.mbtbBanks == j {
       lookup = ram.lookup
     }
-    if j == 0 or wr%C.mbtbBanks == j {
-      prior = ram.prior
-    }
+  }
+  // T1 uses the row seen at prediction time. The victim path needs
+  // the displaced tag and target as well as the matching counter.
+  comptime const t      = C.mbtbTarget
+  comptime const top    = t + a + 4 + C.mbtbTag
+  comptime const width  = top + (if C.mbtbFix { 2 } else { 0 })
+  comptime const stride = width + k + 1
+  snapshot = 0
+  for i in 0..<w {
+    comptime const off = i*stride
+    const item = lookup[i]
+    const bits = (item.low | (item.offset << t) | (item.attr << (t + a)) | (item.tag << (t + a + 4)) | (item.carry << top))#[0..<width]
+    snapshot#[off..+stride] = (bits, item.counter, live#[rd*w + i])#[..]
+    prior[i]                = unpack<C=C, width=width>(bits=saved#[off..+width], count=saved#[(off + width)..+k])
+    mask#[i]                = saved#[off + stride - 1]
   }
   mut found = false
   for j in 0..<w {
@@ -223,10 +236,11 @@ mod AlignBank<C>(
 pub mod MainBtb<C=cfg.standard>(
   clock:Clock,
   hold:U1,
+  readPC:U64,
   reset:Reset,
   start:U64,
   train:b.Train<C>,
-) -> (ways:[2*(C.mbtbWays + 1)]b.Candidate<C>@[]) {
+) -> (even:b.MainRow<C>@[], odd:b.MainRow<C>@[], ways:[2*(C.mbtbWays + 1)]b.Candidate<C>@[]) {
   comptime const l = std.clog2(C.halfwords)
   const next = (start - start%C.halfwords + C.halfwords)#[0..+64]
   reg pending:b.Train<C>         = nil
@@ -237,16 +251,24 @@ pub mod MainBtb<C=cfg.standard>(
     const second = start#[l] ^ i
     const pc     = if second != 0 { next } else { start }
     const enable = C.mbtb and pc >> 12 == start >> 12
+    const look   = if readPC#[l] == i { readPC } else { (readPC - readPC%C.halfwords + C.halfwords)#[0..+64] }
     const bank   = AlignBank<C>(
       clock,
       enable=U1(enable),
       pc,
+      readPC=look,
       reset,
+      saved=if i == 0 { pending.lookup.even } else { pending.lookup.odd },
       second,
       source,
       train=pending,
       write=U1(C.mbtb and valid != 0 and source#[l] == i),
     )
+    if i == 0 {
+      even = bank.snapshot
+    } else {
+      odd = bank.snapshot
+    }
     for j in 0..<(C.mbtbWays + 1) {
       ways[i*(C.mbtbWays + 1) + j] = bank.ways[j]
     }

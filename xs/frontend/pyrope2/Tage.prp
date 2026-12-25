@@ -24,9 +24,10 @@ mod Bank<C>(
   reset:Reset,
   train:tk.Key<C>,
   update:U1,
+  usefulKey:tk.Key<C>,
   value:Entry<C>,
   write:U1,
-) -> (prediction:Entry<C>@[], prior:Entry<C>@[], useful:Unsigned(bits=C.tageUseful)@[]) {
+) -> (prediction:Entry<C>@[], useful:Unsigned(bits=C.tageUseful)@[]) {
   comptime const n     = C.tageEntries/(C.tageBanks*C.tageWays)
   comptime const folds = if n < 8 { n } else { 8 }
   comptime const k     = C.tageCounter
@@ -36,16 +37,15 @@ mod Bank<C>(
   reg history:[n/folds]Unsigned(bits=u*folds):[wensize=folds] = nil
   // Keep reset validity separate so a cold read never observes an
   // uninitialized SRAM and clearing useful bits leaves tags untouched.
-  reg warm:Unsigned(bits=n):[reset_pin=reset] = 0
-  reg seen:Unsigned(bits=n):[reset_pin=reset] = 0
-  const rd       = fetch.index/C.tageBanks
+  reg warm:Unsigned(bits=n):[reset_pin=reset]                            = 0
+  reg seen:Unsigned(bits=n):[reset_pin=reset]                            = 0
+  reg rd:Unsigned(bits=if n > 1 { std.clog2(n) } else { 1 })             = nil
+  reg fold:Unsigned(bits=if n > folds { std.clog2(n/folds) } else { 1 }) = nil
   const wr       = train.index/C.tageBanks
   const a        = entries[rd]
-  const b0       = entries[wr]
   const position = (wr%folds)*u
   prediction = (counter=a#[0..<k], tag=a#[k..+t], valid=warm#[rd] & a#[k + t])
-  prior      = (counter=b0#[0..<k], tag=b0#[k..+t], valid=warm#[wr] & b0#[k + t])
-  useful     = if seen#[wr] != 0 { history[wr/folds]#[position..+u] } else { 0 }
+  useful     = if seen#[wr] != 0 { history[fold]#[position..+u] } else { 0 }
   if write != 0 {
     warm#[wr]   = 1
     entries[wr] = (value.valid << (t + k)) | (value.tag << k) | value.counter
@@ -56,22 +56,31 @@ mod Bank<C>(
     seen#[wr]                        = 1
     history[wr/folds]#[position..+u] = counter
   }
+  rd   = fetch.index/C.tageBanks
+  fold = usefulKey.index/(folds*C.tageBanks)
 }
 
 // One tagged table. All ways share a bank/set address. Position only
 // changes the tag, so every main BTB candidate uses the same read.
+type Row<C> = Unsigned(bits=C.tageWays*(1 + C.tageTag + C.tageCounter))
+
 mod Table<C>(
   allocate:U1,
   clear:U1,
   clock:Clock,
+  fetch:tk.Key<C>,
+  incoming:tk.Key<C>,
   key:tk.Key<C>,
+  reread:U1,
   reset:Reset,
   reward:U1,
+  saved:Row<C>,
   train:b.Train<C>,
   update:tk.Key<C>,
+  usefulKey:tk.Key<C>,
   ways:[2*(C.mbtbWays + 1)]b.Candidate<C>,
   write:U1,
-) -> (canAllocate:U1@[], hits:[2*(C.mbtbWays + 1)]Hit<C>@[], old:Hit<C>@[]) {
+) -> (canAllocate:U1@[], hits:[2*(C.mbtbWays + 1)]Hit<C>@[], old:Hit<C>@[], snapshot:Row<C>@[]) {
   comptime const w   = C.tageWays
   comptime const k   = C.tageCounter
   comptime const mid = 1 << (k - 1)
@@ -88,7 +97,17 @@ mod Table<C>(
   mut dest:Unsigned(bits=std.clog2(w))   = 0
   mut choice:Unsigned(bits=std.clog2(w)) = 0
   mut best:U2                            = 0
+  comptime const width = 1 + C.tageTag + k
+  reg readBank:Unsigned(bits=if C.tageBanks > 1 { std.clog2(C.tageBanks) } else { 1 }) = nil
+  reg reading:U1:[reset_pin=reset]                                                     = 0
+  reg second:Row<C>                                                                    = nil
+  reg third:Row<C>                                                                     = nil
+  reg chooseRead:U2:[reset_pin=reset]                                                  = 0
+  const source = if chooseRead#[1] != 0 { third } else { saved }
+  mut response:Row<C> = 0
+  snapshot = 0
   for way in 0..<w {
+    comptime const off = way*width
     prior[way] = (counter=0, tag=0, valid=0)
     row[way]   = prior[way]
     for bank in 0..<C.tageBanks {
@@ -98,22 +117,34 @@ mod Table<C>(
         clear,
         clock,
         counter=nextUseful,
-        fetch=key,
+        fetch=if reread != 0 and incoming.index%C.tageBanks == bank { incoming } else { fetch },
         reset,
         train=update,
         update=U1(selected and (allocate != 0 or reward != 0)),
+        usefulKey,
         value=newValue,
         write=U1(selected and (allocate != 0 or write != 0)),
       )
       if trainBank {
-        prior[way]  = ram.prior
         useful[way] = ram.useful
+      }
+      if readBank == bank {
+        const entry:Entry<C> = ram.prediction
+        response#[off..+width] = (entry.counter, entry.tag, entry.valid)#[..]
       }
       if key.index%C.tageBanks == bank {
         row[way] = ram.prediction
       }
     }
+    const e = row[way]
+    snapshot#[off..+width] = (e.counter, e.tag, e.valid)#[..]
+    prior[way]             = (counter=source#[off..+k], tag=source#[(off + k)..+C.tageTag], valid=source#[off + width - 1])
   }
+  third      = second
+  second     = response
+  chooseRead = ((chooseRead << 1) | reading)#[0..+2]
+  reading    = reread
+  readBank   = incoming.index%C.tageBanks
   for j in 0..<w {
     comptime const i = w - 1 - j
     const e    = prior[i]
@@ -169,11 +200,13 @@ pub mod Tage<C=cfg.standard>(
   clock:Clock,
   history:b.History<C>,
   lookup:U1,
+  nextHistory:b.History<C>,
+  readPC:U64,
   reset:Reset,
   start:U64,
   train:b.Train<C>,
   ways:[2*(C.mbtbWays + 1)]b.Candidate<C>,
-) -> (conflict:U1@[], decisions:[2*(C.mbtbWays + 1)]Decision<C>@[]) {
+) -> (conflict:U1@[], decisions:[2*(C.mbtbWays + 1)]Decision<C>@[], snapshot:b.TaggedRows<C>@[]) {
   comptime const m    = 2*(C.mbtbWays + 1)
   comptime const a    = C.tageAlt
   comptime const sign = 1 << (a - 1)
@@ -187,20 +220,25 @@ pub mod Tage<C=cfg.standard>(
   reg t2:b.Train<C>              = nil
   reg t3:b.Train<C>              = nil
   reg valid:U3:[reset_pin=reset] = 0
-  const x      = t3.branch
-  const query  = tk.TageKey<C>(pc=start, history)
-  const update = tk.TageKey<C>(pc=x.start, history=t3.history)
+  const x         = t3.branch
+  const query     = tk.TageKey<C>(pc=start, history)
+  const fetch     = tk.TageKey<C>(pc=readPC, history=nextHistory)
+  const usefulKey = tk.TageKey<C>(pc=t2.branch.start, history=t2.history)
+  const update    = tk.TageKey<C>(pc=x.start, history=t3.history)
   // A misprediction re-reads the tables. A simultaneous lookup has
   // priority at every bank. Hold the FTQ head until all reads can issue.
   const incoming = tk.TageKey<C>(pc=train.branch.start, history=train.history)
   mut collision = false
   for i in 0..<C.tageTables {
-    if incoming.keys[i].index%C.tageBanks == query.keys[i].index%C.tageBanks {
+    if incoming.keys[i].index%C.tageBanks == fetch.keys[i].index%C.tageBanks {
       collision = true
     }
   }
   const request = C.tage and train.branch.valid != 0 and train.hit != 0 and train.branch.attr#[0..+2] == pd.conditional
-  conflict = U1(lookup != 0 and request and train.miss != 0 and collision)
+  const retry   = request and (train.miss != 0 or train.lookup.directions#[train.branch.position] != train.branch.taken)
+  conflict = U1(lookup != 0 and retry and collision)
+  comptime const width = C.tageWays*(C.tageTag + C.tageCounter + 1)
+  snapshot = 0
   const clear       = failures == (1 << C.tageReset) - 1
   const none:Hit<C> = (counter=0, table=0, valid=0)
   mut pairs:[m]Choices<C> = nil
@@ -214,15 +252,21 @@ pub mod Tage<C=cfg.standard>(
       allocate=alloc#[i],
       clear=U1(clear),
       clock,
+      fetch=fetch.keys[i],
+      incoming=incoming.keys[i],
       key=query.keys[i],
+      reread=U1(retry and conflict == 0),
       reset,
       reward=rewards#[i],
+      saved=t3.lookup.tagged#[i*width..+width],
       train=t3,
       update=update.keys[i],
+      usefulKey=usefulKey.keys[i],
       ways,
       write=writes#[i],
     )
-    available#[i] = row.canAllocate
+    snapshot#[i*width..+width] = row.snapshot
+    available#[i]              = row.canAllocate
     if row.old.valid != 0 {
       prior.alternate = prior.provider
       prior.provider  = (counter=row.old.counter, table=i, valid=1)
