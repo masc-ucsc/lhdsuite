@@ -9,8 +9,10 @@ type Pending<C> = (slot:u.Index<C>, a:u.Tag<C>, b:u.Tag<C>, x:U32)
 // until their successful transfer at the ROB head. A branch squashes
 // speculative queue state without touching the cache.
 pub mod StoreQueue<C=cfg.standard>(
+  addrGrant:Unsigned(bits=C.storePipes),
   busy:Unsigned(bits=C.intPregs),
   clock:Clock,
+  dataGrant:Unsigned(bits=C.storePipes),
   fire:Unsigned(bits=C.renameWidth),
   flush:U1,
   head:u.Index<C>,
@@ -22,11 +24,14 @@ pub mod StoreQueue<C=cfg.standard>(
 ) -> (
   forward:[C.loads]order.Forward<C>@[],
   headReady:U1@[],
+  headAddress:U64@[],
+  headData:U64@[],
   resolved:[C.storePipes]order.Address<C>@[],
   tailIndex:Unsigned(bits=std.clog2(C.storeQueue))@[],
   unresolved:Unsigned(bits=C.storeQueue)@[],
   space:U1@[],
-  tags:[C.storePipes]order.Tag<C>@[],
+  addrRequest:[C.storePipes]u.Operand<C>@[],
+  dataRequest:[C.storePipes]u.Operand<C>@[],
 ) {
   comptime const n = C.storeQueue
   comptime const b = std.clog2(n)
@@ -53,13 +58,21 @@ pub mod StoreQueue<C=cfg.standard>(
   comptime const delay  = 3 + (if levels > 0 { levels - 1 } else { 0 })
   reg complete:Unsigned(bits=n):[reset_pin=reset] = 0
   mut wb = complete
-  headReady = live#[first] & complete#[first] & filled#[first]
+  // Commit consumes the S1 address and the independently issued data.
+  // Never re-read the same operands through the serialized RF ports.
+  headAddress = (addr[first].word << 3) | pos[first]
+  headData    = data[first]
+  headReady   = live#[first] & complete#[first] & filled#[first]
   reg issuing:Unsigned(bits=n):[reset_pin=reset] = 0
-  mut launched:Unsigned(bits=n)     = 0
-  mut issueA:[p]Unsigned(bits=b)    = 0
-  mut issueD:[p]Unsigned(bits=b)    = 0
-  mut bestA:[p]Unsigned(bits=b + 1) = nil
-  mut bestD:[p]Unsigned(bits=b + 1) = nil
+  reg reading:Unsigned(bits=n):[reset_pin=reset] = 0
+  mut readingNext:Unsigned(bits=n)    = 0
+  mut arriving:Unsigned(bits=p)       = 0
+  mut destination:[p]Unsigned(bits=b) = 0
+  mut launched:Unsigned(bits=n)       = 0
+  mut issueA:[p]Unsigned(bits=b)      = 0
+  mut issueD:[p]Unsigned(bits=b)      = 0
+  mut bestA:[p]Unsigned(bits=b + 1)   = nil
+  mut bestD:[p]Unsigned(bits=b + 1)   = nil
   for j in 0..<p {
     bestA[j] = n
     bestD[j] = n
@@ -72,7 +85,7 @@ pub mod StoreQueue<C=cfg.standard>(
       issueA[j] = i
       bestA[j]  = rank
     }
-    if live#[i] != 0 and filled#[i] == 0 and busy#[entry.b] == 0 and rank < bestD[j] {
+    if live#[i] != 0 and filled#[i] == 0 and reading#[i] == 0 and busy#[entry.b] == 0 and rank < bestD[j] {
       issueD[j] = i
       bestD[j]  = rank
     }
@@ -81,11 +94,31 @@ pub mod StoreQueue<C=cfg.standard>(
   mut nextFilled = filled
   mut nextLive   = live
   for j in 0..<p {
-    const a     = issueA[j]
-    const d     = issueD[j]
-    const op    = queue[a]
-    const value = queue[d]
-    tags[j] = (base=op.a, data=value.b)
+    const addressOp = queue[issueA[j]]
+    const dataOp    = queue[issueD[j]]
+    addrRequest[j] = (slot=addressOp.slot, tag=addressOp.a, valid=U1(bestA[j] < n))
+    dataRequest[j] = (slot=dataOp.slot, tag=dataOp.b, valid=U1(bestD[j] < n))
+    reg readA:Unsigned(bits=b)        = nil
+    reg readD:Unsigned(bits=b)        = nil
+    reg grantedA:U1:[reset_pin=reset] = 0
+    reg grantedD:U1:[reset_pin=reset] = 0
+    const a      = readA
+    const d      = readD
+    const launch = grantedA != 0
+    const fill   = grantedD != 0
+    arriving#[j]   = grantedD
+    destination[j] = d
+    const op = queue[a]
+    if bestA[j] < n and addrGrant#[j] != 0 {
+      launched#[issueA[j]] = 1
+    }
+    if bestD[j] < n and dataGrant#[j] != 0 {
+      readingNext#[issueD[j]] = 1
+    }
+    readA    = issueA[j]
+    readD    = issueD[j]
+    grantedA = U1(bestA[j] < n and addrGrant#[j] != 0 and flush == 0)
+    grantedD = U1(bestD[j] < n and dataGrant#[j] != 0 and flush == 0)
     const request                  = scalar.access<C>(x=op.x, a=values[j].base, b=0, readData=0)
     const matchAddr:order.Match<C> = (
       word=request.req.address#[3..+61],
@@ -104,15 +137,15 @@ pub mod StoreQueue<C=cfg.standard>(
       addr[pending.idx]       = pending.entry
       nextKnown#[pending.idx] = 1
     }
-    pending = (entry=matchAddr, idx=a, valid=U1(bestA[j] < n))
+    pending = (entry=matchAddr, idx=a, valid=U1(launch))
     offset  = request.req.address#[0..+3]
-    valid   = U1(bestA[j] < n and flush == 0)
+    valid   = U1(launch and flush == 0)
     reg pipeline:Unsigned(bits=delay):[reset_pin=reset] = 0
     reg slots:[delay]Unsigned(bits=b)                   = nil
     if pipeline#[delay - 1] != 0 {
       wb#[slots[delay - 1]] = 1
     }
-    pipeline = if flush != 0 { 0 } else { ((pipeline << 1) | U1(bestA[j] < n))#[0..<delay] }
+    pipeline = if flush != 0 { 0 } else { ((pipeline << 1) | U1(launch))#[0..<delay] }
     for k in 0..<delay {
       comptime const level = delay - 1 - k
       if level == 0 {
@@ -121,10 +154,10 @@ pub mod StoreQueue<C=cfg.standard>(
         slots[level] = slots[level - 1]
       }
     }
-    if bestA[j] < n {
+    if launch {
       launched#[a] = 1
     }
-    if bestD[j] < n {
+    if fill {
       data[d]        = values[j].data
       nextFilled#[d] = 1
     }
@@ -163,13 +196,13 @@ pub mod StoreQueue<C=cfg.standard>(
         nuke             |= U1(other.word == ld.word and (other.mask & ld.mask) != 0)
         unknown#[st.idx] = 0
       }
-      fresh |= U1(bestD[k] < n and issueD[k] == youngest)
+      fresh |= U1(arriving#[k] != 0 and destination[k] == youngest)
     }
     reg select:order.Forward<C>   = nil
     reg producer:Unsigned(bits=b) = nil
     forward[j] = select
     for k in 0..<p {
-      if bestD[k] < n and issueD[k] == producer {
+      if arriving#[k] != 0 and destination[k] == producer {
         forward[j].fresh = 1
       }
     }
@@ -184,6 +217,7 @@ pub mod StoreQueue<C=cfg.standard>(
       fresh=fresh,
     )
   }
+  reading = if flush != 0 { 0 } else { readingNext }
   issuing = if flush != 0 { 0 } else { launched }
   if retire != 0 {
     nextLive#[first] = 0

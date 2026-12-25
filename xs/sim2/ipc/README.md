@@ -2,7 +2,37 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
-## Following instructions through both pipelines
+## Integer and ROB checkpoint
+
+The [updated pipeline results](integer-pipeline.csv) and [replay trace](integer-replay.csv)
+use the same eleven guest binaries and saved stock DefaultConfig traces.
+Both Pyrope revisions used LiveHD `7ce2b7eea` and the same test harness.
+The watchdog allows 513 startup cycles for TAGE before the 4,096-cycle
+guest budget. Timing spans the first through last guest retirement.
+Both runs agree with stock on all 8,535 retirement PCs, signatures and
+final breakpoints. Two fused instructions lack individual stock lanes.
+
+| Guest | Stock cycles | Pyrope `ac4f1c7d` | Pyrope with integer and ROB changes |
+|---|---:|---:|---:|
+| chaos | 3882 | 3681 | 3735 |
+| widealu | 771 | 804 | 805 |
+| poison | 497 | 440 | 441 |
+| counter | 177 | 178 | 179 |
+| copy | 78 | 167 | 170 |
+| throughput | 143 | 180 | 181 |
+| dependent | 271 | 326 | 327 |
+| hot | 299 | 337 | 339 |
+| conflict | 1018 | 1042 | 988 |
+| replay | 75 | 76 | 76 |
+| integer | 111 | 82 | 82 |
+
+In `copy` the first load at `0x80000014` dispatches in the initial group
+in both cores. Its retirement is 12 cycles after the first retirement
+on stock, 51 on the preceding port and 52 now. Instruction 46 at the
+same PC retires at +53 on stock and +143 now. Trace the first cache
+miss, refill and LSU wakeup before assigning the delay to a specific unit.
+
+## Earlier pipeline checkpoint and reproduction method
 
 [Pipeline results](pipeline.csv) cover eleven stock DefaultConfig guests.
 Both monitors agree on all 8,535 retirement PCs, the checked signature

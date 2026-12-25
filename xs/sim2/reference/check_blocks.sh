@@ -13,11 +13,39 @@ if [[ $(git -C "$NOOP_HOME" rev-parse HEAD) != d42c05513be1dc1dee9e1541bbcc8bbf8
   exit 1
 fi
 if (($# == 0)); then
-  set -- Ifu IBuffer PrefetchQueue ResolveQueue Ftq ICache DCache Slice MissQueue MSHR MSHRCtl MainPipe_1 CSR NewCSR VSetFuncUnit VSetUnit LoadUnitS2 LoadUnitS3 NewLoadUnit LoadQueueReplay MSHRSelector SourceB CMOUnit Directory MissEntry ICacheMainPipe ICachePrefetchPipe ICacheMissUnit ICacheDataArray ICacheMetaArray DataStorage DCacheEccDetect DCacheEccDetect_160 DCacheEccCorrect IfuUncacheUnit FrontendTrigger Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorReduce VectorDivide SSIT LFST LoadQueueRAR Forward StoreData MicroRas RasStack PathKeys AheadBtb BranchTables FtqControl FetchBuffer ICacheReplacer CompressUnit
+  set -- Ifu IBuffer PrefetchQueue ResolveQueue Ftq ICache DCache Slice MissQueue MSHR MSHRCtl MainPipe_1 CSR NewCSR VSetFuncUnit VSetUnit LoadUnitS2 LoadUnitS3 NewLoadUnit LoadQueueReplay MSHRSelector SourceB CMOUnit Directory MissEntry ICacheMainPipe ICachePrefetchPipe ICacheMissUnit ICacheDataArray ICacheMetaArray DataStorage DCacheEccDetect DCacheEccDetect_160 DCacheEccCorrect IfuUncacheUnit FrontendTrigger Refill L2Slice VTypeGen RenameTable StdFreeList VectorMove VectorReduce VectorDivide SSIT LFST LoadQueueRAR Forward StoreData MicroRas RasStack PathKeys AheadBtb BranchTables FtqControl FetchBuffer ICacheReplacer CompressUnit IntegerPair RobPointersPair
 fi
 for top in "$@"; do
   flags=()
   case "$top" in
+    IntegerPair|RobPointersPair)
+      dest="$work/$top"
+      mkdir -p "$dest"
+      if [[ $top == IntegerPair ]]; then
+        units=(IntRegFile IntRead)
+        generator=integer_pair
+        sources=("$RTL/IntRegFile.sv" "$RTL/OldestArbiter_42.sv")
+      else
+        units=(RobPointers)
+        generator=rob_pointers_pair
+        sources=("$RTL/RobEnqPtrWrapper.sv" "$RTL/RobDeqPtrWrapper.sv")
+      fi
+      for unit in "${units[@]}"; do
+        mod=$unit
+        if [[ $unit == IntRead ]]; then mod=Oldest; fi
+        "${LHD:-lhd}" compile "$PWD/backend/pyrope2/$unit.prp" --top "$unit.$mod" \
+          --workdir "$dest/$unit" --emit "$dest/$unit.v" --diag-fmt pretty
+        sources+=("$dest/$unit.v")
+      done
+      if [[ $top == IntegerPair ]]; then
+        sed -i 's/^module IntRegFile(/module PyRegFile(/' "$dest/IntRegFile.v"
+      fi
+      python3 -B "sim2/reference/$generator.py" >"$dest/$top.sv"
+      verilator --binary --timing -j "${JOBS:-8}" -Wno-fatal -Wno-PINMISSING \
+        --top-module "$top" --Mdir "$dest/obj" -I"$LIVEHD/tech/rtl" \
+        "$dest/$top.sv" "${sources[@]}" >"$dest/build.log" 2>&1 || { tail -20 "$dest/build.log"; exit 1; }
+      "$dest/obj/V$top"
+      continue ;;
     Ifu|IBuffer|FetchPath|PrefetchQueue|ResolveQueue|Ftq|ICache|DCache|Slice|MissQueue|MSHR|MSHRCtl|MainPipe_1|CSR|NewCSR|VSetFuncUnit|VSetUnit|LoadUnitS2|LoadUnitS3|NewLoadUnit|LoadQueueReplay|MSHRSelector|SourceB|CMOUnit|Directory|MissEntry|ICacheMainPipe|ICachePrefetchPipe|ICacheMissUnit|ICacheDataArray|ICacheMetaArray|DataStorage|DCacheEccDetect|DCacheEccDetect_160|DCacheEccCorrect|FtqQueues|IfuUncacheUnit|FrontendTrigger)
       python3 -B sim2/reference/ifu_swap.py "$RTL" "$work/$top" --block "$top" \
         --livehd "${LIVEHD:?Set LIVEHD to the LiveHD source directory}" \

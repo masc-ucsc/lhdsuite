@@ -1,0 +1,99 @@
+const banks = import("../backend/pyrope2/RobEntries.RobEntries")
+const cfg   = import("../common/pyrope2/XSConfig")
+
+// Drive slots separately from physical entries. Reuse the same twelve
+// entries across the wrap and return both halves in either order.
+pub mod robBanks(
+  clock:Clock,
+  reset:Reset,
+  put:U1,
+  pair:U1,
+  base:U5,
+  result:U5,
+  write:U2,
+  pop:U2,
+  flush:U1,
+) -> (column:U2@[], live:U2@[], ready:U2@[], space:U1@[], used:U4@[]) {
+  const C = cfg.small
+  const q = banks<C>(
+    clock,
+    reset,
+    flush,
+    fire=if put != 0 { 3 } else { 0 },
+    heads=if put == 0 { 0 } elif pair != 0 { 1 } else { 3 },
+    former=if pair != 0 { 5 } else { 9 },
+    latter=if pair != 0 { 10 } else { 0 },
+    serial=0,
+    slots=(((base + 1)%C.opSlots) << 5) | base,
+    written=write,
+    results=(((result + 1)%C.opSlots) << 5) | result,
+    released=pop,
+  )
+  column = q.column
+  live   = q.live
+  ready  = q.ready
+  used   = q.occupancy
+  space  = q.space
+}
+
+test robBanks.rollover {
+  mut d = robBanks
+  d.reset  = true
+  d.base   = 0
+  d.put    = 0
+  d.pair   = 0
+  d.result = 0
+  d.write  = 0
+  d.pop    = 0
+  d.flush  = 0
+  step
+  d.reset = false
+  d.put   = 1
+  for i in 0..<6 {
+    d.base = 2*i
+    step
+    assert(d.used == 2*i + 2 and d.live == 3 and d.ready == 0)
+  }
+  assert(d.space == 0)
+  d.put   = 0
+  d.write = 3
+  for i in 0..<6 {
+    d.result = 10 - 2*i
+    step
+  }
+  assert(d.ready == 3)
+  d.write = 0
+  d.pop   = 1
+  step
+  assert(d.column == 1 and d.live == 2 and d.ready == 2 and d.used == 11)
+  step
+  assert(d.column == 0 and d.live == 3 and d.used == 10 and d.space == 0)
+  d.pop = 2
+  tick 5 {
+    step
+  }
+  assert(d.used == 0 and d.live == 0 and d.space == 1)
+  d.pop  = 0
+  d.pair = 1
+  d.put  = 1
+  d.base = 12
+  step
+  d.base = 14
+  step
+  d.put    = 0
+  d.result = 12
+  d.write  = 2
+  step
+  assert(d.ready == 0 and d.used == 2)
+  d.write = 1
+  step
+  assert(d.ready == 1)
+  d.result = 14
+  d.write  = 3
+  step
+  assert(d.ready == 3)
+  d.flush = 1
+  d.write = 0
+  step
+  assert(d.live == 0 and d.ready == 0 and d.used == 0)
+}

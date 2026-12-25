@@ -43,6 +43,7 @@ pub mod LoadQueue<C=cfg.standard>(
   fire:Unsigned(bits=C.renameWidth),
   flush:U1,
   forward:[C.loads]order.Forward<C>,
+  grant:Unsigned(bits=C.loads),
   head:u.Index<C>,
   ops:[C.renameWidth]u.Op<C>,
   pc:U64,
@@ -71,7 +72,7 @@ pub mod LoadQueue<C=cfg.standard>(
   sample:[C.loads]line.Read@[],
   space:U1@[],
   speculative:U1@[],
-  tags:[C.loads]u.Tag<C>@[],
+  tags:[C.loads]u.Operand<C>@[],
   watch:[C.loads]order.Watch<C>@[],
   wb:[C.loads]u.Result<C>@[],
 ) {
@@ -148,13 +149,22 @@ pub mod LoadQueue<C=cfg.standard>(
     reg valid:Unsigned(bits=d):[reset_pin=reset] = 0
     reg stageIdx:[d]Unsigned(bits=b)             = nil
     reg address:[d]U64                           = nil
-    const launch   = best[j] < C.opSlots
-    const incoming = queue[pick[j]%n]
-    tags[j] = incoming.base
-    if launch {
+    // Register the winning queue index alongside the RF address.
+    // Keep a blocked request selectable until its bank grants it.
+    const candidate = queue[pick[j]%n]
+    const request   = best[j] < C.opSlots
+    tags[j] = (slot=candidate.slot, tag=candidate.base, valid=U1(request))
+    reg selected:Unsigned(bits=b)     = nil
+    reg accepted:U1:[reset_pin=reset] = 0
+    const launch       = accepted != 0
+    const currentIndex = selected
+    const incoming     = queue[currentIndex%n]
+    if request and grant#[j] != 0 {
       next#[pick[j]] = 0
     }
-    issued |= U1(launch)
+    selected = pick[j]
+    accepted = U1(request and grant#[j] != 0 and flush == 0)
+    issued   |= U1(launch)
     const launchAddress = (values[j] + incoming.x#sext[20..+12])#[0..+64]
     // SQ selection is sampled one edge before the load response.
     comptime const s1 = if d > 1 { d - 2 } else { 0 }
@@ -293,7 +303,7 @@ pub mod LoadQueue<C=cfg.standard>(
     for i in 0..<d {
       comptime const k = d - 1 - i
       if k == 0 {
-        stageIdx[k] = pick[j]
+        stageIdx[k] = currentIndex
         address[k]  = launchAddress
       } else {
         stageIdx[k] = stageIdx[k - 1]

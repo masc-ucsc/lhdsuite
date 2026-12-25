@@ -56,34 +56,37 @@ pub mod IntBackend<C=cfg.standard>(
   issued:Unsigned(bits=C.exus)@[],
   occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
 ) {
-  wire ops:[C.renameWidth]u.Op<C>              = nil
-  wire fire:Unsigned(bits=C.renameWidth)       = nil
-  wire wb:[C.completions]u.Result<C>           = nil
-  wire grant:[C.exus]u.Issue<C>                = nil
-  wire poison:Unsigned(bits=C.opSlots)         = nil
-  wire watch:[C.loads]order.Watch<C>           = nil
-  wire lookup:[C.loads]order.Match<C>          = nil
-  wire matches:[C.loads]order.Match<C>         = nil
-  wire ldTags:Unsigned(bits=C.loads*C.tagBits) = nil
-  wire stTags:[C.storePipes]order.Tag<C>       = nil
-  wire loadResults:[C.loads]u.Result<C>        = nil
+  wire ops:[C.renameWidth]u.Op<C>        = nil
+  wire fire:Unsigned(bits=C.renameWidth) = nil
+  wire wb:[C.completions]u.Result<C>     = nil
+  wire grant:[C.exus]u.Issue<C>          = nil
+  wire poison:Unsigned(bits=C.opSlots)   = nil
+  wire watch:[C.loads]order.Watch<C>     = nil
+  wire lookup:[C.loads]order.Match<C>    = nil
+  wire matches:[C.loads]order.Match<C>   = nil
+  wire ldTags:[C.loads]u.Operand<C>      = nil
+  wire stAddr:[C.storePipes]u.Operand<C> = nil
+  wire stData:[C.storePipes]u.Operand<C> = nil
+  wire loadResults:[C.loads]u.Result<C>  = nil
   const ring   = rob<C>(clock, reset, ops, fire, wb, serial, poison)
+  const opcode = ring.ordered.op.inst.x#[0..+7]
+  const st     = opcode == 0x23
   const dp     = execute<C>(
     clock,
     reset,
     ops,
     fire,
     issue=grant,
-    ordered=ring.ordered,
-    vectorBase=ring.ahead.op.a,
+    ordered=(op=ring.ordered.op, valid=ring.ordered.valid & U1(!st)),
+    head=ring.head,
+    vector=(slot=ring.ahead.op.slot, tag=ring.ahead.op.a, valid=ring.ahead.valid),
     flush=ring.flush,
     serial,
     loadTags=ldTags,
-    storeTags=stTags,
+    storeAddr=stAddr,
+    storeData=stData,
     loads=loadResults,
   )
-  const opcode = ring.ordered.op.inst.x#[0..+7]
-  const st     = opcode == 0x23
   // OP-V consumes registers only. Let it overlap committed store drains.
   // Vector loads use the forwarding ports and can also overlap a drain.
   const canOrder = drained != 0 or opcode == 7 or opcode == 0x27 or opcode == 0x57
@@ -92,7 +95,9 @@ pub mod IntBackend<C=cfg.standard>(
     reset,
     ops,
     fire,
-    busy=dp.pending,
+    busy=dp.busy,
+    addrGrant=dp.addrGrant,
+    dataGrant=dp.dataGrant,
     values=dp.storeValues,
     head=ring.head,
     flush=ring.flush,
@@ -117,7 +122,8 @@ pub mod IntBackend<C=cfg.standard>(
     reset,
     ops,
     fire,
-    busy=dp.pending,
+    busy=dp.busy,
+    grant=dp.loadGrant,
     values=dp.loadValues,
     head=ring.head,
     flush=ring.flush,
@@ -136,7 +142,7 @@ pub mod IntBackend<C=cfg.standard>(
     resolving=raw.resolving,
     barrierDone=U1(!st and ring.ordered.valid != 0 and ring.arch[0].valid != 0),
   )
-  ahead       = (op=ring.ahead.op, valid=ring.ahead.valid & (dp.pending#[ring.ahead.op.a] ^ 1))
+  ahead       = (op=ring.ahead.op, valid=ring.ahead.valid & dp.vectorReady & (dp.pending#[ring.ahead.op.a] ^ 1))
   vectorBase  = dp.vectorValue
   sample      = lq.sample
   lookup      = lq.lookup
@@ -145,7 +151,8 @@ pub mod IntBackend<C=cfg.standard>(
   poison      = raw.poison | rar.poison
   oldest      = lq.oldest
   query       = lq.query
-  stTags      = sq.tags
+  stAddr      = sq.addrRequest
+  stData      = sq.dataRequest
   loadResults = lq.wb
   reads       = lq.reads
   memory      = (
@@ -157,23 +164,21 @@ pub mod IntBackend<C=cfg.standard>(
     speculative=lq.speculative,
     violation=raw.violation | rar.violation,
   )
-  mut complete:[C.completions]u.Result<C>    = nil
-  mut bases:Unsigned(bits=C.loads*C.tagBits) = 0
+  mut complete:[C.completions]u.Result<C> = nil
   for i in 0..<C.exus {
     complete[i] = dp.wb[i]
   }
   for i in 0..<C.loads {
-    complete[C.exus + i]            = lq.wb[i]
-    bases#[i*C.tagBits..+C.tagBits] = lq.tags[i]
+    complete[C.exus + i] = lq.wb[i]
   }
-  ldTags = bases
+  ldTags = lq.tags
   wb     = complete
   const recovery = redirectGen.RedirectGenerator<C>(clock, reset, head=ring.head, wb, clear=ring.flush)
   early = recovery.frontend
   // If a branch retires immediately after writeback, its redirect still
   // has to cross the second register on the way to the FTQ.
   delay = U1(recovery.exu.valid != 0 and ring.count != 0 and (ring.head + ring.count)%C.opSlots == (recovery.exu.slot + 1)%C.opSlots)
-  const queues = scheduler<C>(clock, reset, ops, fire, busy=dp.busy, block=dp.block, reserve=dp.reserve, flush=ring.flush)
+  const queues = scheduler<C>(clock, reset, ops, fire, busy=dp.busy, granted=dp.granted, block=dp.block, reserve=dp.reserve, flush=ring.flush)
   // CtrlBlock.renamePipeDispatch holds a complete renamed group until
   // all destination queues can accept it. Replay and redirect discard it.
   mut dispatch:[C.renameWidth]u.Op<C> = nil
@@ -212,9 +217,12 @@ pub mod IntBackend<C=cfg.standard>(
   enable     = rat.fire
   arch       = ring.arch
   drainAll   = U1(ring.ordered.valid != 0 and !st and opcode != 7 and opcode != 0x27 and opcode != 0x57)
-  ordered    = (op=ring.ordered.op, valid=U1(ring.ordered.valid != 0 and ((st and sq.headReady != 0) or (!st and canOrder))))
-  a          = dp.orderedA
-  b          = dp.orderedB
+  ordered    = (
+    op=ring.ordered.op,
+    valid=U1(ring.ordered.valid != 0 and ((st and sq.headReady != 0) or (!st and canOrder and dp.orderedReady != 0))),
+  )
+  a          = if st { sq.headAddress } else { dp.orderedA }
+  b          = if st { sq.headData } else { dp.orderedB }
   flush      = ring.flush
   next       = ring.next
   correction = ring.correction
@@ -226,6 +234,6 @@ pub mod IntBackend<C=cfg.standard>(
   retired    = ring.count
   occupancy  = ring.occupancy
   for i in 0..<C.exus {
-    issued#[i] = queues.issue[i].valid
+    issued#[i] = queues.issue[i].valid & dp.granted#[i]
   }
 }

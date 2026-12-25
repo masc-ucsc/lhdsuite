@@ -1,0 +1,76 @@
+const cfg   = import("../../common/pyrope2/XSConfig")
+const u     = import("IntUop")
+const order = import("../../mem/pyrope2/Order")
+
+// RFReadArbiter.scala ranks a contested bank two clocks after the
+// requests. Idle and uncontested cycles restore configuration order.
+// Age is the distance from the ROB head when the requests were made.
+pub mod Oldest<C=cfg.standard>(age:Unsigned(bits=3*C.opBits), clock:Clock, reset:Reset, valid:U3) -> (grant:U3@[]) {
+  reg prior:U3:[reset_pin=reset]     = 0
+  reg ages:Unsigned(bits=3*C.opBits) = nil
+  reg ranks:U6:[reset_pin=reset]     = 36
+  mut total:U2 = 0
+  for i in 0..<3 {
+    total += prior#[i]
+  }
+  mut next:U6 = 0
+  mut best:U2 = 3
+  grant = 0
+  for i in 0..<3 {
+    const rank = ranks#[2*i..+2]
+    if valid#[i] != 0 and rank < best {
+      grant = 1 << i
+      best  = rank
+    }
+    mut precedes:U3 = 0
+    for j in 0..<3 {
+      const a     = ages#[i*C.opBits..+C.opBits]
+      const b     = ages#[j*C.opBits..+C.opBits]
+      const older = b < a or (a == b and j < i)
+      precedes#[j] = U1(prior#[j] != 0 and (prior#[i] == 0 or older))
+    }
+    const position = precedes#[0] + precedes#[1] + precedes#[2]
+    next#[2*i..+2] = if total > 1 { position } else { i }
+  }
+  prior = valid
+  ages  = age
+  ranks = next
+}
+
+// Each requester can use a distinct bank in the same cycle. Unused
+// sources and physical zero do not contend. A losing source stalls the
+// entire uop, including the other source if that source won its bank.
+pub mod Port<C>(
+  clock:Clock,
+  head:u.Index<C>,
+  request:[3]u.Operand<C>,
+  reset:Reset,
+  words:Unsigned(bits=64*C.intBanks),
+) -> (accepted:U3@[], read:Unsigned(bits=C.rowBits*C.intBanks)@[], values:[3]U64@[]) {
+  mut age:Unsigned(bits=3*C.opBits) = 0
+  accepted = 0
+  for i in 0..<3 {
+    const x = request[i]
+    age#[i*C.opBits..+C.opBits] = order.distance<C>(head, slot=x.slot)
+    reg tag:u.Tag<C> = nil
+    values[i]    = if tag == 0 { 0 } else { words#[(tag%C.intBanks)*64..+64] }
+    tag          = x.tag
+    accepted#[i] = U1(x.valid == 0 or x.tag == 0)
+  }
+  for bank in 0..<C.intBanks {
+    mut valid:U3 = 0
+    for i in 0..<3 {
+      const x = request[i]
+      valid#[i] = U1(x.valid != 0 and x.tag != 0 and x.tag%C.intBanks == bank)
+    }
+    const select = Oldest<C>(age, clock, reset, valid)
+    accepted |= select.grant
+    mut row:Unsigned(bits=C.rowBits) = 0
+    for i in 0..<3 {
+      if select.grant#[i] != 0 {
+        row = (request[i].tag/C.intBanks)#[0..<C.rowBits]
+      }
+    }
+    read#[bank*C.rowBits..+C.rowBits] = row
+  }
+}

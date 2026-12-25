@@ -30,8 +30,8 @@ The driver runs `lhd tool memory` on both graphs, then
 on the two lg directories. Keeping hierarchy avoids expanding unmatched
 modules into a flat comparison. The [summary](top-summary.csv) reports
 zero direct matches. There are 338 stock and 351 Pyrope records in
-candidate groups, plus 185 stock-only and 359 Pyrope-only records.
-The previous checkpoint had 185 and 385 one-sided records. These are
+candidate groups, plus 185 stock-only and 360 Pyrope-only records.
+The previous checkpoint had 185 and 359 one-sided records. These are
 records outside shape groups. A group can contain different numbers
 of instances on each side.
 
@@ -44,7 +44,7 @@ ahead and main BTB, main BTB counters and TAGE entries and useful bits.
 
 Stock has 520 inferred RAMs (26,906,206 bits) plus three unclassified
 records. Eight DiffTest RAT buffers alone account for 3,973,120 bits.
-Pyrope has 701 inferred RAMs (23,451,824 bits) and 3,004 combinational
+Pyrope has 702 inferred RAMs (23,463,344 bits) and 4,632 combinational
 arrays. The diff includes nine of those arrays. Neither total is a
 physical SRAM area estimate.
 
@@ -102,7 +102,7 @@ Register implementations and unclassified cells are outside this count.
   signatures. L2 still uses combinational addresses for the 72 selected
   directory and data banks. The remaining L2 arrays also differ. The
   register can sit outside the memory node even at graph latency zero.
-* Backend inferred RAMs decreased from 224 to 191. Each RAW and RAR
+* Backend inferred RAMs decreased from 224 to 192. Each RAW and RAR
   cell now has local registers for parallel comparison. Neither side
   reports RAMs for those two blocks. The per-lane decode and dispatch
   registers also no longer infer arrays. The ROB, queues, register
@@ -166,9 +166,17 @@ Mask granularity and latency in this file come from the macro name.
 [Physical register files](registers.csv) lists five separately emitted
 register banks outside the RAM count. The stock integer file stores
 223 words with x0 omitted. Twelve logical readers have four bank
-addresses each and there are nine write ports. Pyrope's
-`WideSystem.cpu.back.dp.bank` has 224 × 64 bits, 27 read ports and 13
-write ports. Floating-point, vector and vector-length files still need
+addresses each and there are nine write ports. The current Pyrope
+integer file at `cpu.back.dp.rf.rows` uses four 56 × 64 arrays. Each
+has 12 registered read addresses and nine writes. Physical zero always
+reads as zero and ignores writes. Stock maps the integer file to flops.
+
+The Pyrope ROB has 24 arrays of instruction payloads and one 1,280 × 9
+array at `cpu.back.ring.banks.owner` with 12 reads and eight writes.
+It maps each result to a physical entry and half. Stock has no inferred
+ROB RAMs. The eight banks of 20 control entries are registers.
+
+Floating-point, vector and vector-length files still need
 individual mappings. This supplemental list covers named physical
 register files only.
 

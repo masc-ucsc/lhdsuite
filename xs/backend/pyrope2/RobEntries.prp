@@ -1,0 +1,115 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const u   = import("IntUop")
+
+// The physical ROB has one column per commit lane. The side array
+// maps a result's instruction slot back to the physical entry and half.
+// A single instruction group may produce several completions on one edge.
+pub mod RobEntries<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  released:Unsigned(bits=std.clog2(C.commitWidth + 1)),
+  flush:U1,
+  fire:Unsigned(bits=C.renameWidth),
+  heads:Unsigned(bits=C.renameWidth),
+  former:Unsigned(bits=C.renameWidth*C.renameWidth),
+  latter:Unsigned(bits=C.renameWidth*C.renameWidth),
+  serial:Unsigned(bits=C.renameWidth),
+  slots:Unsigned(bits=C.renameWidth*C.opBits),
+  written:Unsigned(bits=C.completions),
+  results:Unsigned(bits=C.completions*C.opBits),
+) -> (
+  column:Unsigned(bits=std.clog2(C.commitWidth + 1))@[],
+  live:Unsigned(bits=C.commitWidth)@[],
+  ready:Unsigned(bits=C.commitWidth)@[],
+  space:U1@[],
+  occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
+) {
+  comptime const w = C.renameWidth
+  comptime const b = C.commitWidth
+  comptime const n = C.robSize
+  comptime const k = std.clog2(w + 1)
+  cassert(n%b == 0 and w <= b)
+  reg head:Unsigned(bits=C.robBits):[reset_pin=reset]        = 0
+  reg tail:Unsigned(bits=C.robBits):[reset_pin=reset]        = 0
+  reg used:Unsigned(bits=std.clog2(n + 1)):[reset_pin=reset] = 0
+  reg room:U1:[reset_pin=reset]                              = 1
+  reg owner:[C.opSlots]Unsigned(bits=C.robBits + 1)          = nil
+  const first = head%b
+  const row   = head/b
+  column    = first
+  space     = room
+  occupancy = used
+  // Completion tags belong to the previous occupants. Read the
+  // owner table before dispatch installs any new slot associations.
+  mut codes:[C.completions]Unsigned(bits=C.robBits + 1) = nil
+  for j in 0..<C.completions {
+    const index = results#[j*C.opBits..+C.opBits]
+    codes[j] = owner[index%C.opSlots]
+  }
+  mut before:Unsigned(bits=k)          = 0
+  mut enq:Unsigned(bits=b)             = 0
+  mut dest:[b]Unsigned(bits=C.robBits) = 0
+  mut initialA:[b]Unsigned(bits=k)     = 0
+  mut initialB:[b]Unsigned(bits=k)     = 0
+  // Exclude serialized operations. Their responses are qualified by
+  // IntRob at the head, independently of the out-of-order writebacks.
+  const asyncMask = fire & (serial ^ ((1 << w) - 1))
+  for i in 0..<w {
+    before += heads#[i]
+    if fire#[i] != 0 {
+      const id   = (tail + n + before - 1)%n
+      const slot = slots#[i*C.opBits..+C.opBits]
+      owner[slot%C.opSlots] = (id << 1) | latter#[i*w + i]
+      if heads#[i] != 0 {
+        mut left:Unsigned(bits=k)  = 0
+        mut right:Unsigned(bits=k) = 0
+        for j in 0..<w {
+          left  += former#[i*w + j] & asyncMask#[j]
+          right += latter#[i*w + j] & asyncMask#[j]
+        }
+        enq#[id%b]     = 1
+        dest[id%b]     = id
+        initialA[id%b] = left
+        initialB[id%b] = right
+      }
+    }
+  }
+  live  = 0
+  ready = 0
+  for bank in 0..<b {
+    const pop = bank >= first and bank < first + released
+    for r in 0..<(n/b) {
+      comptime const id = r*b + bank
+      reg valid:U1:[reset_pin=reset] = 0
+      reg left:Unsigned(bits=k)      = nil
+      reg right:Unsigned(bits=k)     = nil
+      if row == r {
+        live#[bank]  = valid
+        ready#[bank] = U1(valid != 0 and left == 0 and right == 0)
+      }
+      mut a:Unsigned(bits=std.clog2(C.completions + 1)) = 0
+      mut d:Unsigned(bits=std.clog2(C.completions + 1)) = 0
+      for j in 0..<C.completions {
+        a += written#[j] & U1(codes[j] == 2*id)
+        d += written#[j] & U1(codes[j] == 2*id + 1)
+      }
+      if flush != 0 or (pop and row == r) {
+        valid = 0
+      } elif enq#[bank] != 0 and dest[bank] == id {
+        valid = 1
+        left  = initialA[bank]
+        right = initialB[bank]
+      } elif valid != 0 {
+        left  = (left - a)#[0..<k]
+        right = (right - d)#[0..<k]
+      }
+    }
+  }
+  // Stock allowEnqueue is registered and grants credits for dispatch
+  // before counting this cycle's retiring entries.
+  const after = (head + released)%n
+  room = U1(flush != 0 or used + before <= n - w)
+  used = if flush != 0 { 0 } else { (used + before - released)#[0..<std.clog2(n + 1)] }
+  head = after
+  tail = if flush != 0 { after } else { (tail + before)%n }
+}

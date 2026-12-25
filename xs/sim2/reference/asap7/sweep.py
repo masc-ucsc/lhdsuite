@@ -2,6 +2,7 @@
 import argparse
 import csv
 import gzip
+import json
 import os
 import shutil
 import subprocess
@@ -65,12 +66,47 @@ def build(work, profile, livehd, lhd, jobs):
     report.collect(folder, work / "mem", "WideSystem.WideSystem")
 
 
+def check_ports(folder, profile):
+    """Check the logical RF interface and the per-instruction ROB ownership table."""
+    cfg = PROFILES[profile]
+    banks = cfg.get("intBanks", 4)
+    depth = cfg.get("intPregs", 224) // banks
+    rob = cfg.get("robSize", 160)
+    lanes = 1 if profile == "no_compression" else 2 if profile == "pairs" else 8
+    # Expected read, write and completion counts for these three issue configurations.
+    reads, writes, completions = {
+        "shallow": (10, 7, 9), "deep": (16, 11, 15)
+    }.get(profile, (12, 9, 12))
+    expected = [("rf", depth, 64, reads, writes, reads)] * banks
+    expected.append(("owner", rob * lanes, (rob - 1).bit_length() + 1, completions, 8, 0))
+    actual = []
+    with (folder / "mem").open() as stream:
+        for line in stream:
+            row = json.loads(line)
+            path = row.get("path", "")
+            if ".cpu.back.dp.rf.rows" in path:
+                name = "rf"
+            elif path.endswith(".cpu.back.ring.banks.owner"):
+                name = "owner"
+            else:
+                continue
+            if (row["whole_array_read"] or row["whole_array_write"]
+                    or row["reads"] != row["read_addresses"] or row["writes"] != row["write_addresses"]):
+                raise ValueError(f"{profile}: unexpected array access at {path}")
+            staged = sum(p["address"]["registered"] for p in row["ports"] if p["kind"] == "r")
+            actual.append((name, row["depth"], row["width"], row["reads"], row["writes"], staged))
+    if sorted(actual) != sorted(expected):
+        raise ValueError(f"{profile}: expected {expected}, found {actual}")
+
+
+
 def summarize(work):
     groups = {name: expr for name, _, expr in report.groups(PAIRS)}
     output = csv.writer(sys.stdout, lineterminator="\n")
     output.writerow(["profile", "block", *report.Counts._fields])
     for profile in PROFILES:
         folder = work / profile
+        check_ports(folder, profile)
         tree, _ = report.collect(folder / "pyrope", folder / "mem", "WideSystem.WideSystem")
         for name in BLOCKS:
             output.writerow([profile, name, *report.measure(tree, groups[name])])

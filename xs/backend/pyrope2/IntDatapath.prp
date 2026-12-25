@@ -3,44 +3,8 @@ const cfg     = import("../../common/pyrope2/XSConfig")
 const u       = import("IntUop")
 const execute = import("IntExecute.IntExecute")
 
-// RegfileBank interleaves successive physical tags. Read addresses for
-// issued instructions are already captured in pipeOps. Keep the LSU and
-// retirement reads distinct from execution reads until port arbitration.
-mod Bank<C, I>(
-  address:Unsigned(bits=C.wbPorts*C.tagBits),
-  clock:Clock,
-  data:Unsigned(bits=C.wbPorts*64),
-  enable:Unsigned(bits=C.wbPorts),
-  issue:[C.exus]u.Op<C>,
-  loadTags:Unsigned(bits=C.loads*C.tagBits),
-  ordered:u.Op<C>,
-  storeTags:[C.storePipes]order.Tag<C>,
-  vectorBase:u.Tag<C>,
-) -> (a:[C.exus]U64@[], b:[C.exus]U64@[], loads:[C.loads]U64@[], stores:[C.storePipes]order.Data@[], vector:U64@[], x:U64@[], y:U64@[]) {
-  comptime const banks = C.intBanks
-  comptime const depth = C.intPregs/banks
-  reg rows:[depth]U64 = nil
-  for j in 0..<C.exus {
-    a[j] = rows[(issue[j].a/banks)%depth]
-    b[j] = rows[(issue[j].b/banks)%depth]
-  }
-  for j in 0..<C.loads {
-    const tag = loadTags#[j*C.tagBits..+C.tagBits]
-    loads[j] = rows[(tag/banks)%depth]
-  }
-  for j in 0..<C.storePipes {
-    stores[j] = (base=rows[(storeTags[j].base/banks)%depth], data=rows[(storeTags[j].data/banks)%depth])
-  }
-  x      = rows[(ordered.a/banks)%depth]
-  y      = rows[(ordered.b/banks)%depth]
-  vector = rows[(vectorBase/banks)%depth]
-  for j in 0..<C.wbPorts {
-    const tag = address#[j*C.tagBits..+C.tagBits]
-    if enable#[j] != 0 and tag%banks == I {
-      rows[(tag/banks)%depth] = data#[j*64..+64]
-    }
-  }
-}
+const file = import("IntRegFile.IntRegFile")
+const port = import("IntRead.Port")
 
 // Integer busy table. A completion wakes
 // dependents for selection now. They read the updated file after the edge.
@@ -49,24 +13,32 @@ pub mod IntDatapath<C=cfg.standard>(
   clock:Clock,
   fire:Unsigned(bits=C.renameWidth),
   flush:U1,
+  head:u.Index<C>,
   issue:[C.exus]u.Issue<C>,
-  loadTags:Unsigned(bits=C.loads*C.tagBits),
+  loadTags:[C.loads]u.Operand<C>,
   loads:[C.loads]u.Result<C>,
   ops:[C.renameWidth]u.Op<C>,
   ordered:u.Issue<C>,
   reset:Reset,
   serial:u.Result<C>,
-  storeTags:[C.storePipes]order.Tag<C>,
-  vectorBase:u.Tag<C>,
+  storeAddr:[C.storePipes]u.Operand<C>,
+  storeData:[C.storePipes]u.Operand<C>,
+  vector:u.Operand<C>,
 ) -> (
+  addrGrant:Unsigned(bits=C.storePipes)@[],
   block:Unsigned(bits=C.alus)@[],
   busy:Unsigned(bits=C.intPregs)@[],
+  dataGrant:Unsigned(bits=C.storePipes)@[],
+  granted:Unsigned(bits=C.exus)@[],
+  loadGrant:Unsigned(bits=C.loads)@[],
   loadValues:[C.loads]U64@[],
   orderedA:U64@[],
   orderedB:U64@[],
+  orderedReady:U1@[],
   pending:Unsigned(bits=C.intPregs)@[],
   reserve:Unsigned(bits=C.alus)@[],
   storeValues:[C.storePipes]order.Data@[],
+  vectorReady:U1@[],
   vectorValue:U64@[],
   wb:[C.exus]u.Result<C>@[],
 ) {
@@ -77,49 +49,97 @@ pub mod IntDatapath<C=cfg.standard>(
   reg pipeOps:[C.exus]u.Op<C> = nil
   mut left:[C.exus]U64  = 0
   mut right:[C.exus]U64 = 0
-  orderedA    = 0
-  orderedB    = 0
-  vectorValue = 0
-  loadValues  = 0
-  for j in 0..<C.storePipes {
-    storeValues[j] = (base=0, data=0)
+  wire read:Unsigned(bits=C.rdPorts*banks*C.rowBits) = nil
+  const rf = file<C>(address, clock, data, enable, read)
+  mut rows:Unsigned(bits=C.rdPorts*banks*C.rowBits) = 0
+  mut allow:Unsigned(bits=C.exus)                   = (1 << C.exus) - 1
+  const none:u.Operand<C> = (slot=0, tag=0, valid=0)
+  // The serialized unit uses ALU0. A speculative vector base may use
+  // the last ALU's idle A port. Both consumers must still own the slot
+  // on return, including when retirement advanced during the read.
+  reg last:u.Index<C>            = nil
+  reg ahead:u.Index<C>           = nil
+  reg held:U1:[reset_pin=reset]  = 0
+  reg early:U1:[reset_pin=reset] = 0
+  orderedReady = held & U1(last == ordered.op.slot)
+  vectorReady  = early & U1(ahead == vector.slot)
+  last         = ordered.op.slot
+  ahead        = vector.slot
+  const special = ordered.valid != 0
+  const preview = vector.valid != 0 and issue[C.alus - 1].valid == 0 and (C.alus > 1 or !special)
+  mut orderedOk = U1(special)
+  mut vectorOk  = U1(preview)
+  // Default ports 0/2 and 6/8 carry STD and STA alongside ALU A.
+  // 1/3/5 carry ALU B and branch A. At 7/9/11 load, ALU B,
+  // branch B compete in that order before age promotion.
+  for p in 0..<C.rdPorts {
+    comptime const i      = p/2
+    comptime const second = i >= C.split
+    comptime const j      = if second { i - C.split } else { i }
+    comptime const even   = p%2 == 0
+    comptime const ld     = second and !even and j < C.loads
+    comptime const source = if ld { 1 } else { 0 }
+    comptime const side   = source + 1
+    mut req:[3]u.Operand<C> = nil
+    const ex                      = issue[i%C.alus]
+    const br                      = issue[C.alus + j%C.branches]
+    const regular:u.Operand<C>    = (slot=ex.op.slot, tag=if even { ex.op.a } else { ex.op.b }, valid=ex.valid)
+    const serialRead:u.Operand<C> = (slot=ordered.op.slot, tag=if even { ordered.op.a } else { ordered.op.b }, valid=1)
+    const branchRead:u.Operand<C> = (slot=br.op.slot, tag=if second { br.op.b } else { br.op.a }, valid=br.valid)
+    req[source] = if i == 0 and special { serialRead } elif p == 2*(C.alus - 1) and preview { vector } elif i < C.alus { regular } else { none }
+    req[side]   = if even and j < C.storePipes { if second { storeAddr[j%C.storePipes] } else { storeData[j%C.storePipes] } }
+      elif !even and j < C.branches { branchRead }
+      else { none }
+    if ld {
+      req[0] = loadTags[j%C.loads]
+    } else {
+      req[2] = none
+    }
+    const a = port<C>(clock, reset, head, request=req, words=rf.words#[p*banks*64..+banks*64])
+    rows#[p*banks*C.rowBits..+banks*C.rowBits] = a.read
+    if i < C.alus {
+      allow#[i%C.alus] &= a.accepted#[source]
+      if even {
+        left[i%C.alus] = a.values[source]
+      } else {
+        right[i%C.alus] = a.values[source]
+      }
+    }
+    if i == 0 {
+      orderedOk &= a.accepted#[source]
+    }
+    if p == 2*(C.alus - 1) {
+      vectorValue = a.values[source]
+      vectorOk    &= a.accepted#[source]
+    }
+    if ld {
+      loadValues[j%C.loads] = a.values[0]
+      loadGrant#[j%C.loads] = a.accepted#[0]
+    }
+    if even and j < C.storePipes {
+      if second {
+        storeValues[j%C.storePipes].base = a.values[side]
+        addrGrant#[j%C.storePipes]       = a.accepted#[side]
+      } else {
+        storeValues[j%C.storePipes].data = a.values[side]
+        dataGrant#[j%C.storePipes]       = a.accepted#[side]
+      }
+    }
+    if !even and j < C.branches {
+      comptime const k = C.alus + j%C.branches
+      allow#[k] &= a.accepted#[side]
+      if second {
+        right[k] = a.values[side]
+      } else {
+        left[k] = a.values[side]
+      }
+    }
   }
-  for i in 0..<banks {
-    const bank = Bank<C=C, I=i>(address, clock, data, enable, issue=pipeOps, loadTags, ordered=ordered.op, storeTags, vectorBase)
-    if ordered.op.a != 0 and ordered.op.a%banks == i {
-      orderedA = bank.x
-    }
-    if ordered.op.b != 0 and ordered.op.b%banks == i {
-      orderedB = bank.y
-    }
-    if vectorBase != 0 and vectorBase%banks == i {
-      vectorValue = bank.vector
-    }
-    for j in 0..<C.exus {
-      const op = pipeOps[j]
-      if op.a != 0 and op.a%banks == i {
-        left[j] = bank.a[j]
-      }
-      if op.b != 0 and op.b%banks == i {
-        right[j] = bank.b[j]
-      }
-    }
-    for j in 0..<C.loads {
-      const tag = loadTags#[j*C.tagBits..+C.tagBits]
-      if tag != 0 and tag%banks == i {
-        loadValues[j] = bank.loads[j]
-      }
-    }
-    for j in 0..<C.storePipes {
-      const tag = storeTags[j]
-      if tag.base != 0 and tag.base%banks == i {
-        storeValues[j].base = bank.stores[j].base
-      }
-      if tag.data != 0 and tag.data%banks == i {
-        storeValues[j].data = bank.stores[j].data
-      }
-    }
-  }
+  read     = rows
+  orderedA = left[0]
+  orderedB = right[0]
+  granted  = allow
+  early    = vectorOk & (flush ^ 1)
   reg waiting:Unsigned(bits=C.intPregs):[reset_pin=reset] = 0
   comptime const divPort = if C.alus == 1 { 0 } else { 1 }
   mut done:[C.wbPorts]u.Result<C>   = nil
@@ -135,15 +155,20 @@ pub mod IntDatapath<C=cfg.standard>(
     if flush != 0 {
       valid = 0
     } elif ex.block == 0 {
-      valid       = issue[i].valid
-      capture#[i] = issue[i].valid
+      valid       = issue[i].valid & allow#[i]
+      capture#[i] = issue[i].valid & allow#[i]
     }
     if i < C.alus {
-      block#[i]   = ex.block
+      block#[i]   = ex.block | U1(i == 0 and special)
       reserve#[i] = ex.reserve
     }
-    wb[i]   = ex.wb
-    done[i] = ex.wb
+    wb[i] = ex.wb
+    if i < C.alus {
+      done[i%C.alus] = ex.wb
+    }
+    if i == 0 {
+      held = U1(orderedOk != 0 and flush == 0 and ex.reserve == 0 and ex.block == 0)
+    }
   }
   for i in 0..<C.exus {
     if capture#[i] != 0 {
@@ -152,9 +177,11 @@ pub mod IntDatapath<C=cfg.standard>(
   }
   pending = waiting
   for i in 0..<C.loads {
-    done[C.exus + i] = loads[i]
+    done[C.alus + i] = loads[i]
   }
-  done[C.completions] = serial
+  if serial.valid != 0 and serial.dst != 0 and serial.trap == 0 {
+    done[0] = serial
+  }
   mut wake:Unsigned(bits=C.intPregs)          = 0
   mut allocated:Unsigned(bits=C.intPregs)     = 0
   mut tags:Unsigned(bits=C.wbPorts*C.tagBits) = 0

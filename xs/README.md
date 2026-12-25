@@ -52,6 +52,17 @@ Start with [XSConfig](common/pyrope2/XSConfig.prp). The `standard` profile uses 
 
 Use `cfg.params` with equal `decodeWidth`, `renameWidth`, `rabWidth` and `commitWidth`. Set `robSize` to a multiple of that power-of-two width. Configure `intPregs`, `alus`, `branches`, `muls`, `branchEntries` and `issueEntries` independently within the constraints in XSConfig. Branch units share the first queues and multipliers use the last queues. The divider uses ALU1, or ALU0 on a one-ALU build. The predictor defaults to 32 entries, 22-bit tags and targets, and two-bit counters. Set `ubtb=false` to disable it or `ubtbFix=true` for target carry and borrow.
 
+### Integer operand reads
+
+[IntDatapath](backend/pyrope2/IntDatapath.prp) shares 12 read ports
+across six ALUs, three branch units, three load pipes and two store
+address and data pipes. Each port arbitrates independently in each
+of four [register banks](backend/pyrope2/IntRegFile.prp). A contested
+bank uses the ages of requests from two cycles earlier. A failed read
+keeps the operation queued. A granted read sees writes on the same edge.
+The nine write ports serve ALUs and loads. Port counts scale with the
+configured execution units.
+
 ### Retirement groups
 
 [CompressUnit](backend/pyrope2/CompressUnit.prp) groups simple operations
@@ -60,9 +71,12 @@ groups, 283,129 entries and 151,589 pairs. It checks grouping masks and
 boundaries with shared eligibility inputs. The integrated decoder still
 has its own eligibility logic and does not implement every fusion rule.
 
-[The ROB](backend/pyrope2/IntRob.prp) charges one entry at each group
-tail. It checks completion over a whole group and cuts recovery at the
-faulting or redirecting instruction. One scalar store can retire per
+[The ROB](backend/pyrope2/IntRob.prp) allocates one physical entry
+per group. [RobEntries](backend/pyrope2/RobEntries.prp) tracks independent
+completion counts for the former and latter halves in eight banks of
+20 entries each by default. Retirement stays within the current bank row.
+The head handles ordered operations, poison and redirects separately.
+One scalar store can retire per
 cycle. The [rename buffer](backend/pyrope2/RenameBuffer.prp) queues
 destination writes and drains at most `rabWidth` before restoring the
 committed map. The defaults enable `robCompression` and
@@ -70,6 +84,16 @@ committed map. The defaults enable `robCompression` and
 limits groups to pairs. Disabling compression gives one entry per op.
 The default retains up to eight payloads for each logical ROB entry.
 This is costly and still differs from the stock two-slot representation.
+
+To check the integer file, arbiter, ROB pointers and compression against
+the pinned stock RTL, set `NOOP_HOME`, `RTL`, `LHD` and `LIVEHD` and run
+
+```bash
+bash sim2/reference/check_blocks.sh IntegerPair RobPointersPair CompressUnit RenameTable StdFreeList
+```
+
+The [mapping report](sim2/reference/asap7/README.md) lists remaining
+differences between these isolated comparisons and the complete core.
 
 ### Memory subsystem
 

@@ -62,7 +62,8 @@ test Monitor.{name} {{
         return
     print(f'''  d.load=0
   mut done=false
-  tick 4096 {{
+  // Allow the TAGE reset walk before the 4096-cycle guest budget.
+  tick 4609 {{
     d.run=U1(!done)
     step
     if !done {{

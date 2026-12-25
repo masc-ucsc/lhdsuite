@@ -8,18 +8,18 @@ overlap and must not be added to them. Delta means Pyrope minus stock.
 
 | Scope | Stock cells | Pyrope cells | Stock flops | Pyrope flops |
 |---|---:|---:|---:|---:|
-| Fetch, including instruction buffer | 2,174,543 | 597,538 | 175,352 | 32,953 |
-| Backend, execution and memory control | 17,867,433 | 2,211,434 | 1,234,902 | 38,278 |
+| Fetch, including instruction buffer | 2,174,543 | 597,697 | 175,352 | 32,953 |
+| Backend, execution and memory control | 17,867,433 | 2,163,661 | 1,234,902 | 42,376 |
 | L1I | 178,601 | 88,789 | 17,907 | 3,837 |
-| L1D | 934,085 | 216,165 | 92,212 | 5,887 |
-| Private L2 | 1,906,706 | 659,512 | 210,482 | 42,942 |
-| Remaining tile logic | 55,538 | 11,910 | 3,769 | 226 |
-| **Tile** | **23,116,906** | **3,785,348** | **1,734,624** | **124,123** |
+| L1D | 934,085 | 216,222 | 92,212 | 5,887 |
+| Private L2 | 1,906,706 | 654,736 | 210,482 | 42,942 |
+| Remaining tile logic | 55,538 | 11,956 | 3,769 | 226 |
+| **Tile** | **23,116,906** | **3,733,061** | **1,734,624** | **128,221** |
 
 Cells include DFFs, latches (297 stock, zero Pyrope) and combinational
 standard cells. Both counts exclude memory macros. The
 [LiveHD inventory](../memories/README.md) accounts for 520 stock RAMs
-(26,906,206 bits) and 701 Pyrope RAMs (23,451,824 bits). We verify the
+(26,906,206 bits) and 702 Pyrope RAMs (23,463,344 bits). We verify the
 multiset of depth and width at every owner path. This includes small
 multiport arrays that may require replication or registers in silicon.
 Combinational array views remain logic. Debug and performance hardware
@@ -34,11 +34,12 @@ might omit. The Pyrope host has 512 words.
 ## Where to investigate
 
 1. Separate instrumentation and storage choices in the ROB before adding
-   hardware. Its subtrees differ by 5,888,676 cells. Before optimization,
+   hardware. Its subtrees differ by 5,837,213 cells. Before optimization,
    the stock Rob module itself has 298,000 register bits, including 162,720
    with the `robEntryDebug` prefix, 84,000 with `debug` and 24,640 with
    `dt`. These are input RTL counts and cannot be subtracted from mapped
-   flops. Pyrope puts 651,520 bits in 24 opaque ROB arrays. Similar storage
+   flops. Pyrope uses 24 opaque arrays for 651,520 payload bits and one more
+   for 11,520 ownership bits. Similar storage
    differences apply to FTQ and store queues.
 2. Compare issue, operand delivery and writeback by execution region.
    The three stock physical register files alone use 1,836,616 cells.
@@ -46,9 +47,9 @@ might omit. The Pyrope host has 512 words.
    and its vector unit lives under commit. Blank peers indicate no isolated
    counterpart. Compare the combined Execution row first.
 3. Trace L2 miss handlers, protocol channels, prefetch and refill occupancy,
-   then L1D misses and load replay. Private L2 differs by 1,247,194 cells
+   then L1D misses and load replay. Private L2 differs by 1,251,970 cells
    despite similar total memory capacity. In the opposite direction, its
-   four Pyrope directories together use 461,612 more cells. Each retains
+   four Pyrope directories together use 457,284 more cells. Each retains
    an 8,192-bit resettable validity vector beside metadata.
 4. Compare TAGE training buffers and response staging. Replacing the
    per-row warm and seen bits with a shared reset walk reduced the
@@ -81,29 +82,48 @@ measure IPC or validate the nondefault profiles against Chisel.
 | TAGE entries per table | 2,048 | 4,096 | 8,192 |
 | IBuffer slots / write banks | 40 / 2 | 48 / 4 | 64 / 8 |
 
-* ROB cells span 227,209 to 303,705 with full compression. At 160
+* ROB cells span 262,181 to 370,150 with full compression. At 160
   entries, the separate `pairs` and `no_compression` runs cut the
-  payload to 161,600 and 80,480 bits from 651,520. Compare the stock
+  array capacity to 164,480 and 81,920 bits from 663,040. Compare the stock
   per-entry fields and instrumentation before interpreting these gaps.
-* The integer region spans 387,001 to 665,694 cells. At fixed capacity
-  `single` uses 496,202 cells vs 507,424 with four interleaved banks.
+* The integer region spans 393,947 to 701,356 cells. At fixed capacity
+  `single` uses 504,675 cells vs 527,349 with four interleaved banks.
   The default now matches the four banks of 56 registers. The stock
-  register file maps to logic. Each Pyrope RAM has 28 read and 13
-  write ports vs 12 and 9 in the stock interface. Operand arbitration
-  and registered addresses are still needed. Even at VLEN 256 the
-  vector unit reaches only 397,886 cells. There is no standalone FP
+  register file maps to logic. Each Pyrope bank now has 12 registered
+  read addresses and nine writes, down from 28 and 13. The summary checks
+  the port counts and address staging for every configuration. Even at
+  VLEN 256 the vector unit reaches only 357,238 cells. There is no standalone FP
   issue region to resize.
 * Eight to 32 miss slots move the DCache miss queue from 9,060 to
-  35,901 cells, but L2 only moves from 638,306 to 702,210. The
+  35,933 cells, but L2 only moves from 634,202 to 702,210. The
   `halfsets` profile halves L1D and L2 sets. The `twice` profile
-  doubles L1D ways and L2 sets. L2 then uses 1,114,572 cells, still
+  doubles L1D ways and L2 sets. L2 then uses 1,114,164 cells, still
   below the 1,906,706 stock cells at normal capacity.
 * TAGE doubles its RAM bits at each step but its flops only rise
   from 5,241 to 5,499. The `steering` run changes just IBuffer write
   banks from four to eight. Cells drop to 146,662 with identical
   storage. The stock configuration keeps four.
 
-## Previous checkpoint
+## Integer and ROB changes
+
+The baseline is lhdsuite `ac4f1c7d`. The comparison holds the stock RTL
+and opaque-memory mapping policy fixed. Counts include compiler changes.
+
+| Scope | Previous cells | Current cells | Stock cells | Previous flops | Current flops | Stock flops |
+|---|---:|---:|---:|---:|---:|---:|
+| Integer region | 507,424 | 527,349 | 2,814,239 | 2,815 | 5,343 | 271,923 |
+| ROB | 263,238 | 314,701 | 6,151,914 | 2,864 | 4,318 | 290,420 |
+
+Arbitration now controls which instructions leave the issue queues. Link
+writes still share ALUs. The stock register cache and full bypass network
+remain to be matched. Eight ROB banks track the two halves of each entry.
+Expanded instruction records still dominate the Pyrope ROB arrays. The
+pointer test checks the wrappers separately. Selective recovery of younger
+entries in the integrated pipeline remains open.
+
+See the [retirement comparison](../../ipc/README.md) for the timing impact.
+
+## Earlier queue and directory checkpoint
 
 The baseline is lhdsuite `7df91b6f`, the updated design is `dc5c9b67`.
 Both use the same flow. The load queues merge violations by entry before
@@ -124,7 +144,7 @@ exercise simultaneous violations and a same-way invalidation and refill.
 ## Reproduce
 
 Use the stock DefaultConfig at XiangShan `d42c05513be1`, LiveHD
-`36e28ea9c`, and Yosys 0.60+95 (`991e70489`) with slang and ABC.
+`7ce2b7eea`, and Yosys 0.60+95 (`991e70489`) with slang and ABC.
 Run from `lhdsuite/xs` with the stock split RTL directory in `RTL`,
 the LiveHD checkout in `LIVEHD` and `lhd` on PATH. Use scratch space
 with several GB free. The ROB mapping dominates runtime.
