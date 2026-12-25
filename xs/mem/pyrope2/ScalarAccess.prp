@@ -1,3 +1,4 @@
+const alu = import("../../../chipyard/pyrope2/AMOALU.AMOALU")
 const cmd = import("../../cache/pyrope2/MemoryOp")
 
 // AtomicsUnit serializes these operations. One request carries the command
@@ -33,19 +34,35 @@ pub comb extend(f:U3, readData:U64) -> (loaded:U64) {
 
 // The external data port uses a byte address and right-justified data.
 // A transfer completes on request && ready. Faulted stores have no effect.
-pub type Request = (address:U64, command:U5, store:U1, size:U2, data:U64)
-pub comb access<C>(a:U64, addressed:U1=0, b:U64, readData:U64, x:U32) -> (legal:U1, loaded:U64, misaligned:U1, req:Request) {
+pub type Request = (compare:U64, address:U64, command:U5, store:U1, size:U2, data:U64)
+pub comb access<C>(a:U64, addressed:U1=0, b:U64, compare:U64=0, readData:U64, x:U32) -> (legal:U1, loaded:U64, misaligned:U1, req:Request) {
   const op      = x#[0..+7]
   const f       = x#[12..+3]
   const store   = op == 0x23
-  const amo     = atomic(code=x#[27..+5])
-  const rmw     = op == 0x2f and C.hasA and (f == 2 or f == 3) and amo != 0 and (amo != cmd.lr or x#[20..+5] == 0)
+  const cas     = C.hasZacas and x#[27..+5] == 5
+  const amo     = if !cas { atomic(code=x#[27..+5]) } elif f == 0 { cmd.casB } elif f == 1 { cmd.casH } elif f == 2 { cmd.casW } else { cmd.casD }
+  const narrow  = f < 2 and C.hasZabha and amo != cmd.lr and amo != cmd.sc
+  const rmw     = op == 0x2f and C.hasA and (f == 2 or f == 3 or narrow) and amo != 0 and (amo != cmd.lr or x#[20..+5] == 0)
   const command = if rmw { amo } elif store { cmd.store } else { cmd.load }
   const offset  = if rmw or (store and addressed != 0) { 0 } elif store { (x#[25..+7] << 5) | x#[7..+5] } else { x#[20..+12] }
   const addr    = (a + offset#sext[0..+12])#[0..+64]
   const size    = f#[0..+2]
   legal      = U1((op == 3 and f != 7) or (store and f < 4) or rmw)
   misaligned = U1((addr & ((1 << size) - 1)) != 0)
-  req        = (address=addr, command=command, store=U1(store or (rmw and amo != cmd.lr)), size=size, data=b)
+  req        = (compare=compare, address=addr, command=command, store=U1(store or (rmw and amo != cmd.lr)), size=size, data=b)
   loaded     = extend(f, readData)
+}
+
+// Both cache and harness present the addressed lane at bit zero. Extend
+// subwords before the ALU comparison and mask the write at the owner.
+pub comb modify(mem:Request, prior:U64) -> (allow:Bool, value:U64) {
+  const narrow      = mem.size < 2
+  const unsignedCmp = mem.command == cmd.minU or mem.command == cmd.maxU
+  const mode        = (U1(unsignedCmp) << 2) | mem.size
+  const lhs         = if narrow { extend(f=mode, readData=prior) } else { prior }
+  const rhs         = if narrow { extend(f=mode, readData=mem.data) } else { mem.data }
+  const cas         = mem.command >= cmd.casW and mem.command <= cmd.casB
+  const mask        = (1 << (8 << mem.size)) - 1
+  allow = !cas or ((prior ^ mem.compare) & mask) == 0
+  value = alu<64>(io_cmd=mem.command, io_lhs=lhs, io_rhs=rhs, io_mask=if mem.size == 2 { 15 } else { 255 })
 }

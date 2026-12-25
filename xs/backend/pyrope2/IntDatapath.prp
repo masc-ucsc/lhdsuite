@@ -28,6 +28,7 @@ pub mod IntDatapath<C=cfg.standard>(
   addrGrant:Unsigned(bits=C.storePipes)@[],
   block:Unsigned(bits=C.alus)@[],
   busy:Unsigned(bits=C.intPregs)@[],
+  compare:U64@[],
   dataGrant:Unsigned(bits=C.storePipes)@[],
   granted:Unsigned(bits=C.exus)@[],
   loadGrant:Unsigned(bits=C.loads)@[],
@@ -61,7 +62,21 @@ pub mod IntDatapath<C=cfg.standard>(
   reg ahead:u.Index<C>           = nil
   reg held:U1:[reset_pin=reset]  = 0
   reg early:U1:[reset_pin=reset] = 0
-  orderedReady = held & U1(last == ordered.op.slot)
+  // Borrow the serial B port for one extra read on CAS. A rejected grant
+  // retries that read. Keep the value across a cache miss on the same slot.
+  reg reading:U1:[reset_pin=reset]  = 0
+  reg captured:U1:[reset_pin=reset] = 0
+  reg expected:U64                  = nil
+  const same        = last == ordered.op.slot
+  const receive     = held != 0 and same
+  const cas         = C.hasZacas and ordered.valid != 0 and (ordered.op.inst.x & 0xf800007f) == 0x2800002f
+  const readCompare = receive and reading != 0
+  const have        = cas and same and (captured != 0 or readCompare)
+  const first       = cas and !have
+  compare      = expected
+  captured     = U1(have and flush == 0)
+  reading      = U1(first)
+  orderedReady = U1(receive and reading == 0 and !first)
   vectorReady  = early & U1(ahead == vector.slot)
   last         = ordered.op.slot
   ahead        = vector.slot
@@ -84,7 +99,11 @@ pub mod IntDatapath<C=cfg.standard>(
     const ex                      = issue[i%C.alus]
     const br                      = issue[C.alus + j%C.branches]
     const regular:u.Operand<C>    = (slot=ex.op.slot, tag=if even { ex.op.a } else { ex.op.b }, valid=ex.valid)
-    const serialRead:u.Operand<C> = (slot=ordered.op.slot, tag=if even { ordered.op.a } else { ordered.op.b }, valid=1)
+    const serialRead:u.Operand<C> = (
+      slot=ordered.op.slot,
+      tag=if even { ordered.op.a } elif first { ordered.op.compare } else { ordered.op.b },
+      valid=1,
+    )
     const branchRead:u.Operand<C> = (slot=br.op.slot, tag=if second { br.op.b } else { br.op.a }, valid=br.valid)
     req[source] = if i == 0 and special { serialRead } elif p == 2*(C.alus - 1) and preview { vector } elif i < C.alus { regular } else { none }
     req[side]   = if even and j < C.storePipes { if second { storeAddr[j%C.storePipes] } else { storeData[j%C.storePipes] } }
@@ -138,8 +157,11 @@ pub mod IntDatapath<C=cfg.standard>(
   read     = rows
   orderedA = left[0]
   orderedB = right[0]
-  granted  = allow
-  early    = vectorOk & (flush ^ 1)
+  if readCompare {
+    expected = right[0]
+  }
+  granted = allow
+  early   = vectorOk & (flush ^ 1)
   reg waiting:Unsigned(bits=C.intPregs):[reset_pin=reset] = 0
   comptime const divPort = if C.alus == 1 { 0 } else { 1 }
   mut done:[C.wbPorts]u.Result<C>   = nil

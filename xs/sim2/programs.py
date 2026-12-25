@@ -101,10 +101,10 @@ if __name__ == '__main__':
         'oooSmall': 'cfg.small',
         'ooo256': ('cfg.params(vlen=256,loadSpeculation=false,storeSets=false,decodeWidth=4,renameWidth=4,commitWidth=4,rabWidth=4,'
                    'alus=4,branches=2,muls=1,intPregs=80,robSize=40,branchEntries=6,issueEntries=8)'),
-        'oooBase': 'cfg.params(ubtb=false,hasH=false,hasM=false,hasVPU=false,hasC=false,hasA=false)',
+        'oooBase': 'cfg.params(ubtb=false,hasH=false,fLen=0,hasB=false,hasZbc=false,hasZbkb=false,hasZbkx=false,hasZicond=false,hasZimop=false,hasM=false,hasVPU=false,hasC=false,hasA=false)',
         'standard': 'cfg.standard',
         'wide': 'cfg.params(vlen=256)',
-        'base': 'cfg.params(hasH=false,hasM=false,hasVPU=false,hasC=false,hasA=false)',
+        'base': 'cfg.params(hasH=false,fLen=0,hasB=false,hasZbc=false,hasZbkb=false,hasZbkx=false,hasZicond=false,hasZimop=false,hasM=false,hasVPU=false,hasC=false,hasA=false)',
     }[profile]
     ooo = profile.startswith('ooo')
     module = 'WideSystem' if ooo else 'XSSystem'

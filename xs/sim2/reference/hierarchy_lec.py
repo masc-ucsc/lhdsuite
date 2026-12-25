@@ -14,6 +14,7 @@ import hierarchy_blocks as blocks
 import ifu_swap
 import lec_blocks
 import lsu_swap
+import rename_swap
 
 INSTANCE = re.compile(r"^  (\w+) (\w+) \(\n(.*?)^  \);", re.M | re.S)
 PORT = re.compile(r"^    \.(\w+)\s*\((.*?)\),?\s*(?=^    \.|\Z)", re.M | re.S)
@@ -98,7 +99,9 @@ PATHS = {
 
 
 INTACT = {"Alu", "BranchUnit", "Ifu", "IBuffer", "NewLoadUnit"}
-REPLACEMENTS = {"AluDataModule", "BranchModule", "VTypeGen", "IfuUncacheUnit", "RvcExpander", "VSetFuncUnit", *lsu_swap.STAGES}
+FLI = ("FliHTable", "FliSTable", "FliDTable")
+PATHS["I2F"] = FLI
+REPLACEMENTS = {*FLI, "AluDataModule", "BranchModule", "VTypeGen", "IfuUncacheUnit", "RvcExpander", "VSetFuncUnit", *lsu_swap.STAGES}
 
 
 def compiled_adapter(work, name, lhd, stock, source, pins, entry=None):
@@ -135,7 +138,12 @@ def compiled_adapter(work, name, lhd, stock, source, pins, entry=None):
 
 def swap(rtl, work, name, lhd):
     stock = (rtl / f"{name}.sv").read_text()
-    if name.startswith("TwoLevelRRArbiter_"):
+    if name in rename_swap.TABLES + rename_swap.LISTS:
+        body = rename_swap.emit(work, name, stock, lhd)
+    elif name in FLI:
+        body = compiled_adapter(work, name, lhd, stock, lec_blocks.HERE / "FliCheck.prp",
+                                dict(src="src", value="out"), name)
+    elif name.startswith("TwoLevelRRArbiter_"):
         body = blocks.probe_arbiter(work, name, stock, rtl, lhd, compiled_adapter)
     elif name.startswith("SnapshotGenerator"):
         body = blocks.snapshot(name, work, stock, lhd, compiled_adapter)
@@ -179,11 +187,17 @@ def swap(rtl, work, name, lhd):
     return stock, body, []
 
 
-def assemble(rtl, work, root, lhd, focused=False, extended=False, cut_icache=False):
+def assemble(rtl, work, root, lhd, focused=False, extended=False, cut_icache=False, full_rename=False, fp_literals=False):
     """Keep one definition per type, but give each cut instance its own pins."""
     modules = {}
     paths = PATHS | blocks.PATHS
     replacements = REPLACEMENTS | blocks.SWAPS
+    if fp_literals:
+        paths["ExeUnitImp_4"] = ("Alu", "I2F")
+    if full_rename or root in rename_swap.TABLES or root == "RenameTableWrapper":
+        replacements.update(rename_swap.TABLES + rename_swap.LISTS)
+        paths["Rename"] = (*blocks.FREE, "RenameTableWrapper")
+        paths["RenameTableWrapper"] = rename_swap.TABLES
     if extended:
         paths.update(blocks.PARENTS)
         if cut_icache:
@@ -297,7 +311,7 @@ def check(args, name, focused=False, mutate=None):
         label += "-state-mutated" if mutate is STATE_MUTATIONS else "-mutated"
     work = args.work / label
     work.mkdir()
-    count = assemble(args.rtl, work, name, args.lhd, focused, args.extended, args.cut_icache)
+    count = assemble(args.rtl, work, name, args.lhd, focused, args.extended, args.cut_icache, args.full_rename, args.fp_literals)
     if mutate:
         path = work / "impl.sv"
         net = mutate[name]
@@ -349,7 +363,7 @@ def check(args, name, focused=False, mutate=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", type=Path)
-    supported = set(CASES) | set(PATHS) | REPLACEMENTS | set(blocks.PATHS) | blocks.SWAPS | set(blocks.FREE)
+    supported = set(rename_swap.TABLES) | {"RenameTableWrapper"} | set(CASES) | set(PATHS) | REPLACEMENTS | set(blocks.PATHS) | blocks.SWAPS | set(blocks.FREE)
     parser.add_argument("cases", nargs="*", help=", ".join(sorted(supported)))
     parser.add_argument("--rtl", type=Path, required=True, help="Unmodified split MinimalConfig or DefaultConfig RTL")
     parser.add_argument("--lhd", default=os.getenv("LHD", "lhd"))
@@ -365,11 +379,15 @@ def main():
                         help="Include rename, dispatch and L1 cache paths inside their parent interfaces")
     parser.add_argument("--cut-icache", action="store_true",
                         help="Keep the original ICache boundary with extended backend and memory paths")
+    parser.add_argument("--fp-literals", action="store_true", help="Replace all three FLI tables under ExeUnitImp_4")
+    parser.add_argument("--full-rename", action="store_true", help="Substitute all four complete RATs and free lists")
     parser.add_argument("--state-mutations", action="store_true", help="Invert fetch MMIO, corrected tag enable and snapshot dequeue")
     parser.add_argument("--cache-mutations", action="store_true", help="Also invert ICache allocation and Slice probe enqueue")
     parser.add_argument("--wiring", action="store_true", help="Also round-trip the XSCore interconnect through Pyrope")
     parser.add_argument("--mutations", action="store_true", help="Require six control faults to refute, plus the scoreboard fault if Dispatch is selected")
     args = parser.parse_intermixed_args()
+    if args.full_rename and args.state_mutations:
+        parser.error("Snapshot mutations need the original snapshot boundary")
     if args.cut_icache and not args.extended:
         parser.error("--cut-icache requires --extended")
     if min(v for v in (args.jobs, args.bound, args.budget) if v is not None) < 1:

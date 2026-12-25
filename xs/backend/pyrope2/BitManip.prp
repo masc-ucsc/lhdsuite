@@ -1,0 +1,100 @@
+// RV64 R, I and shift-immediate forms from the XiangShan decoder.
+// Map to the existing integer ALU wherever the reference uses that unit.
+pub comb decode<C>(x:U32) -> (carryless:Bool, count:Bool, fn:U7, mop:Bool, permute:Bool, valid:Bool) {
+  const r        = x & 0xfe00707f
+  const i        = x & 0xfff0707f
+  const s        = x & 0xfc00707f
+  const f        = x#[12..+3]
+  const word     = x#[3] != 0
+  const shiftAdd = (x & 0xfe001077) == 0x20000033 and f != 0
+  const rotate   = r == 0x60001033 or r == 0x60005033 or r == 0x6000103b or r == 0x6000503b or s == 0x60005013 or r == 0x6000501b
+  // Reserve 127 as the invalid function. Zero encodes SLLI.UW.
+  fn = 127
+  if C.hasB {
+    if shiftAdd {
+      fn = 0x28 + (f - 2) + U1(!word)
+    } elif rotate {
+      fn = if word { 28 + x#[14] } else { 8 + (x#[14] << 1) }
+    } elif r == 0x0800003b {
+      fn = 0x20
+    } elif s == 0x0800101b {
+      fn = 0
+    } elif r == 0x40007033 or r == 0x40006033 or r == 0x40004033 {
+      fn = if f == 7 { 0x41 } elif f == 6 { 0x43 } else { 0x45 }
+    } elif (x & 0xfe00407f) == 0x0a004033 {
+      fn = 0x34 | (f#[0..+2] ^ 3)
+    } elif i == 0x60401013 or i == 0x60501013 {
+      fn = if x#[20] == 0 { 0x48 } else { 0x4a }
+    } elif i == 0x0800403b {
+      fn = 0x4b
+    } elif i == 0x28705013 {
+      fn = 0x46
+    } elif i == 0x6b805013 {
+      fn = 0x51
+    } elif r == 0x48001033 or s == 0x48001013 {
+      fn = 2
+    } elif r == 0x28001033 or s == 0x28001013 {
+      fn = 3
+    } elif r == 0x68001033 or s == 0x68001013 {
+      fn = 4
+    } elif r == 0x48005033 or s == 0x48005013 {
+      fn = 6
+    }
+  }
+  if C.hasZbkb {
+    if r == 0x08004033 {
+      fn = 0x52
+    } elif r == 0x0800403b {
+      fn = 0x4b
+    } elif r == 0x08007033 {
+      fn = 0x49
+    } elif i == 0x68705013 {
+      fn = 0x50
+    }
+  }
+  if C.hasZicond and (r == 0x0e005033 or r == 0x0e007033) {
+    fn = if f == 5 { 0x70 } else { 0x72 }
+  }
+  count     = C.hasB and (x & 0xffc07077) == 0x60001013 and x#[20..+2] != 3
+  carryless = C.hasZbc and (x & 0xfe00407f) == 0x0a000033 and f != 0
+  permute   = C.hasZbkx and (r == 0x28002033 or r == 0x28004033)
+  mop       = C.hasZimop and ((x & 0xb3c0707f) == 0x81c04073 or (x & 0xb200707f) == 0x82004073)
+  valid     = fn != 127 or count or carryless or permute or mop
+}
+
+pub comb countBits(a:U64, kind:U2, word:Bool) -> (value:U7) {
+  const limit = if word { 32 } else { 64 }
+  mut leading:U7  = limit
+  mut trailing:U7 = limit
+  mut pop:U7      = 0
+  for j in 0..<64 {
+    if j < limit and a#[j] != 0 {
+      leading = (limit - j - 1)#[0..+7]
+      if pop == 0 {
+        trailing = j
+      }
+      pop += 1
+    }
+  }
+  value = if kind == 0 { leading } elif kind == 1 { trailing } else { pop }
+}
+
+pub comb multiply(a:U64, b:U64, f:U3) -> (value:U64) {
+  mut product:U128 = 0
+  for j in 0..<64 {
+    if b#[j] != 0 {
+      product = product ^ (a << j)
+    }
+  }
+  value = if f == 1 { product#[0..+64] } elif f == 2 { product#[63..+64] } else { product#[64..+64] }
+}
+
+pub comb crossbar<N>(a:U64, b:U64) -> (value:U64) {
+  value = 0
+  for j in 0..<(64/N) {
+    const index = b#[j*N..+N]
+    if index < 64/N {
+      value#[j*N..+N] = a#[(index*N)#[0..+6]..+N]
+    }
+  }
+}

@@ -9,7 +9,7 @@ pub type Tag<C>     = Unsigned(bits=C.tagBits)
 pub type Index<C>   = Unsigned(bits=C.opBits)
 pub type Inst       = (pc:U64, x:U32, rvc:U1, fault:U1, offset:U8, ftq:U16, predTaken:U1, predicted:U64)
 pub type Decode     = (inst:Inst, rs1:U5, rs2:U5, rd:U5, unit:U3)
-pub type Op<C>      = (inst:Inst, rd:U5, unit:U3, a:Tag<C>, b:Tag<C>, dst:Tag<C>, slot:Index<C>)
+pub type Op<C>      = (inst:Inst, rd:U5, unit:U3, a:Tag<C>, b:Tag<C>, compare:Tag<C>, dst:Tag<C>, slot:Index<C>)
 pub type Operand<C> = (valid:U1, tag:Tag<C>, slot:Index<C>)
 pub type Issue<C>   = (valid:U1, op:Op<C>)
 pub type Result<C>  = (valid:U1, slot:Index<C>, dst:Tag<C>, value:U64, next:U64, redirect:U1, taken:U1, trap:U1, cause:U64, tval:U64)
@@ -18,6 +18,11 @@ pub type Retire<C>  = (valid:U1, pc:U64, x:U32, rd:U5, dst:Tag<C>, value:U64)
 
 // Decode source-use bits before reading the RAT. Immediate fields must
 // never create dependencies on the register that happens to share a number.
+pub comb vectorMemory(x:U32) -> (active:Bool) {
+  const f = x#[12..+3]
+  active = (x#[0..+7] == 7 or x#[0..+7] == 39) and (f == 0 or f >= 5)
+}
+
 pub comb decode(inst:Inst) -> (d:Decode) {
   const x          = inst.x
   const op         = x#[0..+7]
@@ -32,17 +37,43 @@ pub comb decode(inst:Inst) -> (d:Decode) {
   const hyper      = op == 0x73 and f == 4
   const sys        = op == 0x73 and f#[0..+2] != 0
   const memory     = op == 3 or op == 0x23 or op == 0x2f
-  const vecMem     = op == 7 or op == 39
-  const srcA       = regOp or op == 0x13 or op == 0x1b or op == 0x63 or op == 0x67 or memory or vecMem or scalarSrc or (sys and f < 4) or hyper
+  const vecMem     = vectorMemory(x)
+  const fn         = x#[27..+5]
+  const fromX      = op == 0x53 and (fn == 26 or (fn == 30 and x#[20..+5] == 0))
+  const toX        = op == 0x53 and (fn == 20 or fn == 24 or fn == 28)
+  const srcA       = regOp
+    or op == 0x13
+    or op == 0x1b
+    or op == 0x63
+    or op == 0x67
+    or memory
+    or op == 7
+    or op == 39
+    or fromX
+    or scalarSrc
+    or (sys and f < 4)
+    or hyper
   const srcB       = (hyper and x#[25] != 0) or regOp or op == 0x63 or op == 0x23 or op == 0x2f or (vecMem and x#[26..+2] == 2) or (
       vset and x#[25..+7] == 64
     )
-  const writes     = arithmetic or jump or op == 3 or op == 0x2f or sys or (hyper and x#[25] == 0) or vset or scalarDest
+  const writes     = arithmetic or jump or op == 3 or op == 0x2f or sys or (hyper and x#[25] == 0) or vset or scalarDest or toX or (
+      hyper and x#[31] != 0
+    )
   const unit       = if inst.fault != 0 { ordered }
     elif jump or op == 0x63 { branch }
     elif mult { if f < 4 { multiply } else { divide } }
     elif op == 3 and f != 7 { load }
     elif arithmetic { alu }
     else { ordered }
-  d = (inst=inst, unit=unit, rs1=if srcA { x#[15..+5] } else { 0 }, rs2=if srcB { x#[20..+5] } else { 0 }, rd=if writes { x#[7..+5] } else { 0 })
+  d = (
+    inst=inst,
+    unit=unit,
+    rs1=if srcA { x#[15..+5] } else { 0 },
+    rs2=if srcB { x#[20..+5] } else { 0 },
+    rd=if writes {
+      x#[7..+5]
+    } else {
+      0
+    },
+  )
 }

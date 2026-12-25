@@ -87,7 +87,6 @@ filegroup(
     name = "accelerator",
     srcs = ACCELERATOR + [
         "//chipyard:pyrope2",
-        "//rocket:pyrope2",
     ],
     visibility = ["//visibility:public"],
 )

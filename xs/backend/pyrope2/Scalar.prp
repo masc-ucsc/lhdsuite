@@ -1,6 +1,7 @@
-const cfg = import("../../common/pyrope2/XSConfig")
-const alu = import("Alu.Alu")
-const bru = import("Branch")
+const bits = import("BitManip")
+const cfg  = import("../../common/pyrope2/XSConfig")
+const alu  = import("Alu.Alu")
+const bru  = import("Branch")
 
 // Decode RiscvInst fields into XiangShan's ALU and BRU operation numbers.
 // Register and immediate forms share the same execution path.
@@ -36,7 +37,8 @@ pub mod Scalar<C=cfg.standard, withMul=true>(
   const word      = x#[3] != 0
   const alternate = x#[30] != 0 and (regOp or f == 5)
   const fn        = decode(alternate, f, word)
-  const calc      = alu(a, b=if regOp { b } else { imm }, op=fn)
+  const ext       = bits.decode<C>(x)
+  const calc      = alu(a, b=if regOp { b } else { imm }, op=if ext.valid { ext.fn } else { fn })
   const funct     = if f < 2 { 0 } elif f < 6 { 4 } else { 8 }
   const branch    = bru.decide(a, b, func=funct | f#[0], predicted=0)
   const jump      = op == 0x6f or (op == 0x67 and f == 0)
@@ -62,9 +64,13 @@ pub mod Scalar<C=cfg.standard, withMul=true>(
   const upperProduct = if f == 1 { (sx*sy)#[64..+64] } elif f == 2 { (sx*b)#[64..+64] } else { product#[64..+64] }
   divide = U1(m and f >= 4 and C.hasDiv)
   const fence = op == 0x0f and (f == 0 or f == 1)
-  write = U1(iOk or rOk or mul or divide != 0 or jump or op == 0x37 or op == 0x17)
+  write = U1(ext.valid or iOk or rOk or mul or divide != 0 or jump or op == 0x37 or op == 0x17)
   legal = U1(write != 0 or br or fence)
-  value = if jump { advance }
+  value = if ext.mop { 0 }
+    elif ext.count { bits.countBits(a, word, kind=x#[20..+2]) }
+    elif ext.carryless { bits.multiply(a, b, f) }
+    elif ext.permute { if f == 2 { bits.crossbar<N=4>(a, b) } else { bits.crossbar<N=8>(a, b) } }
+    elif jump { advance }
     elif op == 0x37 { upper }
     elif op == 0x17 { (pc + upper)#[0..+64] }
     elif mul { if word { product#sext[0..+32]#[0..+64] } elif f == 0 { product#[0..+64] } else { upperProduct } }

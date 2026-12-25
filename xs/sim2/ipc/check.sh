@@ -53,7 +53,10 @@ python3 -B prepare.py "${options[@]}" "$work" "$@"
 if [[ ${PIPELINE:-0} == 1 ]]; then
   python3 -B pipeline_monitor.py "$work"
 fi
-"${CXX:-g++}" -std=c++17 -I"$NOOP_HOME/build/generated-src" read_trace.cpp -o "$work/read"
+# A separately built emulator may have a different DiffTest record layout.
+headers="$(dirname "$emu")/../generated-src"
+if [[ ! -f "$headers/difftest-state.h" ]]; then headers="$NOOP_HOME/build/generated-src"; fi
+"${CXX:-g++}" -std=c++17 -I"$headers" read_trace.cpp -o "$work/read"
 "${LHD:-lhd}" sim "$work/xs/sim2/ipc/Monitor.prp" --set sim.vcd=false \
   --set sim.init_zero=true --set compile.unknown_zero=true --workdir "$work/build" \
   --diag-fmt pretty >"$work/run" 2>&1 || { tail -25 "$work/run" >&2; exit 1; }
@@ -64,6 +67,8 @@ fi
 failed=0
 for name in "$@"; do
   case "$name" in
+    floating) cycles=8429 ;;
+    bits) cycles=8283 ;;
     counter) cycles=8445 ;;
     widealu) cycles=9035 ;;
     chaos) cycles=12147 ;;

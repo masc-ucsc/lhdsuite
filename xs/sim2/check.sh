@@ -40,7 +40,7 @@ done
 # Keep relative imports intact in an isolated tree for generated test drivers.
 mkdir -p "$work/programs/xs/sim2" "$work/programs/chipyard/pyrope2"
 cp -RL backend cache common core frontend mem "$work/programs/xs/"
-cp ../chipyard/pyrope2/{AMOALU,CSRMap,RVCExpander}.prp "$work/programs/chipyard/pyrope2/"
+cp ../chipyard/pyrope2/{AMOALU,CSRMap,RVCExpander,Float,FloatExec,FloatMath}.prp "$work/programs/chipyard/pyrope2/"
 for profile in standard wide base ooo oooSmall ooo256 oooBase oooWait; do
   src="$work/programs/xs/sim2/Boot.prp"
   python3 sim2/programs.py "$profile" > "$src"

@@ -245,6 +245,8 @@ def namespace(text, block="Ifu"):
     # LHD escapes SystemVerilog keywords such as "packed". Keep the
     # leading backslash and the whitespace that terminates the identifier.
     identifier = r'(?:\\\S+|[\w$]+)'
+    # A namespaced primitive needs its own include guard across combined emit files.
+    text = re.sub(r"\bLIVEHD_CGEN_MEMORY_\w+_DEFINED\b", lambda m: block + "_" + m[0], text)
     modules = set(re.findall(r'^module (' + identifier + ')', text, re.M))
 
     def rename(m):

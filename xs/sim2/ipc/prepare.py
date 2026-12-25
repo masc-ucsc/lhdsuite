@@ -16,7 +16,7 @@ DEFAULT = ['dependent', 'hot', 'conflict', 'throughput', 'divide', 'integer', 'r
 def source(name):
     if name in ('privilege', 'nestedvm'):
         return IMAGES / 'exceptions' / f'{name}.hex'
-    if name not in DEFAULT + STRESS:
+    if name not in DEFAULT + STRESS + ['floating', 'bits']:
         raise ValueError(f'Unsupported IPC program {name}')
     return next(p for p in [IMAGES / f'{name}.hex', IMAGES / 'ipc' / f'{name}.hex'] if p.is_file())
 
@@ -103,7 +103,7 @@ def main():
         shutil.copytree(XS / folder, dest / folder, dirs_exist_ok=True)
     shared = args.work / 'chipyard/pyrope2'
     shared.mkdir(exist_ok=True, parents=True)
-    for unit in ['AMOALU', 'CSRMap', 'RVCExpander']:
+    for unit in ['AMOALU', 'CSRMap', 'RVCExpander', 'Float', 'FloatExec', 'FloatMath']:
         shutil.copy(XS.parent / 'chipyard/pyrope2' / f'{unit}.prp', shared)
     monitor = dest / 'sim2/ipc/Monitor.prp'
     monitor.parent.mkdir(exist_ok=True, parents=True)

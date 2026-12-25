@@ -1,3 +1,5 @@
+const fp     = import("../../backend/pyrope2/Floating")
+const u      = import("../../backend/pyrope2/IntUop")
 const itlb   = import("../../cache/pyrope2/FetchTranslation")
 const walk   = import("../../cache/pyrope2/PageWalk.PageWalk")
 const line   = import("../../cache/pyrope2/Line")
@@ -23,6 +25,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   illegal:U1,
   a:U64,
   b:U64,
+  compare:U64=0,
   memData:U128,
   faultByte:U4,
   memFault:U1,
@@ -58,14 +61,23 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
 ) {
   reg state:mach.State:[reset_pin=reset] = mach.initial
   handler = mach.handler(prior=state, cause=code)
-  const good      = busy != 0 and fault == 0 and illegal == 0
-  const dst       = x#[7..+5]
-  const op        = x#[0..+7]
-  const vop       = op == 0x57 or op == 7 or op == 39
+  const good = busy != 0 and fault == 0 and illegal == 0
+  const dst  = x#[7..+5]
+  const op   = x#[0..+7]
+  const vop  = op == 0x57 or u.vectorMemory(x)
+  // Only the head instruction may update architectural floating-point state.
+  reg words:[32]U64 = nil
+  const fb        = words[x#[20..+5]]
+  const f         = fp.execute<C>(inst=x, a=words[x#[15..+5]], b=fb, c=words[x#[27..+5]], x=a, frm=state.fcsr#[5..+3])
+  const floating  = mach.fpEnabled<C>(state) and f.valid
+  const fpMem     = floating and (f.load or f.store)
+  const fpSize    = x#[12..+2]
+  const offset    = if f.store { (x#[25..+7] << 5) | dst } else { x#[20..+12] }
+  const fpAddr    = (a + offset#sext[0..+12])#[0..+64]
   const vecEnable = good and vop and state.status#[9..+2] != 0 and C.hasVPU
   const calc      = scalar<C=C, withMul=single>(x, pc=current, a, b, rvc=U1(short))
   // The wide backend passes the store queue's effective address in a.
-  const access = lsu.access<C>(addressed=U1(!single), x, a, b, readData=memData#[0..+64])
+  const access = lsu.access<C>(addressed=U1(!single), x, a, b, compare, readData=memData#[0..+64])
   wire setStart:U1    = nil
   wire startValue:U64 = nil
   comptime const buffered = !single
@@ -109,8 +121,10 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     tsr=state.status#[22],
     vtsr=state.hstatus#[22],
   )
-  const sfence               = (x & 0xfe007fff) == 0x12000073
-  const hfence               = C.hasH and ((x & 0xfe007fff) == 0x62000073 or (x & 0xfe007fff) == 0x22000073)
+  const systemOp             = x & 0xfe007fff
+  const sfence               = systemOp == 0x12000073 or (C.hasSvinval and (systemOp == 0x16000073 or x == 0x18000073 or x == 0x18100073))
+  const hfence               = C.hasH
+    and (systemOp == 0x62000073 or systemOp == 0x22000073 or (C.hasSvinval and (systemOp == 0x66000073 or systemOp == 0x26000073)))
   const hs                   = state.mode == 1 and state.guest == 0
   const fence                = (sfence or hfence) and state.mode != 0 and !(hs and state.status#[20] != 0 and (sfence or x#[30] != 0))
   const hyper                = C.hasH and op == 0x73 and x#[12..+3] == 4 and x#[28..+4] == 6
@@ -128,6 +142,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   const ecall                = x == 0x73
   const okay                 = calc.legal != 0
     or access.legal != 0
+    or floating
     or csr.legal != 0
     or back.legal != 0
     or hyp
@@ -135,9 +150,17 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     or breakpoint
     or ecall
     or (vecEnable and vec.legal != 0)
-  const scalarMem            = access.legal != 0 or hyp
-  const transfer:lsu.Request = if hyp { (address=a, command=store, data=b, size=size, store=store) } else { access.req }
-  const unaligned            = if hyp { (a & ((1 << size) - 1)) != 0 } else { access.legal != 0 and access.misaligned != 0 }
+  const scalarMem            = access.legal != 0 or hyp or fpMem
+  const transfer:lsu.Request = if fpMem {
+    (address=fpAddr, command=U1(f.store), compare=0, data=fb, size=fpSize, store=U1(f.store))
+  } elif hyp {
+    (compare=0, address=a, command=store, data=b, size=size, store=store)
+  } else {
+    access.req
+  }
+  const unaligned            = if fpMem { (fpAddr & ((1 << fpSize) - 1)) != 0 }
+    elif hyp { (a & ((1 << size) - 1)) != 0 }
+    else { access.legal != 0 and access.misaligned != 0 }
   const override             = state.mode == 3 and state.status#[17] != 0
   const privilege            = if override { state.status#[11..+2] } else { state.mode }
   const guest                = hyp or (if override { state.status#[39] != 0 and privilege != 3 } else { state.guest != 0 })
@@ -161,29 +184,37 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     reset,
     active=U1(valid or retryFetch),
     addr=if retryFetch { current } else { transfer.address },
-    cmd=if retryFetch { 2 } else { transfer.store },
+    cmd=if retryFetch {
+      2
+    } else {
+      transfer.store
+    },
     mode=if retryFetch { state.mode } elif hyp { state.hstatus#[8] } else { privilege },
     sum=if guest { state.vsstatus#[18] } else { state.status#[18] },
     mxr=state.status#[19] | (U1(guest) & state.vsstatus#[19]),
     guestMxr=state.status#[19],
     hlvx=U1(hyp and hlvx),
-    satp=if retryFetch { context.satp } else { first },
+    satp=if retryFetch {
+      context.satp
+    } else {
+      first
+    },
     hgatp=if retryFetch { context.hgatp } else { second },
     data=memData#[0..+64],
     ready=memReady,
     bad=memFault,
   )
   const translationFault = valid and pt.done != 0 and pt.cause != 0
-  direct  = U1(retryFetch or (!vop and (hyp or translated or op == 3)))
+  direct  = U1(retryFetch or (!vop and (fpMem or hyp or translated or op == 3)))
   request = if retryFetch { pt.request } elif vop { vec.request } else { pt.request | U1(valid and pt.done != 0 and pt.cause == 0) }
   mut physical = transfer
   physical.address = pt.physical
   mem              = physical
   if pt.request != 0 {
-    mem = (address=pt.pte, command=0, data=0, size=3, store=0)
+    mem = (address=pt.pte, command=0, compare=0, data=0, size=3, store=0)
   }
   if vop and !retryFetch {
-    mem = (address=vec.address, command=vec.store, data=vec.data, size=vec.size, store=vec.store)
+    mem = (address=vec.address, command=vec.store, compare=0, data=vec.data, size=vec.size, store=vec.store)
   }
   const badMem   = translationFault or (request != 0 and memReady != 0 and memFault != 0 and pt.request == 0 and !(vop and vec.done != 0))
   const badInst  = !good or !okay or virtual
@@ -210,12 +241,14 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     elif scalarMem { transfer.address }
     else { (mem.address + faultByte)#[0..+64] }
   result = if csr.legal != 0 { csr.value }
+    elif floating { f.data }
     elif vop { vec.value }
     elif hyp { lsu.extend(f=(U1(ext != 0) << 2) | size, readData=memData#[0..+64]) }
     elif access.legal != 0 { access.loaded }
     elif calc.divide != 0 { quotient }
     else { calc.value }
-  const writes = (hyp and store == 0) or calc.write != 0 or op == 3 or op == 0x2f or (vop and vec.write != 0) or csr.legal != 0
+  const writes = (floating and f.toX) or (hyp and store == 0) or calc.write != 0 or op == 3 or op == 0x2f or (vop and vec.write != 0) or csr.legal
+      != 0
   rd = if retire and writes { dst } else { 0 }
 
   change     = mach.changeMode<C>(id, old=csr.value, data=csr.operand, write=csr.write)
@@ -233,19 +266,45 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     write=csr.write & commit,
     id,
     data=csr.operand,
-    trap=if single { trap } else { exception },
+    trap=if single {
+      trap
+    } else {
+      exception
+    },
     cause=if single { cause } else { code },
     tval=if single { tval } else { badAddr },
     pc=current,
     ret=U1(mret and retire),
     sret=U1(sret and retire),
-    guestAddr=if translationFault or retryFetch { pt.gpa } else { 0 },
+    guestAddr=if translationFault or retryFetch {
+      pt.gpa
+    } else {
+      0
+    },
     gva=U1((guest and scalarMem and (badMem or unaligned)) or (retryFetch and state.guest != 0)),
     dirty=U1(dirty),
   )
-  next  = if taken { mach.handler(prior=state, cause) }
+  next = if taken { mach.handler(prior=state, cause) }
     elif mret { state.epc }
     elif sret { if state.guest != 0 { state.vsepc } else { state.sepc } }
     else { calc.next }
-  state = update
+  mut updated = update
+  if retire and floating and !f.store {
+    if !f.toX {
+      const loaded = if fpSize == 1 { 0xffffffffffff0000 | memData#[0..+16] }
+        elif fpSize == 2 { 0xffffffff00000000 | memData#[0..+32] }
+        else { memData#[0..+64] }
+      words[dst] = if f.load { loaded } else { f.data }
+    }
+    if !f.toX or f.flags != 0 {
+      updated.fcsr            = state.fcsr | f.flags
+      updated.status#[13..+2] = 3
+      updated.status#[63]     = 1
+      if state.guest != 0 {
+        updated.vsstatus#[13..+2] = 3
+        updated.vsstatus#[63]     = 1
+      }
+    }
+  }
+  state = updated
 }

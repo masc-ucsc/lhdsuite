@@ -95,6 +95,82 @@ bash sim2/reference/check_blocks.sh IntegerPair RobPointersPair CompressUnit Ren
 The [mapping report](sim2/reference/asap7/README.md) lists remaining
 differences between these isolated comparisons and the complete core.
 
+### Scalar floating point and RVA23 coverage
+
+[CommitUnit](core/pyrope2/CommitUnit.prp) executes scalar H, S and D
+operations at the ROB head. The committed file includes f0. It uses
+NaN-boxed subwords, checks FS in machine and guest state and accumulates
+exception flags on successful retirement. Scalar FP loads and stores use
+the translated direct port. The width field separates these from vector
+requests. [Floating](backend/pyrope2/Floating.prp) adds Zfa to the shared
+Rocket arithmetic. Select `fLen`, `minFLen`, `divSqrt` and `hasZfa` in XSConfig.
+
+[BitManip](backend/pyrope2/BitManip.prp) decodes Zba, Zbb and Zbs
+with `hasB`. Separate switches select Zicond, Zimop, carryless multiplication,
+packing and permutation. `hasSvinval` enables the invalidation encodings on
+the existing fence path. `hasZabha` enables byte and halfword AMOs.
+`hasZacas` enables compare-and-swap through 64 bits. The wide core
+renames the old destination and reuses the serial B port for a third read.
+The memory owner compares only the addressed lanes before writing.
+
+The target is the extension set in the pinned XiangShan decoder. This is
+partial coverage. The scalar FP path still needs physical FP register
+allocation, issue, bypass and unit-specific latencies. Vector FP, AMOCAS.Q,
+reservation waits, full cache-block operations, privileged behavior and
+the remaining vector and scalar extensions are open. Passing the four
+short programs does not establish profile compliance or matching IPC.
+
+Run `python3 -B programs/assemble.py --qemu` with LLVM 19 and QEMU 10.
+The `floating`, `bits`, `profile` and `subword` images also run under
+instruction and data stalls in `sim2/check.sh`. For the first two images,
+`sim2/ipc/check.sh floating bits` compares retirement PCs, signature bytes
+and breakpoints on stock DefaultConfig. The [timing trace summary](sim2/ipc/scalar-extensions.csv)
+records 165 versus 186 cycles for FP and 18 versus 11 for bit manipulation,
+from first to last retirement. The largest FP gap occurs at the first FSD.
+The largest bit-manipulation gap occurs at CLMULR.
+
+For the emitted RTL test, run from xs with the LiveHD source path in LIVEHD.
+This checks arithmetic and flags with 4,096 input triples per operation,
+precision and native rounding mode. The Pyrope tests also exercise RMM,
+half precision, invalid formats and Zfa.
+
+```sh
+work=$(mktemp -d)
+lhd compile sim2/floating.prp --top floating.floating --workdir "$work/compile" --emit "$work/floating.v"
+verilator --cc --exe --build -j 6 -Wno-fatal --top-module floating \
+  -I"$LIVEHD/tech/rtl" --Mdir "$work/obj" "$work/floating.v" \
+  "$PWD/sim2/reference/floating.cpp" -CFLAGS '-frounding-math -ffp-contract=off'
+"$work/obj/Vfloating"
+```
+
+### Complete register-map and free-list substitutions
+
+Use a fresh directory for each split RTL build. The wrappers check
+port names, widths and directions and retain performance and debug outputs.
+The Verilator comparison drives eight reset cycles before random stimulus.
+It compares every output bit, including unused vector address encodings.
+The parent modules still contain Chisel logic and explicit child interfaces.
+
+```sh
+runner=sim2/reference/hierarchy_lec.py
+work=$(mktemp -d)
+python3 -B "$runner" "$work/rename" --rtl "$rtl" --full-rename --bound 3 --budget 130 --jobs 8 \
+  RenameTable RenameTable_1 RenameTable_2 RenameTable_3 RenameTableWrapper \
+  StdFreeList StdFreeList_1 StdFreeList_2 StdFreeList_3 Rename
+python3 -B sim2/reference/rename_compare.py "$work/rename" --rtl "$rtl" \
+  --livehd "$LIVEHD" --parents --seed 713 --cycles 8192
+python3 -B "$runner" "$work/literals" --rtl "$rtl" --bound 3 --budget 200 FliHTable FliSTable FliDTable I2F
+python3 -B "$runner" "$work/core" --rtl "$rtl" --extended --full-rename --fp-literals --bound 3 --budget 40 XSCore ExeUnitImp_4
+```
+
+The ten rename comparisons matched for both presets in Verilator. Their
+formal runs exhausted the work budget. Each immediate table proved fully,
+and I2F with those tables substituted matched through three cycles.
+Its conversion unit remains a cut boundary. The expanded XSCore harness
+uses 24 Pyrope module definitions. Its results concern those substitutions
+inside Chisel and cannot establish equivalence of WideCore.
+
+
 ### Block equivalence
 
 [The LEC regression](sim2/reference/check_lec.py) compares Pyrope with split
@@ -565,7 +641,7 @@ registration, write masks and remaining port differences. The stock/Pyrope DataS
 
 * Select `hasA`, `hasC`, `hasM`, `hasDiv`, `hasVPU`, `vlen`, `elen` and `resetVector` with `XSConfig.params`. The disabled-extension profile checks that attempted operations trap. The vector tests use VLEN 128 and 256 and ELEN 64.
 * Scalar execution includes RV64 integer, multiply/divide, compressed integer expansion, LR/SC, AMOs and machine-mode synchronous traps with direct entry and `mret`. Vector execution includes configuration, integer arithmetic with a separate vector divider, reductions, masks, permutations, unit-stride, strided and indexed memory operations, mask and whole-register transfers, segmented accesses, fault-only-first loads and restart at `vstart`. Moves, merges, index, same-width integer reductions and divide operations apply the mask and tail policies at register writeback. Comparison masks retain earlier results across group boundaries and set tail bits to one. Element-serial operations preserve undisturbed lanes. The V bit in `misa` remains clear pending complete support.
-* The wide core still needs two-block fetch, full FTQ pairing and resolve queues, micro TAGE, statistical correction, ITTAGE, main BTB and TAGE SRAM write arbitration, early backend redirect and ROB walk, physical ROB packing, physical register port arbitration, full multi-agent coherence, translation, interrupts, additional privilege levels, floating point and the remaining vector operations. The current system cannot boot an OS. The standalone SpecMissPath and FetchDecode blocks have separate tests. The [kernel results](sim2/ipc/results.csv) still show timing and IPC differences.
+* The wide core still needs two-block fetch, full FTQ pairing and resolve queues, micro TAGE, statistical correction, ITTAGE, main BTB and TAGE SRAM write arbitration, early backend redirect and ROB walk, physical ROB packing, physical register port arbitration, full multi-agent coherence, translation, interrupts, additional privilege levels, out-of-order floating point and the remaining vector operations. The current system cannot boot an OS. The standalone SpecMissPath and FetchDecode blocks have separate tests. The [kernel results](sim2/ipc/results.csv) still show timing and IPC differences.
 
 ## Verification
 

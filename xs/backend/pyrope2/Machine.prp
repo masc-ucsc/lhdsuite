@@ -2,6 +2,7 @@ const permit = import("CsrPermit")
 const csr    = import("../../../chipyard/pyrope2/CSRMap.address")
 
 pub type State = (
+  fcsr:U8,
   mode:U2,
   guest:U1,
   hstatus:U64,
@@ -39,6 +40,7 @@ pub const initial:State = (
   cause=0,
   cycles=0,
   epc=0,
+  fcsr=0,
   guest=0,
   hedeleg=0,
   hgatp=0,
@@ -92,6 +94,10 @@ pub comb handler(cause:U64, prior:State) -> (target:U64) {
 
 // Explicit VS CSRs and the guest aliases share one backing register. All CSR
 // transactions read the pre-instruction value, including CSRRW rd==rs1.
+pub comb fpEnabled<C>(state:State) -> (enabled:Bool) {
+  enabled = C.fLen != 0 and state.status#[13..+2] != 0 and (state.guest == 0 or state.vsstatus#[13..+2] != 0)
+}
+
 pub comb access<C>(
   a:U64,
   kind:U9,
@@ -116,7 +122,10 @@ pub comb access<C>(
   const extensions = 0x8000000000000100 | (if C.hasH { 0x140080 } else { 0 }) | U1(C.hasA) | (U1(C.hasM and C.hasDiv) << 12) | (U1(C.hasC) << 2)
   mut supported = true
   mut old:U64   = 0
-  if id == csr.mstatus {
+  if id >= 1 and id <= 3 {
+    supported = fpEnabled<C>(state)
+    old       = if id == 1 { state.fcsr#[0..+5] } elif id == 2 { state.fcsr#[5..+3] } else { state.fcsr }
+  } elif id == csr.mstatus {
     old = state.status
   } elif id == 0x302 {
     old = state.medeleg
@@ -163,7 +172,7 @@ pub comb access<C>(
   } elif id == 0x100 {
     old = state.status & 0x80000000000c6722
   } elif id == csr.misa {
-    old = extensions
+    old = extensions | (U1(C.fLen >= 32) << 5) | (U1(C.fLen == 64) << 3) | (U1(C.hasB) << 1)
   } elif id == csr.mtvec {
     old = state.vec
   } elif id == csr.mscratch {
@@ -229,7 +238,19 @@ pub comb update<C>(
   if commit != 0 {
     wrap next.retired += commit
     if write != 0 {
-      if id == csr.mtvec {
+      if id >= 1 and id <= 3 {
+        if id == 1 {
+          next.fcsr#[0..+5] = data#[0..+5]
+        } elif id == 2 {
+          next.fcsr#[5..+3] = data#[0..+3]
+        } else {
+          next.fcsr = data#[0..+8]
+        }
+        next.status#[13..+2] = 3
+        if prior.guest != 0 {
+          next.vsstatus#[13..+2] = 3
+        }
+      } elif id == csr.mtvec {
         next.vec = data & 0xfffffffffffffffc
       } elif id == csr.mscratch {
         next.scratch = data
@@ -327,7 +348,8 @@ pub comb update<C>(
   if dirty != 0 {
     next.status#[9..+2] = 3
   }
-  next.status#[63] = U1(next.status#[9..+2] == 3)
+  next.status#[63]   = U1(next.status#[9..+2] == 3 or next.status#[13..+2] == 3)
+  next.vsstatus#[63] = U1(next.vsstatus#[9..+2] == 3 or next.vsstatus#[13..+2] == 3)
   if trap != 0 {
     const dest = route(cause, prior)
     if dest == 2 {

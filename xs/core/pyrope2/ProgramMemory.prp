@@ -1,5 +1,4 @@
 const cmd = import("../../cache/pyrope2/MemoryOp")
-const amo = import("../../../chipyard/pyrope2/AMOALU.AMOALU")
 const cfg = import("../../common/pyrope2/XSConfig")
 const lsu = import("../../mem/pyrope2/ScalarAccess")
 // Shared host SRAM adapter. The fetch window can start at any halfword.
@@ -16,13 +15,7 @@ pub mod ProgramMemory<C=cfg.standard, words=512, lanes=1>(
   mem:lsu.Request,
   dataEnable:U1,
   injectFault:U1,
-) -> (
-  packet:Unsigned(bits=32*lanes)@[],
-  available:Unsigned(bits=std.clog2(4*lanes + 1))@[],
-  data:U64@[],
-  bad:U1@[],
-  readback:U64@[],
-) {
+) -> (packet:Unsigned(bits=32*lanes)@[], available:Unsigned(bits=std.clog2(4*lanes + 1))@[], data:U64@[], bad:U1@[], readback:U64@[]) {
   comptime const w = std.clog2(words)
   cassert(words >= 2 and words == 1 << w and C.resetVector%8 == 0)
   reg ram:[words]U64 = nil
@@ -45,10 +38,10 @@ pub mod ProgramMemory<C=cfg.standard, words=512, lanes=1>(
   reg reserved:U1:[reset_pin=reset] = 0
   reg reservedAddr:U64              = nil
   reg reservedSize:U2               = nil
-  const prior      = old >> shift
-  const sc         = mem.command == cmd.sc
-  const hit        = reserved != 0 and reservedAddr == mem.address and reservedSize == mem.size
-  const writeValue = amo<64>(io_cmd=mem.command, io_lhs=prior, io_rhs=mem.data, io_mask=if mem.size == 2 { 15 } else { 255 })
+  const prior   = old >> shift
+  const sc      = mem.command == cmd.sc
+  const hit     = reserved != 0 and reservedAddr == mem.address and reservedSize == mem.size
+  const changed = lsu.modify(mem, prior)
   data     = if sc { U1(!hit) } else { prior }
   bad      = U1(offset >= 8*words or pos + bytes > 8 or injectFault != 0)
   readback = ram[slot]
@@ -62,8 +55,8 @@ pub mod ProgramMemory<C=cfg.standard, words=512, lanes=1>(
       reservedSize = mem.size
     } elif mem.store != 0 {
       reserved = 0
-      if !sc or hit {
-        ram[row] = (old & (mask ^ 0xffffffffffffffff)) | ((writeValue << shift) & mask)
+      if (!sc or hit) and changed.allow {
+        ram[row] = (old & (mask ^ 0xffffffffffffffff)) | ((changed.value << shift) & mask)
       }
     }
   }

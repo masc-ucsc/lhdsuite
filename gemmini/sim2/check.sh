@@ -13,9 +13,7 @@ work=${WORK:-$(mktemp -d)}
 echo "Gemmini logs in $work"
 sources=(Arithmetic CounterFile DMA ExecuteController FloatingPoint Gemmini GemminiConfig GemminiISA LoopConv LoopMatmul MemoryLink Normalizer ReadAhead ReservationStation Scratchpad SpatialArray)
 mkdir -p "$work/gemmini/pyrope2"
-for lib in rocket chipyard; do
-  ln -sfn "$PWD/../$lib" "$work/$lib"
-done
+ln -sfn "$PWD/../chipyard" "$work/chipyard"
 for file in "${sources[@]}"; do
   cp "pyrope2/$file.prp" "$work/gemmini/pyrope2/"
 done

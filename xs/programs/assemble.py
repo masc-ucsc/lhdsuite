@@ -40,8 +40,10 @@ def build(src, work, vlen=None, train=False):
     subprocess.run([tool('ld.lld'), '-m', 'elf64lriscv', '--no-relax', '-T', script,
                     '-e', hex(BASE), '-o', elf, *objects], check=True)
     if vlen:
+        extensions = {'subword': ',zabha=true,zacas=true',
+                      'profile': ',zfh=true,zfa=true,zicond=true,zimop=true'}.get(src.stem, '')
         return subprocess.check_output([tool('qemu-riscv64'), '-cpu',
-                                        f'rv64,v=true,vlen={vlen},elen=64,vext_spec=v1.0', elf], timeout=10)
+                                        f'rv64,v=true,vlen={vlen},elen=64,vext_spec=v1.0{extensions}', elf], timeout=10)
     raw = work / 'program.bin'
     subprocess.run([tool('llvm-objcopy'), '-O', 'binary', '-j', '.text', elf, raw], check=True)
     return raw.read_bytes()
