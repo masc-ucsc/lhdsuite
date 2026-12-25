@@ -53,7 +53,8 @@ module ForwardPair;
       if (issued || ready) $fatal(1,"early response %d",t);
       meta=1;
       step();
-      stalls=t%4;
+      // A rejected S2 retries through launch and S1 before the next S2.
+      stalls=3*(t%4);
       hit=0;
       repeat (stalls) begin
         if (ready) $fatal(1,"consumed blocked response %d",t);
@@ -79,6 +80,8 @@ module ForwardPair;
       for (int i=0; i<16; i++)
         if (requested[i] && data[i*8+:8]!==expected[i*8+:8])
           $fatal(1,"case %d byte %d need %h SQ %h SB %h got %h expected %h",t,i,need,newest,effective,data,expected);
+      // Hold the matching owner through the edge that consumes S3.
+      step();
       valid=0;
       drain=0;
       step();

@@ -9,6 +9,26 @@ comb pick(pair:U2, prefer:U1) -> (choice:U2) {
   choice = if pair == 3 { if prefer != 0 { 2 } else { 1 } } else { pair }
 }
 
+// SourceB accepts only the winning probe when the B channel is ready.
+pub mod ProbeArb(clock:Clock, pending:U4, ready:U1, reset:Reset) -> (win:U4@[]) {
+  reg preferLow:U1:[reset_pin=reset] = 0
+  reg prefer:U2:[reset_pin=reset]    = 0
+
+  const lo  = pending#[0..+2]
+  const hi  = pending#[2..+2]
+  const low = lo != 0 and (hi == 0 or preferLow != 0)
+  win = if low { pick(pair=lo, prefer=prefer#[0]) } else { pick(pair=hi, prefer=prefer#[1]) << 2 }
+  const fire = ready != 0 and pending != 0
+  if fire {
+    preferLow = if low { U1(hi == 0) } else { U1(lo != 0) }
+    if low {
+      prefer#[0] = win#[0] & lo#[1]
+    } else {
+      prefer#[1] = win#[2] & hi#[1]
+    }
+  }
+}
+
 pub mod SourceB<C=cfg.standard>(
   clock:Clock,
   grant:[C.l2Misses]Grant<C>,
@@ -22,8 +42,6 @@ pub mod SourceB<C=cfg.standard>(
   reg waiting:[4]Unsigned(bits=std.clog2(C.l2Misses)):[reset_pin=reset] = 0
   reg active:U4:[reset_pin=reset]                                       = 0
   reg eligible:U4:[reset_pin=reset]                                     = 0
-  reg preferLow:U1:[reset_pin=reset]                                    = 0
-  reg prefer:U2:[reset_pin=reset]                                       = 0
 
   mut conflict:U1                             = 0
   mut id:Unsigned(bits=std.clog2(C.l2Misses)) = 0
@@ -38,21 +56,9 @@ pub mod SourceB<C=cfg.standard>(
   }
 
   const pending = active & eligible
-  const lo      = pending#[0..+2]
-  const hi      = pending#[2..+2]
-  const low     = lo != 0 and (hi == 0 or preferLow != 0)
-  const win:U4  = if low { pick(pair=lo, prefer=prefer#[0]) } else { pick(pair=hi, prefer=prefer#[1]) << 2 }
-  const fire    = ready != 0 and pending != 0
+  const win     = ProbeArb(clock, pending, ready, reset).win
   accept = U1(active != 15)
   issue  = U1(pending != 0)
-  if fire {
-    preferLow = if low { U1(hi == 0) } else { U1(lo != 0) }
-    if low {
-      prefer#[0] = win#[0] & lo#[1]
-    } else {
-      prefer#[1] = win#[2] & hi#[1]
-    }
-  }
 
   mut out:Probe<C> = (alias=0, index=0, opcode=0, param=0, tag=0)
   mut insert       = valid
@@ -61,7 +67,7 @@ pub mod SourceB<C=cfg.standard>(
   for i in 0..<4 {
     if win#[i] != 0 {
       out = probes[i]
-      if fire {
+      if ready != 0 {
         occupied#[i] = 0
       }
     }

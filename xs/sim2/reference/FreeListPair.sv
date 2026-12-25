@@ -15,6 +15,16 @@ module FreeListPair;
   int phase, blocked, checked, redirects, releases;
   bit recovery;
   initial begin
+    // BaseFreeList samples redirects even while the pointers are reset.
+    reset=1; redirect=1;
+    repeat (3) begin #2; clock=1; #2; clock=0; end
+    redirect=0;
+    #2; clock=1; #2; clock=0;
+    reset=0; allocate=1; walkReq=3;
+    #2; clock=1; #2; clock=0; #1;
+    if (candidate !== expectTags || candidate[7:0] !== 8'd3)
+      $fatal(1,"lost reset-edge redirect %h/%h",candidate,expectTags);
+    allocate=0; walkReq=0;
     for (int i=0; i<24576; i++) begin
       recovery=i>=16384;
       phase=recovery ? i%32 : i%256;
