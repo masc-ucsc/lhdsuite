@@ -106,7 +106,7 @@ def prepare(name, rtl, work, instantiate):
     sets = SMALL_ICACHE.get(name, 256)
     width = SMALL_TYPES.get(name, 8)
     if name in SMALL_ICACHE:
-        impl = specialize(work, CACHE / "ICacheReplacer.prp", XS / "common/pyrope2/TreePLRU.prp", iSets=sets)
+        impl = specialize(work, CACHE / "ICacheReplacer.prp", iSets=sets)
         name = "ICacheReplacer"
     elif name in SMALL_TYPES:
         name = "VTypeGen"

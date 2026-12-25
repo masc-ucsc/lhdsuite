@@ -51,8 +51,7 @@ def icache(work, stock, lhd, adapter):
     name = "ICacheReplacer"
     _, inputs, _ = ifu_swap.interface(stock, name)
     sets = 1 << inputs["io_victim_req_bits_vSetIdx"].width
-    source = lec_blocks.specialize(work / name, lec_blocks.CACHE / "ICacheReplacer.prp",
-                                   lec_blocks.XS / "common/pyrope2/TreePLRU.prp", iSets=sets)
+    source = lec_blocks.specialize(work / name, lec_blocks.CACHE / "ICacheReplacer.prp", iSets=sets)
     pins = dict(clock="clock", reset="reset", allocate="io_victim_req_valid",
                 row="io_victim_req_bits_vSetIdx", victim="io_victim_resp_way")
     for port, suffix in [("sets", "bits_vSetIdx"), ("valid", "valid"), ("ways", "bits_way")]:
@@ -110,9 +109,15 @@ def source_b(work, stock):
     _, inputs, _ = ifu_swap.interface(stock, "SourceB")
     widths = tuple(inputs["io_task_bits_" + k].width for k in ("set", "tag", "alias"))
     banks, l2sets, sets = {(8, 34, 1): (1, 256, 64), (10, 30, 2): (4, 1024, 256)}[widths]
+    # The stored GrantAck number has the source ID width, not the
+    # number of bits used to index the pending grant vector.
+    wait_widths = re.findall(r"^  reg +\[(\d+):0\] +probes_\d+_waitG;", stock, re.M)
+    if len(wait_widths) != 4 or len(set(wait_widths)) != 1:
+        raise ValueError("Review SourceB GrantAck widths")
     cache = lec_blocks.CACHE
     return lec_blocks.specialize(work / "source", cache / "SourceB.prp", cache / "L2DirectoryPipe.prp",
-                                 cache / "DataECC.prp", cache / "RRIP.prp", l2Banks=banks, l2Sets=l2sets, sets=sets)
+                                 cache / "DataECC.prp", cache / "RRIP.prp", l2Banks=banks, l2Sets=l2sets, sets=sets,
+                                 sourceBits=int(wait_widths[0]) + 1)
 
 
 def probe_arbiter(work, name, stock, rtl, lhd, adapter):
@@ -125,3 +130,49 @@ def probe_arbiter(work, name, stock, rtl, lhd, adapter):
         for i in range(4):
             pins[f"probes.{i}.{field}"] = f"io_in_{i}_bits_{suffix}"
     return adapter(work, name, lhd, stock, source, pins, "ProbeSelect")
+
+
+def icache_state(stock, compiled):
+    """Match logical rows to banked, postorder PLRU state."""
+    for name in ("victimVSetIdx", "victimWay", "victimValid"):
+        yield name, "translated." + name
+    # Read the row parameter, not the compiler's global loop ordinal.
+    rows = re.findall(r" (u_loop_\d+__li\d+)\(\s*\.j\(\d+'sd(\d+)\)", compiled)
+    count = len(re.findall(r"^  reg +\[\d+:0\] +state_vec_\w+;", stock, re.M))
+    if not count or len(rows) != count or {int(j) for _, j in rows} != set(range(count)):
+        raise ValueError("Review ICacheReplacer row mapping")
+    for inst, row in rows:
+        index = int(row)
+        bank = "1_" if index % 2 else ""
+        yield f"state_vec_{bank}{index//2}", f"translated.{inst}.tree"
+
+
+def source_state(compiled):
+    """Relate each grant wait, payload and arbiter register to its owner."""
+    slots = sorted(map(int, re.findall(r"^reg occupied__li(\d+);", compiled, re.M)))
+    if len(slots) != 4 or slots[-1] - slots[0] != 3:
+        raise ValueError("Review SourceB slot mapping")
+    for i, ordinal in enumerate(slots):
+        for old, new in (("valid", "occupied"), ("rdy", "eligible"), ("waitG", "waitG")):
+            yield f"probes_{i}_{old}", f"impl.{new}__li{ordinal}"
+        for field in ("alias", "set", "tag", "opcode", "param"):
+            key = "index" if field == "set" else field
+            yield f"probes_{i}_task_{field}", f"impl.payload__li{ordinal}.{key}"
+    arb, = re.findall(r"^ProbeArb (\w+)\(", compiled, re.M)
+    prefix = f"impl.selected.{arb}."
+    yield "issueArb.selLow", prefix + "selLow"
+    for pair in ("highArb", "lowArb"):
+        for mask in ("pendingMask", "rrGrantMask"):
+            yield f"issueArb.{pair}.{mask}", f"{prefix}{pair}.{mask}"
+
+
+def state_map(work, modules):
+    pairs = []
+    if "ICacheReplacer" in modules:
+        pairs.extend(icache_state(modules["ICacheReplacer"][0], (work / "ICacheReplacer.v").read_text()))
+    if "SourceB" in modules:
+        pairs.extend(source_state((work / "SourceB.v").read_text()))
+    if pairs:
+        if any(len(set(side)) != len(pairs) for side in zip(*pairs)):
+            raise ValueError("Every mapped state must have a unique partner")
+        (work / "state.map").write_text("".join(f"{a}={b}\n" for a, b in pairs))

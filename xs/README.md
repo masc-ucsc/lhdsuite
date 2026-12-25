@@ -210,7 +210,7 @@ counterexamples in both presets. Naming `Dispatch` with `--mutations` adds
 a seventh control that inverts the first scoreboard response. The
 exhaustive search exhausted its budget on DefaultConfig. LHD's
 `quick-check` found concrete differences at issue queue inputs on step
-one in MinimalConfig and step three in DefaultConfig. Only this injected
+one in MinimalConfig and step three in DefaultConfig. In that matrix only this injected
 fault uses sampling. A timeout cannot satisfy a negative control.
 These controls are excluded from the matrix.
 
@@ -249,7 +249,7 @@ compiler and the port map independently of the handwritten substitutions.
 
 ### Extended hierarchy
 
-The expanded matrix has 46 checks across two presets. Four have full
+The earlier expanded matrix has 46 checks across two presets. Four have full
 proofs and 26 have bounded proofs. The remaining 16 are inconclusive.
 The `cycles` column reports the established depth. The `bmc_bound`
 column gives the requested depth when forcing bounded model checking.
@@ -318,6 +318,61 @@ run_lec scoreboard --budget 360 --mutations Dispatch
   retain the Chisel probe queue and pass ten cycles. The broader checks
   replace SourceB including the queue. Missing cycle counts on timeout
   indicate that no proof depth was established.
+
+### Cache register correspondence
+
+The [cache checks](sim2/reference/cache-lec.csv) revisit the earlier
+hierarchy runs with explicit register matches. Each substitution uses
+the original Chisel parent and the same cut pins on both sides. The
+five inductive comparisons in each preset passed without ignored
+memories or trusted definitions.
+
+| Root | Pyrope logic under test | State matched in MinimalConfig / DefaultConfig |
+|---|---|---|
+| ICacheReplacer, ICache | PLRU updates and delayed allocation | 67 / 259 registers |
+| SourceB, MSHRCtl, Slice | Four probe slots, grant conflicts and two-level round robin, plus MSHR selection in the parents | 37 / 37 registers |
+
+The runner writes `state.map` relative to the replacement definitions.
+It matches each logical set to the proper bank and row by reading
+the generated row parameter. Probe slots are matched field by field.
+Induction checks the next state and outputs given corresponding current
+state. The high bits of the saved GrantAck IDs are unobservable, as are
+four reference-only counters in the small configuration.
+
+For each preset set `rtl` to the stock split RTL and `LHD` to the
+rebuilt executable, then run the following from `lhdsuite/xs`.
+
+```bash
+work=$(mktemp -d)
+runner=sim2/reference/hierarchy_lec.py
+python3 -B "$runner" "$work/cache" --rtl "$rtl" --induction --budget 180 \
+  --jobs 4 ICacheReplacer ICache SourceB MSHRCtl Slice --cache-mutations
+python3 -B "$runner" "$work/front" --rtl "$rtl" --extended --budget 360 Frontend
+python3 -B "$runner" "$work/core" --rtl "$rtl" --extended --budget 800 XSCore
+python3 -B "$runner" "$work/arb" --rtl "$rtl" --focused-only --bound 10 --budget 120 MSHRCtl Slice
+python3 -B "$runner" "$work/probe" --rtl "$rtl" --bound 10 --budget 120 SourceB
+"$LHD" sim sim2/replacement.prp
+"$LHD" sim sim2/cachePipelines.prp
+```
+
+Both extended Frontend checks passed six cycles after reset. The focused
+MSHRCtl and Slice checks passed ten cycles with the stock queue. Direct
+ten-cycle unrolling of SourceB used its budget in both sizes despite
+the successful inductive proofs. Both extended XSCore checks also reached
+their budgets. These timeouts are inconclusive.
+
+The two fault injections require concrete counterexamples. Inverting
+allocation changed the victim way seen by ICacheMissUnit in sampled
+search. Inverting probe enqueue diverged at the SourceB boundary under
+Slice. Both faults were detected in each preset. The DefaultConfig
+Verilator comparisons covered 32,768 replacement cycles and 16,380
+probe cycles. LHD simulation checks two, four and eight ways and
+probe blocking behind a grant.
+
+These proofs cover the substitutions listed above. The standalone
+WideSystem still has its own L2 path without SourceB. Whole-cache
+equivalence for that design and matching core IPC remain open.
+
 
 ### L2 arbitration, replay and recovery
 

@@ -29,9 +29,9 @@ The driver runs `lhd tool memory` on both graphs, then
 `lhd tool diff --memory --keep-hierarchy --ref-top XSTile --impl-top WideSystem.WideSystem`
 on the two lg directories. Keeping hierarchy avoids expanding unmatched
 modules into a flat comparison. The [summary](top-summary.csv) reports
-zero direct matches. There are 338 stock and 351 Pyrope records in
-candidate groups, plus 185 stock-only and 360 Pyrope-only records.
-The previous checkpoint had 185 and 359 one-sided records. These are
+zero direct matches. There are 338 stock and 350 Pyrope records in
+candidate groups, plus 185 stock-only and 359 Pyrope-only records.
+The previous checkpoint had 185 and 360 one-sided records. These are
 records outside shape groups. A group can contain different numbers
 of instances on each side.
 
@@ -44,7 +44,7 @@ ahead and main BTB, main BTB counters and TAGE entries and useful bits.
 
 Stock has 520 inferred RAMs (26,906,206 bits) plus three unclassified
 records. Eight DiffTest RAT buffers alone account for 3,973,120 bits.
-Pyrope has 702 inferred RAMs (23,463,344 bits) and 4,632 combinational
+Pyrope has 700 inferred RAMs (23,460,528 bits) and 7,914 combinational
 arrays. The diff includes nine of those arrays. Neither total is a
 physical SRAM area estimate.
 
@@ -96,8 +96,12 @@ Register implementations and unclassified cells are outside this count.
   Pyrope. I-cache uses the next fetch address and checks the range
   covered by each registered request. D-cache selects the oldest S1
   user per bank and checks the returned set at S2. The locked D grant
-  supplies the victim read address before installation. There are five
-  additional inferred RAMs in I-cache and fifteen in D-cache.
+  supplies the victim read address before installation. Matching the
+  stock PLRU registers removed a 256 by 3 array with six reads and
+  five writes. The I-cache also no longer allocates an unused 256 by 8
+  policy array in Directory. Its three remaining extra RAMs hold miss
+  keys (14 by 58), victim ways (14 by 2) and pipeline state (1 by 64).
+  D-cache has fifteen additional inferred RAMs.
 * Including the ahead BTB, 252 of the 324 selected banks match these
   signatures. L2 still uses combinational addresses for the 72 selected
   directory and data banks. The remaining L2 arrays also differ. The

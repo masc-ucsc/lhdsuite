@@ -237,6 +237,7 @@ def assemble(rtl, work, root, lhd, focused=False, extended=False, cut_icache=Fal
     for index, side in enumerate(("ref", "impl")):
         (work / f"{side}.sv").write_text(chr(96) + "define SYNTHESIS\n" +
                                          "\n".join(mod[index] for mod in modules.values()))
+    blocks.state_map(work, {name: modules[name] for name in changed})
     write_pins(work, pins)
     (work / "replacements.json").write_text(json.dumps(changed, indent=2) + "\n")
     return len(pins)
@@ -279,6 +280,8 @@ CASES = ("Ifu", "IBuffer", "Alu", "BranchUnit", "VSetUnit", "NewLoadUnit",
 FOCUSED = ("Frontend", "Backend", "XSCore", *blocks.L2)
 
 
+CACHE_MUTATIONS = {"ICache": ".allocate(io_victim_req_valid)", "Slice": r".\valid (io_task_valid)"}
+
 # Invert one connection per path. Require an actual solver witness.
 MUTATIONS = {"Ifu": ".fsOff(io_fsIsOff)", "BranchUnit": ".predicted(io_predTaken)",
              "NewLoadUnit": r".\ready (io_fastReplay_ready)", "LoadPipe": r".\valid (io_valid)",
@@ -295,27 +298,31 @@ def check(args, name, focused=False, mutate=False):
     count = assemble(args.rtl, work, name, args.lhd, focused, args.extended, args.cut_icache)
     if mutate:
         path = work / "impl.sv"
-        net = MUTATIONS[name]
+        net = (MUTATIONS | CACHE_MUTATIONS)[name]
         text = path.read_text()
         if text.count(net) != 1:
             raise ValueError(f"Review mutation of {name}")
         inverted = net.replace(" = ", " = ~") if net.startswith("assign ") else net.replace("(", "(~", 1)
         path.write_text(text.replace(net, inverted))
     result = work / "result.json"
-    # A concrete trace suffices for an injected fault. Sampling finds a
-    # dispatch witness even when the exhaustive search hits its budget.
-    effort = "quick-check" if mutate and name == "Dispatch" else "proof"
+    # A concrete trace suffices for an injected fault. Sampling finds
+    # Dispatch and ICache witnesses when exhaustive search hits its budget.
+    effort = "quick-check" if mutate and name in {"Dispatch", "ICache"} else "proof"
     cmd = [args.lhd, "lec", "--ref", work / "ref.sv", "--impl", work / "impl.sv",
            "--ref-top", name, "--impl-top", name, "--workdir", work / "lec", "--result-json", result,
            "--set", f"formal.effort={effort}", "--set", "formal.solver=cvc5"]
+    if (work / "state.map").exists():
+        cmd.extend(["--set", f"formal.lec.match=@{work / 'state.map'}"])
     # Use auto for mixed sequential and combinational cones. Forcing BMC
     # on the whole hierarchy also unrolls the combinational leaves.
     bound = args.bound
-    if mutate and bound is None and name in {"Dispatch", "StdFreeList"}:
+    if mutate and bound is None and (name in CACHE_MUTATIONS or name in {"Dispatch", "StdFreeList"}):
         bound = 3
-    if bound is None and name in blocks.L2:
+    if bound is None and name in blocks.L2 and not args.induction:
         bound = 10
-    if bound is not None:
+    if args.induction and not mutate:
+        cmd.extend(["--set", "formal.engine=ind"])
+    elif bound is not None:
         cmd.extend(["--set", "formal.engine=bmc", "--set", f"formal.bound={bound}"])
     elif name not in ("Alu", "BranchUnit", "ExuBlock", "VSetUnit", "BusyTable", "Dispatch", "LoadPipe",
                       "AluDataModule", "BranchModule", "RvcExpander", "VSetFuncUnit", "MSHRSelector",
@@ -341,7 +348,9 @@ def main():
     parser.add_argument("cases", nargs="*", help=", ".join(sorted(supported)))
     parser.add_argument("--rtl", type=Path, required=True, help="Unmodified split MinimalConfig or DefaultConfig RTL")
     parser.add_argument("--lhd", default=os.getenv("LHD", "lhd"))
-    parser.add_argument("--bound", type=int, help="Force a specific BMC depth instead of the automatic engine")
+    engine = parser.add_mutually_exclusive_group()
+    engine.add_argument("--induction", action="store_true", help="Require full induction for register-matched paths")
+    engine.add_argument("--bound", type=int, help="Force a specific BMC depth instead of the automatic engine")
     parser.add_argument("--budget", type=int, help="LHD work units per check")
     parser.add_argument("--jobs", type=int, default=1)
     mode = parser.add_mutually_exclusive_group()
@@ -351,6 +360,7 @@ def main():
                         help="Include rename, dispatch and L1 cache paths inside their parent interfaces")
     parser.add_argument("--cut-icache", action="store_true",
                         help="Keep the original ICache boundary with extended backend and memory paths")
+    parser.add_argument("--cache-mutations", action="store_true", help="Also invert ICache allocation and Slice probe enqueue")
     parser.add_argument("--wiring", action="store_true", help="Also round-trip the XSCore interconnect through Pyrope")
     parser.add_argument("--mutations", action="store_true", help="Require six control faults to refute, plus the scoreboard fault if Dispatch is selected")
     args = parser.parse_intermixed_args()
@@ -369,6 +379,8 @@ def main():
     jobs = [] if args.focused_only else [(name, False) for name in cases]
     if args.focused or args.focused_only:
         jobs.extend((name, True) for name in FOCUSED if name in cases)
+    if args.cache_mutations:
+        jobs.extend((name, False, True) for name in CACHE_MUTATIONS)
     if args.mutations:
         # The 224-entry dispatch counterexample is expensive. Request it
         # explicitly with "Dispatch --mutations" in its own work directory.
