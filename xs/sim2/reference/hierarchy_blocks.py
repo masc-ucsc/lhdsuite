@@ -168,6 +168,39 @@ def source_state(compiled):
 
 def state_map(work, modules):
     pairs = []
+    # All four free lists use the same relative names. Their payload
+    # widths differ, so LHD resolves the pairs inside each definition.
+    if any(name.startswith("SnapshotGenerator") for name in modules):
+        for field in ("flag", "value"):
+            pairs.extend([(f"snptEnqPtr_{field}", f"translated.r.put.{field}"),
+                          (f"snptDeqPtr_{field}", f"translated.r.take.{field}")])
+            for i in range(4):
+                pairs.append((f"snapshots_{i}_{field}", f"translated.r.slot__li{i}.{field}"))
+        pairs.extend((f"snptValids_{i}", f"translated.r.present__li{i}") for i in range(4))
+    if "CMOUnit" in modules:
+        cmo = {"state": "phase", "req_opcode": "code", "req_address": "addr", "denied": "failed",
+               "corrupt": "damaged", "no_pending": "drained",
+               "io_wfi_wfiSafe_last_REG": "idle"}
+        if "io_channel_sel" in modules["CMOUnit"][0]:
+            cmo["req_channel"] = "selected"
+        pairs.extend((key, "impl." + value) for key, value in cmo.items())
+    if "VTypeGen" in modules:
+        for old, new in (("vtypeSpec", "speculative"), ("vtypeArch", "arch")):
+            for field in ("illegal", "vma", "vta", "vsew", "vlmul"):
+                pairs.append((f"{old}_{field}", f"translated.g.{new}.{field}"))
+    if "DCacheEccCorrect" in modules:
+        ways = re.findall(r"^  reg +\[\d+:0\] +tag_(\d+);", modules["DCacheEccCorrect"][0], re.M)
+        if not ways:
+            raise ValueError("Review ECC tag ways")
+        for way in ways:
+            pairs.extend([(f"tag_{way}", f"impl.saved__li{way}"),
+                          (f"tagErrorMask_{way}", f"impl.mask__li{way}")])
+    if "IfuUncacheUnit" in modules:
+        fetch = {"uncacheState": "state", "uncachePAddr_addr": "saved.address",
+                 "isMmio": "saved.mmio", "itlbPbmt": "saved.pbmt",
+                 "uncacheFinish": "result.valid", "uncacheData": "result.bits",
+                 "uncacheException_value": "result.exception", "uncacheNeedResend": "result.resend"}
+        pairs.extend((key, "translated.u." + value) for key, value in fetch.items())
     if "ICacheReplacer" in modules:
         pairs.extend(icache_state(modules["ICacheReplacer"][0], (work / "ICacheReplacer.v").read_text()))
     if "SourceB" in modules:

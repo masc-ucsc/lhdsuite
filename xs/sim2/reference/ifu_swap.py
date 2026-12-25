@@ -242,12 +242,19 @@ def adapter(stock, generated, block="Ifu"):
 def namespace(text, block="Ifu"):
     # Only definition and instance type tokens are renamed. Preserve signals,
     # instance names, technology primitives and the public Chisel module name.
-    modules = set(re.findall(r'^module (\w+)', text, re.M))
+    # LHD escapes SystemVerilog keywords such as "packed". Keep the
+    # leading backslash and the whitespace that terminates the identifier.
+    identifier = r'(?:\\\S+|[\w$]+)'
+    modules = set(re.findall(r'^module (' + identifier + ')', text, re.M))
 
     def rename(m):
-        return m[1] + (f'XsPrp{block}_' if m[2] in modules else '') + m[2]
+        token = m[2]
+        if token in modules:
+            escape = '\\' if token.startswith('\\') else ''
+            token = escape + f'XsPrp{block}_' + token[len(escape):]
+        return m[1] + token
 
-    return re.sub(r'^([ \t]*(?:module )?)(\w+)(?=[ \t]+(?:#|\w)|\(|$)', rename, text, flags=re.M)
+    return re.sub(r'^([ \t]*(?:module )?)(' + identifier + r')(?=[ \t]+(?:#|\w|\\|\()|\(|$)', rename, text, flags=re.M)
 
 
 def word_count(pins):

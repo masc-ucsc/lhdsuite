@@ -30,8 +30,8 @@ The driver runs `lhd tool memory` on both graphs, then
 on the two lg directories. Keeping hierarchy avoids expanding unmatched
 modules into a flat comparison. The [summary](top-summary.csv) reports
 zero direct matches. There are 338 stock and 350 Pyrope records in
-candidate groups, plus 185 stock-only and 359 Pyrope-only records.
-The previous checkpoint had 185 and 360 one-sided records. These are
+candidate groups, plus 185 stock-only and 357 Pyrope-only records.
+The previous checkpoint had 185 and 359 one-sided records. These are
 records outside shape groups. A group can contain different numbers
 of instances on each side.
 
@@ -44,7 +44,7 @@ ahead and main BTB, main BTB counters and TAGE entries and useful bits.
 
 Stock has 520 inferred RAMs (26,906,206 bits) plus three unclassified
 records. Eight DiffTest RAT buffers alone account for 3,973,120 bits.
-Pyrope has 700 inferred RAMs (23,460,528 bits) and 7,914 combinational
+Pyrope has 698 inferred RAMs (23,459,468 bits) and 7,915 combinational
 arrays. The diff includes nine of those arrays. Neither total is a
 physical SRAM area estimate.
 
@@ -106,7 +106,9 @@ Register implementations and unclassified cells are outside this count.
   signatures. L2 still uses combinational addresses for the 72 selected
   directory and data banks. The remaining L2 arrays also differ. The
   register can sit outside the memory node even at graph latency zero.
-* Backend inferred RAMs decreased from 224 to 192. Each RAW and RAR
+* Backend inferred RAMs decreased from 192 to 190 when the snapshot
+  rings switched to per-slot registers. The previous free-list and
+  rename-table arrays had four rows of 9 and 256 bits. Each RAW and RAR
   cell now has local registers for parallel comparison. Neither side
   reports RAMs for those two blocks. The per-lane decode and dispatch
   registers also no longer infer arrays. The ROB, queues, register

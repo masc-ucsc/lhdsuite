@@ -247,6 +247,68 @@ child pins in MinimalConfig and 3,563 in DefaultConfig. It exercises the
 compiler and the port map independently of the handwritten substitutions.
 
 
+### Register correspondence through XSCore
+
+The [register correspondence results](sim2/reference/state-lec.csv)
+cover 20 inductive comparisons and three injected faults per preset.
+Every positive comparison returned `proven-full` without trusted
+definitions or ignored memories. The checks overlap by design.
+
+| Extended root | MinimalConfig definitions proved | DefaultConfig definitions proved |
+|---|---:|---:|
+| Frontend | 14/14 | 12/12 |
+| Backend | 26/26 | 26/26 |
+| MemBlock | 17/17 | 17/17 |
+| XSCore | 58/58 | 56/56 |
+
+The XSCore harness substitutes 16 module definitions in the stock
+Chisel hierarchy. Each work directory contains the exact substitutions
+in `replacements.json`, boundary signals in `pins.csv` and explicit
+register pairs in `state.map`. Unchanged logic can pass by structural
+comparison. Induction covers the changed logic and the corresponding
+state transitions. The top has 46,011 cut pins in MinimalConfig and
+48,420 in DefaultConfig. Logic beyond those pins, including private
+L2, is outside this check. The result does not establish independent
+WideSystem equivalence or equal IPC.
+
+* Each free list uses the same 16 register pairs for snapshot validity,
+  wrap flags, indices and payloads. Three differently specialized
+  SnapshotGenerator definitions serve four lists. Map entries count
+  relative names once, even across multiple definitions or instances.
+  The surrounding free-list and rename logic is Chisel.
+* The IFU maps the eight registers of its uncached fetch state machine.
+  IBuffer maps the speculative and architectural vector-type fields.
+  Frontend also includes the earlier ICache replacement substitution.
+* MainPipe matches both tag and correction mask per way. MissQueue
+  matches the cache management state, including the drain signal used
+  for sleep. Only DefaultConfig exposes a channel selector. The upper
+  sixteen address bits have no observable effect.
+
+Set `rtl` to each preset's split RTL and export `LHD` as above. Use a
+fresh directory per run. The following commands reproduce the matrix.
+
+```bash
+work=$(mktemp -d)
+runner=sim2/reference/hierarchy_lec.py
+python3 -B "$runner" "$work/state" --rtl "$rtl" --induction --budget 180 --jobs 8 \
+  StdFreeList StdFreeList_1 StdFreeList_2 StdFreeList_3 Rename CtrlBlock \
+  DCacheEccCorrect MainPipe IfuUncacheUnit Ifu --state-mutations
+python3 -B "$runner" "$work/cache" --rtl "$rtl" --induction --budget 240 --jobs 6 \
+  VTypeGen CMOUnit IBuffer DCache MissQueue DCacheWrapper
+python3 -B "$runner" "$work/front-mem" --rtl "$rtl" --induction --extended \
+  --budget 480 --jobs 2 Frontend MemBlock
+python3 -B "$runner" "$work/back-core" --rtl "$rtl" --induction --extended \
+  --budget 800 --jobs 2 Backend XSCore
+```
+
+The negative controls invert the MMIO classification, ECC tag enable
+and snapshot dequeue. Each requires a counterexample. Three cycles
+sufficed for the first two. A three-cycle check missed the dequeue
+fault, so the runner requests ten cycles for it. In LHD simulation,
+`sim2/snapshot.prp` checks successive partial flushes and the full,
+dequeue and wrap cases of a three-entry ring.
+
+
 ### Extended hierarchy
 
 The earlier expanded matrix has 46 checks across two presets. Four have full

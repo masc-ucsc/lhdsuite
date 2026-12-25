@@ -280,6 +280,8 @@ CASES = ("Ifu", "IBuffer", "Alu", "BranchUnit", "VSetUnit", "NewLoadUnit",
 FOCUSED = ("Frontend", "Backend", "XSCore", *blocks.L2)
 
 
+STATE_MUTATIONS = {"Ifu": ".mmio(io_req_bits_isMmio)", "MainPipe": r".\tagEnable (io_tagEnable)",
+                   "StdFreeList": ".deq(io_deq)"}
 CACHE_MUTATIONS = {"ICache": ".allocate(io_victim_req_valid)", "Slice": r".\valid (io_task_valid)"}
 
 # Invert one connection per path. Require an actual solver witness.
@@ -289,16 +291,16 @@ MUTATIONS = {"Ifu": ".fsOff(io_fsIsOff)", "BranchUnit": ".predicted(io_predTaken
              "StdFreeList": ".enq(io_enq)", "MSHRCtl": ".ready(io_out_ready)"}
 
 
-def check(args, name, focused=False, mutate=False):
+def check(args, name, focused=False, mutate=None):
     label = name + ("-focused" if focused else "")
     if mutate:
-        label += "-mutated"
+        label += "-state-mutated" if mutate is STATE_MUTATIONS else "-mutated"
     work = args.work / label
     work.mkdir()
     count = assemble(args.rtl, work, name, args.lhd, focused, args.extended, args.cut_icache)
     if mutate:
         path = work / "impl.sv"
-        net = (MUTATIONS | CACHE_MUTATIONS)[name]
+        net = mutate[name]
         text = path.read_text()
         if text.count(net) != 1:
             raise ValueError(f"Review mutation of {name}")
@@ -316,7 +318,10 @@ def check(args, name, focused=False, mutate=False):
     # Use auto for mixed sequential and combinational cones. Forcing BMC
     # on the whole hierarchy also unrolls the combinational leaves.
     bound = args.bound
-    if mutate and bound is None and (name in CACHE_MUTATIONS or name in {"Dispatch", "StdFreeList"}):
+    if mutate is STATE_MUTATIONS and bound is None:
+        # A wrong dequeue is visible only after reuse of a saved pointer.
+        bound = 10 if name == "StdFreeList" else 3
+    elif mutate and bound is None and (name in CACHE_MUTATIONS or name in {"Dispatch", "StdFreeList"}):
         bound = 3
     if bound is None and name in blocks.L2 and not args.induction:
         bound = 10
@@ -360,6 +365,7 @@ def main():
                         help="Include rename, dispatch and L1 cache paths inside their parent interfaces")
     parser.add_argument("--cut-icache", action="store_true",
                         help="Keep the original ICache boundary with extended backend and memory paths")
+    parser.add_argument("--state-mutations", action="store_true", help="Invert fetch MMIO, corrected tag enable and snapshot dequeue")
     parser.add_argument("--cache-mutations", action="store_true", help="Also invert ICache allocation and Slice probe enqueue")
     parser.add_argument("--wiring", action="store_true", help="Also round-trip the XSCore interconnect through Pyrope")
     parser.add_argument("--mutations", action="store_true", help="Require six control faults to refute, plus the scoreboard fault if Dispatch is selected")
@@ -379,12 +385,14 @@ def main():
     jobs = [] if args.focused_only else [(name, False) for name in cases]
     if args.focused or args.focused_only:
         jobs.extend((name, True) for name in FOCUSED if name in cases)
+    if args.state_mutations:
+        jobs.extend((name, False, STATE_MUTATIONS) for name in STATE_MUTATIONS)
     if args.cache_mutations:
-        jobs.extend((name, False, True) for name in CACHE_MUTATIONS)
+        jobs.extend((name, False, CACHE_MUTATIONS) for name in CACHE_MUTATIONS)
     if args.mutations:
         # The 224-entry dispatch counterexample is expensive. Request it
         # explicitly with "Dispatch --mutations" in its own work directory.
-        jobs.extend((name, name in blocks.L2, True) for name in MUTATIONS if name != "Dispatch" or name in cases)
+        jobs.extend((name, name in blocks.L2, MUTATIONS) for name in MUTATIONS if name != "Dispatch" or name in cases)
     success = True
     with (args.work / "summary.csv").open("x", newline="") as out, ThreadPoolExecutor(args.jobs) as workers:
         writer = csv.writer(out, lineterminator="\n")
