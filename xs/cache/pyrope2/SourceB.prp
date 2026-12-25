@@ -1,7 +1,12 @@
 const cfg = import("../../common/pyrope2/XSConfig")
 const dir = import("L2DirectoryPipe")
 pub type Grant<C> = (valid:U1, index:dir.Set<C>, tag:dir.Tag<C>)
-pub type Probe<C> = (opcode:U3, param:U2, alias:U2, index:dir.Set<C>, tag:dir.Tag<C>)
+// VIPT alias bits above the page offset. Keep a one-bit channel for small L1s.
+pub type Probe<C> = (
+  opcode:U3, param:U2,
+  alias:Unsigned(bits=if C.indexBits + C.offsetBits > 12 { C.indexBits + C.offsetBits - 12 } else { 1 }),
+  index:dir.Set<C>, tag:dir.Tag<C>,
+)
 
 // Each pair remembers the second request only if it lost to the first
 // on the last transfer. The upper arbiter alternates on contention.
@@ -27,6 +32,23 @@ pub mod ProbeArb(clock:Clock, pending:U4, ready:U1, reset:Reset) -> (win:U4@[]) 
       prefer#[1] = win#[2] & hi#[1]
     }
   }
+}
+
+// CoupledL2 TwoLevelRRArbiter. Accept is a per-entry handshake,
+// while the selected payload must also be visible under backpressure.
+pub mod ProbeSelect<C=cfg.standard>(
+  clock:Clock, reset:Reset, pending:U4, ready:U1, probes:[4]Probe<C>,
+) -> (accept:U4@[], issue:U1@[], chosen:Probe<C>@[]) {
+  const win = ProbeArb(clock, pending, ready, reset).win
+  mut out:Probe<C> = (alias=0, index=0, opcode=0, param=0, tag=0)
+  for i in 0..<4 {
+    if win#[i] != 0 {
+      out = probes[i]
+    }
+  }
+  accept = if ready != 0 { win } else { 0 }
+  issue  = U1(pending != 0)
+  chosen = out
 }
 
 pub mod SourceB<C=cfg.standard>(
@@ -55,22 +77,15 @@ pub mod SourceB<C=cfg.standard>(
     }
   }
 
-  const pending = active & eligible
-  const win     = ProbeArb(clock, pending, ready, reset).win
+  const selected = ProbeSelect<C>(clock, reset, pending=active & eligible, ready, probes)
+  const out      = selected.chosen
   accept = U1(active != 15)
-  issue  = U1(pending != 0)
+  issue  = selected.issue
 
-  mut out:Probe<C> = (alias=0, index=0, opcode=0, param=0, tag=0)
   mut insert       = valid
-  mut occupied     = active
+  mut occupied     = active & ~selected.accept
   mut available    = eligible
   for i in 0..<4 {
-    if win#[i] != 0 {
-      out = probes[i]
-      if ready != 0 {
-        occupied#[i] = 0
-      }
-    }
     if active#[i] != 0 {
       if busy#[waiting[i]] == 0 {
         available#[i] = 1
