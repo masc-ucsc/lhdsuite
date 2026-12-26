@@ -6,6 +6,152 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Ten-minute LEC sweep
+
+[The per-case report](sim2/reference/lec-sweep.csv) uses the same 558
+matched interfaces as the lint report. It includes different operations
+on one datapath, sizes, configurations, connected modules, and hierarchy
+cuts. In each cut the common RTL parent keeps its original logic. Unrelated
+siblings can be external ports driven by the same symbolic inputs on
+both sides. The result applies to this boundary and its substitutions.
+The whole Pyrope WideSystem still lacks a pin-compatible XSCore interface.
+
+* Default and minimal Frontend cuts substitute IfuUncacheUnit,
+  ICacheReplacer, RvcExpander and VTypeGen. The focused comparison
+  substitutes only IfuUncacheUnit and RvcExpander. The separate
+  frontend suite also checks the full parent with Ifu, IBuffer, I-cache pipes and replacement, prediction
+  fall-through, FTQ prefetch and resolution queues.
+* Backend covers the integer ALU and branch logic, busy table, floating
+  literals, vector configuration, rename tables and free lists. The focused
+  comparison retains the original ALU data module.
+* MemBlock covers CMOUnit, two ECC paths and load stages S2/S3.
+  XSCore combines the paths through all three parents. The L2 and OpenLLC
+  comparisons are separate.
+
+After correcting the three failing cases, the sweep returned **182 full
+proofs, 238 bounded proofs, 138 timeouts and zero outstanding refutations**.
+Of the timeouts, 127 hit the wall deadline and 11 exhausted the solver
+budget. The prior verdict column retains the original counterexamples
+and the other reruns after the two hardware fixes. The automatic VL
+rechecks timed out. The dedicated one- and six-cycle proofs cover the previously
+failing step. The load-order prefix proved three cycles, while the longer
+ten-cycle comparison timed out.
+
+The source is lhdsuite `6906e5c2` with LiveHD `5b09bbd6a`. The sweep
+reused the lint adapters for unchanged hierarchies and FP operations.
+It regenerated the affected cases, including their enclosing parents,
+after correcting the hardware. The CSV counts each case once.
+
+For both DefaultConfig and MinimalConfig the automatic comparisons
+returned the same results at the following boundaries.
+
+| Hierarchy | Substitutions in the sweep | With Rename exposed |
+|---|---|---|
+| XSCore | Timeout | Timeout |
+| Backend | Timeout | Full proof |
+| CtrlBlock | Timeout | Full proof |
+| Frontend | Full proof | — |
+| MemBlock | Full proof | — |
+| Region, ExuBlock, Dispatch | Full proof | — |
+| Ifu, IBuffer, ICache, DCache, NewLoadUnit | Full proof | — |
+
+The broader four-cycle frontend comparison timed out. The frontend
+BPU comparison proved four cycles. The full L2 Slice substitutions
+timed out, while the focused Slice cases proved ten cycles. All six
+snapshot-generator specializations proved ten cycles. The 57 MMU
+cases gave nine full and 48 bounded proofs. Of the 112 scalar FP
+operation cases, 87 proved the requested bound and 25 timed out.
+
+The runner gives each LiveHD process 600 seconds of wall time, including
+elaboration and solving. It also sets the independent solver work budget
+to 600. Wall time is measured under concurrent execution and includes
+scheduling delays. The solver uses CVC5 in proof mode. The hierarchy
+driver uses automatic engine selection except for explicit bounded cases.
+A blank requested depth means automatic selection. A bounded result only
+covers the recorded depth after initialization. Timeouts remain open.
+The report checks that successful proofs have no trusted definitions or
+ignored memories. A deliberately inverted prediction input on a separate
+BranchUnit control produced a counterexample on both misprediction outputs.
+The control is excluded from the counts.
+
+Use the four reference directories from the lint instructions below and
+a fresh output directory. Choose the job count to fit available memory.
+
+```sh
+python3 -B sim2/reference/lec_sweep.py "$WORK/lec" --livehd "$LIVEHD" \
+  --rtl "$DEFAULT_RTL" --minimal "$MINIMAL_RTL" --small "$WORK/small" \
+  --reduced "$WORK/reduced" --jobs 6 --timeout 600
+python3 -B sim2/reference/lec_report.py "$WORK/lec" --output "$WORK/lec.csv"
+```
+
+A subset such as `--select '^reduced_lec/rar(_prefix)?$'` can run by itself.
+The report checks the complete inventory and accepts multiple disjoint
+run directories. Save each case's command, log and result together.
+A wall timeout can leave a log without a solver JSON result.
+
+[The hierarchy supplement](sim2/reference/lec-top.csv) records 26 checks outside
+the sweep. It has 12 full proofs, four bounded proofs and ten timeouts.
+
+* The four-cycle retries of XSCore, Frontend, Backend and CtrlBlock all
+  reached the wall deadline. Automatic mode can prove a hierarchy by
+  reducing matched children before comparing the parent. The explicit
+  four-cycle runs impose a different workload.
+* The `_cut` runs keep Dispatch and its busy table in CtrlBlock and
+  expose Rename as a symbolic child interface. The two XSCore cases
+  still compare 16 translated module types across Frontend, Backend
+  and MemBlock.
+* The `_reset` checks compare all outputs of the VL table on the first
+  cycle after reset. The `_six` runs extend this to six cycles. All four
+  proved their requested bounds.
+* The eight `_wiring` proofs check the LiveHD Verilog to Pyrope round trip
+  of the parent with all children exposed, including XSCore itself.
+  They exercise generated interconnect separately from the manual port.
+  For parents with edge-sensitive logic, the writer cannot use a clock
+  as output data. The test gives directly forwarded child clocks their
+  own shared symbolic input on both sides. This includes the case where
+  that input equals the parent's clock.
+
+```sh
+LIVEHD="$LIVEHD" python3 -B sim2/reference/lec_top.py "$WORK/top" \
+  --rtl "$DEFAULT_RTL" --minimal "$MINIMAL_RTL" --jobs 4 --timeout 600
+```
+
+### Load ordering on reset exit
+
+The initial three-cycle RAR comparison refuted load-order replay.
+The final edge of reset carried a valid cache-line release. The first
+load after reset entered at age 7 with oldest 1. The next cycle an older
+load at age 2 matched its folded tag. Although the two lines differ, the
+CAM considers them aliases. Stock asserted the lane-zero replay bit
+on the third checked step. Pyrope lost the prior release on reset and
+returned zero.
+
+The bypass now registers valid every cycle and captures the address
+only on a valid release, matching the stock RegNext and RegEnable.
+No assumptions were added to filter reset traffic. Verilator replay of
+the saved solver inputs returned 1 on stock, 0 before the fix and 1
+after. The full-size comparison passed 28,674 queries in 13,831 cycles.
+Run `lhd sim sim2/releaseOrder.prp` for the directed reset test and
+`bash sim2/reference/check_blocks.sh LoadQueueRAR` for the dual RTL test.
+The three-cycle recheck proved and the ten-cycle run timed out.
+
+### Held VL read on reset exit
+
+The initial default and minimal `RenameTable_3` runs both refuted
+at the first checked step. The one-row VL table has no address pins
+in Chisel. Its Pyrope port type reserves one bit. Holding the read
+through all nine reset cycles left that bit uninitialized. If it
+started high, the pending write to row zero missed the bypass.
+A zero-initialized simulation masked the error.
+
+Replaying each witness with Verilator and setting the seven affected
+held addresses to one gave a reference tag of 121 and an implementation
+tag of zero. The fixed version selects zero for the one-row address,
+omits that register and uses one held register per port on multirow
+tables. The same traces now read 121 in both implementations.
+`lhd sim sim2/rename.prp` includes a regression that drives the
+otherwise unused bit high. It fails on the old code and passes on the fix.
+
 ## Linting matched interfaces
 
 [The per-case report](sim2/reference/lint-pairs.csv) covers 558 comparisons.

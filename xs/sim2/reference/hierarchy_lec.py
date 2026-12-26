@@ -187,7 +187,8 @@ def swap(rtl, work, name, lhd):
     return stock, body, []
 
 
-def assemble(rtl, work, root, lhd, focused=False, extended=False, cut_icache=False, full_rename=False, fp_literals=False):
+def assemble(rtl, work, root, lhd, focused=False, extended=False, cut_icache=False, full_rename=False, fp_literals=False,
+             cut_rename=False):
     """Keep one definition per type, but give each cut instance its own pins."""
     modules = {}
     paths = PATHS | blocks.PATHS
@@ -202,6 +203,8 @@ def assemble(rtl, work, root, lhd, focused=False, extended=False, cut_icache=Fal
         paths.update(blocks.PARENTS)
         if cut_icache:
             paths["Frontend"] = PATHS["Frontend"]
+    if cut_rename:
+        paths["CtrlBlock"] = ("Dispatch",)
     if focused:
         paths["Frontend"] = ("Ifu",)
         replacements.remove("AluDataModule")
