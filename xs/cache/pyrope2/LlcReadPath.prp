@@ -8,11 +8,12 @@ pub type Id<C> = Unsigned(bits=std.clog2(C.l2Misses))
 mod readSlice<C>(
   clock:Clock,
   enable:U1,
+  hit:U1,
   id:Id<C>,
   request:U1,
   reset:Reset,
   sent:U1,
-) -> (lookup:U1@[], row:Id<C>@[], selected:Id<C>@[], valid:U1@[]) {
+) -> (localHit:U1@[], lookup:U1@[], row:Id<C>@[], selected:Id<C>@[], valid:U1@[]) {
   comptime const w = std.clog2(C.l2Misses)
   reg waiting:Unsigned(bits=C.l2Misses):[reset_pin=reset] = 0
   mut pending = waiting
@@ -29,7 +30,7 @@ mod readSlice<C>(
 
   // Stage 3 writes the directory. Its SRAM port is shared with S1.
   reg active:U3:[reset_pin=reset]                                       = 0
-  reg stages:[3]Id<C>                                                   = nil
+  reg stages:[3]Unsigned(bits=w + 1)                                    = nil
   reg count:Unsigned(bits=std.clog2(C.llcMemory + 1)):[reset_pin=reset] = 0
   const accept = enable & (active#[1] ^ 1) & U1(count < C.llcMemory)
   const queue  = arb.LlcRequestBuffer<N=C.llcQueue, W=w>(clock, reset, enq=U1(pending != 0), data=index, accept)
@@ -41,22 +42,52 @@ mod readSlice<C>(
   lookup = launch
   row    = queue.out
   // The memory unit also rotates its TXREQ selector under backpressure.
-  const mem = arb.LlcRequestBuffer<N=C.llcMemory, W=w>(clock, reset, enq=active#[2], data=stages[2], accept=sent)
-  selected  = mem.out
+  const mem = arb.LlcRequestBuffer<N=C.llcMemory, W=(w + 1)>(clock, reset, enq=active#[2], data=stages[2], accept=sent)
+  selected  = mem.out#[0..<w]
+  localHit  = mem.out#[w]
   valid     = mem.valid
   count     = (count + launch - (sent & mem.valid))#[0..<std.clog2(C.llcMemory + 1)]
   active    = ((active << 1) | launch)#[0..+3]
   stages[2] = stages[1]
   stages[1] = stages[0]
-  stages[0] = queue.out
+  stages[0] = (hit << w) | queue.out
 }
 
-// Cold read arbitration from OpenLLC RequestBuffer through SNXbar.
+// Each L2 MSHR owns at most one outstanding response. Delay the
+// producer pointer independently of backpressure at the consumer.
+mod responses<B, W, D>(clock:Clock, item:Unsigned(bits=W), pop:U1, push:U1, reset:Reset) -> (out:Unsigned(bits=W)@[], ready:U1@[]) {
+  comptime const depth = 1 << B
+  reg fifo:[depth]Unsigned(bits=W)                     = nil
+  reg head:Unsigned(bits=B + 1):[reset_pin=reset]      = 0
+  reg tail:Unsigned(bits=B + 1):[reset_pin=reset]      = 0
+  reg mature:[D]Unsigned(bits=B + 1):[reset_pin=reset] = 0
+  ready = U1(mature[D - 1] != head)
+  out   = fifo[head%depth]
+  if pop != 0 {
+    wrap head += 1
+  }
+  if push != 0 {
+    fifo[tail%depth] = item
+    wrap tail += 1
+  }
+  for k in 0..<D {
+    comptime const i = D - 1 - k
+    if i == 0 {
+      mature[i] = tail
+    } else {
+      mature[i] = mature[i - 1]
+    }
+  }
+}
+
+// Read arbitration from OpenLLC RequestBuffer through SNXbar.
 // One slice per L2 bank. The timed RAM backend retains CHI issue
 // order while the response port transfers a line over several beats.
 pub mod LlcReadPath<C=cfg.standard>(
   accept:U1,
+  blocked:Unsigned(bits=C.l2Banks)=0,
   clock:Clock,
+  hits:Unsigned(bits=C.l2Banks)=0,
   ids:[C.l2Banks]Id<C>,
   request:Unsigned(bits=C.l2Banks),
   reset:Reset,
@@ -70,11 +101,11 @@ pub mod LlcReadPath<C=cfg.standard>(
   tx:Id<C>@[],
   valid:U1@[],
 ) {
-  comptime const n     = C.l2Banks
-  comptime const width = std.clog2(C.l2Misses)
-  comptime const size  = std.clog2(n*C.l2Misses)
-  comptime const depth = 1 << size
-  comptime const delay = C.ramCycles
+  comptime const n      = C.l2Banks
+  comptime const width  = std.clog2(C.l2Misses)
+  comptime const size   = std.clog2(n*C.l2Misses)
+  comptime const packet = width + n
+
   comptime const beats = 64/C.beatBytes + C.ramTurnaround
   reg sweep:Unsigned(bits=std.clog2(C.llcSets + 1)):[reset_pin=reset] = 0
   const enabled = U1(sweep == C.llcSets)
@@ -82,50 +113,42 @@ pub mod LlcReadPath<C=cfg.standard>(
     wrap sweep += 1
   }
   wire sent:Unsigned(bits=n) = nil
+  mut localHits:Unsigned(bits=n)       = 0
   mut offers:Unsigned(bits=n)          = 0
   mut sending:Unsigned(bits=width + n) = 0
   for i in 0..<n {
-    const part = readSlice<C>(clock, enable=enabled, id=ids[i], request=request#[i], reset, sent=sent#[i])
-    offers#[i]  = part.valid
-    lookups#[i] = part.lookup
-    rows[i]     = part.row
+    const part = readSlice<C>(clock, enable=enabled & (blocked#[i] ^ 1), hit=hits#[i], id=ids[i], request=request#[i], reset, sent=sent#[i])
+    localHits#[i] = part.localHit
+    offers#[i]    = part.valid
+    lookups#[i]   = part.lookup
+    rows[i]       = part.row
     if sent#[i] != 0 {
       sending = ((1 << i) << width) | part.selected
     }
   }
   const pick = arb.select<n>(clock, reset, valid=offers, advance=1)
   sent     = pick.grant
-  dispatch = pick.grant
+  dispatch = pick.grant & ~localHits
   tx       = sending#[0..<width]
 
-  // Each L2 MSHR has at most one read in flight. Delay the producer
-  // pointer independently of stalls at the output.
-  reg fifo:[depth]Unsigned(bits=width + n)                       = nil
-  reg head:Unsigned(bits=size + 1):[reset_pin=reset]             = 0
-  reg tail:Unsigned(bits=size + 1):[reset_pin=reset]             = 0
-  reg mature:[delay]Unsigned(bits=size + 1):[reset_pin=reset]    = 0
+  // Local data and RAM responses mature independently. Arbitration
+  // at the shared data port locks a complete line through its last beat.
   reg busy:Unsigned(bits=std.clog2(beats + 1)):[reset_pin=reset] = 0
-  const item    = fifo[head%depth]
-  const present = mature[delay - 1] != head and busy == 0
+  reg preferHit:U1:[reset_pin=reset]                             = 1
+  wire take:U2 = nil
+  const hot     = responses<B=size, D=C.llcHitCycles, W=packet>(clock, item=sending, pop=take#[1], push=U1((sent & localHits) != 0), reset)
+  const cold    = responses<B=size, D=C.ramCycles, W=packet>(clock, item=sending, pop=take#[0], push=U1((sent & ~localHits) != 0), reset)
+  const choose  = hot.ready != 0 and (preferHit != 0 or cold.ready == 0)
+  const result  = if choose { hot.out } else { cold.out }
+  const present = (hot.ready | cold.ready) != 0 and busy == 0
   valid = U1(present)
-  id    = item#[0..<width]
-  grant = if present and accept != 0 { item#[width..+n] } else { 0 }
-  if present and accept != 0 {
-    wrap head += 1
-    busy = beats - 1
+  id    = result#[0..<width]
+  grant = if present and accept != 0 { result#[width..+n] } else { 0 }
+  take  = if present and accept != 0 { if choose { 2 } else { 1 } } else { 0 }
+  if take != 0 {
+    busy      = beats - 1
+    preferHit = U1(!choose)
   } elif busy != 0 {
     wrap busy -= 1
-  }
-  if offers != 0 {
-    fifo[tail%depth] = sending
-    wrap tail += 1
-  }
-  for k in 0..<delay {
-    comptime const i = delay - 1 - k
-    if i == 0 {
-      mature[i] = tail
-    } else {
-      mature[i] = mature[i - 1]
-    }
   }
 }

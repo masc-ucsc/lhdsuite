@@ -8,6 +8,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import control_cuts
 import hierarchy_lec as hier
 import ifu_swap
 import llc_swap
@@ -70,6 +71,9 @@ def check(args, name):
     work = args.work / name
     work.mkdir()
     root, targets = CLUSTERS.get(name, (name, [name]))
+    if name in control_cuts.BLOCKS:
+        control_cuts.emit(args, work, name)
+        return prove(args, work, root, targets)
     substitutions = {}
     for block in targets:
         if block in ("MicroRas", "RasStack", "Ras"):
@@ -103,6 +107,10 @@ def check(args, name):
         modules = closure(args.rtl, root, swaps)
         (work / f"{side}.sv").write_text(chr(96) + "define SYNTHESIS\n" + "\n".join(modules.values()))
         (work / f"{side}.json").write_text(json.dumps(list(modules), indent=2))
+    return prove(args, work, root, targets)
+
+
+def prove(args, work, root, targets):
     result = work / "result.json"
     cmd = [
         args.lhd,
@@ -160,6 +168,7 @@ def main():
         "RasStack",
         "Ras",
         *llc_swap.BLOCKS,
+        *control_cuts.BLOCKS,
         *BLOCKS,
         *CLUSTERS,
         "FallThroughPredictor",

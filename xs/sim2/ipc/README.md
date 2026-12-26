@@ -2,6 +2,81 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Nested calls and exclusive LLC ownership
+
+[Pipeline spans](coherence-pipeline.csv) and [execution differences](coherence-execute.csv)
+compare the same 14 programs to the pinned DefaultConfig Verilator
+traces. All 10,034 retirement PCs agree. The first 16 nested instructions
+now match at decode and retirement. At instruction 17, PC 0x80000032,
+the stock and Pyrope cycles relative to first decode are 106/108 at
+decode, 112/114 at execution and 118/120 at retirement. Dispatch already
+differs at instruction 5. The next two large jumps in decode skew are
+at instructions 33 and 43, on opposite paths out of 0x8000002a.
+
+| First-to-last retirement span in cycles | Stock | Previous Pyrope | Current Pyrope |
+|---|---:|---:|---:|
+| calls | 181 | 174 | 196 |
+| nested | 230 | 283 | 284 |
+| recurse | 419 | 411 | 392 |
+
+Whole-loop agreement worsened on these three kernels. The other eleven
+spans are unchanged. The main BTB now chooses a victim from the live
+LRU state, since two resolutions can share the same stale prediction
+snapshot. S3 fast training sees the original taken bit. A repaired
+direct jump or return trains only after IFU acceptance and writeback.
+The corrected stream waits for that feedback. This keeps a younger
+wrong-path return at 0x80000032 from training across a squash.
+ROB recovery can finish on the final row with no rename destinations.
+Beyond the inspected retirement window the model conservatively assumes
+rename work remains.
+
+The private cache monitor includes the training event in the high bits
+of the control-flow word. Bits 72 and 73 give valid and misprediction,
+74–81 the low address byte, 82–87 the parcel position, 88 the direction
+and 89–92 the branch attribute.
+
+### OpenLLC ownership and verification
+
+The single-client path now moves clean and dirty victims from CoupledL2
+into the outer cache. A hit returns the dirty bit with the payload and
+removes the local copy. A client-directory conflict recalls the old line
+through SourceB. A probe between a dirty hit and installation takes the
+in-flight data and cancels delivery to the requester. The default four
+slices each have 8,192 sets of 16 local ways and 2,048 sets of 10 client
+ways. The local response delay is configurable. Its six-cycle default
+still needs calibration against a warm stock trace.
+
+Run these checks in `sim2/reference` with the stock RTL and environment
+described below.
+
+```sh
+python3 frontend_hierarchy.py ownership LruStateGen RobWalkControl LlcLocal LlcClients LlcTransition LlcDispatch LlcLfsrStep MaxPeriodFibonacciLFSR_2 --rtl "$RTL" --jobs 6 --bound 32 --budget 90 --timeout 420
+```
+
+The first seven comparisons proved the following functions for all inputs
+at each boundary.
+
+- Main BTB four-way LRU selection and update
+- ROB walk enable and next state, given the final-row and consumer signals
+- Both directory way selections and local PLRU update, given per-way
+  tag comparisons and valid bits
+- S3 ownership, dirty and stash updates, then S4 data source, client
+  replacement, dirty drain and memory request decisions
+- The 16-bit client replacement generator's next state
+
+The last comparison checked the clocked generator for 32 cycles from
+reset. The cuts leave SRAM contents, queue timing, tag construction and
+the end-to-end protocol outside the proof. The integrated core models
+one requesting node. Full CHI flow control, multiple clients and DRAM
+scheduling remain open.
+
+`../llcDirectory.prp` exercises both clean and dirty releases, reuse,
+dirty replacement, snoops before and after installation, and a blocked
+client recall with no L2 replacement pressure. `../llc.prp` and the
+[cold trace](llc-events.csv) still check the original refill timing.
+The [previous checkpoint](llc-pipeline.csv) below documents the initial
+cold-read model.
+
 ## L2 arbitration, OpenLLC reads and return prediction
 
 [Pipeline spans](llc-pipeline.csv) and [execution differences](llc-execute.csv)
@@ -51,9 +126,7 @@ After the 8,192-row LLC sweep, TXREQ dispatch starts at 8246. The model
 uses 28 cycles from dispatch to L2 response, followed by the L2 refill
 and I-side grant stages. The observed first ten fills are 0, 5, 6, 7, 4,
 1, 2, 3, 8, 9 at ticks 8283 through 8310, every three cycles.
-The replay checks every cycle, including gaps. Only cold reads use this
-timing model. Repeated L2 misses still access the timed backing store.
-LLC tag hits, evictions, coherence traffic and DDR scheduling remain open.
+The replay checks every cycle, including gaps. This checkpoint only covered cold reads.
 
 ### Reproduce the bounded checks
 

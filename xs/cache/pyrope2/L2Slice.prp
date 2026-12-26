@@ -1,3 +1,4 @@
+const storage     = import("LlcDirectory.LlcDirectory")
 const arb         = import("L2Request")
 const source      = import("SourceB")
 const replacement = import("Refill")
@@ -11,6 +12,10 @@ const directory   = import("Directory.L2Arrays")
 pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
   ack:U2,
   allow:U1,
+  run:U1=1,
+  lookupId:Unsigned(bits=std.clog2(C.l2Misses))=0,
+  lookupValid:U1=0,
+  recallReady:U1=0,
   enabled:U1=1,
   reply:Unsigned(bits=std.clog2(C.l2Misses))=0,
   clients:U2,
@@ -27,6 +32,10 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
   word:U64,
 ) -> (
   accepted:U1@[],
+  recall:line.Query@[],
+  outerReady:U1@[],
+  outerHit:U1@[],
+  ramWrite:U1@[],
   bankBusy:U1@[],
   evict:line.Query@[],
   fill:U1@[],
@@ -166,9 +175,14 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
   }
   waiting = U1(pending)
   const received = U1(pending and allow != 0 and store.valid == 0 and probe.valid == 0)
+  reg localData:Unsigned(bits=m):[reset_pin=reset] = 0
+  reg dirtyData:Unsigned(bits=m):[reset_pin=reset] = 0
   if received != 0 {
-    payload[outer%m] = ram[(keys[outer%m]/C.l2Banks)%n]
-    todo#[outer]     = 1
+    if localData#[outer] == 0 {
+      payload[outer%m] = ram[(keys[outer%m]/C.l2Banks)%n]
+      poison[outer%m]  = 0
+    }
+    todo#[outer] = 1
   }
   const start    = U1(issue and probe.valid == 0 and store.valid == 0)
   const decision = replacement.Refill<C>(
@@ -197,7 +211,7 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
     todo#[f3] = 1
   }
   const refill             = keys[f3%m]
-  const fetched:line.Block = (bits=payload[f3%m], corrupt=0, key=refill, valid=fill)
+  const fetched:line.Block = (bits=payload[f3%m], corrupt=poison[f3%m], key=refill, valid=fill)
   const put                = if store.valid != 0 { store } else { fetched }
   const refillHint         = hints[f3%m]
   const occupied           = if fill != 0 { decision.occupied } else { 0 }
@@ -220,7 +234,17 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
   }
   query[0] = (key=tagKey, valid=lookup#[1] & busy#[s3] & U1(!blocked))
   query[1] = (key=if probe.valid != 0 { probe.key } else { host }, valid=1)
-  const tags     = directory<C>(clock, reset, read=query, put, occupied, dirty=store.valid, hint=hints[s3%m], refillHint, drop=probe)
+  const tags     = directory<C>(
+    clock,
+    reset,
+    read=query,
+    put,
+    occupied,
+    dirty=store.valid | (fill & dirtyData#[f3]),
+    hint=hints[s3%m],
+    refillHint,
+    drop=probe,
+  )
   const resident = tags.result[1]
   const resolved = tags.result[0]
   hit = resolved.valid
@@ -235,12 +259,10 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
   wake   = (key=if refilling != 0 { refill } else { keys[responseSlot] }, valid=returning | refilling)
   miss   = query[0].valid & (hit ^ 1)
   missed = miss
-  snoop  = (bits=resident.bits, corrupt=resident.corrupt, key=resident.key, valid=resident.valid & probe.valid)
   const hostRow = (host/C.l2Banks)%n
   const prior   = ram[hostRow]
-  const view    = if resident.valid != 0 { resident.bits } else { prior }
-  readback = view#[offset*64..+64]
-
+  mut view = if resident.valid != 0 { resident.bits } else { prior }
+  snoop = (bits=resident.bits, corrupt=resident.corrupt, key=resident.key, valid=resident.valid & probe.valid)
   // Alias hits hold their way through the last acknowledged grant.
   // A release in this slice is serviced at the eviction edge. Keep its
   // reservation for the following two stages of the main pipe.
@@ -260,12 +282,63 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
   evict = (key=victim.key, valid=victim.valid)
   const release:line.Block = if probe.valid != 0 { resident } else { victim }
   writeback = release.valid & (probe.valid | tags.modified)
+  mut spill = release
+  spill.valid = writeback
+  outerReady  = 1
+  outerHit    = 0
+  recall      = line.idle
+  if outerBus {
+    // A client-directory replacement sends a real SourceB request.
+    // Block this slice until the queue has accepted the address.
+    reg pendingProbe:line.Query:[reset_pin=reset] = (key=0, valid=0)
+    recall = pendingProbe
+    const read:line.Query = (key=keys[lookupId%m], valid=lookupValid)
+    const cache           = storage<C>(clock, reset, run, read, release=victim, dirty=tags.modified, probe, host, inspect)
+    outerReady = cache.ready & (pendingProbe.valid ^ 1)
+    outerHit   = cache.result.valid & lookupValid
+    if cache.recall.valid != 0 {
+      pendingProbe = cache.recall
+    } elif recallReady != 0 {
+      pendingProbe = line.idle
+    }
+    if lookupValid != 0 {
+      localData#[lookupId] = cache.result.valid
+      dirtyData#[lookupId] = cache.modified
+      if cache.result.valid != 0 {
+        payload[lookupId%m] = cache.result.bits
+        poison[lookupId%m]  = cache.result.corrupt
+      }
+    }
+    if resident.valid == 0 and cache.result.valid != 0 {
+      if inspect != 0 {
+        view = cache.result.bits
+      }
+      if probe.valid != 0 {
+        snoop = cache.result
+      }
+    }
+    if probe.valid == 0 or resident.valid == 0 {
+      spill = cache.write
+    }
+    // On an exclusive hit the directory has already given ownership
+    // to the RN. A snoop before refill must take the in-flight data.
+    if probe.valid != 0 and resident.valid == 0 {
+      for i in 0..<m {
+        if busy#[i] != 0 and stale#[i] == 0 and localData#[i] != 0 and probe.key == keys[i] {
+          snoop = (bits=payload[i], corrupt=poison[i], key=keys[i], valid=1)
+          spill = (bits=payload[i], corrupt=poison[i], key=keys[i], valid=dirtyData#[i])
+        }
+      }
+    }
+  }
+  ramWrite = spill.valid
+  readback = view#[offset*64..+64]
   if load != 0 {
     mut updated = prior
     updated#[offset*64..+64] = word
     ram[hostRow]             = updated
-  } elif writeback != 0 {
-    ram[(release.key/C.l2Banks)%n] = release.bits
+  } elif spill.valid != 0 {
+    ram[(spill.key/C.l2Banks)%n] = spill.bits
   }
 
   // Invalidate snapshots still in the pipeline. An L1 keeps its MSHR
@@ -399,11 +472,13 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
     s2 = candidate
   }
   if accepted != 0 {
-    next#[idx]    = 1
-    invalid#[idx] = 0
-    keys[idx%m]   = request.key
-    hints[idx%m]  = hint
-    dest[idx%m]   = clients
+    localData#[idx] = 0
+    dirtyData#[idx] = 0
+    next#[idx]      = 1
+    invalid#[idx]   = 0
+    keys[idx%m]     = request.key
+    hints[idx%m]    = hint
+    dest[idx%m]     = clients
   }
   f3 = f2
   if start != 0 {

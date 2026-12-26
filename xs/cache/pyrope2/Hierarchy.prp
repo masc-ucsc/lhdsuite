@@ -76,27 +76,31 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
   // The host presents a line address, while each SourceB queue holds
   // a slice-local tag and set. Allow one probe onto the shared L1 port.
   wire grants:[C.l2Banks*C.l2Misses]source.Grant<C> = nil
-  const local = probe.key/C.l2Banks
+  wire recall:line.Query                            = nil
+  const incoming:line.Query = if recall.valid != 0 { recall } else { probe }
+  const local               = incoming.key#[0..+(C.paBits - C.offsetBits)]/C.l2Banks
   comptime const tagBits = C.paBits - C.offsetBits - std.clog2(C.l2Banks) - std.clog2(C.l2Sets)
-  const request:source.Probe<C> = (alias=0, index=local%C.l2Sets, opcode=6, param=2, tag=(local/C.l2Sets)#[0..+tagBits])
+  const request:source.Probe<C> = (alias=recall.valid, index=local%C.l2Sets, opcode=6, param=2, tag=(local/C.l2Sets)#[0..+tagBits])
   mut issued:line.Query = line.idle
-  probeReady = 0
+  mut accepted:U1       = 0
+  probeDone = 0
   for bank in 0..<C.l2Banks {
     mut grantTable:[C.l2Misses]source.Grant<C> = nil
     for i in 0..<C.l2Misses {
       grantTable[i] = grants[bank*C.l2Misses + i]
     }
-    const selected = probe.key%C.l2Banks == bank
+    const selected = incoming.key#[0..+(C.paBits - C.offsetBits)]%C.l2Banks == bank
     const allow    = probeEnable & (issued.valid ^ 1)
-    const b        = source.SourceB<C>(clock, reset, grant=grantTable, ready=allow, req=request, valid=probe.valid & U1(selected))
+    const b        = source.SourceB<C>(clock, reset, grant=grantTable, ready=allow, req=request, valid=incoming.valid & U1(selected))
     if selected {
-      probeReady = b.accept
+      accepted = b.accept
     }
     if allow != 0 and b.issue != 0 {
-      issued = (key=(((b.address >> C.offsetBits)*C.l2Banks) + bank)#[0..+58], valid=1)
+      probeDone = b.data#[1] ^ 1
+      issued    = (key=(((b.address >> C.offsetBits)*C.l2Banks) + bank)#[0..+58], valid=1)
     }
   }
-  probeDone = issued.valid
+  probeReady = accepted & (recall.valid ^ 1)
   const d               = dCache<C=C, words=words>(
     clock,
     reset,
@@ -132,6 +136,7 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
   )
   pfReady = i.pfReady
   const l2 = shared<C=C, words=words>(
+    recallReady=accepted,
     run,
     clock,
     reset,
@@ -158,6 +163,7 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
     wake[bank] = l2.wake[bank]
   }
   wake[C.l2Banks] = (key=l2.dFill.key, valid=d.grant)
+  recall          = l2.recall
   invalidate      = l2.invalidate
   snoop           = l2.snoop
   readback        = l2.readback

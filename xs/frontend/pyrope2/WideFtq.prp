@@ -36,6 +36,8 @@ pub mod WideFtq<C=cfg.standard>(
   decodeTags:Unsigned(bits=C.decodeWidth*C.ftqBits)=0,
   flush:U1,
   hold:U1,
+  ifuFire:U1=0,
+  ifuTag:Ptr<C>=0,
   meta:Meta<C>,
   override2:U1,
   override3:U1,
@@ -57,6 +59,7 @@ pub mod WideFtq<C=cfg.standard>(
   occupancy:Ptr<C>@[],
   out:Packet<C>@[],
   predictReady:U1@[],
+  repairing:U1@[],
   restore:b.History<C>@[],
   restoreSc:b.ScState@[],
   space:U1@[],
@@ -80,18 +83,42 @@ pub mod WideFtq<C=cfg.standard>(
     const index = decodeTags#[i*C.ftqBits..+C.ftqBits]
     targets[i] = entries[index%n].branch.target
   }
-  const events = rt<C>(
+  // Ifu.wbRedirect and IfuRedirectReceiver each register the tag.
+  // Keep FTQ allocation independent of IFU resolution and suppress a
+  // cancelled packet before it can train the predictors.
+  reg wb:Ptr<C>                   = nil
+  reg checked:Ptr<C>              = nil
+  reg report:U2:[reset_pin=reset] = 0
+  // An IFU correction reaches the predictor only after PredChecker.
+  // Hold the redirected stream until that packet reaches writeback.
+  reg waiting:U1:[reset_pin=reset] = 0
+  reg owner:Ptr<C>                 = nil
+  repairing = waiting
+  if flush != 0 {
+    waiting = 0
+  } elif push != 0 and meta.miss != 0 and override3 != 0 {
+    waiting = 1
+    owner   = tail
+  } elif report#[1] != 0 and owner == checked {
+    waiting = 0
+  }
+  const repairMeta = entries[checked%n]
+  const events     = rt<C>(
     clock,
     reset,
     ports=resolutions,
-    early=meta.branch,
+    early=repairMeta.branch,
+    earlyTag=checked,
     enqueue=push,
-    repair=meta.miss,
+    repair=report#[1] & repairMeta.miss & (flush ^ 1),
     tail,
     redirect=flush,
     cut=if repair.valid != 0 { repair.tag } elif progress.valid != 0 { progress.tag } else { committed },
     hold,
   )
+  report  = if flush != 0 { 0 } else { ((report << 1) | ifuFire)#[0..+2] }
+  checked = wb
+  wb      = ifuTag
   // Snapshot metadata before the FTQ slot can be reused. Resolutions
   // are the sole source of training, including direct IFU repairs.
   reg prior:Meta<C> = nil

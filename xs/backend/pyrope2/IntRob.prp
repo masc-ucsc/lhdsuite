@@ -165,8 +165,23 @@ pub mod IntRob<C=cfg.standard>(
   const interrupt = irq#[63] != 0 and used != 0 and issued == 0 and inFlight == 0 and poison#[start] == 0
   // Never split a serial operation that has already reached the external
   // interface. Its own completion is the next precise recovery boundary.
-  const walking = walk<C>(clock, reset, clear, redirect=recover, first=banks.firstEntry, last=banks.lastEntry)
-  const pause   = walking.busy != 0 and inFlight == 0 and issued == 0
+  // The RAB sees destination counts on the walk data edge. A row
+  // with no destinations can finish immediately, including a lone
+  // return through x0. Otherwise drain it on the following edge.
+  reg renameWork:U1:[reset_pin=reset] = 0
+  wire drained:U1 = nil
+  const walking = walk<C>(clock, reset, clear, redirect=recover, first=banks.firstEntry, last=banks.lastEntry, rabDone=drained)
+  drained = U1(walking.valid == 0 or renameWork == 0)
+  if recover != 0 {
+    mut writes = false
+    mut passed = false
+    for i in 0..<r {
+      writes = writes or (!passed and window[i].rd != 0)
+      passed = passed or (start + i)%n == probe
+    }
+    renameWork = U1(writes or !passed)
+  }
+  const pause = walking.busy != 0 and inFlight == 0 and issued == 0
   mut select = first
   mut active = special and issued == 0 and !pause
   mut prefix = !pause

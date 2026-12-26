@@ -1,5 +1,12 @@
 const cfg = import("../../common/pyrope2/XSConfig")
 
+// The ROB waits for both consumers of the final walk row. The
+// redirect edge and its registered copy take precedence over completion.
+pub comb control(active:U1, past:U1, prior:U1, rabDone:U1, redirect:U1, vtypeDone:U1) -> (canWalk:U1, next:U1) {
+  canWalk = active & (prior ^ 1) & (redirect ^ 1)
+  next    = redirect | prior | (active & ((past & rabDone & vtypeDone) ^ 1))
+}
+
 // Rob.scala s_walk. Read a line on the cycle after redirect and consume
 // it from T+2. A second redirect replaces the walk, including its end.
 // The RAB and vector type buffer must both acknowledge the last line.
@@ -20,11 +27,15 @@ pub mod RobWalk<C=cfg.standard>(
   reg finished:U1:[reset_pin=reset]   = 0
   reg cursor:Unsigned(bits=C.robBits) = nil
   reg limit:Unsigned(bits=C.robBits)  = nil
-  row   = cursor
-  busy  = walking | redirect
-  valid = walking & (prior ^ 1) & (redirect ^ 1) & (finished ^ 1)
-  const done = finished & rabDone & vtypeDone
-  walking = if clear != 0 { 0 } else { redirect | prior | (walking & (done ^ 1)) }
+  row  = cursor
+  busy = walking | redirect
+
+  // walkPtrTrue advances on the address edge. Its limit test is
+  // already true while the final row is being consumed.
+  const past    = finished | (U1(cursor == limit) & (prior ^ 1))
+  const stepper = control(active=walking, past, prior, rabDone, redirect, vtypeDone)
+  valid   = stepper.canWalk & (finished ^ 1)
+  walking = stepper.next & (clear ^ 1)
   prior   = redirect & (clear ^ 1)
   if redirect != 0 {
     cursor   = first/w

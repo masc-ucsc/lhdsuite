@@ -1,0 +1,300 @@
+const cfg       = import("../common/pyrope2/XSConfig")
+const directory = import("../cache/pyrope2/LlcDirectory.LlcDirectory")
+const line      = import("../cache/pyrope2/Line")
+
+// Exercise two ways per set. Use one bank so keys differing by two alias.
+pub mod llcDirectory(
+  clock:Clock,
+  reset:Reset,
+  op:U3,
+  key:U8,
+  value:U16,
+) -> (address:U8@[], data:U16@[], dirty:U1@[], hit:U1@[], owner:U8@[], ready:U1@[], snoop:U1@[], victim:U16@[], write:U1@[]) {
+  const C      = cfg.params(llcWays=2, llcSets=2, llcClientWays=2, llcClientSets=2, l2Banks=1)
+  const result = directory<C>(
+    clock,
+    reset,
+    run=1,
+    read=(key=key, valid=U1(op == 1)),
+    release=(key=key, valid=U1(op == 2 or op == 3), bits=value, corrupt=0),
+    dirty=U1(op == 3),
+    probe=(key=key, valid=U1(op == 4)),
+    host=key,
+    inspect=U1(op == 5),
+  )
+  reg sampled:U53 = nil
+  ready             = sampled#[0]
+  hit               = sampled#[1]
+  data              = sampled#[2..+16]
+  dirty             = sampled#[18]
+  write             = sampled#[19]
+  address           = sampled#[20..+8]
+  victim            = sampled#[28..+16]
+  snoop             = sampled#[44]
+  owner             = sampled#[45..+8]
+  sampled#[0]       = result.ready
+  sampled#[1]       = result.result.valid
+  sampled#[2..+16]  = result.result.bits#[0..+16]
+  sampled#[18]      = result.modified
+  sampled#[19]      = result.write.valid
+  sampled#[20..+8]  = result.write.key#[0..+8]
+  sampled#[28..+16] = result.write.bits#[0..+16]
+  sampled#[44]      = result.recall.valid
+  sampled#[45..+8]  = result.recall.key#[0..+8]
+}
+
+test llcDirectory.exclusive {
+  mut d = llcDirectory
+  d.reset = true
+  d.key   = 0
+  d.op    = 0
+  d.value = 10
+  step
+  d.reset = false
+  tick 2 {
+    step
+    assert(d.ready == 0)
+  }
+  d.op = 1
+  step
+  assert(d.ready == 1 and d.hit == 0)
+  d.op = 3
+  step
+  d.key   = 2
+  d.op    = 2
+  d.value = 20
+  step
+  d.op  = 5
+  d.key = 0
+  step
+  assert(d.hit == 1 and d.data == 10 and d.dirty == 1)
+  d.op    = 3
+  d.key   = 4
+  d.value = 30
+  step
+  assert(d.write == 1 and d.address == 0 and d.victim == 10)
+  d.op  = 1
+  d.key = 2
+  step
+  assert(d.hit == 1 and d.dirty == 0 and d.data == 20)
+  step
+  assert(d.hit == 0)
+  d.op  = 4
+  d.key = 4
+  step
+  assert(d.hit == 1 and d.write == 1 and d.data == 30)
+  d.op = 5
+  step
+  assert(d.hit == 0)
+  d.op  = 1
+  d.key = 6
+  step
+  assert(d.snoop == 0)
+  d.key = 8
+  step
+  assert(d.snoop == 1 and (d.owner == 2 or d.owner == 6))
+}
+
+const shared = import("../cache/pyrope2/SharedL2.SharedL2")
+
+// Drive real L2 victims through the exclusive data path. Distinct
+// addresses with the same set displace a dirty line, then read it back.
+pub mod exchange(
+  clock:Clock,
+  reset:Reset,
+  key:U8,
+  op:U3,
+  value:U16,
+) -> (data:U16@[], evict:U1@[], fill:U1@[], hit:U1@[], read:U1@[], reply:U1@[], response:U16@[], victim:U8@[], write:U1@[]) {
+  const C = cfg.params(
+    l2Banks=1,
+    l2Sets=2,
+    l2Ways=2,
+    l2Misses=4,
+    llcSets=4,
+    llcWays=2,
+    llcClientSets=4,
+    llcClientWays=4,
+    llcHitCycles=4,
+    ramCycles=20,
+  )
+  mut none:[C.channels]line.Query = nil
+  for j in 0..<C.channels {
+    none[j] = line.idle
+  }
+  const q = shared<C>(
+    clock,
+    reset,
+    run=1,
+    load=0,
+    slot=0,
+    word=0,
+    iHint=0,
+    dHint=0,
+    fetch=(key=key, valid=U1(op == 1)),
+    iGrant=1,
+    dGrant=1,
+    data=none,
+    store=(key=key, valid=U1(op == 2), corrupt=0, bits=value),
+    probe=(key=key, valid=U1(op == 3)),
+  )
+  reg sample:U46 = nil
+  hit      = sample#[0]
+  read     = sample#[1]
+  write    = sample#[2]
+  fill     = sample#[3]
+  data     = sample#[4..+16]
+  evict    = sample#[20]
+  victim   = sample#[21..+8]
+  reply    = sample#[29]
+  response = sample#[30..+16]
+  sample   = q.llcHit
+    | (q.ramRead << 1)
+    | (q.ramWrite << 2)
+    | (q.iFill.valid << 3)
+    | (q.iFill.bits#[0..+16] << 4)
+    | (q.invalidate.valid << 20)
+    | (q.invalidate.key#[0..+8] << 21)
+    | (q.snoop.valid << 29)
+    | (q.snoop.bits#[0..+16] << 30)
+}
+
+test exchange.transfer {
+  mut d        = exchange
+  mut first:U8 = 0
+  tick 115 {
+    d.reset = clock == 0
+    d.value = (clock + 100)#[0..+16]
+    d.op    = if clock == 10 or clock == 14 or clock == 18 { 2 } elif clock == 25 or clock == 64 { 1 } elif clock == 60 { 3 } else { 0 }
+    d.key   = if clock == 10 { 0 } elif clock == 14 { 4 } elif clock == 18 { 8 } else { first }
+    step
+    if clock == 18 {
+      assert(d.evict == 1 and d.write == 0)
+      first = d.victim
+    }
+    if clock >= 19 {
+      assert(d.hit == U1(clock == 34))
+      assert(d.read == U1(clock == 77))
+      assert(d.fill == U1(clock == 51 or clock == 106))
+      assert(d.write == U1(clock == 60))
+      if d.fill != 0 {
+        assert(d.data == 110)
+      }
+      if clock == 60 {
+        assert(d.reply == 1 and d.response == 110)
+      }
+    }
+  }
+}
+
+test exchange.inFlight {
+  mut d = exchange
+  tick 110 {
+    d.reset = clock == 0
+    d.value = (clock + 100)#[0..+16]
+    d.op    = if clock == 10 or clock == 14 or clock == 18 { 2 } elif clock == 25 or clock == 64 { 1 } elif clock == 40 { 3 } else { 0 }
+    d.key   = if clock == 14 { 4 } elif clock == 18 { 8 } else { 0 }
+    step
+    if clock == 40 {
+      assert(d.reply == 1 and d.response == 110 and d.write == 1)
+    }
+    if clock >= 25 {
+      assert(d.fill == U1(clock == 106))
+      if d.fill != 0 {
+        assert(d.data == 110)
+      }
+    }
+  }
+}
+
+const hier   = import("../cache/pyrope2/Hierarchy")
+const scalar = import("../mem/pyrope2/ScalarAccess")
+
+// Three owners alias a two-way client set but occupy distinct L2 sets.
+// Backpressure the internal probe until all three lines are installed.
+pub mod aliases(clock:Clock, reset:Reset, key:U8, allow:U1) -> (done:U1@[], drop:U1@[], fills:U1@[], hit:U1@[], miss:U1@[], victim:U8@[]) {
+  const C                  = cfg.params(
+    sets=8,
+    ways=2,
+    iSets=8,
+    iWays=2,
+    l2Banks=2,
+    l2Sets=8,
+    l2Ways=2,
+    l2Misses=4,
+    llcSets=4,
+    llcWays=2,
+    llcClientSets=2,
+    llcClientWays=2,
+    ramCycles=4,
+    nMissEntries=4,
+    dPrefetch=1,
+    iPrefetch=1,
+    prefetch=false,
+    loadPipelineWidth=2,
+  )
+  const mem:scalar.Request = (address=0, command=0, compare=0, data=0, size=3, store=0)
+  mut reads:[2]line.Read      = nil
+  mut predicted:[2]line.Query = nil
+  for j in 0..<2 {
+    reads[j]     = (address=0, age=j, covered=0, size=3, valid=0)
+    predicted[j] = line.idle
+  }
+  const system = hier.Hierarchy<C>(
+    predicted,
+    clock,
+    reset,
+    run=1,
+    load=0,
+    slot=0,
+    word=0,
+    mem,
+    update=line.noUpdate,
+    reads,
+    sample=reads,
+    pc=0x80000000 + (key << 6),
+    serial=0,
+    enable=1,
+    injectFault=0,
+    probe=line.idle,
+    probeEnable=allow,
+  )
+  reg sample:U13 = nil
+  drop   = sample#[0]
+  done   = sample#[1]
+  fills  = sample#[2]
+  hit    = sample#[3]
+  victim = sample#[4..+8]
+  miss   = sample#[12]
+  sample = system.events.invalidate
+    | (system.probeDone << 1)
+    | (system.events.iFill << 2)
+    | (system.snoop.valid << 3)
+    | (system.snoop.key#[0..+8] << 4)
+    | (system.events.l2Miss << 12)
+}
+test aliases.recall {
+  mut d         = aliases
+  mut first:U8  = 0
+  mut fills:U8  = 0
+  mut misses:U8 = 0
+  tick 230 {
+    d.reset = clock == 0
+    d.key   = if clock < 55 { 0 } elif clock < 110 { 4 } elif clock < 170 { 8 } else { first }
+    d.allow = U1(clock >= 160)
+    step
+    if clock > 5 {
+      assert(d.done == 0)
+      wrap fills  += d.fills
+      wrap misses += d.miss
+      if clock < 170 {
+        assert(d.drop == U1(clock == 160))
+        if clock == 160 {
+          assert(d.hit == 1 and (d.victim == 0 or d.victim == 4))
+          first = d.victim
+        }
+      }
+    }
+  }
+  assert(fills == 4 and misses == 4)
+}

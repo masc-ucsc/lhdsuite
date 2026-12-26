@@ -130,8 +130,8 @@ pub mod FetchPipeline<C=cfg.standard>(
   wire override2:U1              = nil
   wire override3:U1              = nil
   wire first:micro.Prediction<C> = nil
-  const late:Prediction<C> = s3.late
-  const ret                = ras<C>(
+  const late:Prediction<C>      = s3.late
+  const ret                     = ras<C>(
     clock,
     reset,
     arch,
@@ -148,11 +148,11 @@ pub mod FetchPipeline<C=cfg.standard>(
     override2,
     override3,
   )
-  const returning          = C.ras and late.cfi.action == micro.pop
-  const actual             = if returning { ret.late } else { late.target }
-  const start              = (late.cfi.start#sext[0..<C.vaBits] << 1)#[0..+64]
-  const taken3             = U1(returning or late.taken != 0)
-  const fast:btb.Update<C> = (
+  const returning               = C.ras and late.cfi.action == micro.pop
+  const actual                  = if returning { ret.late } else { late.target }
+  const start                   = (late.cfi.start#sext[0..<C.vaBits] << 1)#[0..+64]
+  const taken3                  = U1(returning or late.taken != 0)
+  const corrected:btb.Update<C> = (
     attr=(late.cfi.action << 2) | late.kind,
     position=late.cfi.position,
     start=start,
@@ -160,10 +160,14 @@ pub mod FetchPipeline<C=cfg.standard>(
     target=actual,
     valid=fire3,
   )
-  const meta:q.Meta<C>     = (
+  // Bpu.fastTrain sees the S3 prediction before PredChecker repairs
+  // an unpredicted jump. Only resolved updates may teach that target.
+  mut fast = corrected
+  fast.taken = late.taken & (s3.miss ^ 1)
+  const meta:q.Meta<C> = (
     banks=s3.banks,
     base=s3.base,
-    branch=fast,
+    branch=corrected,
     conditional=s3.conditional,
     endOffset=late.endOffset,
     history=s3.history,
@@ -186,7 +190,11 @@ pub mod FetchPipeline<C=cfg.standard>(
   wire availableSlot:U1       = nil
   wire position:b.Position<C> = nil
   const source = if override3 != 0 { start } elif override2 != 0 { (second.cfi.start << 1)#[0..+64] } else { ip }
-  const queue  = q.WideFtq<C>(
+  wire ifuFire:U1      = nil
+  wire ifuTag:q.Ptr<C> = nil
+  const queue = q.WideFtq<C>(
+    ifuFire,
+    ifuTag,
     clock,
     reset,
     flush,
@@ -217,7 +225,7 @@ pub mod FetchPipeline<C=cfg.standard>(
   const bp = fdip.PredictionQueue<C>(
     clock,
     reset,
-    running=running & trained & queue.canPredict,
+    running=running & trained & queue.canPredict & (queue.repairing ^ 1),
     prediction,
     pfReady,
     pc=ip,
@@ -241,6 +249,9 @@ pub mod FetchPipeline<C=cfg.standard>(
   fire1     = U1(advance and bp.valid != 0 and queue.predictReady != 0 and fetchReady != 0 and override3 == 0 and override2 == 0)
   const responsePipe = ifu<C>(clock, reset, flush, ready, valid=queue.valid, packet=queue.bundle, tag=queue.tag)
   const delivered    = responsePipe.out
+  // PredChecker reports the last block that actually entered the IBuffer.
+  ifuFire       = responsePipe.present & ready
+  ifuTag        = (responsePipe.index + delivered.pair)#[0..<C.ftqBits]
   availableSlot = responsePipe.accept
   stages        = (responsePipe.stages << 1) | fire1
   prior         = responsePipe.prior

@@ -1,3 +1,4 @@
+const lru  = import("MainBtbLru")
 const plru = import("../../common/pyrope2/TreePLRU")
 const cfg  = import("../../common/pyrope2/XSConfig")
 const b    = import("Bpu")
@@ -101,8 +102,9 @@ mod AlignBank<C>(
   wire replaceEntry:U1                      = nil
   wire store:U1                             = nil
   wire writeWay:Unsigned(bits=std.clog2(w)) = nil
-  reg live:Unsigned(bits=n*w):[reset_pin=reset]              = 0
-  reg order:[n/C.mbtbBanks]Unsigned(bits=w*w)                = nil
+  reg live:Unsigned(bits=n*w):[reset_pin=reset] = 0
+  comptime const pairs = w*(w - 1)/2
+  reg order:[n/C.mbtbBanks]Unsigned(bits=pairs)              = nil
   reg touched:Unsigned(bits=n/C.mbtbBanks):[reset_pin=reset] = 0
   reg spill:[v]Spill<C>                                      = nil
   reg present:Unsigned(bits=v):[reset_pin=reset]             = 0
@@ -113,12 +115,14 @@ mod AlignBank<C>(
   const x      = train.branch
   const offset = x.position#[0..<a]
   mut mask:Unsigned(bits=w) = 0
-  const replace                     = wr%(n/C.mbtbBanks)
-  const oldOrder:Unsigned(bits=w*w) = if touched#[replace] == 0 { 0 } else { order[replace] }
-  mut age:Unsigned(bits=w*w)           = oldOrder
-  mut dest:Unsigned(bits=std.clog2(w)) = 0
+  const replace                       = wr%(n/C.mbtbBanks)
+  const oldOrder:Unsigned(bits=pairs) = if touched#[replace] == 0 { 0 } else { order[replace] }
+  // Select with live replacement state. Two resolutions can refer
+  // to the same snapshot, including the same invalid ways.
+  const pick = lru.choose<w>(state=oldOrder, valid=0, touch=0)
+  mut dest:Unsigned(bits=std.clog2(w)) = pick.victim
   if C.mbtbPlru {
-    dest = plru.victim<w>(tree=age#[0..<(w - 1)])
+    dest = plru.victim<w>(tree=oldOrder#[0..<(w - 1)])
   }
   mut lookup:[w]Entry<C> = nil
   mut prior:[w]Entry<C>  = nil
@@ -158,9 +162,6 @@ mod AlignBank<C>(
     const hit = enable != 0 and live#[rd*w + i] != 0 and e.tag == pc#[h..+C.mbtbTag]
     ways[i] = decode<C>(e, pc, second, valid=U1(hit))
     const old = prior[i]
-    if !found and ((!C.mbtbPlru and age#[i*w..+w] == 0) or mask#[i] == 0) {
-      dest = i
-    }
     if mask#[i] != 0 and old.tag == tag and old.offset == offset {
       found = true
       dest  = i
@@ -219,10 +220,7 @@ mod AlignBank<C>(
       }
       live#[wr*w + dest] = 1
       if x.taken != 0 {
-        for i in 0..<w {
-          age#[i*w + dest] = 0
-          age#[dest*w + i] = U1(dest != i)
-        }
+        mut age = lru.choose<w>(state=oldOrder, valid=1, touch=dest).next
         if C.mbtbPlru {
           age#[0..<(w - 1)] = plru.touch<w>(tree=oldOrder#[0..<(w - 1)], way=dest)
         }

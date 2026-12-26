@@ -1,0 +1,162 @@
+// OpenLLC Directory and MainPipe S3. A line may reside in the
+// client directory or in self storage on a single-RN system.
+pub const readUnique = 7
+pub const readShared = 0x26
+pub const evict      = 0xd
+pub const writeBack  = 0x1b
+pub const invalidate = 0xa
+
+pub comb transition(
+  client:U1,
+  dirty:U1,
+  opcode:U7,
+  owned:U1,
+  passDirty:U1,
+  peer:U1,
+  refill:U1,
+  resident:U1,
+  selfHit:U1,
+  stash:U1,
+  valid:U1,
+) -> (clientTag:U1, clientValid:U1, clientWrite:U1, selfDirty:U1, selfStash:U1, selfTag:U1, selfValid:U1, selfWrite:U1) {
+  const cached    = client & owned
+  const other     = peer & cached
+  const read      = refill == 0 and (opcode == readUnique or opcode == readShared)
+  const exclusive = refill == 0 and (opcode == readUnique or opcode == 0xc or (opcode == readShared and other == 0))
+  const shared    = read and !exclusive
+  const release   = refill == 0 and (opcode == writeBack or opcode == evict or opcode == 0x42)
+  const drop      = refill == 0 and (opcode == invalidate or opcode == 9)
+  const clean     = refill == 0 and (opcode == 8 or opcode == 9)
+  const consume   = read and selfHit != 0 and stash != 0
+  clientTag   = U1(valid != 0 and exclusive and client == 0)
+  clientWrite = U1(
+    valid != 0 and (
+        (shared and cached == 0) or (exclusive and (other != 0 or cached == 0)) or (release and cached != 0) or (drop and other != 0)
+      )
+  )
+  clientValid = if peer != 0 { owned & U1(!exclusive and !drop) } else { U1(!release and !drop) }
+  selfTag     = valid & refill & (selfHit ^ 1)
+  selfWrite   = U1(valid != 0 and (((exclusive or drop or (clean and dirty != 0)) and selfHit != 0) or consume or refill != 0))
+  selfValid   = U1(!exclusive and !drop) & (refill | resident)
+  selfDirty   = if clean { 0 } elif refill != 0 { passDirty | (selfHit & dirty) } else { dirty }
+  selfStash   = if exclusive or drop or consume { 0 } elif refill != 0 { U1(opcode == 0x22) } else { stash }
+}
+
+// OHToUInt on hits, lowest invalid slot on a miss, policy on a full row.
+pub comb select<N>(
+  live:Unsigned(bits=N),
+  equalTags:Unsigned(bits=N),
+  victim:Unsigned(bits=std.clog2(N)),
+) -> (hit:U1, way:Unsigned(bits=std.clog2(N))) {
+  const hits = live & equalTags
+  hit = U1(hits != 0)
+  mut found:Unsigned(bits=std.clog2(N)) = 0
+  mut free                              = victim
+  for j in 0..<N {
+    comptime const i = N - 1 - j
+    if live#[i] == 0 {
+      free = i
+    }
+    if hits#[i] != 0 {
+      found |= i
+    }
+  }
+  way = if hits != 0 { found } else { free }
+}
+
+// The root is the most significant bit. Each subtree packs the
+// higher-numbered ways above the lower ones, omitting singleton leaves.
+pub comb self<N>(
+  equalTags:Unsigned(bits=N),
+  live:Unsigned(bits=N),
+  opcode:U7,
+  refill:U1,
+  state:Unsigned(bits=N - 1),
+  valid:U1,
+) -> (hit:U1, way:Unsigned(bits=std.clog2(N)), update:U1, next:Unsigned(bits=N - 1)) {
+  comptime const b = std.clog2(N)
+  cassert(N >= 2 and N == 1 << b)
+  mut victim:Unsigned(bits=b) = 0
+  for level in 0..<b {
+    comptime const shift = b - 1 - level
+    comptime const size  = 2 << shift
+    for group in 0..<(1 << level) {
+      mut node = (group + 1)*(size - 1) - 1
+      for k in 1..<(level + 1) {
+        node += group >> k
+      }
+      if victim/size == group {
+        victim#[shift] = state#[node]
+      }
+    }
+  }
+  const selected = select<N>(equalTags, live, victim)
+  hit    = selected.hit
+  way    = selected.way
+  update = valid & (refill | (selected.hit & U1(opcode == readShared or opcode == readUnique)))
+  next   = state
+  for level in 0..<b {
+    comptime const shift = b - 1 - level
+    comptime const size  = 2 << shift
+    for group in 0..<(1 << level) {
+      mut node = (group + 1)*(size - 1) - 1
+      for k in 1..<(level + 1) {
+        node += group >> k
+      }
+      if selected.way/size == group {
+        next#[node] = selected.way#[shift] ^ 1
+      }
+    }
+  }
+}
+
+pub comb advance(state:U16) -> (next:U16) {
+  next = ((state << 1) | (state#[10] ^ state#[12] ^ state#[13] ^ state#[15]))#[0..+16]
+}
+
+pub mod random(clock:Clock, reset:Reset) -> (value:U16@[]) {
+  reg state:U16:[reset_pin=reset] = 1
+  value = state
+  state = advance(state).next
+}
+
+pub comb client<N>(live:Unsigned(bits=N), equalTags:Unsigned(bits=N), seed:U16) -> (hit:U1, way:Unsigned(bits=std.clog2(N))) {
+  comptime const b    = std.clog2(N)
+  comptime const bits = if N == 1 << b { b } else { b + 3 }
+  cassert(N >= 2 and bits <= 16)
+  mut victim:Unsigned(bits=b) = 0
+  for i in 1..<N {
+    if seed#[0..<bits] >= (i << bits)/N {
+      victim = i
+    }
+  }
+  const selected = select<N>(equalTags, live, victim)
+  hit = selected.hit
+  way = selected.way
+}
+
+// MainPipe S4. The local SRAM supplies a hit or a dirty victim. The
+// client way is recalled independently of where the new data comes from.
+pub comb dispatch(
+  clean:U1,
+  clientHit:U1,
+  dirty:U1,
+  makeUnique:U1,
+  owner:U1,
+  peer:U1,
+  refill:U1,
+  resident:U1,
+  selfHit:U1,
+  sharedRead:U1,
+  stash:U1,
+  uniqueRead:U1,
+  valid:U1,
+  writeClean:U1,
+) -> (drain:U1, localHit:U1, memory:U1, recall:U1) {
+  const read   = sharedRead | uniqueRead
+  const absent = selfHit ^ 1
+  localHit = valid & read & selfHit
+  recall   = valid & (read | makeUnique) & (clientHit ^ 1) & owner
+  drain    = valid & dirty & ((refill & absent & resident) | (clean & selfHit))
+  memory   = valid & (writeClean | (absent & ((read & (peer ^ 1)) | (stash & (clientHit ^ 1)) | (clean & peer & owner))))
+}

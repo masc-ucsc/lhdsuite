@@ -1,0 +1,169 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const line = import("Line")
+const p    = import("LlcPolicy")
+
+// A single RN owns the line while it is in CoupledL2. On a clean
+// WriteEvictOrEvict or a dirty WriteBackFull, move data into the LLC.
+// A subsequent read transfers ownership, including the dirty bit.
+pub mod LlcDirectory<C=cfg.standard>(
+  clock:Clock,
+  dirty:U1,
+  host:line.Key,
+  inspect:U1,
+  probe:line.Query,
+  read:line.Query,
+  release:line.Block,
+  reset:Reset,
+  run:U1,
+) -> (modified:U1@[], owned:U1@[], ready:U1@[], recall:line.Query@[], result:line.Block@[], write:line.Block@[]) {
+  comptime const n     = C.llcWays
+  comptime const m     = C.llcClientWays
+  comptime const s     = C.llcSets
+  comptime const t     = C.llcClientSets
+  comptime const banks = C.l2Banks
+  comptime const bits  = C.paBits - 6 - std.clog2(banks)
+  comptime const w     = bits - std.clog2(s)
+  comptime const h     = bits - std.clog2(t)
+  comptime const count = if s > t { s } else { t }
+  reg init:Unsigned(bits=std.clog2(count + 1)):[reset_pin=reset] = 0
+  reg selfTags:[s]Unsigned(bits=n*w):[wensize=n]                 = nil
+  reg clientTags:[t]Unsigned(bits=m*h):[wensize=m]               = nil
+  reg valid:[s]Unsigned(bits=n)                                  = nil
+  reg changed:[s]Unsigned(bits=n)                                = nil
+  reg clients:[t]Unsigned(bits=m)                                = nil
+  reg policy:[s]Unsigned(bits=n - 1)                             = nil
+  reg data:[n*s]U512                                             = nil
+  reg errors:[n*s]U1                                             = nil
+  const initialized = init == count
+  const snoop       = probe.valid != 0
+  const replacing   = release.valid != 0 and !snoop
+  const access      = initialized and !snoop and !replacing and inspect == 0
+  ready = U1(access)
+  const load         = read.valid != 0 and access
+  const key          = if snoop { probe.key } elif replacing { release.key } elif inspect != 0 { host } else { read.key }
+  const bank         = key%banks
+  const address      = key/banks
+  const row          = address%s
+  const index        = address%t
+  const tag          = (address/s)#[0..<w]
+  const owner        = (address/t)#[0..<h]
+  const tags         = selfTags[row]
+  const shadow       = clientTags[index]
+  const live         = valid[row]
+  const modifiedWays = changed[row]
+  const remote       = clients[index]
+  mut hits:Unsigned(bits=n)    = 0
+  mut matches:Unsigned(bits=m) = 0
+  for i in 0..<n {
+    hits#[i] = U1(tags#[i*w..+w] == tag)
+  }
+  for i in 0..<m {
+    matches#[i] = U1(shadow#[i*h..+h] == owner)
+  }
+  const rand       = p.random(clock, reset)
+  const opcode:U7  = if snoop { p.invalidate } elif replacing { if dirty != 0 { p.writeBack } else { 0x42 } } else { p.readShared }
+  const task       = U1(load or snoop or replacing)
+  const a          = p.self<n>(live, equalTags=hits, state=policy[row], valid=task, opcode, refill=U1(replacing))
+  const b          = p.client<m>(live=remote, equalTags=matches, seed=rand.value)
+  const slot       = a.way*s + row
+  const old        = tags#[a.way*w..+w]
+  const prior      = shadow#[b.way*h..+h]
+  const ownedWay   = remote#[b.way]
+  const localDirty = modifiedWays#[a.way]
+  // The release and its internal refill share the lookup. They update
+  // different directories. A probe also drops the local owner record.
+  const self    = p.transition(
+    valid=task,
+    opcode,
+    refill=U1(replacing),
+    passDirty=dirty,
+    selfHit=a.hit,
+    client=b.hit,
+    owned=ownedWay,
+    peer=0,
+    resident=live#[a.way],
+    dirty=localDirty,
+    stash=0,
+  )
+  const client  = p.transition(
+    valid=task,
+    opcode=if snoop { p.evict } else { opcode },
+    refill=0,
+    passDirty=0,
+    selfHit=a.hit,
+    client=b.hit,
+    owned=ownedWay,
+    peer=0,
+    resident=live#[a.way],
+    dirty=localDirty,
+    stash=0,
+  )
+  const path    = p.dispatch(
+    valid=task & U1(initialized),
+    sharedRead=U1(load),
+    uniqueRead=0,
+    makeUnique=0,
+    selfHit=a.hit,
+    clientHit=b.hit,
+    owner=ownedWay,
+    resident=live#[a.way],
+    dirty=localDirty,
+    refill=U1(replacing),
+    clean=0,
+    peer=0,
+    stash=0,
+    writeClean=0,
+  )
+  const payload = data[slot]
+  const error   = errors[slot]
+  result   = (bits=payload, corrupt=error, key=key, valid=path.localHit | (U1(initialized and !replacing and (snoop or inspect != 0)) & a.hit))
+  modified = localDirty & a.hit
+  owned    = U1(initialized) & b.hit
+  recall   = (key=(((prior*t + index)*banks) + bank)#[0..+58], valid=path.recall)
+  write    = (
+    bits=payload,
+    corrupt=error,
+    key=(((old*s + row)*banks) + bank)#[0..+58],
+    valid=path.drain | (U1(initialized and snoop) & localDirty & a.hit),
+  )
+  if !initialized {
+    if run != 0 {
+      if init < s {
+        valid[init%s]   = 0
+        policy[init%s]  = 0
+        changed[init%s] = 0
+      }
+      if init < t {
+        clients[init%t] = 0
+      }
+      wrap init += 1
+    }
+  } else {
+    if client.clientTag != 0 {
+      clientTags[index]#[b.way*h..+h] = owner
+    }
+    if client.clientWrite != 0 {
+      mut updated = remote
+      updated#[b.way] = client.clientValid
+      clients[index]  = updated
+    }
+    if self.selfTag != 0 {
+      selfTags[row]#[a.way*w..+w] = tag
+    }
+    if self.selfWrite != 0 {
+      mut newLive  = live
+      mut newDirty = modifiedWays
+      newLive#[a.way]  = self.selfValid
+      newDirty#[a.way] = self.selfDirty
+      valid[row]       = newLive
+      changed[row]     = newDirty
+    }
+    if replacing {
+      data[slot]   = release.bits
+      errors[slot] = release.corrupt
+    }
+    if a.update != 0 {
+      policy[row] = a.next
+    }
+  }
+}
