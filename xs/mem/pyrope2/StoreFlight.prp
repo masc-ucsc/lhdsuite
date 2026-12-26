@@ -1,0 +1,67 @@
+// Sbuffer.scala. A rejected store keeps its data and ownership while
+// the miss queue backs off. Another line with the same address waits
+// for the registered response of its predecessor.
+pub mod StoreFlight<N, Bits=5>(
+  clock:Clock,
+  reset:Reset,
+  allocate:Unsigned(bits=N),
+  older:Unsigned(bits=N),
+  second:Unsigned(bits=N)=0,
+  other:Unsigned(bits=N)=0,
+  send:U1,
+  victim:Unsigned(bits=std.clog2(N)),
+  done:U1,
+  completed:Unsigned(bits=std.clog2(N)),
+  replay:U1,
+  rejected:Unsigned(bits=std.clog2(N)),
+) -> (
+  blocked:Unsigned(bits=N)@[],
+  flight:Unsigned(bits=N)@[],
+  live:Unsigned(bits=N)@[],
+  retry:Unsigned(bits=N)@[],
+  waiting:Unsigned(bits=N)@[],
+) {
+  reg ack:U1:[reset_pin=reset]        = 0
+  reg tag:Unsigned(bits=std.clog2(N)) = nil
+  for i in 0..<N {
+    reg valid:U1:[reset_pin=reset]                  = 0
+    reg sent:U1:[reset_pin=reset]                   = 0
+    reg backoff:U1:[reset_pin=reset]                = 0
+    reg conflict:U1:[reset_pin=reset]               = 0
+    reg waitFor:Unsigned(bits=N)                    = nil
+    reg timer:Unsigned(bits=Bits):[reset_pin=reset] = 0
+    live#[i]    = valid
+    flight#[i]  = sent
+    blocked#[i] = conflict
+    waiting#[i] = backoff
+    retry#[i]   = timer#[Bits - 1] & backoff
+    const issue   = send != 0 and victim == i
+    const miss    = replay != 0 and rejected == i
+    const release = done != 0 and completed == i
+    const clear   = valid != 0 and conflict != 0 and ack != 0 and waitFor == (1 << tag)
+    if backoff != 0 and sent != 0 and timer#[Bits - 1] == 0 {
+      wrap timer += 1
+    } elif miss {
+      timer = 0
+    }
+    if second#[i] != 0 and other != 0 {
+      waitFor = other
+    } elif allocate#[i] != 0 and older != 0 {
+      waitFor = older
+    }
+    if clear {
+      conflict = 0
+    } elif second#[i] != 0 {
+      conflict = U1(other != 0)
+    } elif allocate#[i] != 0 {
+      conflict = U1(older != 0)
+    }
+    valid   = if release { 0 } else { valid | allocate#[i] | second#[i] }
+    sent    = if release { 0 } else { sent | U1(issue) }
+    backoff = if miss { 1 } elif issue { 0 } else { backoff }
+  }
+  ack = done
+  if done != 0 {
+    tag = completed
+  }
+}

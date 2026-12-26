@@ -1,0 +1,99 @@
+// Explicit next state for checking a complete allocation and refill
+// from any legal pair of circular pointers.
+pub comb advance<N, W>(
+  head:Unsigned(bits=std.clog2(2*W)),
+  tail:Unsigned(bits=std.clog2(2*W)),
+  used:Unsigned(bits=std.clog2(2*W + 1)),
+  reserved:Unsigned(bits=N),
+  window:[2*W]Unsigned(bits=std.clog2(N)),
+  free:Unsigned(bits=N),
+  count:Unsigned(bits=std.clog2(W + 1)),
+) -> (
+  nextHead:Unsigned(bits=std.clog2(2*W)),
+  nextTail:Unsigned(bits=std.clog2(2*W)),
+  nextCount:Unsigned(bits=std.clog2(2*W + 1)),
+  nextMask:Unsigned(bits=N),
+  nextWindow:[2*W]Unsigned(bits=std.clog2(N)),
+  slots:[W]Unsigned(bits=std.clog2(N)),
+  available:Unsigned(bits=W),
+) {
+  comptime const size = 2*W
+  comptime const k    = std.clog2(size + 1)
+  mut consumed:Unsigned(bits=N)            = 0
+  mut picked:Unsigned(bits=N)              = 0
+  mut refill:Unsigned(bits=k)              = 0
+  mut fresh:[W]Unsigned(bits=std.clog2(N)) = 0
+  for i in 0..<N {
+    if free#[i] != 0 and reserved#[i] == 0 and refill < W and used + refill < size {
+      fresh[refill%W] = i
+      picked#[i]      = 1
+      wrap refill += 1
+    }
+  }
+  for i in 0..<size {
+    nextWindow[i] = window[i]
+    for j in 0..<W {
+      if j < refill and (tail + j)%size == i {
+        nextWindow[i] = fresh[j]
+      }
+    }
+  }
+  for j in 0..<W {
+    const id = window[(head + j)%size]
+    slots[j]      = id
+    available#[j] = U1(j < used)
+    if j < count {
+      consumed#[id] = 1
+    }
+  }
+  nextMask  = (reserved & ~consumed) | picked
+  nextHead  = (head + count)%size
+  nextTail  = (tail + refill)%size
+  nextCount = (used + refill - count)#[0..<k]
+}
+
+// FreeList.scala BitMapFreeList. Reserve a second group behind the
+// visible candidates. A refill sees space at the start of the cycle.
+pub mod ReplaySlots<N, W>(
+  clock:Clock,
+  reset:Reset,
+  free:Unsigned(bits=N),
+  count:Unsigned(bits=std.clog2(W + 1)),
+) -> (slots:[W]Unsigned(bits=std.clog2(N))@[], available:Unsigned(bits=W)@[]) {
+  comptime const size = 2*W
+  comptime const b    = std.clog2(size)
+  comptime const k    = std.clog2(size + 1)
+  cassert(N >= size)
+  reg head:Unsigned(bits=b):[reset_pin=reset]     = 0
+  reg tail:Unsigned(bits=b):[reset_pin=reset]     = 0
+  reg used:Unsigned(bits=k):[reset_pin=reset]     = size
+  reg reserved:Unsigned(bits=N):[reset_pin=reset] = (1 << size) - 1
+  reg window:[size]Unsigned(bits=std.clog2(N))    = nil
+  const q = advance<N=N, W=W>(count, free, head, reserved, tail, used, window)
+  slots     = q.slots
+  available = q.available
+  for i in 0..<size {
+    window[i] = if reset { i } else { q.nextWindow[i] }
+  }
+  head     = q.nextHead
+  tail     = q.nextTail
+  used     = q.nextCount
+  reserved = q.nextMask
+}
+
+// Each successful port takes the next candidate. The entry, not the
+// incoming load pipeline, determines the age bank for this allocation.
+pub mod Allocate<N, W>(clock:Clock, free:Unsigned(bits=N), requests:Unsigned(bits=W), reset:Reset) -> (inserted:[W]Unsigned(bits=N)@[]) {
+  wire count:Unsigned(bits=std.clog2(W + 1)) = nil
+  const q = ReplaySlots<N=N, W=W>(clock, count, free, reset)
+  mut rank:Unsigned(bits=std.clog2(W + 1)) = 0
+  for port in 0..<W {
+    inserted[port] = 0
+    if requests#[port] != 0 and q.available#[rank] != 0 {
+      const id = q.slots[rank%W]
+      inserted[port]#[id] = 1
+      rank                += 1
+    }
+  }
+  count = rank
+}

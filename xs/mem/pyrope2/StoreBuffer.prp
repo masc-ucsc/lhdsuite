@@ -1,3 +1,4 @@
+const track   = import("StoreFlight.StoreFlight")
 const control = import("StoreDrain")
 const cfg     = import("../../common/pyrope2/XSConfig")
 const line    = import("../../cache/pyrope2/Line")
@@ -5,11 +6,15 @@ const lsu     = import("ScalarAccess")
 const cmd     = import("../../cache/pyrope2/MemoryOp")
 
 // Committed stores survive redirects. Combine writes to one cache line,
-// with a single FIFO drain to the main pipe. A draining line remains
+// with tagged drains or a single held request. A draining line remains
 // forwardable until the edge on which the L1 accepts its masked update.
-pub mod StoreBuffer<C=cfg.standard, words=512>(
+pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
   clock:Clock,
   done:U1,
+  completed:Unsigned(bits=std.clog2(C.storeBuffer))=0,
+  grant:U1=1,
+  replay:U1=0,
+  rejected:Unsigned(bits=std.clog2(C.storeBuffer))=0,
   drainAll:U1,
   enable:U1,
   exclude:[C.loads]U8=0,
@@ -27,6 +32,8 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
   accept:line.Reply@[],
   drain:lsu.Request@[],
   draining:U1@[],
+  victim:Unsigned(bits=std.clog2(C.storeBuffer))@[],
+  outstanding:Unsigned(bits=C.storeBuffer)@[],
   empty:U1@[],
   forwarded:U1@[],
   merged:U1@[],
@@ -37,30 +44,73 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
   comptime const n = C.storeBuffer
   comptime const b = std.clog2(n)
   cassert(n >= 2 and n == 1 << b)
-  reg keys:[n]line.Key                         = nil
-  reg masks:[n]U64                             = nil
-  reg data:[n]U512                             = nil
-  reg live:Unsigned(bits=n):[reset_pin=reset]  = 0
-  reg first:Unsigned(bits=b):[reset_pin=reset] = 0
-  reg tail:Unsigned(bits=b):[reset_pin=reset]  = 0
+  reg keys:[n]line.Key                        = nil
+  reg masks:[n]U64                            = nil
+  reg data:[n]U512                            = nil
+  reg scan:Unsigned(bits=b):[reset_pin=reset] = 0
+  reg put:Unsigned(bits=b):[reset_pin=reset]  = 0
+  wire allocate:Unsigned(bits=n) = nil
+  wire older:Unsigned(bits=n)    = nil
+  wire issued:U1                 = nil
+  wire id:Unsigned(bits=b)       = nil
+  const q    = track<N=n>(
+    clock,
+    reset,
+    allocate,
+    older,
+    send=issued,
+    victim=id,
+    done=if tagged { done } else { done & issued },
+    completed=if tagged { completed } else { scan },
+    replay,
+    rejected,
+  )
+  const live = q.live
+  outstanding = q.flight
+  mut first = scan
+  mut tail  = put
+  if tagged {
+    // A returned slot is reusable even if an older drain is pending.
+    for j in 0..<n {
+      const slot   = (scan + n - 1 - j)%n
+      const vacant = (put + n - 1 - j)%n
+      if live#[vacant] == 0 {
+        tail = vacant
+      }
+      if live#[slot] != 0 and q.flight#[slot] == 0 and q.blocked#[slot] == 0 {
+        first = slot
+      }
+    }
+    for j in 0..<n {
+      if q.retry#[n - 1 - j] != 0 {
+        first = n - 1 - j
+      }
+    }
+  }
+  reg held:U1:[reset_pin=reset] = 0
+  reg parked:Unsigned(bits=b)   = nil
+  if tagged and held != 0 {
+    first = parked
+  }
+  id     = first
+  victim = first
   const key = mem.address#[6..+58]
   // Sbuffer selects replacement on pressure, a coherence timeout or a
   // serializing operation. A selected request stays live across retries.
   comptime const ageBits = std.clog2(C.storeTimeout + 1)
   cassert(C.storeTimeout > 0)
   reg age:[n]Unsigned(bits=ageBits) = nil
-  reg inFlight:U1:[reset_pin=reset] = 0
-  const expired = age[first] >= C.storeTimeout
-  mut used:Unsigned(bits=b + 1) = 0
+  const inFlight = q.flight#[first]
+  const expired  = age[first] >= C.storeTimeout
+  mut active:Unsigned(bits=b + 1) = 0
+  mut used:Unsigned(bits=b + 1)   = 0
   for i in 0..<n {
-    used += live#[i]
+    active += live#[i] & (q.flight#[i] ^ 1)
+    used   += live#[i]
     if live#[i] != 0 and age[i] < C.storeTimeout {
       age[i] = (age[i] + 1)#[0..<ageBits]
     }
   }
-  const active = (used - inFlight)#[0..+(b + 1)]
-  // One drain can be outstanding. Its acknowledgement includes the
-  // miss response. All buffered stores are committed physical addresses.
   const ctrl  = control.Control<N=n, T=C.storeThreshold>(
     clock,
     reset,
@@ -74,22 +124,37 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
     cmo=0,
     sqEmpty=1,
   )
-  const issue = control.issue(request=ctrl.send, expired=U1(expired), live=live#[first], flight=inFlight)
-  const send  = inFlight != 0 or issue.send != 0
+  const issue = control.issue(
+    request=ctrl.send,
+    expired=U1(expired),
+    live=live#[first],
+    flight=inFlight,
+    conflict=q.blocked#[first],
+    retry=q.retry#[first],
+  )
+  const send  = (!tagged and inFlight != 0) or issue.send != 0 or held != 0
+  issued   = U1(send) & (if tagged { grant } else { 1 })
   draining = U1(send)
-  const pop = send and done != 0
-  inFlight = U1(send and !pop)
-  empty    = U1(live == 0)
-  drain    = (address=keys[first] << 6, command=cmd.store, compare=0, data=0, size=3, store=1)
-  update   = (bits=data[first], mask=line.enables<N=64>(lanes=masks[first]), valid=U1(send))
-  mut pos = tail
-  mut hit = false
+  held     = U1(tagged and send and grant == 0)
+  parked   = first
+  if (tagged and issued != 0) or (!tagged and send and done != 0) {
+    scan = (first + 1)%n
+  }
+  const drainingLines = q.flight | (U1(send) << first)
+  empty  = U1(live == 0)
+  drain  = (address=keys[first] << 6, command=cmd.store, compare=0, data=0, size=3, store=1)
+  update = (bits=data[first], mask=line.enables<N=64>(lanes=masks[first]), valid=U1(send))
+  mut pos                       = tail
+  mut hit                       = false
+  mut previous:Unsigned(bits=n) = 0
   for i in 0..<n {
-    if live#[i] != 0 and keys[i] == key and !(send and i == first) {
+    previous#[i] = drainingLines#[i] & U1(keys[i] == key)
+    if live#[i] != 0 and keys[i] == key and drainingLines#[i] == 0 {
       pos = i
       hit = true
     }
   }
+  older = previous
   // Sbuffer.forward samples both the active and draining line in S1.
   // A younger store may allocate the same key while the drain is stalled.
   // The active line wins only the bytes it has actually written.
@@ -97,17 +162,21 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
   for j in 0..<C.loads {
     const word   = lookup[j]
     const offset = word#[0..+3] << 3
-    mut lanes:U8 = 0
-    mut bits:U64 = 0
+    mut lanes:U8        = 0
+    mut bits:U64        = 0
+    mut prior:U64       = 0
+    mut drainingMask:U8 = 0
     for i in 0..<n {
-      if live#[i] != 0 and keys[i] == word#[3..+58] and !(send and i == first) {
-        lanes = (masks[i] >> offset)#[0..+8]
-        bits  = (data[i] >> (offset << 3))#[0..+64]
+      if live#[i] != 0 and keys[i] == word#[3..+58] {
+        if drainingLines#[i] != 0 {
+          drainingMask = (masks[i] >> offset)#[0..+8]
+          prior        = (data[i] >> (offset << 3))#[0..+64]
+        } else {
+          lanes = (masks[i] >> offset)#[0..+8]
+          bits  = (data[i] >> (offset << 3))#[0..+64]
+        }
       }
     }
-    const older        = send and keys[first] == word#[3..+58]
-    const prior        = (data[first] >> (offset << 3))#[0..+64]
-    const drainingMask = if older { (masks[first] >> offset)#[0..+8] } else { 0 }
     reg saved:U64                     = nil
     reg coverage:U8:[reset_pin=reset] = 0
     const read  = reads[j]
@@ -127,13 +196,9 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
   const bad  = fault != 0 or (mem.address - C.resetVector)#[0..+64] >= words*8
   const room = hit or live#[tail] == 0
   const take = valid != 0 and run != 0 and enable != 0 and (room or bad)
-  accept = (bad=U1(bad), ready=U1(take), data=0)
-  merged = U1(take and !bad and hit)
-  mut next = live
-  if pop {
-    next#[first] = 0
-    wrap first += 1
-  }
+  accept   = (bad=U1(bad), ready=U1(take), data=0)
+  merged   = U1(take and !bad and hit)
+  allocate = U1(take and !bad and !hit) << pos
   if take and !bad {
     const shift   = mem.address#[0..+6] << 3
     const enabled = if fragment.valid != 0 { fragment.mask } else { ((1 << (1 << mem.size)) - 1)#[0..+8] }
@@ -145,10 +210,8 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
     keys[pos]  = key
     data[pos]  = line.overlay<N=64>(prior=old, value=bits, lanes=mask)
     masks[pos] = if hit { masks[pos] | mask } else { mask }
-    next#[pos] = 1
     if !hit {
-      wrap tail += 1
+      put = (tail + 1)%n
     }
   }
-  live = next
 }

@@ -1,6 +1,8 @@
-const bank = import("ReplayBank.ReplayBank")
-const line = import("../../cache/pyrope2/Line")
-const cfg  = import("../../common/pyrope2/XSConfig")
+const pool   = import("ReplaySlots.Allocate")
+const wakeup = import("ReplayWake.ReplayWake")
+const bank   = import("ReplayBank.ReplayBank")
+const line   = import("../../cache/pyrope2/Line")
+const cfg    = import("../../common/pyrope2/XSConfig")
 
 // C_DM sleeps until the MSHR signals this line. The first port in
 // each bank can replay a rejected access immediately. A second rejection
@@ -21,12 +23,15 @@ pub mod LoadQueueReplay<C=cfg.standard>(
   rejected:Unsigned(bits=C.loads),
   miss:Unsigned(bits=C.loads),
   handled:Unsigned(bits=C.loads),
+  keyword:Unsigned(bits=C.l2Banks)=0,
+  split:Unsigned(bits=C.loads)=0,
+  forwarded:Unsigned(bits=C.loads)=0,
   lastBeat:Unsigned(bits=C.loads),
   index:Unsigned(bits=C.loads*std.clog2(C.loadQueue)),
 ) -> (defer:Unsigned(bits=C.loadQueue)@[]) {
   comptime const n    = C.replayEntries
   comptime const bits = std.clog2(C.loadQueue)
-  cassert(n >= C.loads)
+  cassert(n >= 2*C.loads)
   reg retried:Unsigned(bits=C.loadQueue):[reset_pin=reset] = 0
   mut fast                               = retried
   mut blocked:Unsigned(bits=C.loadQueue) = 0
@@ -48,10 +53,13 @@ pub mod LoadQueueReplay<C=cfg.standard>(
   mut freed:Unsigned(bits=C.loads*depth)   = 0
   mut live:Unsigned(bits=C.loads*depth)    = 0
   mut waitingGrant:Unsigned(bits=C.loads)  = 0
-  mut inserted:Unsigned(bits=n)            = 0
-  mut eligible:Unsigned(bits=n)            = 0
-  mut missed:Unsigned(bits=n)              = 0
-  mut slots:[n]Unsigned(bits=bits)         = nil
+  // Reserve by port rank, independently of the destination bank.
+  wire free:Unsigned(bits=n) = nil
+  const allocation = pool<N=n, W=C.loads>(clock, reset, free, requests=if flush == 0 { pending } else { 0 })
+  mut vacant:Unsigned(bits=n)      = 0
+  mut eligible:Unsigned(bits=n)    = 0
+  mut missed:Unsigned(bits=n)      = 0
+  mut slots:[n]Unsigned(bits=bits) = nil
   for i in 0..<n {
     comptime const j = i%C.loads
     reg saved:Unsigned(bits=bits) = nil
@@ -63,13 +71,41 @@ pub mod LoadQueueReplay<C=cfg.standard>(
     reg demand:U1                 = nil
     slots[i]   = saved
     missed#[i] = demand
-    mut hint = false
-    for k in 0..<C.l2Banks {
-      hint = hint or (wake[k].valid != 0 and wake[k].key == key)
+    vacant#[i] = U1(left == 0)
+    mut port:Unsigned(bits=std.clog2(C.loads + 1)) = 0
+    mut insert:U1                                  = 0
+    for k in 0..<C.loads {
+      if allocation.inserted[k]#[i] != 0 {
+        port   = k
+        insert = 1
+      }
     }
-    comptime const pos = j*depth + i/C.loads
-    const grant = wake[C.l2Banks]
-    const fill  = grant.valid != 0 and grant.key == key
+    const incoming = keys[port%C.loads]
+    mut hint:U1      = 0
+    mut firstWord:U1 = 0
+    mut early:U1     = 0
+    for k in 0..<C.l2Banks {
+      const hit = wake[k].valid & U1(wake[k].key == key)
+      hint      |= hit
+      firstWord |= hit & keyword#[k]
+      early     |= wake[k].valid & U1(wake[k].key == incoming and lastBeat#[port] == keyword#[k])
+    }
+    const pos     = j*depth + i/C.loads
+    const grant   = wake[C.l2Banks]
+    const arrived = wakeup<B=58>(
+      clock,
+      reset,
+      fill=grant.valid,
+      source=grant.key,
+      incoming,
+      forwarded=forwarded#[port],
+      split=split#[port],
+      active=U1(left != 0) & demand,
+      saved=key,
+      last=late,
+      hint,
+      keyword=firstWord,
+    )
     if flush != 0 or (left != 0 and canceled#[saved] != 0) {
       dropped#[j*depth + i/C.loads] = 1
       left                          = 0
@@ -88,11 +124,8 @@ pub mod LoadQueueReplay<C=cfg.standard>(
         blocked#[saved] = 1
       }
       if offered#[pos] == 0 and waiting != 0 {
-        if fill or hint {
-          // Selection occupies one edge after the hint match. A
-          // second-beat access waits for the registered match. Without
-          // a hint, loadWakeup is itself registered before selection.
-          left    = if hint { 1 + late } else { 2 }
+        if arrived.wake != 0 {
+          left    = 1
           waiting = 0
         }
       } elif offered#[pos] == 0 and (rar == 0 or rarFull == 0 or firstPending == saved) {
@@ -102,23 +135,17 @@ pub mod LoadQueueReplay<C=cfg.standard>(
           wrap left -= 1
         }
       }
-    } elif pending#[j] != 0 {
-      inserted#[i] = 1
-      demand       = miss#[j]
-      key          = keys[j]
-      // A hint or grant can arrive on the same edge as allocation.
-      mut arrived = grant.valid != 0 and grant.key == keys[j]
-      for k in 0..<C.l2Banks {
-        arrived = arrived or (wake[k].valid != 0 and wake[k].key == keys[j])
-      }
-      waiting     = U1(!arrived) & handled#[j] & miss#[j] & (rejected#[j] ^ 1)
-      rar         = rejected#[j]
-      late        = lastBeat#[j]
-      saved       = index#[j*bits..+bits]
-      left        = if miss#[j] != 0 and rejected#[j] == 0 { 2 } else { 1 }
-      pending#[j] = 0
+    } elif insert != 0 {
+      demand  = miss#[port]
+      key     = incoming
+      waiting = arrived.sleep & (early ^ 1) & handled#[port] & miss#[port] & (rejected#[port] ^ 1)
+      rar     = rejected#[port]
+      late    = lastBeat#[port]
+      saved   = index#[port*bits..+bits]
+      left    = if miss#[port] != 0 and rejected#[port] == 0 { 2 } else { 1 }
     }
   }
+  free = vacant
   // Interleave by load port. The bank owns age state and the S1 hold.
   for j in 0..<C.loads {
     mut indexes:[depth]Unsigned(bits=bits)     = 0
@@ -128,10 +155,12 @@ pub mod LoadQueueReplay<C=cfg.standard>(
     for r in 0..<depth {
       comptime const i = r*C.loads + j
       if i < n {
-        arrivals[j]#[r] = inserted#[i]
-        indexes[r]      = slots[i]
-        ready#[r]       = eligible#[i]
-        urgent#[r]      = missed#[i]
+        for port in 0..<C.loads {
+          arrivals[port]#[r] = allocation.inserted[port]#[i]
+        }
+        indexes[r] = slots[i]
+        ready#[r]  = eligible#[i]
+        urgent#[r] = missed#[i]
       }
     }
     const q = bank<E=C.loads, L=C.loadQueue, N=depth, T=C.replayCooldown>(

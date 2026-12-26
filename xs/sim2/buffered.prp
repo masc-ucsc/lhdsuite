@@ -97,3 +97,104 @@ test buffered.inflight {
     }
   }
 }
+
+pub mod taggedStores(
+  clock:Clock,
+  reset:Reset,
+  push:U1,
+  addr:U64,
+  done:U1,
+  completed:U2,
+  grant:U1,
+  replay:U1,
+) -> (address:U64@[], empty:U1@[], pending:U4@[], sent:U1@[], slot:U2@[]) {
+  const mem:scalar.Request = (address=addr, command=1, compare=0, data=1, size=3, store=1)
+  const lookup:[2]U61      = 0
+  mut reads:[2]line.Read  = nil
+  mut reply:[2]line.Reply = nil
+  for j in 0..<2 {
+    reads[j] = (address=addr, age=j, covered=0, size=3, valid=0)
+    reply[j] = (bad=0, data=0, ready=1)
+  }
+  const q = buffer<C=cfg.small, tagged=true>(
+    clock,
+    reset,
+    done,
+    completed,
+    replay,
+    rejected=0,
+    grant,
+    mem,
+    enable=1,
+    valid=push,
+    run=1,
+    drainAll=1,
+    fault=0,
+    fragment=line.noFragment,
+    lookup,
+    reads,
+    reply,
+  )
+  sent    = q.draining
+  slot    = q.victim
+  pending = q.outstanding
+  address = q.drain.address
+  empty   = q.empty
+}
+
+// Send A then B. A later update to A has to wait for the delayed
+// response even when B completes first.
+test taggedStores.overlap {
+  mut d = taggedStores
+  tick 11 {
+    d.reset     = clock == 0
+    d.push      = U1(clock >= 1 and clock <= 3)
+    d.addr      = if clock == 2 { 0x80000440 } else { 0x80000400 }
+    d.grant     = U1(clock != 2)
+    d.done      = U1(clock == 5 or clock == 6 or clock == 9)
+    d.completed = if clock == 5 { 1 } elif clock == 6 { 0 } else { 2 }
+    d.replay    = 0
+    step
+    if clock == 1 or clock == 2 {
+      assert(d.sent == 1 and d.slot == 0 and d.address == 0x80000400)
+    }
+    if clock == 3 {
+      assert(d.sent == 1 and d.slot == 1 and d.pending == 1)
+    }
+    if clock == 4 {
+      assert(d.pending == 3)
+    }
+    if clock >= 4 and clock < 7 {
+      assert(d.sent == 0)
+    }
+    if clock == 7 {
+      assert(d.sent == 1 and d.slot == 2)
+    }
+    if clock == 10 {
+      assert(d.empty == 1)
+    }
+  }
+}
+
+test taggedStores.missReplay {
+  mut d = taggedStores
+  tick 24 {
+    d.reset     = clock == 0
+    d.addr      = 0x80000400
+    d.push      = U1(clock == 1)
+    d.grant     = 1
+    d.done      = U1(clock == 22)
+    d.completed = 0
+    d.replay    = U1(clock == 3)
+    step
+    if clock > 0 {
+      assert(d.sent == U1(clock == 1 or clock == 19))
+    }
+    if clock >= 2 and clock <= 21 {
+      assert(d.pending == 1)
+    }
+    if clock == 23 {
+      assert(d.empty == 1)
+    }
+  }
+}

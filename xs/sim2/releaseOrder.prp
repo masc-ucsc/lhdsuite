@@ -1,9 +1,10 @@
-const raw    = import("../mem/pyrope2/LoadQueueRAW.LoadQueueRAW")
-const replay = import("../mem/pyrope2/LoadQueueReplay.LoadQueueReplay")
-const cfg    = import("../common/pyrope2/XSConfig")
-const line   = import("../cache/pyrope2/Line")
-const order  = import("../mem/pyrope2/Order")
-const rar    = import("../mem/pyrope2/LoadQueueRAR.LoadQueueRAR")
+const allocation = import("../mem/pyrope2/ReplaySlots.Allocate")
+const raw        = import("../mem/pyrope2/LoadQueueRAW.LoadQueueRAW")
+const replay     = import("../mem/pyrope2/LoadQueueReplay.LoadQueueReplay")
+const cfg        = import("../common/pyrope2/XSConfig")
+const line       = import("../cache/pyrope2/Line")
+const order      = import("../mem/pyrope2/Order")
+const rar        = import("../mem/pyrope2/LoadQueueRAR.LoadQueueRAR")
 
 // ROB slot 1 is younger than slot 23 across the 24-instruction wrap.
 pub mod releaseOrder(clock:Clock, reset:Reset, flush:U1, take:U1, drop:U1, older:U1, mask:U8) -> (failed:U24@[]) {
@@ -232,9 +233,9 @@ test storeOrder.overlap {
   }
 }
 
-// Allocate two rejected loads in bank zero. With both awake, only one
-// may leave per cycle. The LQ head can bypass the older allocation.
-test retryOrder.bankContention {
+// Successive single-port allocations rotate through the free window.
+// Both banks can release their entries together.
+test retryOrder.rotating {
   mut d = retryOrder
   tick 9 {
     d.reset = clock == 0
@@ -246,11 +247,7 @@ test retryOrder.bankContention {
     step
     if clock == 2 or clock == 6 {
       assert(d.defer == 80)
-    } elif clock == 3 {
-      assert(d.defer == 16)
-    } elif clock == 7 {
-      assert(d.defer == 64)
-    } elif clock == 4 or clock == 8 {
+    } elif clock == 3 or clock == 4 or clock == 7 or clock == 8 {
       assert(d.defer == 0)
     }
   }
@@ -278,16 +275,18 @@ test retryOrder.redirect {
 
 // Keep entry six selected while its register-file port is stalled.
 // Entry four must wait even when it reaches the load frontier first.
+// Use both allocation ports so the next allocation returns to bank zero.
 test retryOrder.backpressure {
   mut d = retryOrder
   tick 10 {
-    d.reset   = clock == 0
-    d.flush   = 0
-    d.first   = if clock >= 4 { 4 } else { 0 }
-    d.index   = if clock == 1 { 6 } else { 4 }
-    d.send    = U2(clock == 1 or clock == 2)
-    d.full    = U1(clock == 2)
-    d.stalled = if clock < 7 { 64 } else { 0 }
+    d.reset    = clock == 0
+    d.flush    = 0
+    d.first    = if clock >= 4 { 4 } else { 0 }
+    d.index    = if clock == 1 { 62 } else { 4 }
+    d.send     = if clock == 1 { 3 } else { U2(clock == 2) }
+    d.canceled = if clock == 2 { 128 } else { 0 }
+    d.full     = U1(clock == 2)
+    d.stalled  = if clock < 7 { 64 } else { 0 }
     step
     if clock == 2 {
       assert(d.defer == 80)
@@ -295,6 +294,58 @@ test retryOrder.backpressure {
       assert(d.defer == 16)
     } elif clock >= 7 {
       assert(d.defer == 0)
+    }
+  }
+}
+
+// Refill arrives two cycles before the miss status reaches replay.
+test replayLine.recentFill {
+  mut d = replayLine
+  tick 9 {
+    d.reset    = clock == 0
+    d.accept   = 3
+    d.second   = 0
+    d.hint     = 0
+    d.fill     = U1(clock == 1)
+    d.send     = if clock == 3 { 2 } else { 0 }
+    d.finished = 0
+    d.flush    = 0
+    step
+    if clock == 3 or clock == 4 {
+      assert(d.defer == 32)
+    } else {
+      assert(d.defer == 0)
+    }
+  }
+}
+
+pub mod slotWindow(clock:Clock, reset:Reset, requests:U3, free:U6) -> (arrivals:U18@[]) {
+  const q = allocation<N=6, W=3>(clock, reset, requests, free)
+  for i in 0..<3 {
+    arrivals#[6*i..+6] = q.inserted[i]
+  }
+}
+
+// Two, then one, then one allocation leave two cached candidates.
+// A three-port request must consume exactly those two and stop.
+test slotWindow.exhaust {
+  mut d = slotWindow
+  tick 7 {
+    d.reset    = clock == 0
+    d.requests = if clock == 1 { 6 } elif clock == 3 { 2 } elif clock == 4 { 1 } elif clock >= 5 { 7 } else { 0 }
+    d.free     = if clock == 2 or clock == 3 { 60 } elif clock == 4 { 56 } else { 0 }
+    step
+    if clock == 1 {
+      assert(d.arrivals == 33024)
+    }
+    if clock == 3 {
+      assert(d.arrivals == 512)
+    }
+    if clock == 4 {
+      assert(d.arrivals == 16)
+    }
+    if clock >= 5 {
+      assert(d.arrivals == 0)
     }
   }
 }

@@ -1,0 +1,99 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const snap = import("Snapshot")
+
+// Rab.scala. A redirect without a snapshot must first both commit
+// and walk destinations already released by the ROB. With a snapshot,
+// resume at the saved allocation pointer and leave commits pending.
+pub mod RabControl<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  redirect:U1,
+  control:snap.Control<C>,
+  added:Unsigned(bits=std.clog2(C.renameWidth + 1)),
+  commit:Unsigned(bits=std.clog2(C.rabSize)),
+  walk:Unsigned(bits=std.clog2(C.rabSize)),
+  last:U1,
+) -> (
+  head:Unsigned(bits=std.clog2(C.rabSize))@[],
+  tail:Unsigned(bits=std.clog2(C.rabSize))@[],
+  cursor:Unsigned(bits=std.clog2(C.rabSize))@[],
+  committing:U1@[],
+  walking:U1@[],
+  commits:Unsigned(bits=C.rabWidth)@[],
+  walks:Unsigned(bits=C.rabWidth)@[],
+  walkDone:U1@[],
+  commitDone:U1@[],
+  drained:U1@[],
+  ready:U1@[],
+  dispatch:U1@[],
+) {
+  comptime const n = C.rabSize
+  comptime const b = std.clog2(n)
+  comptime const p = std.clog2(2*n)
+  comptime const w = C.rabWidth
+  reg read:Unsigned(bits=p):[reset_pin=reset]      = 0
+  reg write:Unsigned(bits=p):[reset_pin=reset]     = 0
+  reg pos:Unsigned(bits=p)                         = nil
+  reg pending:Unsigned(bits=b):[reset_pin=reset]   = 0
+  reg prefix:Unsigned(bits=b):[reset_pin=reset]    = 0
+  reg remaining:Unsigned(bits=b):[reset_pin=reset] = 0
+  reg phase:U2:[reset_pin=reset]                   = 0
+  reg done:U1:[reset_pin=reset]                    = 0
+  reg room:U1:[reset_pin=reset]                    = 1
+  reg reserve:U1:[reset_pin=reset]                 = 1
+  const saved  = snap.Snapshot<C=C, T=Unsigned(bits=p)>(clock, reset, redirect, control, data=write, read=control.select)
+  const idle   = phase == 0
+  const drain  = phase == 1
+  const replay = phase == 2
+  head       = read%n
+  tail       = write%n
+  cursor     = pos%n
+  committing = U1(!replay)
+  walking    = U1(!idle)
+  ready      = room & U1(idle)
+  dispatch   = reserve & U1(idle)
+  for i in 0..<w {
+    commits#[i] = U1((idle and i < pending) or (drain and i < prefix))
+    walks#[i]   = U1((replay and i < remaining) or (drain and i < prefix))
+  }
+  const pop      = if !idle { 0 } elif pending > w { w } else { pending }
+  const stepSize = if !replay { 0 } elif remaining > w { w } else { remaining }
+  const both     = if !drain { 0 } elif prefix > w { w } else { prefix }
+  const credit   = (pending + commit - pop)#[0..<b]
+  const work     = (remaining + walk - stepSize)#[0..<b]
+  walkDone   = U1(work == 0)
+  commitDone = U1(credit == 0)
+  const rewind = redirect != 0 and control.useSaved == 0
+  const finish = (done != 0 or (last != 0 and walk == 0)) and remaining <= w
+  drained = U1(drain and prefix <= w)
+  done    = (done | last) & (redirect ^ 1)
+  mut next = phase
+  if redirect != 0 {
+    next = if rewind { 1 } else { 2 }
+  } elif drain and prefix <= w {
+    next = 2
+  } elif replay and finish {
+    next = 0
+  }
+  pending   = if rewind { 0 } else { credit }
+  prefix    = (prefix + (if rewind { credit } else { 0 }) - both)#[0..<b]
+  remaining = if redirect != 0 { 0 } else { work }
+  phase     = next
+  const advanced = (read + pop + both)%(2*n)
+  mut origin = pos
+  if next == 2 and drain {
+    origin = advanced
+  } elif next == 2 and (idle or redirect != 0) {
+    origin = saved.saved
+  } elif replay {
+    origin = (pos + stepSize)%(2*n)
+  }
+  // CircularQueuePtr uses a slot-width difference on the same lap.
+  const gap  = if (write < n) == (read < n) { (tail - head)#[0..<b] } else { tail + n - head }
+  const used = (gap + added)#[0..<p]
+  room    = U1(used + C.renameWidth <= n)
+  reserve = U1(used + 2*C.renameWidth <= n)
+  pos     = origin
+  read    = advanced
+  write   = if replay and next == 0 { origin } else { (write + added)%(2*n) }
+}
