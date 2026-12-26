@@ -2,6 +2,7 @@
 
 import unittest
 
+from branch_timing import following
 from instruction_timing import changes
 from pipeline_monitor import boot_slot
 
@@ -39,3 +40,18 @@ class Timing(unittest.TestCase):
             boot_slot(log.replace("80000000 3", "80000000 4"))
         with self.assertRaises(ValueError):
             boot_slot(log.replace("4 0 3", "4 0 5"))
+
+    def test_decode_order_and_aliases(self):
+        events = [
+            ("D", 5, 0, 12, 0),
+            ("D", 5, 1, 16, 0),
+            ("E", 6, 0, 20, 0),
+            ("D", 7, 0, 24, 0),
+            ("D", 7, 1, 24, 0),
+            ("D", 8, 0, 28, 0),
+        ]
+        paths = following(events)
+        self.assertEqual(paths[5, 12], (5, 16))
+        self.assertEqual(paths[5, 16], (7, 24))
+        self.assertIsNone(paths[7, 24])
+        self.assertIsNone(paths[8, 28])

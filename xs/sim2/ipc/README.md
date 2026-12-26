@@ -2,6 +2,119 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Instruction timing on chaos
+
+The [instruction trace](chaos-timing.csv) and [branch successors](chaos-branches.csv)
+use the firmware-aligned run. The [aligned pipeline](boot-pipeline.csv)
+and [execute summary](boot-execute.csv) cover all 14 kernels. The
+[normal reset pipeline](timing-pipeline.csv) and [execute summary](timing-execute.csv)
+keep hardware reset unchanged. All 10,034 retirement PCs match in
+each run. The normal reset starts at physical ROB slot 0. The pinned
+reference retires six firmware entries before enqueuing guest code.
+The optional monitor checks that contiguous prefix and starts the
+empty physical ROB at slot 6 in its private simulation tree. This
+aligns commit bank boundaries only. It does not reproduce the rest
+of the firmware state or use guest timing as a calibration input.
+
+All 1,922 retirements and 1,917 paired integer executions in `chaos`
+use dynamic instruction numbers. The two eliminated moves and three
+stores have no paired integer execution. The table uses XiangShan/Pyrope
+ticks since first guest decode.
+
+| Instruction | PC | Decode | Execute | Native retire |
+|---:|---|---:|---:|---:|
+| 9 | 0x80000020 | 1/1 | 9/9 | 20/20 |
+| 15 | 0x80000038 | 1/1 | 8/8 | 21/21 |
+| 17 | 0x80000044 | 23/23 | 29/29 | 36/36 |
+| 31 | 0x80000048 | 64/64 | 71/71 | 73/73 |
+| 32 | 0x80000018 | 65/66 | 71/72 | 80/81 |
+| 54 | 0x80000040 | 93/72 | 99/78 | 102/87 |
+
+- With normal reset, instructions 9–16 retire together at 19. With
+  the firmware prefix the two entries occupy slots 7 and 8 on opposite
+  sides of a row boundary. Retirement separates at 20 and 21.
+- Instruction 15 used to issue on ALU5 at 7. Ranking ALUs by the
+  registered occupancy and reordering triples with the latest arrivals
+  routes it to ALU0 after instruction 7, as on XiangShan. Reinstating
+  just the old queues reproduces 7. AUIPC uses the link port and
+  eliminated moves consume no position.
+- After the first redirect, the aligned run initially decoded
+  instruction 17 at 25. Starting the two-edge map restore with one
+  group of architectural writes left reduced that to 24. The final
+  restore edge can latch the new read addresses. Letting the empty
+  instruction buffer output accept a packet while rename is busy
+  restores decode at 23. The earlier speculative path already differs
+  at branch 16.
+- Instruction 32 is the first remaining timing difference in the
+  aligned run. Both cores decode the correct target after branch 31.
+  Pyrope delivers IFU packets at 63 and 65, with an S2 override at
+  63. Dispatch-to-execute and execute-to-retire times match for 32.
+  The first different dispatch-to-execute interval is at 41.
+- On branch 53 at 0x8000003c the reference decodes 0x80000044
+  in the same group. The surviving successor 0x80000040 arrives
+  24 ticks later. Pyrope decodes 0x80000040 after one tick. On
+  branch 66 at the same PC the surviving successor 0x80000044
+  takes 2 ticks on XiangShan and 24 on Pyrope. The first decoded
+  successor differs 28 times at 0x80000034, 67 times at 0x8000003c
+  and never at the loop back edge. These observations include
+  speculative work and cannot identify which predictor supplied it.
+
+The first-to-last retirement span changes from 3,790 to 3,800
+cycles under normal reset, against 3,882 on XiangShan. The aligned
+run also takes 3,800 cycles. Of 1,921 adjacent instruction pairs,
+319 have different retirement spacing in the aligned run. The
+normal-reset comparison below isolates interactions with the
+scheduler and decode changes. Both controls keep the new rename
+buffer timing. The columns are separate builds.
+
+| Kernel | Stock | Prior | Old issue queues | Old rename input hold | Current |
+|---|---:|---:|---:|---:|---:|
+| chaos | 3882 | 3790 | 3819 | 3801 | 3800 |
+| nested | 230 | 284 | 284 | 305 | 305 |
+| pattern | 565 | 573 | 571 | 593 | 592 |
+| recurse | 419 | 395 | 380 | 347 | 316 |
+| conflict | 1018 | 991 | 988 | 978 | 976 |
+
+### Reproduce the timing check
+
+Use the same set of programs and the same pinned DefaultConfig probe
+logs for both runs. The reference directory contains one `.log` and
+`.txt` per program. From `xs` run the following, adding
+`--boot-reference "$REF"` only for the firmware-aligned run.
+
+```sh
+set -- chaos poison widealu calls nested pattern recurse counter copy dependent hot conflict throughput replay
+python3 sim2/ipc/prepare.py "$WORK" "$@"
+python3 sim2/ipc/pipeline_monitor.py "$WORK" --boot-reference "$REF"
+python3 sim2/ipc/cache_monitor.py "$WORK"
+lhd sim "$WORK/xs/sim2/ipc/Monitor.prp" --workdir "$WORK/monitor" \
+  --set sim.vcd=false --set sim.init_zero=true --set compile.unknown_zero=true \
+  --diag-fmt pretty >"$WORK/run" 2>&1
+python3 sim2/ipc/pipeline_trace.py "$WORK" "$REF" "$@"
+python3 sim2/ipc/execution_trace.py "$WORK" "$@"
+python3 sim2/ipc/branch_timing.py "$WORK" chaos
+python3 sim2/ipc/instruction_timing.py "$WORK/chaos.execute.csv" --start 9 --count 20
+```
+
+The timing file keeps one row per dynamic retirement. Ticks use the
+first guest decode as zero. Execution means a transfer to an integer
+execution unit. The native ROB commit bit is checked at the DiffTest
+timestamp minus four. Empty execution fields include eliminated moves
+and stores. Gap columns measure the change in spacing from the previous
+retirement number. Each stage interval measures latency for one dynamic
+instruction. Both report Pyrope minus XiangShan. For instance a late
+decode followed by equally late execution adds no dispatch-to-execute
+latency. Missing samples leave the corresponding differences blank.
+
+The [dispatch checks](../reference/dispatch-lec.csv) compose the two
+combinational ranking stages from MinimalConfig `Dispatch.sv` across
+the sort register. Run `python3 sim2/reference/dispatch_lec.py "$OUT"
+--small "$MINIMAL_RTL" --budget 120 --timeout 330`. All 36 selection
+bits are compared, including ties. The largest check covers each
+occupancy from 0 to 20 and all two-bit arrival counts. It leaves the
+source of the counts, pipeline handshakes and issue selection outside
+the proof.
+
 ## Rename snapshots and memory transactions
 
 The [pipeline spans](transactions-pipeline.csv) and
