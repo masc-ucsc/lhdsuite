@@ -37,8 +37,13 @@ echo "$profile logs and traces in $work" >&2
   sha256sum "$emu" "$ref"
   if [[ $profile == experimental-vector ]]; then sha256sum vector.patch; fi
 } >"$work/reference.txt"
+suite=DEFAULT
+if [[ ${PREDICTOR:-0} == 1 || ${CHECK_TIMING:-0} == 1 ]]; then
+  PIPELINE=1
+  suite=TIMING
+fi
 if (($# == 0)); then
-  mapfile -t programs < <(python3 -B -c 'from prepare import DEFAULT; print(*DEFAULT, sep="\n")')
+  mapfile -t programs < <(python3 -B -c 'import sys, prepare; print(*getattr(prepare, sys.argv[1]), sep="\n")' "$suite")
   set -- "${programs[@]}"
 fi
 if [[ " $* " =~ " "(privilege|nestedvm|pages|softirq)" " && $# -ne 1 ]]; then
@@ -53,7 +58,9 @@ python3 -B prepare.py "${options[@]}" "$work" "$@"
 if [[ ${FP_TRACE:-0} == 1 ]]; then
   python3 -B fp_monitor.py "$work"
 elif [[ ${PIPELINE:-0} == 1 ]]; then
-  python3 -B pipeline_monitor.py "$work"
+  probes=()
+  if [[ ${PREDICTOR:-0} == 1 ]]; then probes+=(--predictor); fi
+  python3 -B pipeline_monitor.py "$work" "${probes[@]}"
 fi
 # A separately built emulator may have a different DiffTest record layout.
 headers="$(dirname "$emu")/../generated-src"
@@ -84,6 +91,7 @@ for name in "$@"; do
     copy) cycles=8353 ;;
     pattern) cycles=8829 ;;
     calls) cycles=8449 ;;
+    calls128) cycles=8469 ;;
     nested) cycles=8498 ;;
     recurse) cycles=8687 ;;
     dependent) cycles=8541 ;;
@@ -92,6 +100,7 @@ for name in "$@"; do
     conflict) cycles=9284 ;;
     integer) cycles=8375 ;;
     replay) cycles=8339 ;;
+    replay128) cycles=8563 ;;
     vmove) cycles=8309 ;;
     vquot) cycles=8320 ;;
     s2s) cycles=8321 ;;
@@ -132,6 +141,13 @@ else
     cat "$work/pipeline.csv"
     python3 -B execution_trace.py "$work" "$@"
     cat "$work/execute.csv"
+    if [[ ${PREDICTOR:-0} == 1 ]]; then
+      python3 -B predictor_trace.py "$work" "$@"
+    fi
+    prefix=()
+    if [[ ${CHECK_TIMING:-0} == 1 ]]; then prefix+=(--check); fi
+    python3 -B prefix_timing.py "$work" "${prefix[@]}" "$@" || failed=1
+    cat "$work/prefix.csv"
   fi
 fi
 exit "$failed"

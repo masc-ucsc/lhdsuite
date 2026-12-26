@@ -38,7 +38,7 @@ def match_boot(root, reference, names):
     print(f"Starting the empty physical ROB at firmware slot {slot}")
 
 
-def instrument(directory, reference=None):
+def instrument(directory, reference=None, predictor=False):
     root = Path(directory) / 'xs'
     bundle = 'trace:U2068@[], '
 
@@ -76,7 +76,7 @@ def instrument(directory, reference=None):
       lanes |= ((rat.ops[j].slot << 65) | (rat.ops[j].inst.pc << 1) | 1) << (81*(8+j))
     }
     if issue#[j] != 0 {
-      lanes |= ((dispatch[j].slot << 65) | (dispatch[j].inst.pc << 1) | 1) << (81*(16+j))
+      lanes |= ((U1(u.move(inst=dispatch[j].inst)) << 80) | (dispatch[j].slot << 65) | (dispatch[j].inst.pc << 1) | 1) << (81*(16+j))
     }
   }
   trace = lanes | (dp.executing << 1960)
@@ -93,12 +93,16 @@ def instrument(directory, reference=None):
         raise ValueError('Expected prepare.py IPC tests')
     if reference is not None:
         match_boot(root, reference, names)
+    if predictor:
+        import predictor_monitor
+        predictor_monitor.instrument(edit, names)
     for name in names:
         edit(monitor, f'      if d.flags!=0 {{ puts("EVENT {name} ', '''      for i in 0..<24 {
         const sample = d.trace#[i*81..+81]
         if sample#[0] != 0 {
           const pc = sample#[1..+64]
-          const tag = sample#[65..+16]
+          const tag = sample#[65..+15]
+          if i >= 16 and sample#[80] != 0 { puts("MOVE NAME {clock} {i}") }
           puts("LANE NAME {clock} {i} {pc} {tag}")
         }
       }
@@ -120,5 +124,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--boot-reference", type=Path, help="match the empty ROB after firmware retirement")
+    parser.add_argument("--predictor", action="store_true", help="log prediction stages, corrections and training")
     args = parser.parse_args()
-    instrument(args.directory, args.boot_reference)
+    instrument(args.directory, args.boot_reference, args.predictor)

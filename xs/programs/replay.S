@@ -1,5 +1,9 @@
 .option norelax
 .option norvc
+.ifndef REPLAY_RUNS
+.set REPLAY_RUNS, 1
+.endif
+.rept REPLAY_RUNS
 auipc s0, 0
 addi s0, s0, 1024
 li t0, 1
@@ -41,4 +45,5 @@ li a1, -1
 sb a1, 19(s0)
 lw a2, 16(s0)
 sd a2, 24(s0)
+.endr
 finish

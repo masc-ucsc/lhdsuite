@@ -2,109 +2,122 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
-## Instruction timing on chaos
+## Predictor decisions and the 128-instruction goal
 
-The [instruction trace](chaos-timing.csv) and [branch successors](chaos-branches.csv)
-use the firmware-aligned run. The [aligned pipeline](boot-pipeline.csv)
-and [execute summary](boot-execute.csv) cover all 14 kernels. The
-[normal reset pipeline](timing-pipeline.csv) and [execute summary](timing-execute.csv)
-keep hardware reset unchanged. All 10,034 retirement PCs match in
-each run. The normal reset starts at physical ROB slot 0. The pinned
-reference retires six firmware entries before enqueuing guest code.
-The optional monitor checks that contiguous prefix and starts the
-empty physical ROB at slot 6 in its private simulation tree. This
-aligns commit bank boundaries only. It does not reproduce the rest
-of the firmware state or use guest timing as a calibration input.
+The [firmware-aligned results](boot-prefix.csv) and [normal reset results](timing-prefix.csv)
+check the first 128 retirements of each of 14 workloads. The
+[per-instruction data](boot-instructions.csv) covers all 1,792 aligned
+retirements, including missing execution measurements. Each workload
+uses its own first guest decode as cycle zero on each core.
 
-All 1,922 retirements and 1,917 paired integer executions in `chaos`
-use dynamic instruction numbers. The two eliminated moves and three
-stores have no paired integer execution. The table uses XiangShan/Pyrope
-ticks since first guest decode.
+The original `calls` and `replay` stop after 125 and 19 retirements.
+`calls128` runs 16 pairs of calls. `replay128` repeats the original
+store, divide, load and forwarding sequence seven times before the
+breakpoint. They retire 165 and 133 instructions. All four versions
+are in the full-run [aligned pipeline](boot-pipeline.csv) and
+[execution summary](boot-execute.csv), with [normal reset pipeline](timing-pipeline.csv)
+and [execution summary](timing-execute.csv) for comparison.
+Both reset modes matched all 10,332 architectural retirement PCs
+and the checked signatures across these 16 runs.
 
-| Instruction | PC | Decode | Execute | Native retire |
+Three aligned workloads meet the 128-instruction goal, `widealu`,
+`counter` and `chaos`. The first two pass with normal reset.
+`dependent` matches all 128 commits but differs on eight execution
+cycles starting at instruction 93. Across the aligned suite, 717
+commits and 712 integer execution cycles match. Both sides eliminate
+38 moves, and 241 instructions have no unambiguous execution pair.
+
+### Tracing chaos
+
+The [predictor trace](chaos-predictor.csv), [branch successors](chaos-branches.csv)
+and [instruction timing](chaos-timing.csv) use the aligned run. The
+table reports cycles since first guest decode in XiangShan/Pyrope order.
+
+| Instruction | PC | Decode | Execute | Native commit |
 |---:|---|---:|---:|---:|
-| 9 | 0x80000020 | 1/1 | 9/9 | 20/20 |
-| 15 | 0x80000038 | 1/1 | 8/8 | 21/21 |
-| 17 | 0x80000044 | 23/23 | 29/29 | 36/36 |
-| 31 | 0x80000048 | 64/64 | 71/71 | 73/73 |
-| 32 | 0x80000018 | 65/66 | 71/72 | 80/81 |
-| 54 | 0x80000040 | 93/72 | 99/78 | 102/87 |
+| 32 | 0x80000018 | 65/65 | 71/71 | 80/80 |
+| 54 | 0x80000040 | 93/93 | 99/99 | 102/102 |
+| 80 | 0x80000018 | 129/129 | 135/135 | 148/148 |
+| 148 | 0x80000018 | 222/221 | 228/227 | 241/236 |
 
-- With normal reset, instructions 9–16 retire together at 19. With
-  the firmware prefix the two entries occupy slots 7 and 8 on opposite
-  sides of a row boundary. Retirement separates at 20 and 21.
-- Instruction 15 used to issue on ALU5 at 7. Ranking ALUs by the
-  registered occupancy and reordering triples with the latest arrivals
-  routes it to ALU0 after instruction 7, as on XiangShan. Reinstating
-  just the old queues reproduces 7. AUIPC uses the link port and
-  eliminated moves consume no position.
-- After the first redirect, the aligned run initially decoded
-  instruction 17 at 25. Starting the two-edge map restore with one
-  group of architectural writes left reduced that to 24. The final
-  restore edge can latch the new read addresses. Letting the empty
-  instruction buffer output accept a packet while rename is busy
-  restores decode at 23. The earlier speculative path already differs
-  at branch 16.
-- Instruction 32 is the first remaining timing difference in the
-  aligned run. Both cores decode the correct target after branch 31.
-  Pyrope delivers IFU packets at 63 and 65, with an S2 override at
-  63. Dispatch-to-execute and execute-to-retire times match for 32.
-  The first different dispatch-to-execute interval is at 41.
-- On branch 53 at 0x8000003c the reference decodes 0x80000044
-  in the same group. The surviving successor 0x80000040 arrives
-  24 ticks later. Pyrope decodes 0x80000040 after one tick. On
-  branch 66 at the same PC the surviving successor 0x80000044
-  takes 2 ticks on XiangShan and 24 on Pyrope. The first decoded
-  successor differs 28 times at 0x80000034, 67 times at 0x8000003c
-  and never at the loop back edge. These observations include
-  speculative work and cannot identify which predictor supplied it.
+* At instruction 32 the S2 prediction changes a fall-through to a jump
+  back to 0x80000018. Steering the independent predictor on the queued
+  fast result avoids restarting the same lookup again at FTQ correction.
+* An accepted FTQ misprediction has priority over micro-BTB fast training.
+  Main BTB counter writes now wait behind reads to the same bank.
+  Entry updates use separate per-way buffers with arbitration for
+  replacement snapshots. Pyrope still uses saved displacement data
+  for victim selection. Full victim-buffer behavior is unverified.
+* At instruction 80, S2 selects fall-through to 0x80000040. S3 reverses
+  it to 0x80000044. The FTQ must wait for the replacement way lookup
+  even when it has saved the packet. An IFU repair already has the bytes.
+  The [FTQ regression](../ftq.prp) exercises both cases.
 
-The first-to-last retirement span changes from 3,790 to 3,800
-cycles under normal reset, against 3,882 on XiangShan. The aligned
-run also takes 3,800 cycles. Of 1,921 adjacent instruction pairs,
-319 have different retirement spacing in the aligned run. The
-normal-reset comparison below isolates interactions with the
-scheduler and decode changes. Both controls keep the new rename
-buffer timing. The columns are separate builds.
+Of 480 dynamic branches, 91 have different first decoded successors,
+down from 95 before the changes. All 160 observations at 0x80000048
+agree. Earlier stages and wrong paths still differ. For example, at instruction
+16 Pyrope decodes a speculative 0x80000040 before the correct 0x80000044.
+The correct successor appears after 22 cycles in both traces. Aligned
+execution and retirement agree through instruction 147. With normal
+reset, instruction 9 is the first commit mismatch at 20/19. The stock
+firmware places those operations across a commit bank boundary.
 
-| Kernel | Stock | Prior | Old issue queues | Old rename input hold | Current |
-|---|---:|---:|---:|---:|---:|
-| chaos | 3882 | 3790 | 3819 | 3801 | 3800 |
-| nested | 230 | 284 | 284 | 305 | 305 |
-| pattern | 565 | 573 | 571 | 593 | 592 |
-| recurse | 419 | 395 | 380 | 347 | 316 |
-| conflict | 1018 | 991 | 988 | 978 | 976 |
 
-### Reproduce the timing check
+### Reproduce the 128-instruction check
 
-Use the same set of programs and the same pinned DefaultConfig probe
-logs for both runs. The reference directory contains one `.log` and
-`.txt` per program. From `xs` run the following, adding
-`--boot-reference "$REF"` only for the firmware-aligned run.
+Build the probe from the pinned stock DefaultConfig Verilator objects.
+Use a fresh directory for each simulation. The shell script compares
+normal reset against the reference and keeps the logs in the printed
+work directory. Set `CHECK_TIMING=1` to make a timing mismatch, missing
+sample or short run return a nonzero status after reporting coverage.
 
 ```sh
-set -- chaos poison widealu calls nested pattern recurse counter copy dependent hot conflict throughput replay
+python3 sim2/ipc/predictor_probe.py "$NOOP_HOME/build/verilator-compile" "$PROBE"
+EMU="$PROBE/emu" PREDICTOR=1 bash sim2/ipc/check.sh
+```
+
+For the firmware-aligned comparison, point `REF` at those logs. The
+two original short workloads can still be run by name.
+The monitor checks the contiguous firmware prefix, then starts the
+empty ROB at that slot in the simulation copy. Slot 6 is the observed
+value. This aligns commit banks only. Firmware predictor state and
+other microarchitectural state can still differ.
+
+```sh
+set -- widealu chaos poison calls128 nested pattern recurse counter copy dependent hot conflict throughput replay128
 python3 sim2/ipc/prepare.py "$WORK" "$@"
-python3 sim2/ipc/pipeline_monitor.py "$WORK" --boot-reference "$REF"
+python3 sim2/ipc/pipeline_monitor.py "$WORK" --predictor --boot-reference "$REF"
 python3 sim2/ipc/cache_monitor.py "$WORK"
 lhd sim "$WORK/xs/sim2/ipc/Monitor.prp" --workdir "$WORK/monitor" \
   --set sim.vcd=false --set sim.init_zero=true --set compile.unknown_zero=true \
   --diag-fmt pretty >"$WORK/run" 2>&1
 python3 sim2/ipc/pipeline_trace.py "$WORK" "$REF" "$@"
 python3 sim2/ipc/execution_trace.py "$WORK" "$@"
+python3 sim2/ipc/predictor_trace.py "$WORK" "$@"
 python3 sim2/ipc/branch_timing.py "$WORK" chaos
-python3 sim2/ipc/instruction_timing.py "$WORK/chaos.execute.csv" --start 9 --count 20
+python3 sim2/ipc/instruction_timing.py "$WORK/chaos.execute.csv" --start 1 --count 128
+python3 sim2/ipc/prefix_timing.py "$WORK" "$@" --check
 ```
 
-The timing file keeps one row per dynamic retirement. Ticks use the
-first guest decode as zero. Execution means a transfer to an integer
-execution unit. The native ROB commit bit is checked at the DiffTest
-timestamp minus four. Empty execution fields include eliminated moves
-and stores. Gap columns measure the change in spacing from the previous
-retirement number. Each stage interval measures latency for one dynamic
-instruction. Both report Pyrope minus XiangShan. For instance a late
-decode followed by equally late execution adds no dispatch-to-execute
-latency. Missing samples leave the corresponding differences blank.
+The cycle origin is the first guest decode on each core. Execution
+is a transfer to an integer execution unit. The native XiangShan ROB
+commit bit is checked at the DiffTest timestamp minus four cycles.
+An eliminated move has no execution cycle. It counts as covered only
+if both dispatch probes identify the elimination. Unpaired transfers,
+including memory operations without an integer execution event, stay
+visible and prevent a full match.
+
+Each `*.predictor.csv` runs from the first guest prediction through
+the last checked native retirement on that core. Addresses are bytes.
+`lookup` is Pyrope prediction production and `s1` is consumption.
+RTL `kill` marks a younger transfer canceled by a flush. `train` is
+the RTL main BTB T1 lane or a Pyrope FTQ offer, which can be held.
+The RTL direction masks index ways and the Pyrope masks index parcel
+positions. Compare the selected direction, position and target. A
+speculative PC can recur, so these rows are ordered by cycle and kept
+separate from the dynamic instruction numbers. The branch CSV uses
+unique decode anchors and includes wrong-path successors.
+
 
 The [dispatch checks](../reference/dispatch-lec.csv) compose the two
 combinational ranking stages from MinimalConfig `Dispatch.sv` across

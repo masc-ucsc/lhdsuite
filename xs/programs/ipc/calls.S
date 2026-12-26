@@ -4,7 +4,10 @@
 auipc s0, 0
 addi s0, s0, 1024
 li a0, 0
-li a1, 12
+.ifndef CALL_PAIRS
+.set CALL_PAIRS, 12
+.endif
+li a1, CALL_PAIRS
 1:
 jal ra, leaf
 addi a0, a0, 1

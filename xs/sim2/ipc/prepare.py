@@ -9,6 +9,8 @@ FORWARD = ['s2s', 's2v', 'v2s', 'v2v', 'mixed', 'partial', 'lowpart', 'warm']
 BRANCH = ['calls', 'nested', 'recurse', 'pattern']
 REGULAR = ['counter', 'copy']
 STRESS = ['widealu', 'chaos', 'poison']
+TIMING = [*STRESS, 'calls128', 'nested', 'pattern', 'recurse', *REGULAR, 'dependent', 'hot', 'conflict',
+          'throughput', 'replay128']
 DEFAULT = ['dependent', 'hot', 'conflict', 'throughput', 'divide', 'integer', 'replay', 'vector', 'vindex', 'vmove',
            'vscalar', 'vmask', 'vquot', *FORWARD, *BRANCH, *REGULAR]
 
@@ -16,7 +18,7 @@ DEFAULT = ['dependent', 'hot', 'conflict', 'throughput', 'divide', 'integer', 'r
 def source(name):
     if name in ('privilege', 'nestedvm', 'pages', 'softirq'):
         return IMAGES / 'exceptions' / f'{name}.hex'
-    if name not in DEFAULT + STRESS + ['floating', 'fpissue', 'bits', 'vfloat', 'vfmask', 'vfdivide']:
+    if name not in DEFAULT + TIMING + ['floating', 'fpissue', 'bits', 'vfloat', 'vfmask', 'vfdivide']:
         raise ValueError(f'Unsupported IPC program {name}')
     return next(p for p in [IMAGES / f'{name}.hex', IMAGES / 'ipc' / f'{name}.hex'] if p.is_file())
 

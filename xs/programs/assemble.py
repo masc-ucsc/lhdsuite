@@ -27,7 +27,7 @@ def build(src, work, vlen=None, train=False):
         source += f'\n.org {131072 if src.parent.name == "ipc" else 2048}\n.byte 0\n'
     subprocess.run([tool('clang'), '--target=riscv64', '-march=rv64imacv_zicsr',
                     '-mno-relax', '-x', 'assembler', '-c', '-', '-o', obj],
-                   input=source, text=True, check=True)
+                   input=source, text=True, check=True, cwd=ROOT)
     objects = [obj]
     kernel = src.with_suffix('.c')
     if kernel.exists():

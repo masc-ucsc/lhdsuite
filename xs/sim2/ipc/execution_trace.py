@@ -57,11 +57,12 @@ def rtl_events(log, image):
 
 
 def port_events(log, name):
+    eliminated = set(re.findall(rf"puts:MOVE {name} (\d+) (\d+)", log))
     dispatched = defaultdict(list)
     executing = defaultdict(list)
     for t, index, pc, slot in re.findall(rf"puts:LANE {name} (\d+) (\d+) (\d+) (\d+)", log):
         if 16 <= int(index) < 24:
-            dispatched[int(t), int(pc)].append((int(slot),))
+            dispatched[int(t), int(pc)].append(() if (t, index) in eliminated else (int(slot),))
     for t, lane, slot in re.findall(rf"puts:EXEC {name} (\d+) (\d+) (\d+)", log):
         unit = f"ALU{lane}" if int(lane) < 6 else f"BJU{int(lane) - 6}"
         executing[int(slot)].append((int(t), unit))
