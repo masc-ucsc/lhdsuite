@@ -64,22 +64,30 @@ pub mod IBuffer<C=cfg.standard>(
   comptime const depth = n/r
   cassert(w <= C.halfwords and w <= r and n%r == 0 and C.fetchWidth%banks == 0)
   const clear:Fault = (backend=0, crossPage=0, kind=0, satpFlush=0)
-  reg head:Pointer<C>:[reset_pin=reset]         = 0
-  reg tail:Pointer<C>:[reset_pin=reset]         = 0
-  reg allow:U1:[reset_pin=reset]                = 1
-  reg filled:Unsigned(bits=b):[reset_pin=reset] = 0
-  reg pending:U1:[reset_pin=reset]              = 0
-  reg location:Pointer<C>                       = nil
-  reg saved:Fault                               = nil
+  reg head:Pointer<C>:[reset_pin=reset] = 0
+  reg tail:Pointer<C>:[reset_pin=reset] = 0
+  reg allow:U1:[reset_pin=reset]        = 1
+  // Bypass selects each aligned valid bit independently. enqEnable
+  // alone advances the pointers, even for sparse interface stimuli.
+  reg occupied:Unsigned(bits=w):[reset_pin=reset] = 0
+  mut filled:Unsigned(bits=b) = 0
+  for i in 0..<w {
+    if occupied#[i] != 0 {
+      filled = i + 1
+    }
+  }
+  reg pending:U1:[reset_pin=reset] = 0
+  reg location:Pointer<C>          = nil
+  reg saved:Fault                  = nil
   const rd     = head#[0..<p]
   const wr     = tail#[0..<p]
   const shift  = wr%banks
   const base   = wr - shift
-  const count  = if head#[p] == tail#[p] { wr - rd } else { wr + n - rd }
+  const count  = (if head#[p] == tail#[p] { wr - rd } else { wr + n - rd })#[0..<std.clog2(n + 1)]
   const fire   = allow & present
   const active = enq & mask
   ready = allow
-  empty = U1(count == 0 and filled == 0)
+  empty = U1(count == 0 and occupied#[0] == 0)
   mut size:Size<C>                                       = 0
   mut shortCount:Unsigned(bits=std.clog2(w + banks + 1)) = 0
   mut vset                                               = false
@@ -114,7 +122,7 @@ pub mod IBuffer<C=cfg.standard>(
     }
     for row in 0..<depth {
       comptime const slot = bank + row*r
-      reg entry:Entry<C> = nil
+      reg entry:Entry<C>:[reset_pin=reset] = 0
       if line == row {
         reads[bank] = entry
       }
@@ -149,6 +157,7 @@ pub mod IBuffer<C=cfg.standard>(
   // selected exception bits immediately and does not consume that slot.
   mut incoming:[w]Entry<C>   = nil
   mut faults:[w]Fault        = nil
+  mut newValid               = occupied
   mut fresh:Unsigned(bits=w) = 0
   mut inst:[w]U32            = nil
   mut delivered              = false
@@ -162,18 +171,22 @@ pub mod IBuffer<C=cfg.standard>(
     const index = (start + i + r - keep)%r
     incoming[i] = reads[index]
     faults[i]   = clear
-    const pos = rd + i - keep
-    if bypass {
+    const offset = (i - keep)#[0..<b]
+    if i >= keep and resuming == 0 {
+      newValid#[i] = U1(add)
+    }
+    if bypass and present != 0 {
       for j in 0..<banks {
         if shift == j {
-          incoming[i] = fetch[i + j]
+          incoming[i]  = fetch[i + j]
+          newValid#[i] = active#[i + j] & fire
           if faultMask#[i + j] != 0 and active#[i + j] != 0 {
             faults[i] = fault
             delivered = true
           }
         }
       }
-    } elif add and pending != 0 and (pos == location#[0..<p] or pos == location#[0..<p] + n) {
+    } elif add and pending != 0 and advance<C>(count=offset, ptr=head).result == location {
       faults[i] = saved
     }
     inst[i]   = incoming[i].inst
@@ -181,10 +194,10 @@ pub mod IBuffer<C=cfg.standard>(
   }
   const types = vt.VTypeGen<C>(clock, reset, control, inst, valid=fresh, update=U1(resuming == 0 and keep < w))
   for i in 0..<w {
-    reg held:Lane<C> = nil
+    reg held:Lane<C>:[reset_pin=reset] = 0
     lanes[i]  = held
-    valid#[i] = U1(i < filled)
-    if i >= keep and i < keep + take {
+    valid#[i] = occupied#[i]
+    if i >= keep and resuming == 0 {
       held = (after=types.after[i], before=types.before[i], entry=incoming[i], fault=faults[i])
     }
   }
@@ -225,22 +238,25 @@ pub mod IBuffer<C=cfg.standard>(
   }
 
   if flush != 0 {
-    allow   = 1
-    head    = 0
-    tail    = 0
-    start   = 0
-    pending = 0
-    filled  = 0
+    allow    = 1
+    head     = 0
+    tail     = 0
+    start    = 0
+    pending  = 0
+    occupied = 0
   } else {
-    allow  = U1(prior < n - left)
-    filled = (keep + take)#[0..<b]
-    start  = (start + take)%r
-    head   = advance<C>(count=take, ptr=head).result
+    // Match the Chisel queue distance width on both sides of a wrap.
+    allow    = U1(prior < (n - left)#[0..<std.clog2(n + 1)])
+    occupied = newValid
+    start    = (start + take)%r
+    head     = advance<C>(count=take, ptr=head).result
     if hits != 0 {
       pending = 0
     } elif pending == 0 and fire != 0 and fault.kind != 0 and (faultMask & enq) != 0 and !delivered {
-      pending  = 1
-      location = advance<C>(ptr=tail, count=(errorLane - shift)#[0..<std.clog2(C.halfwords + 1)]).result
+      pending = 1
+      // Exception indices are relative to the aligned bank group.
+      const aligned = (tail#[p] << p) | base#[0..<p]
+      location = advance<C>(count=errorLane, ptr=aligned).result
       saved    = fault
     }
     if fire != 0 {

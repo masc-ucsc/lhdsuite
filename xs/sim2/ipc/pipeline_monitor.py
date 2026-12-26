@@ -11,9 +11,13 @@ def instrument(directory):
     def edit(path, anchor, before):
         path = root / (path + '.prp')
         text = path.read_text()
-        if text.count(anchor) != 1:
+        # The Pyrope formatter realigns neighbouring port assignments.
+        pattern = r'[ \t]+'.join(re.escape(piece) for piece in re.split(r'[ \t]+', anchor))
+        matches = list(re.finditer(pattern, text))
+        if len(matches) != 1:
             raise ValueError(f'{path}: expected one {anchor}')
-        path.write_text(text.replace(anchor, before + anchor))
+        offset = matches[0].start()
+        path.write_text(text[:offset] + before + text[offset:])
 
     backend = 'backend/pyrope2/IntBackend'
     core = 'core/pyrope2/WideCore'

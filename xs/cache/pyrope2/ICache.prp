@@ -90,8 +90,9 @@ pub mod ICache<C=cfg.standard, words=512>(
     reg pending:line.Query:[reset_pin=reset] = (key=0, valid=0)
     const address = ((readPC >> 6) + i)#[0..+58]
     const need    = i == 0 or readPC#[0..+6] + width - readPC%C.halfwords > 64
-    const held    = pending.valid != 0 and pending.key == address and cancel == 0
-    early[i] = (address=address << 6, age=0, covered=0, size=0, valid=U1(need and !held))
+    // Select the waiting row on the grant edge for next-cycle replay.
+    const held = pending.valid != 0 and pending.key == address and cancel == 0 and !(grant != 0 and fill.key == address)
+    early[i] = (address=address << 6, age=0, covered=0, size=0, valid=U1(need and !held and (fetchValid != 0 or lookahead != 0)))
     if drop.valid != 0 and drop.key == read[i].key and read[i].valid != 0 {
       waiting       = true
       read[i].valid = 0
@@ -108,15 +109,19 @@ pub mod ICache<C=cfg.standard, words=512>(
       pending = line.idle
     }
   }
-  // The FDIP pointer owns the request until a tag hit, an outstanding
-  // transaction or a new allocation accepts it. Never guess a successor
-  // from the demand PC while that pointer is stalled.
-  const next       = predicted[0].key
-  const activeHint = C.prefetch and run != 0 and cancel == 0 and predicted[0].valid != 0 and next >= base and next < limit
+  // FTQ -> prefetch S0 -> S1 -> S2. Hold each line through tag
+  // port conflicts or a full miss queue. A redirect also kills a
+  // request waiting at S2 before it can claim a miss entry.
+  reg pf1:line.Key              = nil
+  reg pf2:line.Key              = nil
+  reg live:U2:[reset_pin=reset] = 0
+  const next       = pf2
+  const activeHint = live#[1] != 0 and cancel == 0 and run != 0
   read[2] = (key=next, valid=U1(activeHint))
   wire discard:U1 = nil
   const put:line.Block = (bits=fill.bits, corrupt=fill.corrupt, key=fill.key, valid=grant & (discard ^ 1))
-  early[2] = (address=next << 6, age=0, covered=0, size=0, valid=read[2].valid)
+  wire tagKey:line.Key = nil
+  early[2] = (address=tagKey << 6, age=0, covered=0, size=0, valid=read[2].valid)
   mut masks:[3]U64 = 0
   masks[0] = ((1 << C.iBanks) - 1) & (0xffffffffffffffff << (pc#[0..+6]/(64/C.iBanks)))
   masks[1] = masks[0] ^ ((1 << C.iBanks) - 1)
@@ -167,7 +172,24 @@ pub mod ICache<C=cfg.standard, words=512>(
   taken = mq.handled
   const consumed = tags.result[2].valid != 0 or mq.prefetched != 0 or mq.duplicateHint != 0
   discard = mq.discard
-  pfReady = U1(!activeHint or consumed)
+  const depart = !activeHint or consumed
+  tagKey = if depart { pf1 } else { pf2 }
+  const drain   = live#[0] == 0 or depart
+  const address = predicted[0].key
+  const enable  = C.prefetch and run != 0 and cancel == 0
+  pfReady = U1(!C.prefetch or (enable and drain))
+  if cancel != 0 or run == 0 {
+    live = 0
+  } else {
+    if depart {
+      pf2      = pf1
+      live#[1] = live#[0]
+    }
+    if drain {
+      pf1      = address
+      live#[0] = U1(enable and address >= base and address < limit) & predicted[0].valid
+    }
+  }
   const replacement = policy<C>(
     clock,
     reset,

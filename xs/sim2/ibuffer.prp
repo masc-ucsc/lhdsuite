@@ -6,18 +6,7 @@ pub mod ibuffer(
   clock:Clock,
   reset:Reset,
   cycle:U8,
-) -> (
-  a:U9@[],
-  b:U9@[],
-  c:U9@[],
-  empty:U1@[],
-  fault0:U3@[],
-  fault1:U3@[],
-  pc0:U12@[],
-  pc1:U12@[],
-  ready:U1@[],
-  valid:U2@[],
-) {
+) -> (a:U9@[], b:U9@[], c:U9@[], empty:U1@[], fault0:U3@[], fault1:U3@[], pc0:U12@[], pc1:U12@[], ready:U1@[], valid:U2@[]) {
   mut fetch:[cfg.small.fetchWidth]ib.Entry<cfg.small> = nil
   for i in 0..<cfg.small.fetchWidth {
     fetch[i]      = (endOffset=0, foldpc=0, ftq=0, inst=0, last=0, pc=0, predTaken=0, rvc=0, trigger=0)
@@ -25,18 +14,14 @@ pub mod ibuffer(
     fetch[i].inst = if (cycle == 2 or cycle == 10) and i == 1 { 0x010070d7 } else { 0x13 }
   }
   const control:vt.Control = (commit=0, committed=0, fromVl=0, setVl=0, toArch=U1(cycle == 9), walk=0, walked=0)
-  const size               = if cycle == 1 { 1 }
-    elif cycle == 2 { 4 }
-    elif cycle == 7 or cycle == 10 or cycle == 13 { 8 }
-    elif cycle == 8 or cycle == 9 { 6 }
-    else { 0 }
-  const fault:ib.Fault     = (
+  const size = if cycle == 1 { 1 } elif cycle == 2 { 4 } elif cycle == 7 or cycle == 10 or cycle == 13 { 8 } elif cycle == 8 or cycle == 9 { 6 } else { 0 }
+  const fault:ib.Fault = (
     backend=0,
     crossPage=0,
     kind=if cycle == 1 { 4 } elif cycle == 2 or cycle == 7 { 3 } elif cycle == 3 { 1 } else { 0 },
     satpFlush=0,
   )
-  const q                  = ib.Packed<cfg.small>(
+  const q = ib.Packed<cfg.small>(
     clock,
     reset,
     control,
@@ -103,6 +88,56 @@ test ibuffer.buffer {
     }
     if clock == 19 {
       assert(d.empty == 1)
+    }
+  }
+}
+
+// Reduced forms of unconstrained interface witnesses. The IFU normally
+// pre-aligns valid lanes and predicts the next count before enqueue.
+pub mod ibufPins(clock:Clock, reset:Reset, t:U4) -> (exception:U3@[], ready:U1@[], valid:U8@[]) {
+  const C = cfg.standard
+  mut fetch:[C.fetchWidth]ib.Entry<C> = nil
+  for i in 0..<C.fetchWidth {
+    fetch[i] = (endOffset=0, foldpc=0, ftq=0, inst=0x13, last=0, pc=0, predTaken=0, rvc=0, trigger=0)
+  }
+  const control:vt.Control = (commit=0, committed=0, fromVl=0, setVl=0, toArch=0, walk=0, walked=0)
+  const enq:ib.Mask<C>     = if t == 1 or t == 3 { 1 } elif t == 4 { 2 } elif t == 7 or t == 8 { 0xfffffffff } else { 0 }
+  const fault:ib.Fault     = (backend=0, crossPage=0, kind=if t == 4 { 4 } else { 0 }, satpFlush=0)
+  const q                  = ib.IBuffer<C>(
+    clock,
+    reset,
+    control,
+    enq,
+    fetch,
+    fault,
+    faultMask=if t == 4 { 3 } else { 0 },
+    mask=if t == 1 { 0 } else { enq },
+    accept=U1(t == 1 or t == 5),
+    flush=U1(t == 2 or t == 6),
+    present=U1(enq != 0),
+    prior=0,
+    ptr=if t == 4 { 1 } elif t == 8 { 36 } else { 0 },
+    resuming=U1(t == 4),
+  )
+  ready     = q.ready
+  valid     = q.valid
+  exception = q.lanes[0].fault.kind
+}
+
+test ibufPins.lanes {
+  mut d = ibufPins
+  tick 9 {
+    d.reset = clock == 0
+    d.t     = clock
+    step
+    if clock == 1 {
+      assert(d.valid == 0)
+    }
+    if clock == 5 {
+      assert(d.valid == 3 and d.exception == 4)
+    }
+    if clock == 8 {
+      assert(d.ready == 1)
     }
   }
 }

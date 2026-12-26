@@ -23,6 +23,7 @@ type Block<C>      = (
   ways:Unsigned(bits=2*std.clog2(C.iWays)),
   ptr:q.Ptr<C>,
   late:Prediction<C>,
+  returnHit:U1,
   history:b.History<C>,
   banks:b.Lookup<C>,
   snapshot:ahead.Snapshot<C>,
@@ -128,8 +129,8 @@ pub mod FetchPipeline<C=cfg.standard>(
   wire override2:U1              = nil
   wire override3:U1              = nil
   wire first:micro.Prediction<C> = nil
-  const late:Prediction<C>   = s3.late
-  const ret                  = ras<C>(
+  const late:Prediction<C> = s3.late
+  const ret                = ras<C>(
     clock,
     reset,
     arch,
@@ -146,11 +147,11 @@ pub mod FetchPipeline<C=cfg.standard>(
     override2,
     override3,
   )
-  const returning            = C.ras and late.cfi.action == micro.pop
-  const actual               = if returning { ret.late } else { late.target }
-  const start                = (late.cfi.start#sext[0..<C.vaBits] << 1)#[0..+64]
-  const taken3               = U1(returning or late.taken != 0)
-  const fast:btb.Update<C>   = (
+  const returning          = C.ras and late.cfi.action == micro.pop
+  const actual             = if returning { ret.late } else { late.target }
+  const start              = (late.cfi.start#sext[0..<C.vaBits] << 1)#[0..+64]
+  const taken3             = U1(returning or late.taken != 0)
+  const fast:btb.Update<C> = (
     attr=(late.cfi.action << 2) | late.kind,
     position=late.cfi.position,
     start=start,
@@ -158,7 +159,7 @@ pub mod FetchPipeline<C=cfg.standard>(
     target=actual,
     valid=fire3,
   )
-  const meta:q.Meta<C>       = (
+  const meta:q.Meta<C>     = (
     banks=s3.banks,
     base=s3.base,
     branch=fast,
@@ -170,7 +171,15 @@ pub mod FetchPipeline<C=cfg.standard>(
     strong=s3.strong,
     ways=s3.ways,
   )
-  const response:q.Packet<C> = (start=start, data=s3.data, faults=s3.faults, size=late.size, taken=taken3)
+  // PredChecker can repair the FTQ and the RAS on an unpredicted jump.
+  // IFU sends the original taken bit to the backend for resolution.
+  const response:q.Packet<C> = (
+    start=start,
+    data=s3.data,
+    faults=s3.faults,
+    size=late.size,
+    taken=if returning { s3.returnHit } else { late.taken & (s3.miss ^ 1) },
+  )
   wire hold:U1                = nil
   wire availableSlot:U1       = nil
   wire position:b.Position<C> = nil
@@ -349,6 +358,15 @@ pub mod FetchPipeline<C=cfg.standard>(
       }
     }
   }
+  // A missing main entry leaves the early unconditional prediction in force.
+  if guess.taken != 0 and (guess.attr#[0..+2] == pd.direct or guess.attr#[0..+2] == pd.indirect) and matches#[guess.position] == 0 {
+    if quick.hit == 0 or guess.position < quick.position {
+      quick = guess
+    }
+    if full.hit == 0 or guess.position < full.position {
+      full = guess
+    }
+  }
   if !C.mbtb {
     quick = guess
     full  = guess
@@ -428,6 +446,7 @@ pub mod FetchPipeline<C=cfg.standard>(
     ways=fetchWays,
     ptr=queue.next,
     late=three,
+    returnHit=U1((saved.stack != 0 and one.taken != 0 and one.cfi.position == three.cfi.position) or three.taken != 0),
     history=history,
     banks=saved.banks,
     snapshot=saved.snapshot,

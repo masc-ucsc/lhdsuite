@@ -119,3 +119,73 @@ test previewWindow.redirect {
     }
   }
 }
+
+pub mod hintPipe(clock:Clock, reset:Reset, offer:U1, cancel:U1, block:U1, index:U4) -> (accept:U1@[], allocated:U1@[]) {
+  const C = cfg.params(iSets=8, prefetch=true)
+  mut predicted:[2]line.Query = nil
+  predicted[0] = (key=(C.resetVector >> 6) + index, valid=offer)
+  predicted[1] = line.idle
+  const drop:line.Query = (key=1, valid=block)
+  const fill:line.Block = (bits=0, corrupt=0, key=0, valid=0)
+  const i               = instruction<C>(predicted, clock, reset, cancel, run=1, drop, fill, pc=C.resetVector, fetchValid=0)
+  reg sampled:U2 = nil
+  allocated = sampled#[0]
+  accept    = sampled#[1]
+  sampled   = (i.pfReady << 1) | i.prefetch
+}
+
+test hintPipe.backpressure {
+  mut d = hintPipe
+  tick 13 {
+    d.reset  = clock == 0
+    d.cancel = U1(clock == 3 or clock == 11)
+    d.offer  = U1(clock == 1 or clock == 2 or clock == 4 or clock == 5 or clock == 9)
+    d.block  = U1(clock == 6 or clock == 7)
+    d.index  = clock
+    step
+    if clock > 0 {
+      assert(d.allocated == U1(clock == 8 or clock == 9))
+      assert(d.accept == U1(clock != 3 and clock != 6 and clock != 7 and clock != 11))
+    }
+  }
+}
+
+// Replay the first two cold widealu demands. Only the return order
+// differs. All fills use the three-cycle spacing observed at io_resp.
+pub mod coldFill(clock:Clock, reset:Reset, install:U1, index:U4, second:U1) -> (hit:U1@[], low:U4@[]) {
+  const C               = cfg.standard
+  const fill:line.Block = (bits=index, corrupt=0, key=(C.resetVector >> 6) + index, valid=install)
+  mut predicted:[2]line.Query = nil
+  predicted[0] = line.idle
+  predicted[1] = line.idle
+  const i = instruction<C>(predicted, clock, reset, run=1, drop=line.idle, fill, pc=C.resetVector + second*64)
+  reg sample:U5 = nil
+  hit    = sample#[4]
+  low    = sample#[0..+4]
+  sample = (i.ready << 4) | i.packet#[0..+4]
+}
+
+test coldFill.ordering {
+  mut d = coldFill
+  // In-order control followed by the native victim refill sequence
+  // 0, 5, 6, 7, 4, 1. Cycle 6 is four clocks before first decode.
+  tick 48 {
+    const t = clock%24
+    d.reset   = t == 0
+    d.second  = U1(t >= 8)
+    d.install = U1(t >= 6 and t%3 == 0)
+    const n = (if t < 6 { 0 } else { (t - 6)/3 })#[0..+3]
+    d.index = if clock < 24 or n == 0 { n } elif n == 5 { 1 } elif n == 4 { 4 } else { n + 4 }
+    step
+    if t > 1 and t <= 7 {
+      assert(d.hit == U1(t == 7))
+    }
+    const ready = if clock < 24 { 10 } else { 22 }
+    if t >= 9 and t <= ready {
+      assert(d.hit == U1(t == ready))
+      if t == ready {
+        assert(d.low == 1)
+      }
+    }
+  }
+}

@@ -2,7 +2,85 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
-## First execution and native retirement
+## Cache refill and redirect recovery
+
+[Retirement spans](frontend-pipeline.csv) and [first differences](frontend-execute.csv)
+compare 14 identical images with stock DefaultConfig at
+`d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2`. All 10,034 dynamic PCs matched.
+Timing is relative to first guest decode, in XiangShan/Pyrope order. These
+are simulations of the two cores. The LEC experiments below substitute
+selected modules in the native frontend and cover a different boundary.
+
+* On counter, the first redirect reaches decode at +17 on both machines.
+  Execution and retirement agree through instruction 10. Instruction 11
+  decodes at 36/38, executes at 42/44 and retires at 45/47.
+* On widealu, instruction 17 at 0x80000040 decodes at 15/3 and retires
+  at 23/11. This moved the first retirement on the second line one clock
+  closer. The main discrepancy is already visible before I-cache refill.
+* On calls, the initial JAL group now retires at 13/13. The first target
+  at 0x80000030 still decodes at 33/17. Its fetch spans two cache lines.
+  Native repair at +0 and redirects at +1 and +9 precede the second
+  line refill at +29. The complete retirement span regressed from
+  180 to 141 against 181 native. Branch and refill timing still interact.
+
+### Reproduce the cold-line trace
+
+Build the stock emulator with `frontend_probe.py` using the same two
+arguments as `pipeline_probe.py`. Capture the four stderr logs, then run
+`python3 frontend_trace.py widealu.log calls.log counter.log copy.log --through 35`.
+[Native events](frontend-events.csv) report byte addresses for accepted
+prefetch (p0) and demand (m0) stages, the FTQ redirect input (back), and
+set numbers for victim selection and refill. AXI ar_present records a
+new address presentation. It does not count handshakes.
+
+For widealu the first two prefetches arrive one cycle apart. The outer AXI
+port presents lines 0, 5, 6, 7, 4, 1, 2, 3, 8, 9 in that order. I-cache
+fills follow the same order, three cycles apart. Line 0 fills at −4 and
+line 1 at +11. Responses are at −3 and +12. The isolated Pyrope
+`coldFill.ordering` regression in `../cacheTiming.prp` drives the first six
+fills and reproduces both response times. Changing only the order to
+sequential gives a three-cycle response gap. This isolates the effect of
+the memory return order. It does not identify the upstream arbiter or
+change the normal Pyrope memory model.
+
+### Native frontend hierarchy
+
+Run from xs with LHD pointing at the LiveHD executable, LIVEHD at its
+checkout and RTL at the stock DefaultConfig Verilog directory. Each
+command needs a fresh output directory.
+
+```sh
+cd sim2/reference
+python3 frontend_hierarchy.py leaves FrontendLeaves --rtl "$RTL" --bound 3 --budget 1250 --timeout 640
+python3 frontend_hierarchy.py joint Frontend --rtl "$RTL" --bound 4 --budget 90 --timeout 450
+python3 frontend_hierarchy.py sample IBuffer ResolveQueue ICacheMainPipe ICachePrefetchPipe ICacheMissUnit --rtl "$RTL" --sample --budget 220
+```
+
+The driver retains native top-level pins and unmodified children. The
+mixed frontend with FallThroughPredictor, PrefetchQueue and
+IfuUncacheUnit replaced is proven through three cycles. LiveHD discharged
+222 definitions including 210 by structural matching and eight via cache.
+The BPU with the fall-through swap alone passed four cycles. The joint
+experiment substitutes Ifu, IBuffer, ResolveQueue, PrefetchQueue,
+ICacheMainPipe, ICachePrefetchPipe, ICacheMissUnit, ICacheReplacer and
+FallThroughPredictor. Both sides pass Verilator lint. Joint LEC exhausted
+the budget after discharging 184 of 196 definitions. Only one was a solver proof. Exit 2 means inconclusive, exit 1 indicates an error or
+refutation. A sampled success is a test result only.
+
+`frontend_replay.py sample/IBuffer old/IBuffer/lec/simfail_IBuffer.json replay`
+replays an earlier witness with Verilator on every output before and after
+each rising edge. Use flat swap cases with distinct reference and
+implementation internals. Missing witness inputs default to zero.
+Five witnesses were reproduced and corrected. One involved redirect
+history over reset in ResolveQueue. Four involved IBuffer payloads on
+invalid lanes, sparse bypass validity, wrapped capacity and the bank base
+of the saved exception. The raw interface checks can violate the IFU
+alignment and occupancy contracts. The directed regressions in
+`../resolve.prp` and `../ibuffer.prp` exercise those cases separately
+from legal traffic. Fresh LiveHD samples covered at least 2,048 vectors
+per block in the sample command.
+
+## Previous checkpoint on first execution and native retirement
 
 [Before](execution-baseline.csv) and [after](execution.csv) use the same 14 images
 and stock DefaultConfig at `d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2`.
