@@ -13,6 +13,8 @@ const core   = import("WideCore.WideCore")
 pub mod WideSystem<C=cfg.standard, words=512>(
   clock:Clock,
   reset:Reset,
+  interrupts:U64=0,
+  ticks:U64=0,
   run:U1,
   load:U1,
   slot:Unsigned(bits=std.clog2(words)),
@@ -81,6 +83,8 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   wire pfReady:U1                    = nil
   reg cancel:U1:[reset_pin=reset] = 0
   const cpu        = core<C>(
+    interrupts,
+    ticks,
     running=run,
     pfReady,
     sharedBeat,
@@ -147,11 +151,19 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   // Instruction walks share the commit port with data walks, AMOs
   // and stores. An outstanding data operation always has priority.
   wire ptReply:line.Reply = nil
+  // A fetch packet can span unrelated physical pages. Save only the
+  // usable bytes before the boundary, then translate the next VPN.
+  reg secondPage:U1:[reset_pin=reset] = 0
+  reg originalPC:U64                  = nil
+  reg prefix:Unsigned(bits=32*lanes)  = nil
+  const follow          = secondPage != 0 and originalPC == cpu.fetchPC
+  const boundary        = ((cpu.fetchPC >> 12) + 1) << 12
+  const remaining       = 4096 - cpu.fetchPC#[0..+12]
   const page            = itlb.FetchTranslation<C>(
     clock,
     reset,
     run,
-    pc=cpu.fetchPC,
+    pc=if follow { boundary#[0..+64] } else { cpu.fetchPC },
     ctx=cpu.context,
     cancel=cancel,
     data=ptReply.data,
@@ -162,8 +174,9 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   const req:lsu.Request = if sb.empty == 0 { sb.drain }
     elif service != 0 { (address=page.pte, command=0, compare=0, data=0, size=3, store=0) }
     else { cpu.mem }
+  const bounded         = page.enabled != 0 or cpu.context.pmp.cfg != 0 or cpu.context.mode != 3
   mut hints = cpu.hints
-  if page.enabled != 0 {
+  if bounded {
     for i in 0..<2 {
       hints[i].valid = 0
     }
@@ -182,9 +195,10 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     update=sb.update,
     pc=page.physical,
     // A translated request cannot preview a different physical page.
-    preview=if page.enabled == 0 { cpu.requestPC } else { page.physical },
+    preview=if !bounded { cpu.requestPC } else { page.physical },
     lookahead=1,
-    fetchValid=cpu.fetchValid,
+    fetchValid=cpu.fetchValid & page.hit & (page.fault ^ 1),
+    pageBounded=U1(bounded),
     predicted=hints,
     cancel,
     reads=sb.request,
@@ -195,7 +209,22 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   cancel   = cpu.flush
   pfReady  = cache.pfReady
   accepted = cache.handled
-  packet   = if page.fault != 0 { 0 } else { cache.packet }
+  const more   = bounded and !follow and remaining < 4*lanes and cpu.fetchValid != 0 and page.fault == 0 and cache.available >= remaining
+  const take   = page.hit & (page.fault | cache.ready)
+  const count  = remaining#[0..<std.clog2(4*lanes)]
+  const shift  = count*8
+  const bytes  = if page.fault != 0 { 0 } else { cache.available }
+  const suffix = if page.fault != 0 { 0 } else { cache.packet }
+  if cancel != 0 or run == 0 or cpu.fetchValid == 0 {
+    secondPage = 0
+  } elif more and take != 0 {
+    prefix     = cache.packet & ((1 << shift) - 1)
+    originalPC = cpu.fetchPC
+    secondPage = 1
+  } elif !follow {
+    secondPage = 0
+  }
+  packet = if follow { prefix | (suffix << shift)#[0..+32*lanes] } else { suffix }
   mut selected:Unsigned(bits=C.loads) = 0
   for i in 0..<C.loads {
     // Vector accesses can borrow a scalar lane. Never park the
@@ -225,7 +254,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   wake          = cache.wake
   lsq           = cpu.memory
   lsq.forwarded = cpu.memory.forwarded | sb.forwarded
-  available     = if page.fault != 0 { 0 } else { cache.available }
+  available     = if !follow { bytes } elif count + bytes >= 4*lanes { 4*lanes } else { (count + bytes)#[0..<std.clog2(4*lanes + 1)] }
   // A drain response belongs to the buffer. Direct requests wait
   // for their own turn even during a multi-element store.
   response  = if loadVector != 0 { (bad=vlane.bad, data=0, ready=vlane.ready) }
@@ -234,7 +263,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     else { (bad=0, data=0, ready=0) }
   faultByte = if loadVector != 0 { vlane.faultByte } else { 0 }
   payload   = if loadVector != 0 { vlane.data } else { response.data }
-  fetched   = page.hit & (page.fault | cache.ready)
+  fetched   = take & U1(!more)
   events    = cache.events
   readback  = cache.readback
   pc        = cpu.pc

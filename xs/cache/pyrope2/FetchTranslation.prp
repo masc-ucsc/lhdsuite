@@ -1,11 +1,8 @@
-const cfg = import("../../common/pyrope2/XSConfig")
-const ptw = import("PageWalk.PageWalk")
+const cfg       = import("../../common/pyrope2/XSConfig")
+const translate = import("Translation.Translation")
+const prot      = import("Protection")
+pub type Context = (mode:U2, satp:U64, hgatp:U64, pmp:prot.Table, pbmte:U1, guestPbmte:U1)
 
-pub type Context = (mode:U2, satp:U64, hgatp:U64)
-
-// Hold the virtual page during the walk. A redirect or a translation
-// fence discards its response. Cache the resulting 4 KiB subpage until
-// replacement, including a fault so the corresponding fetch can retire.
 pub mod FetchTranslation<C=cfg.standard>(
   bad:U1,
   cancel:U1,
@@ -17,18 +14,15 @@ pub mod FetchTranslation<C=cfg.standard>(
   reset:Reset,
   run:U1,
 ) -> (enabled:U1@[], fault:U1@[], hit:U1@[], physical:U64@[], pte:U64@[], request:U1@[]) {
-  reg active:U1:[reset_pin=reset] = 0
-  reg valid:U1:[reset_pin=reset]  = 0
-  reg vpn:U52                     = nil
-  reg ppn:U52                     = nil
-  reg failed:U1                   = nil
   const bare = ctx.satp#[60..+4] == 0 and ctx.hgatp#[60..+4] == 0
-  const same = vpn == pc#[12..+52]
-  const tx   = ptw<C>(
+  reg active:U1:[reset_pin=reset] = 0
+  reg held:U64                    = nil
+  const target = if active != 0 { held } else { pc }
+  const tx     = translate<C=C, fetch=true>(
     clock,
     reset,
-    active,
-    addr=vpn << 12,
+    active=run,
+    addr=target,
     cmd=2,
     mode=ctx.mode,
     sum=0,
@@ -37,29 +31,22 @@ pub mod FetchTranslation<C=cfg.standard>(
     hlvx=0,
     satp=ctx.satp,
     hgatp=ctx.hgatp,
+    table=ctx.pmp,
+    pbmte=ctx.pbmte,
+    guestPbmte=ctx.guestPbmte,
     data,
     ready,
     bad,
+    flush=cancel | (run ^ 1),
   )
   enabled  = U1(!bare)
-  request  = active & tx.request
+  request  = tx.request
   pte      = tx.pte
-  hit      = U1(bare or (valid != 0 and same))
-  fault    = U1(!bare and same and valid != 0 and failed != 0)
-  physical = if bare { pc } elif hit != 0 and fault == 0 { (ppn << 12) | pc#[0..+12] } else { 0 }
-  if cancel != 0 or bare or run == 0 {
-    active = 0
-    valid  = 0
-  } elif active != 0 {
-    if tx.done != 0 {
-      active = 0
-      valid  = 1
-      failed = U1(tx.cause != 0)
-      ppn    = tx.physical#[12..+52]
-    }
-  } elif hit == 0 {
-    active = 1
-    valid  = 0
-    vpn    = pc#[12..+52]
+  hit      = U1(tx.done != 0 and target == pc)
+  fault    = U1(hit != 0 and tx.cause != 0)
+  physical = if hit != 0 and tx.cause == 0 { tx.physical } else { 0 }
+  if active == 0 {
+    held = pc
   }
+  active = U1(run != 0 and cancel == 0 and tx.done == 0)
 }

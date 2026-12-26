@@ -982,3 +982,65 @@ For a matched configuration, run `python3 sim2/compare_trace.py reference.trace 
 ## Attribution
 
 Derived from XiangShan under [Mulan PSL v2](LICENSE). Upstream copyrights include the Institute of Computing Technology, Chinese Academy of Sciences, Peng Cheng Laboratory and Beijing Institute of Open Source Chip (BOSC). The shared Chipyard code is maintained separately in this repository.
+
+## Translation, protection and vector FP
+
+The default core follows XiangShan d42c05513b. Its Parameters.scala
+advertises Svade and NewCSR fixes ADUE at zero. Access to a page with
+A clear faults, as does a store with D clear. The software handler can
+set the missing bit and retry. The [pages guest](programs/exceptions/pages.S)
+checks these faults, locked PMP, a split instruction and translated data
+on noncontiguous pages. The [software interrupt guest](programs/exceptions/softirq.S)
+checks pending, vectored entry, clearing and return. Compare the retirement
+stream and exception probes with the pinned emulator.
+
+~~~sh
+sim2/ipc/check.sh pages
+sim2/ipc/check.sh softirq
+sim2/ipc/check.sh nestedvm
+sim2/ipc/check.sh privilege
+~~~
+
+Run these module checks from xs, with RTL pointing at the DefaultConfig
+Verilog directory, LHD pointing at an optimized build, and work pointing
+at a new temporary directory.
+
+~~~sh
+python3 -B sim2/reference/mmu_lec.py "$work/mmu" --rtl "$RTL" --budget 25
+python3 -B sim2/reference/check_exceptions.py "$RTL" --work "$work/permissions"
+python3 -B sim2/reference/check_pmp.py "$RTL" "$work/pmp"
+python3 -B sim2/reference/vector_float_lec.py "$work/vfp" --rtl "$RTL"
+python3 -B sim2/reference/check_vector_float.py "$RTL" "$work/lanes"
+python3 -B programs/assemble.py --qemu
+~~~
+
+* [MMU and CSR checks](sim2/reference/mmu-lec.csv) include separate
+  eight-cycle checks of the 32 PMP address outputs. Each tracks the state
+  of the observed address with arbitrary write index, data and external
+  configuration. This is sufficient for each address because another
+  address cannot supply its data. The adjacent TOR lock remains symbolic.
+  The PMP permission proof isolates PMP using permissive PMA and debug
+  enabled. The [replay](sim2/reference/pmp-bank-sim.csv) also checks
+  the assembled bank under changing lock and addressing modes.
+* [FP checks](sim2/reference/vector-float-lec.csv) cover the supported
+  packed miscellaneous operations, flag replication and both estimate
+  tables. [Replay](sim2/reference/vector-float-sim.csv) compares the low
+  active element and its five exception bits on the generated arithmetic,
+  divider and conversion units. Inputs are stable across each transaction.
+  Each row groups a funct6, unary subopcode and SEW in bits.
+
+The core has separate instruction and data walkers sharing a memory port.
+The instruction, load and store TLBs cache checked 4 KiB subpages and
+invalidate conservatively. Work remains on the shared L2 TLB, concurrent
+walks, page memory types, full interrupt routing and OS bring-up.
+Vector FP executes by element, including serial reductions. Issue timing,
+unordered reduction order and back-to-back vector dependencies still
+need comparison. The block checks do not establish whole-core equivalence.
+
+The isolated vfdivide program uses fences to separate conversion and
+division. Two additional programs reproduce failures with the pinned
+DefaultConfig emulator. Run sim2/ipc/check.sh with vfloat for the VFEX1
+multiple-output assertion at cycle 8296 or vfmask for the vector register
+v2 mismatch with NEMU at cycle 8289. Both pass the Pyrope signature
+checks and the QEMU user-mode signature checks at VLEN 128 and 256.
+Neither is counted as a successful stock run.

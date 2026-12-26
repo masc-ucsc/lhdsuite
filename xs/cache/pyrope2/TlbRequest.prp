@@ -1,0 +1,46 @@
+// TLB.scala TlbRequestPrepare. The lookup VPN arrives separately from
+// the full address used to check canonicality and pointer masking.
+pub comb prepare<P=48>(
+  address:U64,
+  check:U1=1,
+  dmode:U2,
+  hgatp:U4,
+  hlvx:U1=0,
+  hyper:U1=0,
+  mode:U2,
+  mxr:U1=0,
+  pm:U10=0,
+  satp:U4,
+  spvp:U1=0,
+  va:U50,
+  valid:U1,
+  virt:U1,
+  vmxr:U1=0,
+  vsatp:U4,
+) -> (af:U1, effective:U64, gpf:U1, pf:U1, stages:U2, vpn:U38) {
+  const privilege  = if hyper != 0 { spvp } else { dmode }
+  const guest      = virt != 0 or hyper != 0
+  const root       = if guest { vsatp } else { satp }
+  const first      = root == 8 or root == 9
+  const second     = guest and (hgatp == 8 or hgatp == 9)
+  const vm         = privilege != 3 and (first or second)
+  const signedPage = vm and root != 0
+  const mask       = if hlvx != 0 { 0 }
+    elif privilege == 3 { pm#[0..+2] }
+    elif mxr != 0 or (guest and vmxr != 0) { 0 }
+    elif privilege == 1 { if guest { pm#[4..+2] } else { pm#[2..+2] } }
+    elif hyper != 0 and mode == 0 { pm#[6..+2] }
+    elif privilege == 0 { pm#[8..+2] }
+    else { 0 }
+  effective = if mask == 2 { if signedPage { address#sext[0..+57]#[0..+64] } else { address#[0..+57] } }
+    elif mask == 3 { if signedPage { address#sext[0..+48]#[0..+64] } else { address#[0..+48] } }
+    else { address }
+  vpn       = va#[12..+38]
+  stages    = if !guest { 0 } elif vsatp == 0 { 2 } elif hgatp == 0 { 1 } else { 3 }
+  const canonical = if root == 9 { effective#sext[0..+48]#[0..+64] } else { effective#sext[0..+39]#[0..+64] }
+  const top       = if hgatp == 9 { 50 } else { 41 }
+  const enabled   = valid != 0 and check != 0
+  pf  = U1(enabled and vm and first and canonical != effective)
+  gpf = U1(enabled and vm and stages == 2 and second and (effective >> top) != 0)
+  af  = U1(enabled and !vm and (effective >> P) != 0)
+}

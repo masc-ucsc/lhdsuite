@@ -1,5 +1,6 @@
-const cfg = import("../../common/pyrope2/XSConfig")
-const tlb = import("TlbAccessCheck")
+const prot = import("Protection")
+const cfg  = import("../../common/pyrope2/XSConfig")
+const tlb  = import("TlbAccessCheck")
 
 // A serialized walk through the cache commit port. The requester holds
 // the original operation until the translated access completes. In a nested
@@ -17,18 +18,24 @@ pub mod PageWalk<C=cfg.standard>(
   active:U1,
   addr:U64,
   bad:U1,
+  cancel:U1=0,
   clock:Clock,
   cmd:U3,
+  consume:U1=0,
   data:U64,
   guestMxr:U1,
+  guestPbmte:U1=0,
   hgatp:U64,
   hlvx:U1,
   mode:U2,
   mxr:U1,
+  pbmte:U1=0,
+  protected:U1=0,
   ready:U1,
   reset:Reset,
   satp:U64,
   sum:U1,
+  tablePmp:prot.Table,
 ) -> (cause:U6@[], done:U1@[], gpa:U64@[], physical:U64@[], pte:U64@[], request:U1@[]) {
   // phases 1, 2, 3 read a VS PTE, translate a VS PTE address, or
   // translate the final GPA. Phase 4 holds the result under backpressure.
@@ -71,10 +78,13 @@ pub mod PageWalk<C=cfg.standard>(
       translate=1,
     ),
   )
-  const base                = (data#[10..+44] << 12)#[0..+64]
+  const napot               = data#[63] != 0 and data#[10..+4] == 8 and level == 0 and (data#[1] | data#[3]) != 0
+  const base                = if napot { (data#[14..+40] << 16) | (target & 0xf000) } else { data#[10..+44] << 12 }
   const mask                = ((1 << (12 + 9*level)) - 1)#[0..+64]
   const leaf                = data#[1] != 0 or data#[3] != 0
-  const invalid             = data#[0] == 0 or data#[54..+10] != 0 or (data#[2] != 0 and data#[1] == 0)
+  const mt                  = data#[61..+2]
+  const badType             = mt != 0 and (!leaf or mt == 3 or (if guestStep { guestPbmte == 0 } else { pbmte == 0 }))
+  const invalid             = data#[0] == 0 or data#[54..+7] != 0 or badType or (data#[63] != 0 and !napot) or (data#[2] != 0 and data#[1] == 0)
   const fail                = invalid
     or (
       if leaf { (base & mask) != 0 or (if guestStep { data#[4] == 0 or check.guestFault != 0 } else { check.pageFault != 0 }) }
@@ -91,13 +101,17 @@ pub mod PageWalk<C=cfg.standard>(
   const high                = if top == 3 { 50 } else { 41 }
   const overflow            = guestStep and (guest >> high) != 0
   const bypass              = !first and !second
-  request  = U1(active != 0 and phase >= 1 and phase <= 3 and !overflow)
+  const fetching            = phase >= 1 and phase <= 3
+  const denied              = protected != 0 and fetching and prot.deny(table=tablePmp, address=cursor, mode=1, cmd=0) != 0
+  // The cursor and phase own the in-flight PTE read. A redirect kills
+  // its response at the edge, independently of the next fetch PC.
+  request  = U1(fetching and !overflow and !denied)
   pte      = cursor
   physical = if bypass { addr } else { resolved }
   done     = U1(bypass or phase == 4)
   cause    = if !bypass and phase == 4 { fault } else { 0 }
   gpa      = if cause == 20 or cause == 21 or cause == 23 { guest } else { 0 }
-  if active == 0 {
+  if cancel != 0 or active == 0 or bypass {
     phase = 0
   } elif phase == 0 and !bypass {
     fault   = 0
@@ -117,8 +131,11 @@ pub mod PageWalk<C=cfg.standard>(
   } elif overflow {
     phase = 4
     fault = guestFault
+  } elif denied {
+    phase = 4
+    fault = accessFault
   } elif phase == 4 {
-    if fault != 0 or ready != 0 {
+    if fault != 0 or ready != 0 or cmd == 2 or consume != 0 {
       phase = 0
     }
   } elif request != 0 and ready != 0 {

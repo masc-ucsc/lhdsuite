@@ -1,0 +1,52 @@
+// Root registers expose only implemented PPN and address-space bits.
+// Unsupported MODE writes preserve SATP as a whole. HGATP independently
+// accepts the VMID and the aligned x4 root.
+pub comb root<P=48, sv48=true>(data:U64, guest:Bool, prior:U64) -> (value:U64) {
+  const mode  = data#[60..+4]
+  const legal = mode == 0 or mode == 8 or (sv48 and mode == 9)
+  const ppn   = data#[0..<(P - 12)]
+  value = if guest {
+    ((if legal { mode } else { prior#[60..+4] }) << 60) | (data#[44..+14] << 44) | ((ppn >> 2) << 2)
+  } elif legal {
+    (data#[44..+20] << 44) | ppn
+  } else {
+    prior
+  }
+}
+
+pub comb pointer(data:U2, old:U2) -> (mode:U2) {
+  mode = if data == 1 { old } else { data }
+}
+
+pub comb env(data:U64, id:U12, prior:U64) -> (value:U64) {
+  const top     = if id == 0x30a { 0xd800000000000000 } elif id == 0x60a { 0xc800000000000000 } else { 0 }
+  const cbie    = if data#[4..+2] == 2 { prior#[4..+2] } else { data#[4..+2] }
+  const control = if id == 0x747 { 0 } else { (data & 0xc0) | (cbie << 4) }
+  const pm      = pointer(data=data#[32..+2], old=prior#[32..+2])
+  value = (data & top) | (pm << 32) | control
+}
+
+pub comb guestEnv(data:U64, host:U64) -> (value:U64) {
+  value = data & (host | 0x37ffffffffffffff)
+}
+
+// VS-level writes with a reserved mode leave VSATP untouched. HS/M
+// writes still update the ASID and the implementable guest PPN bits.
+pub comb vsRoot<P=48, sv48=true>(data:U64, hmode:U4, prior:U64, virt:U1) -> (value:U64) {
+  const mode  = data#[60..+4]
+  const legal = mode == 0 or mode == 8 or (sv48 and mode == 9)
+  const mask  = if hmode == 0 { (1 << (P - 12)) - 1 } elif hmode == 8 { 0x1fffffff } elif hmode == 9 { 0x3fffffffff } else { 0 }
+  value = if !legal and virt != 0 {
+    prior
+  } else {
+    ((if legal { mode } else { prior#[60..+4] }) << 60) | (data#[44..+16] << 44) | (data & mask)
+  }
+}
+
+pub comb vector(data:U64, prior:U64) -> (value:U64) {
+  value = (data & 0xfffffffffffffffc) | (if data#[1] != 0 { prior#[0] } else { data#[0] })
+}
+
+pub comb counterEnable(data:U64) -> (value:U64) {
+  value = data & 0xffffffff
+}

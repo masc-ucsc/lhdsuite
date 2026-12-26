@@ -1,7 +1,23 @@
+const vm     = import("VmCsr")
+const prot   = import("../../cache/pyrope2/Protection")
 const permit = import("CsrPermit")
 const csr    = import("../../../chipyard/pyrope2/CSRMap.address")
 
 pub type State = (
+  mie:U64,
+  soft:U64,
+  mideleg:U64,
+  hideleg:U64,
+  delta:U64,
+  stimecmp:U64,
+  vstimecmp:U64,
+  senvcfg:U64,
+  mseccfg:U64,
+  menvcfg:U64,
+  henvcfg:U64,
+  mcounteren:U64,
+  hcounteren:U64,
+  scounteren:U64,
   fcsr:U8,
   mode:U2,
   guest:U1,
@@ -14,8 +30,7 @@ pub type State = (
   satp:U64,
   vsatp:U64,
   vsstatus:U64,
-  pmpaddr:U64,
-  pmpcfg:U64,
+  pmp:prot.Table,
   svec:U64,
   vsvec:U64,
   sepc:U64,
@@ -39,25 +54,37 @@ pub type State = (
 pub const initial:State = (
   cause=0,
   cycles=0,
+  delta=0x0,
   epc=0,
   fcsr=0,
   guest=0,
+  hcounteren=0x0,
   hedeleg=0,
+  henvcfg=0x80000000000000f0,
   hgatp=0,
+  hideleg=0x0,
   hstatus=0x200000000,
   htval=0,
+  mcounteren=0x0,
   medeleg=0,
+  menvcfg=0x80000000000000f0,
+  mideleg=0x0,
+  mie=0x0,
   mode=3,
+  mseccfg=0,
   mtval2=0,
-  pmpaddr=0,
-  pmpcfg=0,
+  pmp=prot.empty,
   retired=0,
   satp=0,
   scause=0,
+  scounteren=0x0,
   scratch=0,
+  senvcfg=0xf0,
   sepc=0,
+  soft=0x0,
   sscratch=0,
   status=0x1800,
+  stimecmp=0xffffffffffffffff,
   stval=0,
   svec=0,
   tval=0,
@@ -68,6 +95,7 @@ pub const initial:State = (
   vsepc=0,
   vsscratch=0,
   vsstatus=0,
+  vstimecmp=0xffffffffffffffff,
   vstval=0,
   vsvec=0,
 )
@@ -80,16 +108,29 @@ pub comb alias(addr:U12, state:State) -> (index:U12) {
   index = if state.guest != 0 and addr#[8..+4] == 1 { 0x200 | addr#[0..+8] } else { addr }
 }
 
-// NewCSR/TrapHandleModule.scala, synchronous exception routing.
+pub comb delegation<H>(state:State) -> (bits:U64) {
+  bits = state.mideleg | (if H { 0x1444 } else { 0 })
+}
+
+comb virtualCode(cause:U64, dest:U2) -> (code:U64) {
+  code = if dest == 2 and cause#[63] != 0 and cause#[0..+6] != 13 { (cause - 1)#[0..+64] } else { cause }
+}
+
+// NewCSR/TrapHandleModule.scala
 comb route(cause:U64, prior:State) -> (dest:U2) {
   const index = cause#[0..+6]
-  dest = if prior.mode == 3 or prior.medeleg#[index] == 0 { 0 } elif prior.guest != 0 and prior.hedeleg#[index] != 0 { 2 } else { 1 }
+  const irq   = cause#[63] != 0
+  const m     = if irq { prior.mideleg | 0x1444 } else { prior.medeleg }
+  const h     = if irq { prior.hideleg } else { prior.hedeleg }
+  dest = if prior.mode == 3 or m#[index] == 0 { 0 } elif prior.guest != 0 and h#[index] != 0 { 2 } else { 1 }
 }
 
 pub comb handler(cause:U64, prior:State) -> (target:U64) {
   const dest   = route(cause, prior)
   const vector = if dest == 2 { prior.vsvec } elif dest == 1 { prior.svec } else { prior.vec }
-  target = vector & 0xfffffffffffffffc
+  const code   = virtualCode(cause, dest)
+  const offset = if cause#[63] != 0 and vector#[0] != 0 { code#[0..+6] << 2 } else { 0 }
+  target = ((vector & 0xfffffffffffffffc) + offset)#[0..+64]
 }
 
 // Explicit VS CSRs and the guest aliases share one backing register. All CSR
@@ -101,18 +142,38 @@ pub comb fpEnabled<C>(state:State) -> (enabled:Bool) {
 pub comb access<C>(
   a:U64,
   kind:U9,
+  pending:U64=0,
   start:Unsigned(bits=C.vlBits),
   state:State,
+  ticks:U64=0,
   vl:Unsigned(bits=C.vlBits),
   x:U32,
 ) -> (legal:U1, operand:U64, value:U64, virtual:U1, write:U1) {
-  const addr   = x#[20..+12]
-  const id     = alias(addr, state)
-  const active = x#[0..+7] == 0x73 and x#[12..+2] != 0
-  const check  = permit.privilege(addr, state=(debug=0, guest=state.guest, mode=state.mode))
-  const vs     = state.guest != 0 and state.mode == 1
-  const block  = state.mode == 1 and state.guest == 0 and state.status#[20] != 0 and (addr == 0x180 or addr == 0x680)
-  virtual = U1(active and C.hasH and (check.virtual != 0 or (vs and state.hstatus#[20] != 0 and addr == 0x180)))
+  const addr       = x#[20..+12]
+  const id         = alias(addr, state)
+  const active     = x#[0..+7] == 0x73 and x#[12..+2] != 0
+  const check      = permit.privilege(addr, state=(debug=0, guest=state.guest, mode=state.mode))
+  const vs         = state.guest != 0 and state.mode == 1
+  const block      = state.mode == 1 and state.guest == 0 and state.status#[20] != 0 and (addr == 0x180 or addr == 0x680)
+  const delegated  = delegation<H=C.hasH>(state)
+  const count      = addr#[5..+7] == 0x60
+  const counter    = addr#[0..+5]
+  const timer      = addr == 0x14d or addr == 0x24d
+  const denied     = state.mode != 3
+    and (
+      (
+        count and state.mcounteren#[counter] == 0
+      ) or (
+          timer and (state.mcounteren#[1] == 0 or (addr == 0x14d and state.menvcfg#[63] == 0))
+        ) or (count and state.mode == 0 and state.guest == 0 and state.scounteren#[counter] == 0)
+    )
+  const guestBlock = state.guest != 0
+    and (
+      (
+        count and (state.hcounteren#[counter] == 0 or (state.mode == 0 and state.scounteren#[counter] == 0))
+      ) or (addr == 0x14d and (state.hcounteren#[1] == 0 or state.henvcfg#[63] == 0))
+    )
+  virtual = U1(active and C.hasH and !denied and (check.virtual != 0 or guestBlock or (vs and state.hstatus#[20] != 0 and addr == 0x180)))
   const rs         = x#[15..+5]
   const mode       = x#[12..+2]
   const src        = if x#[14] != 0 { rs } else { a }
@@ -127,6 +188,50 @@ pub comb access<C>(
     old       = if id == 1 { state.fcsr#[0..+5] } elif id == 2 { state.fcsr#[5..+3] } else { state.fcsr }
   } elif id == csr.mstatus {
     old = state.status
+  } elif id == 0x303 {
+    old = delegated
+  } elif id == 0x603 and C.hasH {
+    old = state.hideleg
+  } elif id == 0x304 {
+    old = state.mie
+  } elif id == 0x306 {
+    old = state.mcounteren
+  } elif id == 0x606 and C.hasH {
+    old = state.hcounteren
+  } elif id == 0x106 {
+    old = state.scounteren
+  } elif id == 0x14d {
+    old = state.stimecmp
+  } elif id == 0x24d and C.hasH {
+    old = state.vstimecmp
+  } elif id == 0x605 and C.hasH {
+    old = state.delta
+  } elif id == 0x30a {
+    old = state.menvcfg
+  } elif id == 0x60a and C.hasH {
+    old = vm.guestEnv(data=state.henvcfg, host=state.menvcfg)
+  } elif id == 0x10a {
+    old = state.senvcfg
+  } elif id == 0x747 {
+    old = state.mseccfg
+  } elif id == 0xc01 {
+    old = if state.guest != 0 { (ticks + state.delta)#[0..+64] } else { ticks }
+  } elif id == 0x344 {
+    old = pending & 0x3eee
+  } elif id == 0x104 {
+    old = state.mie & (delegated & 0x2222)
+  } elif id == 0x144 {
+    old = pending & (delegated & 0x2222)
+  } elif id == 0x604 and C.hasH {
+    old = state.mie & 0x1444
+  } elif id == 0x644 and C.hasH {
+    old = pending & 0x1444
+  } elif id == 0x645 and C.hasH {
+    old = state.soft & 0x444
+  } elif id == 0x204 and C.hasH {
+    old = (state.mie & (state.hideleg & 0x444)) >> 1
+  } elif id == 0x244 and C.hasH {
+    old = (pending & (state.hideleg & 0x444)) >> 1
   } elif id == 0x302 {
     old = state.medeleg
   } elif id == 0x34b and C.hasH {
@@ -145,10 +250,8 @@ pub comb access<C>(
     old = state.vsatp
   } elif id == 0x200 and C.hasH {
     old = state.vsstatus
-  } elif id == 0x3a0 {
-    old = state.pmpcfg
-  } elif id == 0x3b0 {
-    old = state.pmpaddr
+  } elif prot.implemented(id) {
+    old = prot.read(table=state.pmp, id)
   } elif id == 0x140 {
     old = state.sscratch
   } elif id == 0x240 and C.hasH {
@@ -204,7 +307,9 @@ pub comb access<C>(
   } else {
     supported = id == csr.mhartid or id == csr.mvendorid or id == csr.marchid or id == csr.mimpid
   }
-  legal   = U1(active and check.illegal == 0 and virtual == 0 and !block and supported and (!vector or enabled) and !(wr and id#[10..+2] == 3))
+  legal   = U1(
+    active and check.illegal == 0 and virtual == 0 and !block and !denied and supported and (!vector or enabled) and !(wr and id#[10..+2] == 3)
+  )
   write   = U1(legal != 0 and wr)
   value   = old
   operand = if mode == 1 { src } elif mode == 2 { old | src } else { old & (src ^ 0xffffffffffffffff) }
@@ -257,7 +362,7 @@ pub comb update<C>(
           next.vsstatus#[13..+2] = 3
         }
       } elif id == csr.mtvec {
-        next.vec = data & 0xfffffffffffffffc
+        next.vec = vm.vector(data, prior=prior.vec)
       } elif id == csr.mscratch {
         next.scratch = data
       } elif id == csr.mepc {
@@ -272,28 +377,68 @@ pub comb update<C>(
         next.retired = data
       } elif id == csr.mstatus {
         next.status = data & ((if C.hasH { 0xc000000000 } else { 0 }) | (if C.hasVPU { 0x7e7faa } else { 0x7e79aa }))
+      } elif id == 0x303 {
+        next.mideleg = data & 0x2222
+      } elif id == 0x603 and C.hasH {
+        next.hideleg = data & 0x2444
+      } elif id == 0x304 {
+        next.mie = data & 0x3eee
+      } elif id == 0x306 {
+        next.mcounteren = vm.counterEnable(data)
+      } elif id == 0x606 and C.hasH {
+        next.hcounteren = vm.counterEnable(data)
+      } elif id == 0x106 {
+        next.scounteren = vm.counterEnable(data)
+      } elif id == 0x14d {
+        next.stimecmp = data
+      } elif id == 0x24d and C.hasH {
+        next.vstimecmp = data
+      } elif id == 0x605 and C.hasH {
+        next.delta = data
+      } elif id == 0x30a {
+        next.menvcfg = vm.env(id, data, prior=prior.menvcfg)
+      } elif id == 0x60a and C.hasH {
+        next.henvcfg = vm.env(id, data, prior=prior.henvcfg)
+      } elif id == 0x10a {
+        next.senvcfg = vm.env(id, data, prior=prior.senvcfg)
+      } elif id == 0x747 {
+        next.mseccfg = vm.env(id, data, prior=prior.mseccfg)
+      } elif id == 0x344 {
+        next.soft = (prior.soft & (0x2226 ^ 0xffffffffffffffff)) | (data & 0x2226)
+      } elif id == 0x104 {
+        next.mie = (prior.mie & ((prior.mideleg & 0x2222) ^ 0xffffffffffffffff)) | (data & (prior.mideleg & 0x2222))
+      } elif id == 0x144 {
+        next.soft = (prior.soft & ((prior.mideleg & 2) ^ 0xffffffffffffffff)) | (data & (prior.mideleg & 2))
+      } elif id == 0x604 and C.hasH {
+        next.mie = (prior.mie & (0x1444 ^ 0xffffffffffffffff)) | (data & 0x1444)
+      } elif id == 0x644 and C.hasH {
+        next.soft = (prior.soft & (4 ^ 0xffffffffffffffff)) | (data & 4)
+      } elif id == 0x645 and C.hasH {
+        next.soft = (prior.soft & (0x444 ^ 0xffffffffffffffff)) | (data & 0x444)
+      } elif id == 0x204 and C.hasH {
+        next.mie = (prior.mie & ((prior.hideleg & 0x444) ^ 0xffffffffffffffff)) | ((data << 1) & (prior.hideleg & 0x444))
+      } elif id == 0x244 and C.hasH {
+        next.soft = (prior.soft & ((prior.hideleg & 4) ^ 0xffffffffffffffff)) | ((data << 1) & (prior.hideleg & 4))
       } elif id == 0x302 {
         next.medeleg = data & 0xf7b7ff
       } elif id == 0x34b and C.hasH {
         next.mtval2 = data
       } elif id == 0x600 and C.hasH {
-        next.hstatus = (data & 0x7003e0) | 0x200000000
+        next.hstatus = (data & 0x7003e0) | 0x200000000 | (vm.pointer(data=data#[48..+2], old=prior.hstatus#[48..+2]) << 48)
       } elif id == 0x602 and C.hasH {
         next.hedeleg = data & 0xb1ff
       } elif id == 0x643 and C.hasH {
         next.htval = data
       } elif id == 0x680 and C.hasH {
-        next.hgatp = if data#[60..+4] == 0 or data#[60..+4] == 8 or (C.sv48 and data#[60..+4] == 9) { data & 0xfffffffffffffffc } else { prior.hgatp }
+        next.hgatp = vm.root<P=C.paBits, sv48=C.sv48>(data, prior=prior.hgatp, guest=true)
       } elif id == 0x180 {
-        next.satp = if data#[60..+4] == 0 or data#[60..+4] == 8 or (C.sv48 and data#[60..+4] == 9) { data } else { prior.satp }
+        next.satp = vm.root<P=C.paBits, sv48=C.sv48>(data, prior=prior.satp, guest=false)
       } elif id == 0x280 and C.hasH {
-        next.vsatp = if data#[60..+4] == 0 or data#[60..+4] == 8 or (C.sv48 and data#[60..+4] == 9) { data } else { prior.vsatp }
+        next.vsatp = vm.vsRoot<P=C.paBits, sv48=C.sv48>(data, prior=prior.vsatp, virt=prior.guest, hmode=prior.hgatp#[60..+4])
       } elif id == 0x200 and C.hasH {
         next.vsstatus = data & 0xc6722
-      } elif id == 0x3a0 {
-        next.pmpcfg = data
-      } elif id == 0x3b0 {
-        next.pmpaddr = data
+      } elif prot.implemented(id) {
+        next.pmp = prot.update(table=prior.pmp, id, data)
       } elif id == 0x140 {
         next.sscratch = data
       } elif id == 0x240 and C.hasH {
@@ -311,9 +456,9 @@ pub comb update<C>(
       } elif id == 0x243 and C.hasH {
         next.vstval = data
       } elif id == 0x105 {
-        next.svec = data & 0xfffffffffffffffe
+        next.svec = vm.vector(data, prior=prior.svec)
       } elif id == 0x205 and C.hasH {
-        next.vsvec = data & 0xfffffffffffffffe
+        next.vsvec = vm.vector(data, prior=prior.vsvec)
       } elif id == 0x100 {
         next.status = (prior.status & 0xfffffffffff398dd) | (data & 0xc6722)
       } elif id == vcsr {
@@ -360,7 +505,7 @@ pub comb update<C>(
     const dest = route(cause, prior)
     if dest == 2 {
       next.vsepc        = pc
-      next.vscause      = cause
+      next.vscause      = virtualCode(cause, dest)
       next.vstval       = tval
       next.vsstatus#[8] = prior.mode#[0]
       next.vsstatus#[5] = prior.vsstatus#[1]

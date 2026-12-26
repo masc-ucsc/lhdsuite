@@ -28,6 +28,7 @@ pub mod FpBackend<C=cfg.standard>(
   accept:U1@[],
   dirty:U1@[],
   flags:U5@[],
+  scalar:U64@[],
   store:[C.storePipes]U64@[],
   storeGrant:Unsigned(bits=C.storePipes)@[],
   toInt:u.Result<C>@[],
@@ -61,6 +62,7 @@ pub mod FpBackend<C=cfg.standard>(
     s            = specNext#[i*C.fpBits..+C.fpBits]
   }
   const load      = serial.valid != 0 and serial.trap == 0 and ordered.op.inst.x#[0..+7] == 7 and !u.vectorMemory(x=ordered.op.inst.x)
+  const insert    = serial.valid != 0 and serial.trap == 0 and u.fromVector(x=ordered.op.inst.x)
   const ldTag     = allocated[serial.slot%C.opSlots]
   const sampleTag = allocated[fromInt.slot%C.opSlots]
   mut retired                                              = retiredCSR
@@ -82,7 +84,7 @@ pub mod FpBackend<C=cfg.standard>(
       if arith {
         accrued |= exceptions[slot]
       }
-      if (arith and !t.toX) or fpLoad {
+      if (arith and !t.toX) or fpLoad or u.fromVector(x) {
         changed = 1
         const p = (put + released)%N
         pool[p]       = committed[rd]
@@ -212,6 +214,9 @@ pub mod FpBackend<C=cfg.standard>(
       ldValid#[i]     = 1
     }
   }
+  if insert {
+    completed#[ldTag] = 1
+  }
   const waiting = waiters & (completed ^ ((1 << C.fpPregs) - 1))
   busy = waiting & (wake ^ ((1 << C.fpPregs) - 1))
   late = waiting & ((wake | third) ^ ((1 << C.fpPregs) - 1))
@@ -262,7 +267,18 @@ pub mod FpBackend<C=cfg.standard>(
     destinationsBus#[(K + i)*T..+T] = destinations[i]
     data#[(K + i)*64..+64]          = if i == 0 and load { serial.value } else { loads[i].value }
   }
+  enable#[P + 1]                    = U1(insert)
+  destinationsBus#[((P + 1)*T)..+T] = ldTag
+  data#[((P + 1)*64)..+64]          = serial.value
   const bus = datapath.Writeback<P=P, T=T>(clock, reset, enable, tags=destinationsBus, data)
+  // An ordered .vf consumes its renamed scalar source at the ROB head.
+  const scalarTag = allocated[ordered.op.slot%C.opSlots]
+  scalar = file[scalarTag]
+  for k in 0..<P {
+    if bus.wen#[k] != 0 and bus.address#[k*T..+T] == scalarTag {
+      scalar = bus.prior#[k*64..+64]
+    }
+  }
   // STD reads the registered port on the cycle it updates the file.
   for i in 0..<C.storePipes {
     reg address:lane.Tag<C> = nil
@@ -367,10 +383,13 @@ pub mod FpBackend<C=cfg.standard>(
         ticket = (ticket + 1)%M
       }
       next#[j] = U1(compute)
+      if u.vectorScalar(x) {
+        allocated[op.slot%C.opSlots] = spec[x#[15..+5]]
+      }
       if u.fpStore(x=x) {
         allocated[op.slot%C.opSlots] = spec[x#[20..+5]]
       }
-      if (compute and !t.toX) or (code == 7 and !u.vectorMemory(x)) {
+      if (compute and !t.toX) or u.fromVector(x) or (code == 7 and !u.vectorMemory(x)) {
         allocated[op.slot%C.opSlots] = tag
         spec[rd]                     = tag
         newBusy#[tag]                = 1

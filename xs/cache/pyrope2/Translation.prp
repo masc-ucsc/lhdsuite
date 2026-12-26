@@ -1,0 +1,136 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const ptw  = import("PageWalk.PageWalk")
+const prep = import("TlbRequest")
+const prot = import("Protection")
+
+// Cache a checked 4 KiB translation. Root tags include ASID and VMID.
+// Distinct access types and permission contexts cannot reuse the entry.
+pub type Key = (vpn:U52, root:U64, second:U64, mode:U2, sum:U1, mxr:U1, guestMxr:U1, hlvx:U1)
+
+pub mod Entries<N>(clock:Clock, flush:U1, key:Key, page:U52, refill:U1, reset:Reset) -> (hit:U1@[], ppn:U52@[]) {
+  cassert(N >= 2)
+  reg victim:Unsigned(bits=std.clog2(N)):[reset_pin=reset] = 0
+  hit = 0
+  ppn = 0
+  for i in 0..<N {
+    reg present:U1:[reset_pin=reset] = 0
+    reg tag:Key                      = nil
+    reg value:U52                    = nil
+    if present != 0
+      and tag.vpn == key.vpn
+      and tag.root == key.root
+      and tag.second == key.second
+      and tag.mode == key.mode
+      and tag.sum == key.sum
+      and tag.mxr == key.mxr
+      and tag.guestMxr == key.guestMxr
+      and tag.hlvx == key.hlvx {
+      hit = 1
+      ppn = value
+    }
+    if flush != 0 {
+      present = 0
+    } elif refill != 0 and victim == i {
+      present = 1
+      tag     = key
+      value   = page
+    }
+  }
+  if flush != 0 {
+    victim = 0
+  } elif refill != 0 {
+    victim = (victim + 1)%N
+  }
+}
+
+pub mod Translation<C=cfg.standard, fetch=false>(
+  active:U1,
+  addr:U64,
+  bad:U1,
+  clock:Clock,
+  cmd:U3,
+  consume:U1=0,
+  data:U64,
+  flush:U1,
+  guestMxr:U1,
+  guestPbmte:U1=0,
+  hgatp:U64,
+  hlvx:U1,
+  mode:U2,
+  mxr:U1,
+  pbmte:U1=0,
+  ready:U1,
+  reset:Reset,
+  satp:U64,
+  sum:U1,
+  table:prot.Table,
+) -> (cause:U6@[], done:U1@[], gpa:U64@[], hit:U1@[], physical:U64@[], pte:U64@[], request:U1@[]) {
+  const virtual = hgatp#[60..+4] != 0
+  const bare    = satp#[60..+4] == 0 and !virtual
+  const pre     = prep.prepare<P=C.paBits>(
+    address=addr,
+    va=addr#[0..+50],
+    mode,
+    dmode=mode,
+    virt=U1(virtual),
+    valid=active,
+    satp=satp#[60..+4],
+    vsatp=satp#[60..+4],
+    hgatp=hgatp#[60..+4],
+  )
+  const key:Key = (vpn=addr#[12..+52], root=satp, second=hgatp, mode, sum, mxr, guestMxr, hlvx)
+  wire refill:U1 = nil
+  wire page:U52  = nil
+  mut cached:U52 = 0
+  hit = 0
+  if fetch {
+    const i = Entries<N=C.itlbWays>(clock, flush, key, page, refill, reset)
+    hit    = i.hit
+    cached = i.ppn
+  } else {
+    const ld = Entries<N=C.ldtlbWays>(clock, flush, key, page, refill=refill & U1(cmd == 0), reset)
+    const st = Entries<N=C.sttlbWays>(clock, flush, key, page, refill=refill & U1(cmd == 1), reset)
+    hit    = if cmd == 2 { 0 } elif cmd == 1 { st.hit } else { ld.hit }
+    cached = if cmd == 1 { st.ppn } else { ld.ppn }
+  }
+  const early   = pre.pf | pre.gpf | pre.af
+  const walking = active != 0 and !bare and hit == 0 and early == 0
+  const walk    = ptw<C>(
+    clock,
+    reset,
+    active=U1(walking),
+    cancel=flush,
+    consume,
+    pbmte,
+    guestPbmte,
+    addr,
+    cmd,
+    mode,
+    sum,
+    mxr,
+    guestMxr,
+    hlvx,
+    satp,
+    hgatp,
+    data,
+    ready,
+    bad,
+    tablePmp=table,
+    protected=1,
+  )
+  request  = walk.request
+  pte      = walk.pte
+  physical = if bare { addr } elif hit != 0 { (cached << 12) | addr#[0..+12] } else { walk.physical }
+  done     = U1(bare or hit != 0 or early != 0 or walk.done != 0)
+  const access = if cmd == 2 { 1 } elif cmd == 1 { 7 } else { 5 }
+  const denied = prot.deny(table, address=physical, mode, cmd=if hlvx != 0 { 7 } else { cmd })
+  cause  = if pre.af != 0 { access }
+    elif pre.pf != 0 { if cmd == 2 { 12 } elif cmd == 1 { 15 } else { 13 } }
+    elif pre.gpf != 0 { if cmd == 2 { 20 } elif cmd == 1 { 23 } else { 21 } }
+    elif walking and walk.cause != 0 { walk.cause }
+    elif done != 0 and denied != 0 { access }
+    else { 0 }
+  gpa    = if pre.gpf != 0 { addr } elif walking { walk.gpa } else { 0 }
+  refill = U1(walking and walk.done != 0 and cause == 0)
+  page   = walk.physical#[12..+52]
+}

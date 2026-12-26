@@ -1,0 +1,53 @@
+// NewCSR/SstcInterruptGen. A compare write must recompute the pending
+// bit even if no new time sample arrives that cycle.
+pub mod Timer(
+  clock:Clock,
+  compare:U64,
+  delta:U1,
+  enable:U1,
+  hwrite:U1,
+  mwrite:U1,
+  reset:Reset,
+  time:U64,
+  valid:U1,
+  vcompare:U64,
+  venable:U1,
+  vtime:U64,
+  vvalid:U1,
+  vwrite:U1,
+  write:U1,
+) -> (stip:U1@[], vstip:U1@[]) {
+  reg host:U1:[reset_pin=reset]  = 0
+  reg guest:U1:[reset_pin=reset] = 0
+  stip  = host
+  vstip = guest
+  if (valid | write | mwrite) != 0 {
+    host = enable & U1(time >= compare)
+  }
+  if (vvalid | vwrite | delta | mwrite | hwrite) != 0 {
+    guest = venable & U1(vtime >= vcompare)
+  }
+}
+
+// Select by target privilege before applying default interrupt priority.
+// VS software, timer and external interrupts use their physical bit
+// numbers here. Trap entry remaps those numbers to the VS view.
+pub comb select(enabled:U64, guest:U1, hideleg:U64, mideleg:U64, mie:U1, mode:U2, pending:U64, sie:U1, vsie:U1) -> (cause:U64) {
+  const req    = pending & enabled
+  const m      = if mode != 3 or mie != 0 { req & (mideleg ^ 0xffffffffffffffff) } else { 0 }
+  const hs     = if mode == 0 or guest != 0 or (mode == 1 and sie != 0) { req & mideleg & (hideleg ^ 0xffffffffffffffff) } else { 0 }
+  const vs     = if guest != 0 and (mode == 0 or vsie != 0) { req & mideleg & hideleg } else { 0 }
+  const active = if m != 0 { m } elif hs != 0 { hs } else { vs }
+  const code   = if active#[11] != 0 { 11 }
+    elif active#[3] != 0 { 3 }
+    elif active#[7] != 0 { 7 }
+    elif active#[9] != 0 { 9 }
+    elif active#[1] != 0 { 1 }
+    elif active#[5] != 0 { 5 }
+    elif active#[12] != 0 { 12 }
+    elif active#[10] != 0 { 10 }
+    elif active#[2] != 0 { 2 }
+    elif active#[6] != 0 { 6 }
+    else { 13 }
+  cause = if active != 0 { 0x8000000000000000 | code } else { 0 }
+}

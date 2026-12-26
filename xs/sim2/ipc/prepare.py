@@ -14,9 +14,9 @@ DEFAULT = ['dependent', 'hot', 'conflict', 'throughput', 'divide', 'integer', 'r
 
 
 def source(name):
-    if name in ('privilege', 'nestedvm'):
+    if name in ('privilege', 'nestedvm', 'pages', 'softirq'):
         return IMAGES / 'exceptions' / f'{name}.hex'
-    if name not in DEFAULT + STRESS + ['floating', 'fpissue', 'bits']:
+    if name not in DEFAULT + STRESS + ['floating', 'fpissue', 'bits', 'vfloat', 'vfmask', 'vfdivide']:
         raise ValueError(f'Unsupported IPC program {name}')
     return next(p for p in [IMAGES / f'{name}.hex', IMAGES / 'ipc' / f'{name}.hex'] if p.is_file())
 
@@ -36,7 +36,7 @@ test Monitor.{name} {{
     for i in range(0, len(image), 8):
         word = int.from_bytes(image[i:i+8], 'little')
         print(f'  d.slot={i//8}\n  d.word={word:#x}\n  step', file=out)
-    if name in ('privilege', 'nestedvm'):
+    if name in ('privilege', 'nestedvm', 'pages', 'softirq'):
         # Stop at the guest breakpoint. The handler spins on the stock model.
         print('''  d.load=0
   d.run=1
@@ -119,7 +119,7 @@ def main():
             path = source(name)
             image = bytes.fromhex(path.read_text())
             (args.work / f'{name}.bin').write_bytes(image)
-            emit(out, name, image, [] if name in ('privilege', 'nestedvm') else path.with_suffix('.sig').read_text().split())
+            emit(out, name, image, [] if name in ('privilege', 'nestedvm', 'pages', 'softirq') else path.with_suffix('.sig').read_text().split())
 
 
 if __name__ == '__main__':

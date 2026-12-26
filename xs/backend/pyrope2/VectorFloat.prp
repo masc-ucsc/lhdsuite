@@ -1,0 +1,199 @@
+const highest = import("../../../chipyard/pyrope2/FloatMath.highest")
+const fp      = import("../../../chipyard/pyrope2/Float")
+
+// One active element of Yunsuan VectorFloatMisc. Unlike a scalar
+// register a vector element has no NaN-boxing bits.
+pub comb misc<E, F>(a:Unsigned(bits=1 + E + F), b:Unsigned(bits=1 + E + F), fn:U6) -> (data:Unsigned(bits=1 + E + F), flags:U5) {
+  comptime const S = E + F
+  const pair   = fp.compare<E=E, F=F>(a, b, fn=fn#[1], minMax=true)
+  const sign   = if fn == 8 { b#[S] } elif fn == 9 { b#[S] ^ 1 } else { a#[S] ^ b#[S] }
+  const minMax = fn == 4 or fn == 6
+  data  = if minMax { pair.bits } elif fn == 19 { fp.classify<E=E, F=F>(a) } else { (sign << S) | a#[0..<S] }
+  flags = if minMax { pair.flags } else { 0 }
+}
+
+// RVV estimate tables from Yunsuan Estimate7, packed by increasing index.
+pub comb lookup(index:U7, root:U1) -> (value:U7) {
+  const rec:U896 = 0x0004082040c18408142860e1c408122450b163060d1c3878f2044892264ca152a58b973064c9a3670e1d3c7cfa042891a3489532750a14aa56b16ae5ec18b266d1ab66ee1cba76f1ebe7f020c28916347912a5cc9b3e851a752ad7b16adddbd830e3c99b469d7b7770e5d3af7f3efeff
+  const rsqrt:U896 = 0x6ad9bb870e5d3b76f1ebe7efe041850e2458d1a3c8932a5cc9b3a7d0a54ea55ad5ec5ab772edfc1871e4cd9f4ead9b77f1e5d3b77f3efeff0004082040c18408143060e1c409122850b183068e1c3c81022489932854b172e60c9a3670e9e3c7d021448d2264ea14aa56b172f60c99b4
+  value = ((if root != 0 { rsqrt } else { rec }) >> (index*7))#[0..+7]
+}
+
+comb estimate<E, F>(a:Unsigned(bits=1 + E + F), rm:U3, root:U1) -> (data:U64, flags:U5) {
+  comptime const bias = (1 << (E - 1)) - 1
+  comptime const inf  = ((1 << E) - 1) << F
+  const v        = fp.unpack<E=E, F=F>(bits=a)
+  const s        = v.sign << (E + F)
+  const msb      = highest<N=(F + 1)>(value=v.sig)
+  const fraction = (v.sig << (F - msb)#[0..<std.clog2(F + 1)])#[0..<F]
+  const exp:S16  = v.scale + msb + bias
+  const address  = if root != 0 { (exp#[0] << 6) | fraction#[(F - 6)..+6] } else { fraction#[(F - 7)..+7] }
+  const frac     = lookup(index=address, root) << (F - 7)
+  const result   = if root != 0 { (3*bias - 1 - exp) >> 1 } else { 2*bias - 1 - exp }
+  const invalid  = root != 0 and v.sign != 0 and !v.zero and !v.nan
+  flags = 0
+  if v.nan or invalid {
+    data  = inf | (1 << (F - 1))
+    flags = U1(invalid or v.signaling) << 4
+  } elif v.zero {
+    data  = s | inf
+    flags = 8
+  } elif v.inf {
+    data = s
+  } elif result > 2*bias {
+    const clamp = rm == 1 or (rm == 2 and v.sign == 0) or (rm == 3 and v.sign != 0)
+    data  = s | (inf - U1(clamp))
+    flags = 5
+  } elif result <= 0 {
+    data = s | (((1 << F) | frac) >> (if result == 0 { 1 } else { 2 }))
+  } else {
+    data = s | (result#[0..<E] << F) | frac
+  }
+}
+
+// All multiply-add variants round once. fn[2] selects which operand is
+// the addend, and fn[1:0] select product and sum signs independently.
+pub comb lane<E, F>(a:U64, b:U64, d:U64, fn:U6, rm:U3, sub:U5) -> (data:U64, flags:U5) {
+  comptime const W   = 1 + E + F
+  comptime const one = ((1 << (E - 1)) - 1) << F
+  const x       = a#[0..<W]
+  const y       = b#[0..<W]
+  const z       = d#[0..<W]
+  const reverse = fn == 33 or fn == 39 or fn == 29 or fn == 31
+  const l       = if reverse { y } else { x }
+  const r       = if reverse { x } else { y }
+  if fn == 4 or fn == 6 or (fn >= 8 and fn <= 10) or (fn == 19 and sub == 16) {
+    (data, flags) = misc<E=E, F=F>(a=x, b=y, fn)
+  } elif fn >= 24 and fn <= 31 {
+    const cmp  = if fn == 24 or fn == 28 { 2 } elif fn == 27 or fn == 29 { 1 } else { 0 }
+    const pred = fp.compare<E=E, F=F>(a=l, b=r, fn=cmp, minMax=false)
+    data  = pred.bits#[0] ^ U1(fn == 28)
+    flags = pred.flags
+  } elif fn == 19 and sub != 0 {
+    (data, flags) = estimate<E=E, F=F>(a=x, rm, root=U1(sub == 4))
+  } elif fn == 32 or fn == 33 or fn == 19 {
+    const result = fp.divSqrt<E=E, F=F>(a=l, b=r, sqrt=fn == 19, rm)
+    data  = result.bits
+    flags = result.flags
+  } else {
+    const mul   = fn == 36
+    const fused = fn >= 40
+    const add   = fn == 2 or fn == 39
+    const prod  = fp.mulAdd<E=E, F=F>(
+      a=if fused and fn#[2] == 0 { z } else { l },
+      b=if fused or mul { r } else { one },
+      c=if fused { if fn#[2] != 0 { z } else { x } } else { r },
+      multiplyOnly=mul,
+      negateProduct=if fused { fn#[0] } else { 0 },
+      negateC=if fused { fn#[1] ^ fn#[0] } else { U1(add) },
+      rm,
+    )
+    data  = prod.bits
+    flags = prod.flags
+  }
+}
+
+// Convert directly to the destination precision. For round-to-odd,
+// truncate and jam any inexact result into its low bit.
+comb integer<E, F, W>(fromInt:Bool, raw:U64, rm:U3, signedInt:Bool) -> (data:U64, flags:U5) {
+  if fromInt {
+    const conv = fp.fromInteger<E=E, F=F, W=W>(a=raw#[0..<W], isSigned=signedInt, rm)
+    data  = conv.bits
+    flags = conv.flags
+  } else {
+    const conv = fp.toInteger<E=E, F=F, W=W>(a=raw#[0..<(1 + E + F)], isSigned=signedInt, rm)
+    data  = conv.bits
+    flags = conv.flags
+  }
+}
+
+comb convert<E, F>(raw:U64, rm:U3, sub:U5) -> (data:U64, flags:U5) {
+  comptime const W = 1 + E + F
+  const fromInt   = sub#[1] != 0 and sub#[2] == 0
+  const signedInt = sub#[0] != 0
+  const half      = if fromInt { sub#[3] != 0 } else { sub#[4] != 0 }
+  const rounding  = if sub#[1..+2] == 3 or sub == 21 { 1 } else { rm }
+  if sub#[0..+3] == 4 or sub == 21 {
+    if W == 64 {
+      const result = fp.convertFormat<E=11, F=52, TE=8, TF=23>(a=raw, rm=rounding)
+      data  = result.bits | (U1(sub == 21) & result.flags#[0])
+      flags = result.flags
+    } else {
+      const result = fp.convertFormat<E=8, F=23, TE=5, TF=10>(a=raw#[0..+32], rm=rounding)
+      data  = result.bits | (U1(sub == 21) & result.flags#[0])
+      flags = result.flags
+    }
+  } elif half {
+    (data, flags) = integer<E=E, F=F, W=(W/2)>(fromInt, raw, rm=rounding, signedInt)
+  } elif W < 64 and sub >= 8 {
+    (data, flags) = integer<E=E, F=F, W=(2*W)>(fromInt, raw, rm=rounding, signedInt)
+  } else {
+    (data, flags) = integer<E=E, F=F, W=W>(fromInt, raw, rm=rounding, signedInt)
+  }
+}
+
+pub comb widen(raw:U64, sew:U2) -> (data:U64, flags:U5) {
+  if sew == 1 {
+    const conv = fp.convertFormat<E=5, F=10, TE=8, TF=23>(a=raw#[0..+16], rm=0)
+    data  = conv.bits
+    flags = conv.flags
+  } else {
+    const conv = fp.convertFormat<E=8, F=23, TE=11, TF=52>(a=raw#[0..+32], rm=0)
+    data  = conv.bits
+    flags = conv.flags
+  }
+}
+
+pub comb scalar(raw:U64, sew:U2) -> (data:U64) {
+  data = if sew == 1 and raw >> 16 != 0xffffffffffff { 0x7e00 } elif sew == 2 and raw >> 32 != 0xffffffff { 0x7fc00000 } else { raw }
+}
+
+pub comb execute(first:U64, fn:U6, frm:U3, previous:U64, second:U64, sew:U2, sub:U5) -> (data:U64, flags:U5) {
+  const cvt     = fn == 18
+  const fromInt = sub#[0..+3] == 2 or sub#[0..+3] == 3
+  const larger  = if cvt { (sub#[4] != 0 and !fromInt) or (sub#[3] != 0 and fromInt) } else { fn >= 48 }
+  const width   = if larger { (sew + 1)#[0..+2] } else { sew }
+  const wide    = fn >= 48
+  const sum     = fn == 1 or fn == 3 or fn == 49 or fn == 51
+  const op      = if sum { 0 }
+    elif fn == 5 or fn == 7 { fn ^ 1 }
+    elif fn == 48 or fn == 52 { 0 }
+    elif fn == 50 or fn == 54 { 2 }
+    elif fn == 56 { 36 }
+    elif fn >= 60 { (fn - 16)#[0..+6] }
+    else { fn }
+  const l       = widen(raw=first, sew)
+  const r       = widen(raw=second, sew)
+  const left    = wide and fn != 52 and fn != 54
+  const right   = wide and !sum
+  const a       = if left { l.data } else { first }
+  const b       = if right { r.data } else { second }
+  if cvt and sub == 12 {
+    data  = l.data
+    flags = l.flags
+  } elif cvt {
+    if width == 1 {
+      (data, flags) = convert<E=5, F=10>(raw=first, rm=frm, sub)
+    } elif width == 2 {
+      (data, flags) = convert<E=8, F=23>(raw=first, rm=frm, sub)
+    } else {
+      (data, flags) = convert<E=11, F=52>(raw=first, rm=frm, sub)
+    }
+  } else {
+    mut status:U5 = 0
+    if width == 1 {
+      const val = lane<E=5, F=10>(a, b, d=previous, fn=op, rm=frm, sub)
+      data   = val.data
+      status = val.flags
+    } elif width == 2 {
+      const val = lane<E=8, F=23>(a, b, d=previous, fn=op, rm=frm, sub)
+      data   = val.data
+      status = val.flags
+    } else {
+      const val = lane<E=11, F=52>(a, b, d=previous, fn=op, rm=frm, sub)
+      data   = val.data
+      status = val.flags
+    }
+    flags = status | (if left { l.flags } else { 0 }) | (if right { r.flags } else { 0 })
+  }
+}

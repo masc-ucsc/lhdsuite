@@ -1,3 +1,4 @@
+const vfp      = import("VectorFloat")
 const setUnit  = import("VSetFuncUnit.VSetFuncUnit")
 const reduce   = import("VectorReduce.VectorReduce")
 const line     = import("../../cache/pyrope2/Line")
@@ -26,10 +27,14 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   b:U64,
   clock:Clock,
   faultByte:U4,
+  fpEnabled:U1=0,
+  frm:U3=0,
+  mapped:U1=0,
   memData:U128,
   memFault:U1,
   memReady:U1,
   reset:Reset,
+  scalar:U64=0,
   setStart:U1,
   startValue:U64,
   x:U32,
@@ -38,6 +43,8 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   data:U64@[],
   done:U1@[],
   finalBeat:U1@[],
+  flags:U5@[],
+  fpWrite:U1@[],
   fragment:line.Fragment@[],
   legal:U1@[],
   request:U1@[],
@@ -99,6 +106,37 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   reg field:U3:[reset_pin=reset] = 0
   const access      = lsu.decode<C>(x, field, sew, lmul, length)
   const limit       = access.limit
+  const floating    = op == 0x57 and (form == 1 or form == 5)
+  const vf          = floating and form == 5
+  const moveF       = floating and fn == 16 and vm != 0 and (if vf { vs2 == 0 } else { vs1 == 0 })
+  const mergeF      = vf and fn == 23 and (vm == 0 or vs2 == 0)
+  const slideF      = vf and (fn == 14 or fn == 15)
+  const foldF       = floating and form == 1 and (fn == 1 or fn == 3 or fn == 5 or fn == 7 or fn == 49 or fn == 51)
+  const conv        = floating and form == 1 and fn == 18
+  const narrow      = conv and vs1#[4] != 0
+  const widen       = floating and (fn >= 48 or (conv and vs1#[3] != 0))
+  const wideSrc     = narrow or (floating and (fn == 52 or fn == 54))
+  const wideSize    = (sew + 1)#[0..+2]
+  const signedSub   = vs1#[0..+3]
+  const convOk      = conv and (vs1 < 24 and ((signedSub != 4 and signedSub != 5) or vs1 == 12 or vs1 == 20 or vs1 == 21))
+  const unary       = form == 1 and fn == 19 and (vs1 == 0 or vs1 == 4 or vs1 == 5 or vs1 == 16)
+  const maskF       = floating and (fn == 24 or fn == 25 or fn == 27 or fn == 28 or (vf and (fn == 29 or fn == 31)))
+  const binary      = fn == 0
+    or fn == 2
+    or fn == 4
+    or fn == 6
+    or (fn >= 8 and fn <= 10)
+    or fn == 32
+    or fn == 36
+    or (vf and (fn == 33 or fn == 39))
+    or (fn >= 40 and fn <= 48)
+    or fn == 50
+    or fn == 52
+    or fn == 54
+    or fn == 56
+    or fn >= 60
+  const sizeOk      = if sew == 0 { conv and (vs1 == 10 or vs1 == 11 or vs1 == 16 or vs1 == 17 or vs1 == 22 or vs1 == 23) }
+    else { !(widen or narrow) or sew != 3 }
   const mv          = form == 2 or form == 6
   const divide      = !memory and mv and fn >= 32 and fn <= 35
   const toInt       = fn == 16 and form == 2 and vs1 == 0 and vm != 0
@@ -113,21 +151,35 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const scan        = count or iota or prefix
   const compress    = form == 2 and fn == 23 and vm != 0
   const fold        = reduction or scan or compress
-  const compareMask = op == 0x57 and !mv and fn >= 24 and fn <= 31
-  const predicate   = prefix or compareMask or bitOp
+  const compareMask = op == 0x57 and !mv and !floating and fn >= 24 and fn <= 31
+  const predicate   = maskF or prefix or compareMask or bitOp
   const parallel    = vid or compareMask or divide or merge or reduction
   const maskBit     = regs[0]#[index#[0..<std.clog2(C.vlen)]]
-  const enabled     = vm != 0 or maskBit != 0 or merge
-  const single      = fromInt or toInt
-  const elementSize = access.size
+  const enabled     = vm != 0 or maskBit != 0 or merge or mergeF
+  const single      = fromInt or toInt or moveF
+  const elementSize = if widen { wideSize } else { access.size }
 
   const ei16       = form == 0 and fn == 14
-  const rightSize  = if ei16 { 1 } else { sew }
+  const rightSize  = if foldF { elementSize } elif ei16 { 1 } else { sew }
   const rightScale = if ei16 { lmul + 1 - sew } else { lmul }
-  const right      = position<C>(base=vs1, bit=bitOp or compress, idx=if reduction { 0 } else { index }, size=rightSize)
+  const right      = position<C>(base=vs1, bit=bitOp or compress, idx=if reduction or foldF { 0 } else { index }, size=rightSize)
   const second     = (regs[right.row] >> right.shift)#[0..+64]
-  const move       = perm.source<C>(a, fn, form, index, length, limit=vt.maximum<C>(kind=kind#[0..+8]), second=second & alu.mask(size=rightSize), vs1)
-  const left       = position<C>(base=vs2, bit=bitOp or scan, idx=if toInt { 0 } else { move.idx }, size=access.leftSize)
+  const move       = perm.source<C>(
+    a,
+    fn,
+    form=if slideF { 6 } else { form },
+    index,
+    length,
+    limit=vt.maximum<C>(kind=kind#[0..+8]),
+    second=second & alu.mask(size=rightSize),
+    vs1,
+  )
+  const left       = position<C>(
+    base=vs2,
+    bit=bitOp or scan,
+    idx=if toInt or moveF { 0 } else { move.idx },
+    size=if wideSrc { wideSize } else { access.leftSize },
+  )
   const first      = (regs[left.row] >> left.shift)#[0..+64]
   const seq        = perm.prefix(
     accum,
@@ -137,7 +189,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     search=count and vs1 == 17,
     vs1,
   )
-  const destIndex  = if reduction or single { 0 } elif compress { seq.before#[0..<C.vlBits] } else { index }
+  const destIndex  = if reduction or foldF or single { 0 } elif compress { seq.before#[0..<C.vlBits] } else { index }
   const dest       = position<C>(base=access.base, bit=predicate, idx=destIndex, size=elementSize)
   const prior      = regs[dest.row]
   const previous   = (prior >> dest.shift)#[0..+64]
@@ -161,13 +213,23 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   } else {
     !(iota or move.up) or disjoint
   }
-  const arith      = op == 0x57
+  const floatOp    = fpEnabled != 0
+    and frm <= 4
+    and sizeOk
+    and (binary or unary or convOk or moveF or maskF or slideF or mergeF or foldF)
+    and (moveF or (lmul + U1(wideSrc) <= 3 and vt.aligned(base=vs2, scale=lmul + U1(wideSrc))))
+    and (vf or unary or conv or foldF or moveF or vt.aligned(base=vs1, scale=lmul))
+    and (maskF or foldF or moveF or (lmul + U1(widen) <= 3 and vt.aligned(base=vd, scale=lmul + U1(widen))))
+    and (!foldF or index == 0 or reducing != 0)
+    and (!slideF or fn != 14 or disjoint)
+  const intOp      = op == 0x57
     and (calc.legal != 0 or reduction or merge or divide or single or vid or move.active or scan or compress)
     and srcOk
     and dstOk
     and safe
     and (!merge or vm == 0 or vs2 == 0)
     and (!fold or index == 0 or reducing != 0)
+  const arith      = if floating { floatOp } else { intOp }
   const okay       = C.hasVPU and (set or (access.legal and (access.whole or (kind#[8] == 0 and goodMask))) or (kind#[8] == 0 and goodMask and arith))
   const body       = index < limit and (!fromInt or index == 0)
   const issue      = active != 0 and okay
@@ -228,20 +290,40 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     mask=regs[0],
     size=elementSize,
     vm,
-    valid=U1(buffered and issue and needs and memory and access.unit and access.last == 0 and !access.faultFirst),
+    valid=U1(buffered and mapped == 0 and issue and needs and memory and access.unit and access.last == 0 and !access.faultFirst),
   )
   fragment = chunk.fragment
   const following = if parallel { group.next } elif fragment.valid != 0 { chunk.next } else { index + 1 }
   const last      = advance and (shorten or set or single or following >= limit or (parallel and !body))
   data      = previous & alu.mask(size=elementSize)
   write     = U1(set or toInt or count)
-  value     = if set { config.length } elif count { seq.after } else { alu.extend(x=first, size=sew) }
+  value     = if moveF and !vf { first | (alu.mask(size=sew) ^ 0xffffffffffffffff) }
+    elif set { config.length }
+    elif count { seq.after }
+    else { alu.extend(x=first, size=sew) }
   finalBeat = U1(fragment.valid != 0 and following >= limit)
   done      = U1(progress and last)
 
   const reduced = reduce<C>(data=regs[left.row], seed=operand, fn=fn#[0..+3], index, length, mask=regs[0], prior, sew, vm, vta=kind#[6])
   // Element-serial operations leave masked and tail lanes undisturbed.
-  const output = if memory { memData#[0..+64] }
+  const boxed    = vfp.scalar(raw=scalar, sew)
+  const operandF = if foldF and index != 0 { accum } elif vf { boxed } else { second }
+  const fl       = vfp.execute(first, second=operandF, previous, sew, fn, sub=vs1, frm)
+  const fpResult = if slideF { if move.insert { boxed } else { first } }
+    elif mergeF { if vm != 0 or maskBit != 0 { boxed } else { first } }
+    elif moveF { boxed }
+    elif foldF and !enabled { operandF }
+    else { fl.data }
+  reg accrued:U5:[reset_pin=reset] = 0
+  const raise  = progress and floating and enabled and body and !mergeF and !moveF and !slideF
+  const status = (if index == 0 { 0 } else { accrued }) | (if raise { fl.flags } else { 0 })
+  flags   = if done != 0 and floating { status } else { 0 }
+  fpWrite = U1(moveF and !vf)
+  if progress and floating {
+    accrued = status
+  }
+  const output = if floating { fpResult }
+    elif memory { memData#[0..+64] }
     elif fromInt or move.insert { a }
     elif move.active { if move.outside { 0 } else { first } }
     elif prefix { seq.bit }
@@ -249,7 +331,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     elif compress { first }
     else { calc.result }
   const bits   = if predicate { 1 } else { alu.mask(size=elementSize) }
-  const change = if compress { second#[0] != 0 } else { enabled and !move.keep and !count }
+  const change = if compress { second#[0] != 0 } else { (enabled or (foldF and last)) and (!foldF or last) and !move.keep and !count and !(moveF and !vf) }
   // A fault inside a beat commits only whole elements before it.
   const beatFault = issue and needs and op == 7 and fragment.valid != 0 and memReady != 0 and memFault != 0
   const completed = (faultByte >> elementSize) << elementSize
@@ -282,14 +364,16 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     field = if advance or memFault != 0 { 0 } else { (field + 1)#[0..+3] }
   }
   if progress and advance {
-    reducing = U1(fold and !last)
+    reducing = U1((fold or foldF) and !last)
     if shorten {
       length = index
     } elif set {
       length = config.length
       kind   = config.kind
     }
-    if reduction {
+    if foldF {
+      accum = fpResult
+    } elif reduction {
       accum = reduced#[0..+64]
     } elif scan or compress {
       accum = seq.after

@@ -11,6 +11,7 @@ const u          = import("IntUop")
 pub mod IntRob<C=cfg.standard>(
   clock:Clock,
   fire:Unsigned(bits=C.renameWidth),
+  irq:U64=0,
   ops:[C.renameWidth]u.Op<C>,
   poison:Unsigned(bits=C.opSlots),
   reset:Reset,
@@ -113,8 +114,12 @@ pub mod IntRob<C=cfg.standard>(
   // cycle. Keep its response until both halves can retire together.
   reg issued:U1:[reset_pin=reset] = 0
   reg saved:u.Result<C>           = nil
-  const first   = window[0]
-  const special = used != 0 and first.unit == u.ordered
+  const first = window[0]
+  // The load pipe detects a misaligned address. Reissue at the head
+  // through the ordered port so both pages can be checked before use.
+  const split   = C.hardwareLoadMisalign and first.unit == u.load and completed#[start] != 0 and statusWindow[0].trap != 0 and statusWindow[0].cause
+      == 4
+  const special = used != 0 and (first.unit == u.ordered or split)
   // Select before consulting the store response. Poison, exception and
   // redirect boundaries must never expose a younger store to the buffer.
   // Compute eligibility before evaluating the serial port. A compressed
@@ -147,6 +152,10 @@ pub mod IntRob<C=cfg.standard>(
     exceptional = cut or (completed#[id] != 0 and (status.trap != 0 or status.redirect != 0)) or (endOf#[i] == 0 and exceptional)
     full#[i]    = if exceptional { U1(readySuffix) } else { completeRow#[i] }
   }
+  // Interrupt only between instructions. A serial transfer that has
+  // already started can have externally visible side effects.
+  reg inFlight:U1:[reset_pin=reset] = 0
+  const interrupt = irq#[63] != 0 and used != 0 and issued == 0 and inFlight == 0 and poison#[start] == 0
   mut select = first
   mut active = special and issued == 0
   mut prefix = true
@@ -161,7 +170,7 @@ pub mod IntRob<C=cfg.standard>(
     }
     prefix = eligible and entry.unit != u.ordered and completed#[slot] != 0 and result.trap == 0 and result.redirect == 0
   }
-  ordered = (op=select, valid=U1(active))
+  ordered = (op=select, valid=U1(active and !interrupt))
   headPC  = first.inst.pc
   head    = start
   const redo = used != 0 and poison#[start] != 0
@@ -179,16 +188,16 @@ pub mod IntRob<C=cfg.standard>(
   progress   = (offset=0, tag=0, taken=0, valid=0)
   const oldest = if issued != 0 { saved } elif special { serial } else { statusWindow[0] }
   mut hold = false
-  cause = oldest.cause
-  tval  = oldest.tval
+  cause = if interrupt { irq } else { oldest.cause }
+  tval  = if interrupt { 0 } else { oldest.tval }
   for i in 0..<r {
     const slot      = (start + i)%n
     const entry     = window[i]
-    const slow      = entry.unit == u.ordered
+    const slow      = entry.unit == u.ordered or (i == 0 and split)
     const prior     = i == 0 and issued != 0
     const status    = if prior { saved } elif slow { serial } else { statusWindow[i] }
     const ready     = if slow { prior or (active and slot == select.slot and serial.valid != 0) } else { completed#[slot] != 0 }
-    const available = !stop and eligibleRow#[i] != 0 and full#[i] != 0 and ready and poison#[slot] == 0
+    const available = !interrupt and !stop and eligibleRow#[i] != 0 and full#[i] != 0 and ready and poison#[slot] == 0
     const defer     = available and slow and entry.inst.x#[0..+7] == 0x23 and status.trap == 0 and paired#[i] != 0
     hold = hold or defer
     const take = available and status.trap == 0 and !defer
@@ -211,11 +220,12 @@ pub mod IntRob<C=cfg.standard>(
   if hold and issued == 0 {
     saved = serial
   }
-  issued = U1(hold and !exception and !redirect and !redo)
-  trap   = U1(exception)
-  flush  = U1(exception or redirect or redo)
-  next   = if redo { first.inst.pc } else { target }
-  count  = done
+  issued   = U1(hold and !exception and !redirect and !redo)
+  inFlight = U1(active and !interrupt and serial.valid == 0 and !exception and !redirect and !redo and select.inst.x != 0x10500073)
+  trap     = U1(exception or interrupt)
+  flush    = U1(interrupt or exception or redirect or redo)
+  next     = if redo { first.inst.pc } else { target }
+  count    = done
   mut readyBits = completed
   for i in 0..<C.completions {
     const result = wb[i]

@@ -1,0 +1,54 @@
+// Check both translations before accepting any store bytes. The transfer
+// uses the largest naturally aligned pieces that fit in the remaining
+// window. A 4 KiB boundary is always a boundary between pieces.
+pub mod SplitAccess(
+  active:U1,
+  address:U64,
+  cause:U6,
+  clock:Clock,
+  data:U64,
+  fault:U1,
+  physical:U64,
+  read:U64,
+  ready:U1,
+  reset:Reset,
+  size:U2,
+  translated:U1,
+) -> (addr:U64@[], done:U1@[], issue:U1@[], payload:U64@[], probe:U1@[], result:U64@[], virtual:U64@[], width:U2@[]) {
+  reg phase:U2:[reset_pin=reset] = 0
+  reg count:U3:[reset_pin=reset] = 0
+  reg first:U64                  = nil
+  reg next:U64                   = nil
+  reg prior:U64                  = nil
+  const length    = 1 << size
+  const boundary  = 4096 - address#[0..+12]
+  const high      = count >= boundary
+  const remaining = length - count
+  const cursor    = (address + count)#[0..+64]
+  probe   = U1(active != 0 and phase < 2)
+  virtual = if phase == 1 { ((address >> 12) + 1)#[0..+52] << 12 } else { cursor }
+  issue   = U1(active != 0 and phase == 2)
+  addr    = (if high { next } else { first }) | cursor#[0..+12]
+  width   = if cursor#[0] != 0 or remaining == 1 { 0 } elif cursor#[1] != 0 or remaining < 4 { 1 } else { 2 }
+  const stepBytes = 1 << width
+  const shift     = count << 3
+  const mask      = (1 << (stepBytes << 3)) - 1
+  payload = data >> shift
+  result  = (if count == 0 { 0 } else { prior }) | ((read & mask) << shift)#[0..+64]
+  done    = U1(issue != 0 and ready != 0 and (stepBytes == remaining or fault != 0))
+  if active == 0 or done != 0 or (probe != 0 and translated != 0 and cause != 0) {
+    phase = 0
+    count = 0
+  } elif probe != 0 and translated != 0 {
+    if phase == 0 {
+      first = physical & 0xfffffffffffff000
+      phase = if length > boundary { 1 } else { 2 }
+    } else {
+      next  = physical & 0xfffffffffffff000
+      phase = 2
+    }
+  } elif issue != 0 and ready != 0 {
+    prior = result
+    count = (count + stepBytes)#[0..+3]
+  }
+}
