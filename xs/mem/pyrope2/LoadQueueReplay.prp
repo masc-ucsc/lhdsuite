@@ -1,4 +1,4 @@
-const age  = import("ReplayAge.ReplayAge")
+const bank = import("ReplayBank.ReplayBank")
 const line = import("../../cache/pyrope2/Line")
 const cfg  = import("../../common/pyrope2/XSConfig")
 
@@ -7,6 +7,7 @@ const cfg  = import("../../common/pyrope2/XSConfig")
 // goes through queue selection. C_RAR waits for space or the load frontier.
 pub mod LoadQueueReplay<C=cfg.standard>(
   clock:Clock,
+  stalled:Unsigned(bits=C.loadQueue)=0,
   canceled:Unsigned(bits=C.loadQueue)=0,
   wake:[C.l2Banks + 1]line.Query,
   keys:[C.loads]line.Key,
@@ -41,9 +42,12 @@ pub mod LoadQueueReplay<C=cfg.standard>(
   }
   retried = if flush != 0 { 0 } else { fast & ~canceled }
   comptime const depth = (n + C.loads - 1)/C.loads
-  wire selected:Unsigned(bits=C.loads*depth) = nil
+  wire offered:Unsigned(bits=C.loads*depth) = nil
   mut dropped:Unsigned(bits=C.loads*depth) = 0
-  mut grants:Unsigned(bits=C.loads*depth)  = nil
+  mut offers:Unsigned(bits=C.loads*depth)  = 0
+  mut freed:Unsigned(bits=C.loads*depth)   = 0
+  mut live:Unsigned(bits=C.loads*depth)    = 0
+  mut waitingGrant:Unsigned(bits=C.loads)  = 0
   mut inserted:Unsigned(bits=n)            = 0
   mut eligible:Unsigned(bits=n)            = 0
   mut missed:Unsigned(bits=n)              = 0
@@ -63,14 +67,27 @@ pub mod LoadQueueReplay<C=cfg.standard>(
     for k in 0..<C.l2Banks {
       hint = hint or (wake[k].valid != 0 and wake[k].key == key)
     }
+    comptime const pos = j*depth + i/C.loads
     const grant = wake[C.l2Banks]
     const fill  = grant.valid != 0 and grant.key == key
     if flush != 0 or (left != 0 and canceled#[saved] != 0) {
       dropped#[j*depth + i/C.loads] = 1
       left                          = 0
     } elif left != 0 {
-      blocked#[saved] = 1
-      if waiting != 0 {
+      live#[pos] = 1
+      // A selected request can issue from S1. Keep its entry until
+      // the load queue grants it, excluding it from new arbitration.
+      if offered#[pos] != 0 {
+        if stalled#[saved] != 0 {
+          waitingGrant#[j] = 1
+        } else {
+          freed#[pos] = 1
+          left        = 0
+        }
+      } else {
+        blocked#[saved] = 1
+      }
+      if offered#[pos] == 0 and waiting != 0 {
         if fill or hint {
           // Selection occupies one edge after the hint match. A
           // second-beat access waits for the registered match. Without
@@ -78,12 +95,9 @@ pub mod LoadQueueReplay<C=cfg.standard>(
           left    = if hint { 1 + late } else { 2 }
           waiting = 0
         }
-      } elif rar == 0 or rarFull == 0 or firstPending == saved {
+      } elif offered#[pos] == 0 and (rar == 0 or rarFull == 0 or firstPending == saved) {
         if left == 1 {
           eligible#[i] = 1
-          if selected#[j*depth + i/C.loads] != 0 {
-            left = 0
-          }
         } else {
           wrap left -= 1
         }
@@ -105,39 +119,36 @@ pub mod LoadQueueReplay<C=cfg.standard>(
       pending#[j] = 0
     }
   }
-  // One grant per interleaved replay bank. The head and the next
-  // three LQ indices outrank the normal miss-first age selection.
+  // Interleave by load port. The bank owns age state and the S1 hold.
   for j in 0..<C.loads {
-    mut entering:Unsigned(bits=depth) = 0
-    mut head:Unsigned(bits=depth)     = 0
-    mut nearby:Unsigned(bits=depth)   = 0
-    mut urgent:Unsigned(bits=depth)   = 0
-    mut ready:Unsigned(bits=depth)    = 0
+    mut indexes:[depth]Unsigned(bits=bits)     = 0
+    mut arrivals:[C.loads]Unsigned(bits=depth) = 0
+    mut ready:Unsigned(bits=depth)             = 0
+    mut urgent:Unsigned(bits=depth)            = 0
     for r in 0..<depth {
       comptime const i = r*C.loads + j
       if i < n {
-        entering#[r] = inserted#[i]
-        ready#[r]    = eligible#[i]
-        urgent#[r]   = eligible#[i] & missed#[i]
-        head#[r]     = eligible#[i] & U1(slots[i] == firstPending)
-        const delta = (slots[i] + C.loadQueue - firstPending)%C.loadQueue
-        nearby#[r] = eligible#[i] & U1(delta < 4)
+        arrivals[j]#[r] = inserted#[i]
+        indexes[r]      = slots[i]
+        ready#[r]       = eligible#[i]
+        urgent#[r]      = missed#[i]
       }
     }
-    mut arrivals:[C.loads]Unsigned(bits=depth) = nil
-    for k in 0..<C.loads {
-      arrivals[k] = if k == j { entering } else { 0 }
-    }
-    const pick     = age<E=C.loads, N=depth>(
+    const q = bank<E=C.loads, L=C.loadQueue, N=depth, T=C.replayCooldown>(
       clock,
       reset,
       enq=arrivals,
-      deq=if flush != 0 { (1 << depth) - 1 } else { selected#[j*depth..+depth] | dropped#[j*depth..+depth] },
-      ready=if urgent != 0 { urgent } else { ready },
+      deq=(freed | dropped)#[j*depth..+depth],
+      slots=indexes,
+      first=firstPending,
+      eligible=ready,
+      urgent,
+      allocated=live#[j*depth..+depth],
+      ready=waitingGrant#[j] ^ 1,
+      kill=flush,
     )
-    const priority = if head != 0 { head } else { nearby }
-    grants#[j*depth..+depth] = if priority != 0 { priority & (-priority) } else { pick.oldest }
+    offers#[j*depth..+depth] = q.offer
   }
-  selected = grants
-  defer    = blocked
+  offered = offers
+  defer   = blocked
 }

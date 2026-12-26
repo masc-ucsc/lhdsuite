@@ -1,4 +1,5 @@
-const walk       = import("RobWalk.RobWalk")
+const walk       = import("RobWalk.Recovery")
+const vt         = import("VTypeGen")
 const robEntries = import("RobEntries.RobEntries")
 const cfg        = import("../../common/pyrope2/XSConfig")
 const compress   = import("CompressUnit.CompressUnit")
@@ -64,11 +65,16 @@ pub mod IntRob<C=cfg.standard>(
   const layout = compress<C>(valid=fire, actual=fire, simple, solo, forceSingle=U1(!C.robCompression))
   wire free:Unsigned(bits=std.clog2(C.commitWidth + 1)) = nil
   wire clear:U1                                         = nil
+  wire walkRow:Unsigned(bits=C.robBits)                 = nil
+  mut writes:Unsigned(bits=w)                         = 0
+  mut typeChanges:Unsigned(bits=w)                    = 0
   mut orderedMask:Unsigned(bits=w)                    = 0
   mut slots:Unsigned(bits=w*C.opBits)                 = 0
   mut written:Unsigned(bits=C.completions)            = 0
   mut resultsAt:Unsigned(bits=C.completions*C.opBits) = 0
   for i in 0..<w {
+    writes#[i]                    = u.renameDestination(inst=ops[i].inst, rd=ops[i].rd)
+    typeChanges#[i]               = vt.isVSet(inst=ops[i].inst.x)
     orderedMask#[i]               = U1(ops[i].unit == u.ordered or u.move(inst=ops[i].inst))
     slots#[i*C.opBits..+C.opBits] = ops[i].slot
   }
@@ -82,6 +88,11 @@ pub mod IntRob<C=cfg.standard>(
     fire,
     slots,
     probe,
+    redirect=recover,
+    kinds=layout.kinds,
+    walkRow,
+    writes,
+    typeChanges,
     written,
     results=resultsAt,
     serial=orderedMask,
@@ -165,22 +176,19 @@ pub mod IntRob<C=cfg.standard>(
   const interrupt = irq#[63] != 0 and used != 0 and issued == 0 and inFlight == 0 and poison#[start] == 0
   // Never split a serial operation that has already reached the external
   // interface. Its own completion is the next precise recovery boundary.
-  // The RAB sees destination counts on the walk data edge. A row
-  // with no destinations can finish immediately, including a lone
-  // return through x0. Otherwise drain it on the following edge.
-  reg renameWork:U1:[reset_pin=reset] = 0
-  wire drained:U1 = nil
-  const walking = walk<C>(clock, reset, clear, redirect=recover, first=banks.firstEntry, last=banks.lastEntry, rabDone=drained)
-  drained = U1(walking.valid == 0 or renameWork == 0)
-  if recover != 0 {
-    mut writes = false
-    mut passed = false
-    for i in 0..<r {
-      writes = writes or (!passed and window[i].rd != 0)
-      passed = passed or (start + i)%n == probe
-    }
-    renameWork = U1(writes or !passed)
-  }
+  // Feed the current physical row to both recovery queues. The first
+  // and last row can be partial, even when they share a bank address.
+  const walking = walk<C>(
+    clock,
+    reset,
+    clear,
+    redirect=recover,
+    first=banks.firstEntry,
+    last=banks.lastEntry,
+    writes=banks.walkWrites,
+    types=banks.walkTypes,
+  )
+  walkRow = walking.row
   const pause = walking.busy != 0 and inFlight == 0 and issued == 0
   mut select = first
   mut active = special and issued == 0 and !pause

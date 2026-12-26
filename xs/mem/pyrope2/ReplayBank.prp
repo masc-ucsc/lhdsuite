@@ -1,0 +1,56 @@
+const age = import("ReplayAge.ReplayAge")
+
+// LoadQueueReplay.scala S0 and S1, one interleaved replay bank.
+// The load frontier wins first, followed by the next three indices.
+// Outside that window, age breaks ties within the higher priority class.
+pub mod ReplayBank<N, E, L, T=12>(
+  clock:Clock,
+  reset:Reset,
+  enq:[E]Unsigned(bits=N),
+  deq:Unsigned(bits=N),
+  slots:[N]Unsigned(bits=std.clog2(L)),
+  first:Unsigned(bits=std.clog2(L)),
+  eligible:Unsigned(bits=N),
+  urgent:Unsigned(bits=N),
+  allocated:Unsigned(bits=N),
+  ready:U1,
+  kill:U1,
+) -> (advance:U1@[], chosen:Unsigned(bits=N)@[], cold:U4@[], offer:Unsigned(bits=N)@[], valid:U1@[]) {
+  cassert(T > 0 and T < 16)
+  mut head:Unsigned(bits=N)   = 0
+  mut nearby:Unsigned(bits=N) = 0
+  for i in 0..<N {
+    head#[i] = eligible#[i] & U1(slots[i] == first)
+    const delta = (slots[i] + L - first)%L
+    nearby#[i] = eligible#[i] & U1(delta < 4)
+  }
+  const high     = urgent & eligible
+  const pick     = age<E=E, N=N>(clock, reset, enq, deq, ready=if high != 0 { high } else { eligible })
+  const priority = if head != 0 { head } else { nearby }
+  const winner   = if priority != 0 { priority & (-priority) } else { pick.oldest }
+
+  // A canceled S1 frees the register even during the cooldown interval.
+  reg held:Unsigned(bits=N)        = nil
+  reg pending:U1:[reset_pin=reset] = 0
+  reg last:U1:[reset_pin=reset]    = 0
+  reg counter:U4:[reset_pin=reset] = 0
+  const gone = U1((held & ~allocated) != 0)
+  valid = pending & (gone ^ 1) & (kill ^ 1)
+  offer = if valid != 0 { held } else { 0 }
+  const fire = valid & ready
+  advance = U1(counter < T and (pending == 0 or fire != 0)) | gone | (pending & kill)
+  chosen  = if advance != 0 { winner } else { 0 }
+  if advance != 0 {
+    held    = winner
+    pending = U1(winner != 0)
+  } elif fire != 0 {
+    pending = 0
+  }
+  cold = counter
+  if (last & fire) != 0 or counter >= T {
+    wrap counter += 1
+  } else {
+    counter = 0
+  }
+  last = fire
+}

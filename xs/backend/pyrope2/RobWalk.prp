@@ -19,30 +19,84 @@ pub mod RobWalk<C=cfg.standard>(
   redirect:U1,
   reset:Reset,
   vtypeDone:U1=1,
-) -> (busy:U1@[], row:Unsigned(bits=C.robBits)@[], valid:U1@[]) {
+) -> (busy:U1@[], lanes:Unsigned(bits=C.commitWidth)@[], row:Unsigned(bits=C.robBits)@[], valid:U1@[]) {
   comptime const w = C.commitWidth
   comptime const n = C.robSize/w
-  reg walking:U1:[reset_pin=reset]    = 0
-  reg prior:U1:[reset_pin=reset]      = 0
-  reg finished:U1:[reset_pin=reset]   = 0
-  reg cursor:Unsigned(bits=C.robBits) = nil
-  reg limit:Unsigned(bits=C.robBits)  = nil
-  row  = cursor
+  // A full walk may revisit the starting row after wrapping, with
+  // different valid lanes. Preserve the lap until the comparison.
+  comptime const bits = std.clog2(2*n)
+  reg walking:U1:[reset_pin=reset]          = 0
+  reg prior:U1:[reset_pin=reset]            = 0
+  reg finished:U1:[reset_pin=reset]         = 0
+  reg lower:Unsigned(bits=std.clog2(w + 1)) = nil
+  reg upper:Unsigned(bits=std.clog2(w + 1)) = nil
+  reg cursor:Unsigned(bits=bits)            = nil
+  reg limit:Unsigned(bits=bits)             = nil
+  row  = cursor%n
   busy = walking | redirect
 
   // walkPtrTrue advances on the address edge. Its limit test is
   // already true while the final row is being consumed.
   const past    = finished | (U1(cursor == limit) & (prior ^ 1))
   const stepper = control(active=walking, past, prior, rabDone, redirect, vtypeDone)
-  valid   = stepper.canWalk & (finished ^ 1)
+  valid = stepper.canWalk & (finished ^ 1)
+  for i in 0..<w {
+    lanes#[i] = valid & U1(i >= lower and (cursor != limit or i <= upper))
+  }
   walking = stepper.next & (clear ^ 1)
   prior   = redirect & (clear ^ 1)
   if redirect != 0 {
+    lower    = first%w
+    upper    = last%w
     cursor   = first/w
-    limit    = last/w
+    limit    = last/w + (if last < first { n } else { 0 })
     finished = 0
   } elif valid != 0 {
+    lower    = 0
     finished = U1(cursor == limit)
-    cursor   = (cursor + 1)%n
+    wrap cursor += 1
   }
+}
+
+// RenameBuffer and VTypeBuffer acknowledge a walk from the next
+// pending count. A new group is available for draining one cycle later.
+mod WalkQueue<N, W, In>(added:Unsigned(bits=In), clock:Clock, discard:U1, reset:Reset) -> (done:U1@[]) {
+  comptime const bits = std.clog2(N)
+  reg pending:Unsigned(bits=bits):[reset_pin=reset] = 0
+  const left = if pending > W { pending - W } else { 0 }
+  const next = (left + added)#[0..<bits]
+  done    = U1(next == 0)
+  pending = if discard != 0 { 0 } else { next }
+}
+
+pub mod Recovery<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  clear:U1,
+  redirect:U1,
+  first:Unsigned(bits=C.robBits),
+  last:Unsigned(bits=C.robBits),
+  writes:[C.commitWidth]Unsigned(bits=std.clog2(C.renameWidth + 1)),
+  types:Unsigned(bits=C.commitWidth),
+) -> (busy:U1@[], lanes:Unsigned(bits=C.commitWidth)@[], row:Unsigned(bits=C.robBits)@[], valid:U1@[]) {
+  comptime const bits      = std.clog2(C.commitWidth*C.renameWidth + 1)
+  comptime const countBits = std.clog2(C.commitWidth + 1)
+  wire rabDone:U1   = nil
+  wire vtypeDone:U1 = nil
+  const walk = RobWalk<C>(clear, clock, first, last, rabDone, redirect, reset, vtypeDone)
+  busy  = walk.busy
+  row   = walk.row
+  valid = walk.valid
+  lanes = walk.lanes
+  mut dest:Unsigned(bits=bits)         = 0
+  mut changes:Unsigned(bits=countBits) = 0
+  for i in 0..<C.commitWidth {
+    if walk.lanes#[i] != 0 {
+      dest    += writes[i]
+      changes += types#[i]
+    }
+  }
+  const discard = clear | redirect
+  rabDone   = WalkQueue<In=bits, N=C.rabSize, W=C.rabWidth>(added=dest, clock, discard, reset).done
+  vtypeDone = WalkQueue<In=countBits, N=(C.vtypeBufferSize + 1), W=C.rabWidth>(added=changes, clock, discard, reset).done
 }
