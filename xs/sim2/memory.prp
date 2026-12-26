@@ -15,9 +15,21 @@ pub mod memory(
   active:U1,
   store:U1,
   probe:U1,
+  blocked:U1=0,
   pair:U1,
   parallel:U1,
-) -> (both:U2@[], copy:U64@[], data:U64@[], e:hier.Events@[], hit:U1@[], install:U1@[], readback:U64@[], ready:U1@[]) {
+) -> (
+  accept:U1@[],
+  both:U2@[],
+  copy:U64@[],
+  data:U64@[],
+  e:hier.Events@[],
+  hit:U1@[],
+  install:U1@[],
+  readback:U64@[],
+  ready:U1@[],
+  sent:U1@[],
+) {
   const C                  = cfg.params(
     sets=8,
     ways=2,
@@ -59,7 +71,12 @@ pub mod memory(
     enable=1,
     injectFault=0,
     probe=snoop,
+    probeEnable=blocked ^ 1,
   )
+  reg hand:U2:[reset_pin=reset] = 0
+  accept   = hand#[0]
+  sent     = hand#[1]
+  hand     = (system.probeDone << 1) | system.probeReady
   ready    = system.commit.ready
   data     = system.commit.data
   readback = system.readback
@@ -77,7 +94,7 @@ pub mod memory(
 }
 test memory.dirty {
   mut d = memory
-  tick 24 {
+  tick 25 {
     d.reset    = clock == 0
     d.run      = U1(clock >= 2)
     d.load     = U1(clock == 1)
@@ -106,9 +123,12 @@ test memory.dirty {
       assert(d.ready == 1 and d.data == 77)
     }
     if clock == 22 {
-      assert(d.hit == 1 and d.copy == 77)
+      assert(d.hit == 0)
     }
     if clock == 23 {
+      assert(d.hit == 1 and d.copy == 77)
+    }
+    if clock == 24 {
       assert(d.readback == 77)
     }
   }
@@ -191,4 +211,30 @@ test memory.parallelReads {
     }
   }
   assert(seen and joined)
+}
+
+// Fill one slice under backpressure, then enqueue on the other slice.
+// All five tasks share one snoop port. The first dequeue takes place
+// while the first slice is still reporting full.
+test memory.probes {
+  mut d = memory
+  tick 13 {
+    d.reset    = clock == 0
+    d.run      = 1
+    d.load     = 0
+    d.slot     = 0
+    d.word     = 0
+    d.address  = if clock == 6 { 0x80000440 } else { 0x80000400 }
+    d.active   = 0
+    d.store    = 0
+    d.probe    = U1(clock >= 1 and clock <= 6)
+    d.blocked  = U1(clock < 7)
+    d.pair     = 0
+    d.parallel = 0
+    step
+    if clock >= 1 and clock <= 7 {
+      assert(d.accept == U1(clock != 5 and clock != 7))
+    }
+    assert(d.sent == U1(clock >= 7 and clock < 12))
+  }
 }

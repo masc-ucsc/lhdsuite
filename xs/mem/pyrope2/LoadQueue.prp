@@ -39,6 +39,7 @@ pub mod LoadQueue<C=cfg.standard>(
   wake:[C.l2Banks + 1]line.Query,
   busy:Unsigned(bits=C.intPregs),
   clock:Clock,
+  cut:u.Cut<C>=(head=0, slot=0, valid=0),
   decode:[C.decodeWidth]Unsigned(bits=std.clog2(C.waitTableSize)),
   enable:Unsigned(bits=C.decodeWidth),
   fire:Unsigned(bits=C.renameWidth),
@@ -130,7 +131,13 @@ pub mod LoadQueue<C=cfg.standard>(
     }
     const dependent = waiting#[i] != 0 and unresolved#[op.store] != 0
     waitingNext#[i] = U1(dependent)
-    if !dependent and ready#[i] != 0 and defer#[i] == 0 and busy#[op.base] == 0 and op.barrier == served and rank < best[j] {
+    if u.squash<C>(cut, slot=op.slot).kill == 0
+      and !dependent
+      and ready#[i] != 0
+      and defer#[i] == 0
+      and busy#[op.base] == 0
+      and op.barrier == served
+      and rank < best[j] {
       best[j] = rank
       pick[j] = i
     }
@@ -158,7 +165,7 @@ pub mod LoadQueue<C=cfg.standard>(
     tags[j] = (slot=candidate.slot, tag=candidate.base, valid=U1(request))
     reg selected:Unsigned(bits=b)     = nil
     reg accepted:U1:[reset_pin=reset] = 0
-    const launch       = accepted != 0
+    const launch       = accepted != 0 and u.squash<C>(cut, slot=queue[selected%n].slot).kill == 0
     const currentIndex = selected
     const incoming     = queue[currentIndex%n]
     if request and grant#[j] != 0 {
@@ -173,14 +180,14 @@ pub mod LoadQueue<C=cfg.standard>(
     const early    = if d == 1 { launchAddress } else { address[s1] }
     const lookupOp = if d == 1 { incoming } else { queue[stageIdx[s1]%n] }
     sample[j] = (
-      valid=if d == 1 { U1(launch) } else { valid#[s1] },
+      valid=if d == 1 { U1(launch) } else { valid#[s1] & (u.squash<C>(cut, slot=lookupOp.slot).kill ^ 1) },
       address=early,
       size=lookupOp.x#[12..+2],
       age=order.distance<C>(head, slot=lookupOp.slot),
       covered=0,
     )
     lookup[j] = (slot=lookupOp.slot, word=early#[3..+61], mask=order.bytes(address=early, size=lookupOp.x#[12..+2]))
-    const active               = valid#[d - 1] != 0
+    const active               = valid#[d - 1] != 0 and u.squash<C>(cut, slot=queue[stageIdx[d - 1]%n].slot).kill == 0
     const index                = stageIdx[d - 1]
     const addr                 = address[d - 1]
     const op                   = queue[index%n]

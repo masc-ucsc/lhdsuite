@@ -3,11 +3,19 @@ const ptw  = import("PageWalk.PageWalk")
 const prep = import("TlbRequest")
 const prot = import("Protection")
 
-// Cache a checked 4 KiB translation. Root tags include ASID and VMID.
+// Cache a checked leaf translation. Root tags include ASID and VMID.
 // Distinct access types and permission contexts cannot reuse the entry.
-pub type Key = (vpn:U52, root:U64, second:U64, mode:U2, sum:U1, mxr:U1, guestMxr:U1, hlvx:U1)
+pub type Key = (vpn:U52, root:U64, second:U64, mode:U2, sum:U1, mxr:U1, guestMxr:U1, hlvx:U1, pbmte:U1, guestPbmte:U1)
 
-pub mod Entries<N>(clock:Clock, flush:U1, key:Key, page:U52, refill:U1, reset:Reset) -> (hit:U1@[], ppn:U52@[]) {
+// TLBFA uses the request VPN for bits below a superpage leaf.
+// A normal page has one valid sector here. A NAPOT leaf covers 16.
+pub comb leaf(page:U52, span:U3, tag:U52, vpn:U52) -> (matched:U1, ppn:U52) {
+  const mask:U52 = if span == 4 { 0x7ffffff } elif span == 3 { 0x3ffff } elif span == 2 { 0x1ff } elif span == 1 { 15 } else { 0 }
+  matched = U1((vpn | mask) == (tag | mask))
+  ppn     = (page & (~mask)#[0..+52]) | (vpn & mask)
+}
+
+pub mod Entries<N>(clock:Clock, flush:U1, key:Key, page:U52, refill:U1, reset:Reset, span:U3) -> (hit:U1@[], ppn:U52@[]) {
   cassert(N >= 2)
   reg victim:Unsigned(bits=std.clog2(N)):[reset_pin=reset] = 0
   hit = 0
@@ -16,8 +24,12 @@ pub mod Entries<N>(clock:Clock, flush:U1, key:Key, page:U52, refill:U1, reset:Re
     reg present:U1:[reset_pin=reset] = 0
     reg tag:Key                      = nil
     reg value:U52                    = nil
+    reg extent:U3                    = nil
+    const found = leaf(page=value, span=extent, tag=tag.vpn, vpn=key.vpn)
     if present != 0
-      and tag.vpn == key.vpn
+      and found.matched != 0
+      and tag.pbmte == key.pbmte
+      and tag.guestPbmte == key.guestPbmte
       and tag.root == key.root
       and tag.second == key.second
       and tag.mode == key.mode
@@ -26,13 +38,14 @@ pub mod Entries<N>(clock:Clock, flush:U1, key:Key, page:U52, refill:U1, reset:Re
       and tag.guestMxr == key.guestMxr
       and tag.hlvx == key.hlvx {
       hit = 1
-      ppn = value
+      ppn = found.ppn
     }
     if flush != 0 {
       present = 0
     } elif refill != 0 and victim == i {
       present = 1
       tag     = key
+      extent  = span
       value   = page
     }
   }
@@ -78,18 +91,19 @@ pub mod Translation<C=cfg.standard, fetch=false>(
     vsatp=satp#[60..+4],
     hgatp=hgatp#[60..+4],
   )
-  const key:Key = (vpn=addr#[12..+52], root=satp, second=hgatp, mode, sum, mxr, guestMxr, hlvx)
+  const key:Key = (vpn=addr#[12..+52], root=satp, second=hgatp, mode, sum, mxr, guestMxr, hlvx, pbmte, guestPbmte)
   wire refill:U1 = nil
+  wire span:U3   = nil
   wire page:U52  = nil
   mut cached:U52 = 0
   hit = 0
   if fetch {
-    const i = Entries<N=C.itlbWays>(clock, flush, key, page, refill, reset)
+    const i = Entries<N=C.itlbWays>(clock, flush, key, page, refill, reset, span)
     hit    = i.hit
     cached = i.ppn
   } else {
-    const ld = Entries<N=C.ldtlbWays>(clock, flush, key, page, refill=refill & U1(cmd == 0), reset)
-    const st = Entries<N=C.sttlbWays>(clock, flush, key, page, refill=refill & U1(cmd == 1), reset)
+    const ld = Entries<N=C.ldtlbWays>(clock, flush, key, page, refill=refill & U1(cmd == 0), reset, span)
+    const st = Entries<N=C.sttlbWays>(clock, flush, key, page, refill=refill & U1(cmd == 1), reset, span)
     hit    = if cmd == 2 { 0 } elif cmd == 1 { st.hit } else { ld.hit }
     cached = if cmd == 1 { st.ppn } else { ld.ppn }
   }
@@ -132,5 +146,6 @@ pub mod Translation<C=cfg.standard, fetch=false>(
     else { 0 }
   gpa    = if pre.gpf != 0 { addr } elif walking { walk.gpa } else { 0 }
   refill = U1(walking and walk.done != 0 and cause == 0)
+  span   = walk.span
   page   = walk.physical#[12..+52]
 }

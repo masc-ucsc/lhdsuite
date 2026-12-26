@@ -5,7 +5,6 @@ const ctrl  = import("FtqControl.FtqControl")
 const cfg   = import("../../common/pyrope2/XSConfig")
 const b     = import("Bpu")
 const micro = import("MicroBtb")
-const pd    = import("PreDecode")
 const u     = import("../../backend/pyrope2/IntUop")
 const ib    = import("IBuffer")
 
@@ -28,8 +27,8 @@ pub type Packet<C> = (start:U64, data:Unsigned(bits=16*C.halfwords), faults:Mask
 pub type Bundle<C> = (first:Packet<C>, second:Packet<C>, pair:U1, size:ib.Size<C>)
 
 // Tail publishes a confirmed S3 packet. The IFU can bypass an empty queue
-// or consume a saved response after a stall. Retain prediction metadata
-// until the entire retiring prefix has trained, one CFI per cycle.
+// or consume a saved response after a stall. Commit releases FTQ space
+// independently of predictor training (Ftq.scala).
 pub mod WideFtq<C=cfg.standard>(
   at2:Ptr<C>,
   at3:Ptr<C>,
@@ -71,22 +70,15 @@ pub mod WideFtq<C=cfg.standard>(
   reg responses:[n]Packet<C>                 = nil
   reg tail:Ptr<C>:[reset_pin=reset]          = 0
   reg committed:Ptr<C>:[reset_pin=reset]     = 0
-  reg head:Ptr<C>:[reset_pin=reset]          = 0
   reg partial:U1:[reset_pin=reset]           = 0
   reg limit:b.Position<C>:[reset_pin=reset]  = 0
-  reg skip:Mask<C>:[reset_pin=reset]         = 0
   reg history:b.History<C>:[reset_pin=reset] = 0
-  const used = (tail - head)#[0..<C.ftqBits]
-  space     = U1(used < n)
-  occupancy = used
   // An FTQ entry stays live through retirement. Decode can use its
   // original target even when the IFU bypassed response storage.
   for i in 0..<C.decodeWidth {
     const index = decodeTags#[i*C.ftqBits..+C.ftqBits]
     targets[i] = entries[index%n].branch.target
   }
-  // EXU/IFU resolutions have priority. Keep a per-position receipt so
-  // retirement supplies only missing events (e.g. a full resolve queue).
   const events = rt<C>(
     clock,
     reset,
@@ -95,57 +87,27 @@ pub mod WideFtq<C=cfg.standard>(
     enqueue=push,
     repair=meta.miss,
     tail,
-    head,
     redirect=flush,
     cut=if progress.valid != 0 { progress.tag } else { committed },
     hold,
   )
-  reg receipts:[n]Mask<C> = nil
-  const fresh     = events.out.valid != 0 and receipts[events.tag%n]#[events.out.position] == 0
-  const confirmed = entries[events.tag%n]
-  const item      = entries[head%n]
-  const last      = item.branch
-  const pending   = item.conditional & (~skip)#[0..<C.halfwords]
-  mut pos = last.position
-  for i in 0..<C.halfwords {
-    comptime const j = C.halfwords - 1 - i
-    if pending#[j] != 0 {
-      pos = j
-    }
-  }
-  const isTaken                = last.taken != 0 and pos == last.position
-  const active                 = head != committed
-  const more                   = (pending >> (pos + 1)) != 0 or (last.taken != 0 and !isTaken)
-  const branch:micro.Update<C> = (
-    attr=if isTaken { last.attr } else { pd.conditional },
-    position=pos,
-    start=last.start,
-    taken=U1(isTaken),
-    target=last.target,
-    valid=U1(active and (pending != 0 or isTaken)),
-  )
-  const prior                  = if fresh { confirmed } else { item }
-  const location               = if fresh { events.out.position } else { pos }
-  mut fallback = branch
-  fallback.valid = branch.valid & (receipts[head%n]#[pos] ^ 1)
-  train          = (
+  // Snapshot metadata before the FTQ slot can be reused. Resolutions
+  // are the sole source of training, including direct IFU repairs.
+  reg prior:Meta<C> = nil
+  const location = events.out.position
+  train = (
     base=prior.base#[location],
-    branch=if fresh { events.out } else { fallback },
+    branch=events.out,
     history=prior.history,
     hit=prior.matches#[location],
     lookup=prior.banks,
-    miss=if fresh { events.miss } else { U1(item.miss != 0 and last.position == pos) },
+    miss=events.miss,
     strong=prior.strong#[location],
   )
-  if active and hold == 0 and (!fresh or fallback.valid == 0) {
-    if more {
-      skip#[pos] = 1
-    } else {
-      skip = 0
-      wrap head += 1
-    }
-  }
 
+  if events.capture != 0 {
+    prior = entries[events.index%n]
+  }
   // A redirect can retire a partial packet, or follow an earlier partial
   // retirement (trap/replay). Remove all unretired branches in that packet.
   const retired                     = progress.valid != 0
@@ -208,6 +170,9 @@ pub mod WideFtq<C=cfg.standard>(
     flush,
     restart,
   )
+  const used     = (tail - pointers.head)#[0..<C.ftqBits]
+  space        = U1(used < n)
+  occupancy    = used
   next         = pointers.next
   predictReady = pointers.space
   canPredict   = pointers.canPredict
@@ -278,11 +243,5 @@ pub mod WideFtq<C=cfg.standard>(
       }
       wrap tail += 1
     }
-  }
-  if fresh and hold == 0 {
-    receipts[events.tag%n]#[events.out.position] = 1
-  }
-  if push != 0 {
-    receipts[tail%n] = 0
   }
 }

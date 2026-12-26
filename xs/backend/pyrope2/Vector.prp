@@ -153,7 +153,8 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const fold        = reduction or scan or compress
   const compareMask = op == 0x57 and !mv and !floating and fn >= 24 and fn <= 31
   const predicate   = maskF or prefix or compareMask or bitOp
-  const parallel    = vid or compareMask or divide or merge or reduction
+  const packedF     = floating and (fn == 4 or fn == 6 or (fn >= 8 and fn <= 10) or (fn == 19 and vs1 == 16))
+  const parallel    = packedF or vid or compareMask or divide or merge or reduction
   const maskBit     = regs[0]#[index#[0..<std.clog2(C.vlen)]]
   const enabled     = vm != 0 or maskBit != 0 or merge or mergeF
   const single      = fromInt or toInt or moveF
@@ -249,7 +250,20 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     vm,
   )
   const unit     = division<V=C.vlen>(clock, reset, sew, active=U1(startDiv), sign=fn#[0], flush=U1(!startDiv), a=regs[left.row], b=moved.operand)
-  const computed = if merge { moved.result } elif fn#[1] != 0 { unit.remainder } else { unit.quotient }
+  const boxed    = vfp.scalar(raw=scalar, sew)
+  const packed   = vfp.vector<V=C.vlen>(
+    a=regs[left.row],
+    b=regs[right.row],
+    broadcast=U1(vf),
+    scalar=boxed,
+    mask=regs[0],
+    vm,
+    index=index,
+    length=length,
+    sew,
+    fn,
+  )
+  const computed = if packedF { packed.data } elif merge { moved.result } elif fn#[1] != 0 { unit.remainder } else { unit.quotient }
   const progress = issue and (!startDiv or unit.done != 0) and (!needs or shorten or (memReady != 0 and memFault == 0))
   const advance  = !needs or shorten or field == access.last
   const group    = indices<C>(vid=U1(vid), computed, index, length, sew, vm=vm | U1(merge), vta=kind#[6], vma=kind#[7], mask=regs[0], prior)
@@ -306,7 +320,6 @@ pub mod Vector<C=cfg.standard, buffered=false>(
 
   const reduced = reduce<C>(data=regs[left.row], seed=operand, fn=fn#[0..+3], index, length, mask=regs[0], prior, sew, vm, vta=kind#[6])
   // Element-serial operations leave masked and tail lanes undisturbed.
-  const boxed    = vfp.scalar(raw=scalar, sew)
   const operandF = if foldF and index != 0 { accum } elif vf { boxed } else { second }
   const fl       = vfp.execute(first, second=operandF, previous, sew, fn, sub=vs1, frm)
   const fpResult = if slideF { if move.insert { boxed } else { first } }
@@ -316,7 +329,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     else { fl.data }
   reg accrued:U5:[reset_pin=reset] = 0
   const raise  = progress and floating and enabled and body and !mergeF and !moveF and !slideF
-  const status = (if index == 0 { 0 } else { accrued }) | (if raise { fl.flags } else { 0 })
+  const status = (if index == 0 { 0 } else { accrued }) | (if packedF and progress and body { packed.flags } elif raise { fl.flags } else { 0 })
   flags   = if done != 0 and floating { status } else { 0 }
   fpWrite = U1(moveF and !vf)
   if progress and floating {

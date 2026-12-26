@@ -74,3 +74,48 @@ test cacheTiming.stages {
     }
   }
 }
+
+// A preview at +24 only reads bytes 64..87 from line one. A redirect
+// to +64 needs all eight banks even when both line tags are hits.
+pub mod previewWindow(
+  clock:Clock,
+  reset:Reset,
+  run:U1,
+  install:U1,
+  second:U1,
+  redirect:U1,
+  align:U1,
+) -> (bytes:U7@[], last:U16@[], ready:U1@[]) {
+  const C               = cfg.params(iSets=8, prefetch=false)
+  const fill:line.Block = (bits=if second != 0 { 0xabcd << 496 } else { 0x1234 << 496 }, corrupt=0, key=(C.resetVector >> 6) + second, valid=install)
+  mut predicted:[2]line.Query = nil
+  predicted[0] = line.idle
+  predicted[1] = line.idle
+  const pc = C.resetVector + if redirect != 0 { 64 } else { 24 }
+  const i  = instruction<C>(predicted, clock, reset, run, drop=line.idle, fill, pc, preview=if align != 0 { pc } else { C.resetVector + 24 }, lookahead=1)
+  ready = i.ready
+  bytes = i.available
+  last  = i.packet#[496..+16]
+}
+
+test previewWindow.redirect {
+  mut d = previewWindow
+  tick 9 {
+    d.reset    = clock == 0
+    d.install  = U1(clock == 2 or clock == 3)
+    d.second   = U1(clock == 3)
+    d.run      = U1(clock >= 4)
+    d.redirect = U1(clock >= 6)
+    d.align    = U1(clock >= 7)
+    step
+    if clock == 5 {
+      assert(d.ready == 1 and d.bytes == 40)
+    }
+    if clock == 6 {
+      assert(d.ready == 0)
+    }
+    if clock == 7 {
+      assert(d.ready == 1 and d.bytes == 64 and d.last == 0xabcd)
+    }
+  }
+}

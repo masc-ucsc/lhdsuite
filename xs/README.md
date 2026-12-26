@@ -32,7 +32,7 @@ Start with [XSConfig](common/pyrope2/XSConfig.prp). The `standard` profile uses 
 * S2 checks both half-blocks in [MainBtb](frontend/pyrope2/MainBtb.prp) and applies the longest matching TAGE history to each conditional. The default has 8,192 entries, four ways, four internal banks per alignment bank and 32 victim entries. The address includes the internal bank. The storage uses logical rows with independent update access. S2 can change the selected branch or direction.
 * S3 checks the final direction and target, including the alternate provider, direct jumps and return stack. [Tage](frontend/pyrope2/Tage.prp) defaults to eight two-way tables with 4,096 entries each and 4, 9, 17, 29, 56, 109, 211 and 397 bits of path history. Training requires a conditional main BTB hit. A conflicting prediction read holds misprediction training. [XSConfig](common/pyrope2/XSConfig.prp) exposes table geometry, tag and target widths, history lengths, counter widths, replacement and enable settings. Each enabled TAGE table uses the same geometry.
 
-[FtqControl](frontend/pyrope2/FtqControl.prp) reserves S1 slots and rewinds younger reservations on S2 and S3 overrides. The defaults allow 64 slots, 32 ahead of fetch and eight consecutive training stalls. [Ftq](frontend/pyrope2/WideFtq.prp) retains packet responses during backpressure and saves prediction-time history and branch positions. The IBuffer and ROB carry a wrapping tag. At retirement a redirect repairs the last packet, drops its unretired suffix and restores history. Branch execution and direct-jump repair feed [ResolveTrain](frontend/pyrope2/ResolveTrain.prp). It groups simultaneous resolutions by FTQ tag, removes positions younger than the first miss and drains the row in position order. A bitmap suppresses duplicate retirement updates and retirement supplies any missing positions. [The directed test](sim2/ftq.prp) exercises backpressure, full capacity, recovery following partial retirement, and an earlier taken branch.
+[FtqControl](frontend/pyrope2/FtqControl.prp) reserves S1 slots and rewinds younger reservations on S2 and S3 overrides. The defaults allow 64 slots, 32 ahead of fetch and eight consecutive training stalls. [Ftq](frontend/pyrope2/WideFtq.prp) retains packet responses during backpressure and saves prediction-time history and branch positions. The IBuffer and ROB carry a wrapping tag. At retirement a redirect repairs the last packet, drops its unretired suffix and restores history. Branch execution and direct-jump repair feed [ResolveTrain](frontend/pyrope2/ResolveTrain.prp). It groups simultaneous resolutions by FTQ tag, removes positions younger than the first miss and drains the row in position order. The train port snapshots the prediction metadata before slot reuse. Commit frees the slot independently of training. A redirect suppresses younger rows and preserves older stalled updates. [The directed test](sim2/ftq.prp) exercises backpressure, full capacity, recovery following partial retirement, and an earlier taken branch.
 
 [PredictionQueue](frontend/pyrope2/PredictionQueue.prp) advances the branch predictor and the prefetch pointer independently of demand bytes. It saves the early and late candidates, including the TAGE decisions. The next lookup uses the final candidate or a page-clipped fall-through. Each decode window consumes only its portion of the saved prediction. An empty queue bypasses a new prediction directly to the IFU. Corrections restore the path and discard younger predictions. The model computes the three candidates together and verifies them over three stages. It still lacks independent cycle-by-cycle BPU overrides ahead of the IFU and a speculative return stack for those requests.
 
@@ -650,9 +650,11 @@ Verilator comparisons covered 32,768 replacement cycles and 16,380
 probe cycles. LHD simulation checks two, four and eight ways and
 probe blocking behind a grant.
 
-These proofs cover the substitutions listed above. The standalone
-WideSystem still has its own L2 path without SourceB. Whole-cache
-equivalence for that design and matching core IPC remain open.
+These proofs cover the substitutions listed above. WideSystem now routes external probes through one SourceB queue per
+slice, blocking probes behind a matching grant. The queues share an
+L1 port with fixed bank priority and wait for the store buffer to drain.
+The integrated path still uses write-through stores. Dirty ownership,
+complete coherence traffic and end-to-end timing remain open.
 
 
 ### L2 arbitration, replay and recovery
@@ -1083,10 +1085,12 @@ python3 -B programs/assemble.py --qemu
   Each row groups a funct6, unary subopcode and SEW in bits.
 
 The core has separate instruction and data walkers sharing a memory port.
-The instruction, load and store TLBs cache checked 4 KiB subpages and
-invalidate conservatively. Work remains on the shared L2 TLB, concurrent
+The instruction, load and store TLBs cache the leaf extent from 4 KiB
+through 512 GiB, including 64 KiB NAPOT. Nested lookups use the smaller
+extent. Each hit rechecks physical protection. Invalidation is conservative. Work remains on the shared L2 TLB, concurrent
 walks, page memory types, full interrupt routing and OS bring-up.
-Vector FP executes by element, including serial reductions. Issue timing,
+Vector FP min/max, sign injection and classification operate in parallel
+on 64-bit slices. Other arithmetic and reductions execute by element. Issue timing,
 unordered reduction order and back-to-back vector dependencies still
 need comparison. The block checks do not establish whole-core equivalence.
 
@@ -1097,3 +1101,38 @@ multiple-output assertion at cycle 8296 or vfmask for the vector register
 v2 mismatch with NEMU at cycle 8289. Both pass the Pyrope signature
 checks and the QEMU user-mode signature checks at VLEN 128 and 256.
 Neither is counted as a successful stock run.
+
+## Recovery and execution checks
+
+[Retirement traces](sim2/ipc/recovery.csv) and [opaque-memory synthesis](sim2/reference/asap7/recovery.csv)
+cover the integrated partial core. After an EXU redirect the integer,
+floating-point and memory queues suppress younger issue by circular ROB
+age. The oldest redirect remains in force through the retirement flush.
+Already executing FP operations and the full rename recovery walk still
+need comparison. Link-producing jumps share a resolution port with the
+branch unit.
+
+Run the [RTL comparisons](sim2/reference/recovery-lec.csv) with the
+unmodified DefaultConfig split RTL and a fresh work directory.
+
+```sh
+python3 -B sim2/reference/recovery_lec.py "$work/recovery" --rtl "$rtl"
+python3 -B sim2/reference/vector_float_lec.py "$work/vfloat" --rtl "$rtl"
+```
+
+* Release and TrainGate compare FTQ commit and training handshakes.
+* Cancel checks LoadUnitS1 age ordering with head-relative wrap,
+  an exclusive cut and delayed redirects disabled.
+* Leaf checks isolated TLBFA tag and PPN selection. It excludes refill
+  arbitration, address-space permissions and invalidation.
+* InterruptGate checks the registered M, HS and VS gates through ten
+  cycles with symbolic candidate IDs. Interrupt ranking and AIA remain
+  separate issues.
+* VectorFloatMisc compares the actual packed slices and byte flags
+  for 16, 32 and 64-bit elements. [packedFloat](sim2/packedFloat.prp)
+  checks exception masking across vstart, mask bits and the tail.
+
+[cacheTiming](sim2/cacheTiming.prp) exercises an I-cache redirect while
+the read banks still contain a partial next line. [memory](sim2/memory.prp)
+fills a blocked SourceB queue, sends a request to another slice and
+checks all five transfers on the shared port.

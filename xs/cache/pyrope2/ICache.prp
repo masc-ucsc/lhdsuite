@@ -37,16 +37,17 @@ pub mod ICache<C=cfg.standard, words=512>(
   comptime const base  = C.resetVector >> 6
   comptime const limit = base + words/8
   cassert(width <= 64 and C.icacheBytes == 64)
-  const ip    = (pc - C.resetVector)#[0..+64]
-  const valid = ip < words*8
-  const key   = pc#[6..+58]
-  const other = (key + 1)#[0..+58]
-  const cross = pc#[0..+6] + width > 64 and other < limit and (pageBounded == 0 or pc#[6..+6] != 63)
+  const ip        = (pc - C.resetVector)#[0..+64]
+  const valid     = ip < words*8
+  const key       = pc#[6..+58]
+  const other     = (key + 1)#[0..+58]
+  const spanBytes = width - pc%C.halfwords
+  const cross     = pc#[0..+6] + spanBytes > 64 and other < limit and (pageBounded == 0 or pc#[6..+6] != 63)
   // At S0 issue one read per bank, wrapping at the requested bank
   // into the next line. S1 may reuse that window for a new PC only
   // when every requested bank came from the right line.
   comptime const bankBytes = 64/C.iBanks
-  comptime const double    = width + bankBytes > 65
+  comptime const double    = C.halfwords < bankBytes and width + bankBytes > 65
   reg pipeline:[C.iCycles]U64                           = nil
   reg active:Unsigned(bits=C.iCycles):[reset_pin=reset] = 0
   const issue    = if lookahead != 0 { preview } else { pc }
@@ -55,7 +56,9 @@ pub mod ICache<C=cfg.standard, words=512>(
   const start    = if double { 0 } else { prior#[0..+6]/bankBytes*bankBytes }
   const span     = if double { 128 } else { 64 }
   const distance = (pc - prior + prior#[0..+6] - start)#[0..+64]
-  const covered  = distance < span and distance + width <= span
+  // The physical window wraps at the first bank of the S0 request.
+  // Reuse it only when every byte through the aligned FTQ end is present.
+  const covered = distance < span and distance + spanBytes <= span
   // Preview may stage the next address during a redirect. Only the FTQ
   // can qualify a returned window for a demand hit or a miss.
   const demand = run & fetchValid
@@ -86,7 +89,7 @@ pub mod ICache<C=cfg.standard, words=512>(
   for i in 0..<2 {
     reg pending:line.Query:[reset_pin=reset] = (key=0, valid=0)
     const address = ((readPC >> 6) + i)#[0..+58]
-    const need    = i == 0 or readPC#[0..+6] + width > 64
+    const need    = i == 0 or readPC#[0..+6] + width - readPC%C.halfwords > 64
     const held    = pending.valid != 0 and pending.key == address and cancel == 0
     early[i] = (address=address << 6, age=0, covered=0, size=0, valid=U1(need and !held))
     if drop.valid != 0 and drop.key == read[i].key and read[i].valid != 0 {
@@ -192,7 +195,7 @@ pub mod ICache<C=cfg.standard, words=512>(
   }
   fetchWays = (tags.otherWay << w) | tags.hitWay
   packet    = (window >> ((offset%bankBytes) << 3))#[0..+(width*8)]
-  available = if !valid { 0 } elif ip + width <= words*8 { width } else { (words*8 - ip)#[0..<std.clog2(width + 1)] }
+  available = if !valid { 0 } elif ip + spanBytes <= words*8 { spanBytes } else { (words*8 - ip)#[0..<std.clog2(width + 1)] }
   if tags.result[0].corrupt != 0 {
     available = 0
   } elif cross and tags.result[1].corrupt != 0 {

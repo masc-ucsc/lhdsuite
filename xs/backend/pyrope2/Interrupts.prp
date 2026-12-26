@@ -29,16 +29,38 @@ pub mod Timer(
   }
 }
 
-// Select by target privilege before applying default interrupt priority.
-// VS software, timer and external interrupts use their physical bit
-// numbers here. Trap entry remaps those numbers to the VS view.
-pub comb select(enabled:U64, guest:U1, hideleg:U64, mideleg:U64, mie:U1, mode:U2, pending:U64, sie:U1, vsie:U1) -> (cause:U64) {
-  const req    = pending & enabled
-  const m      = if mode != 3 or mie != 0 { req & (mideleg ^ 0xffffffffffffffff) } else { 0 }
-  const hs     = if mode == 0 or guest != 0 or (mode == 1 and sie != 0) { req & mideleg & (hideleg ^ 0xffffffffffffffff) } else { 0 }
-  const vs     = if guest != 0 and (mode == 0 or vsie != 0) { req & mideleg & hideleg } else { 0 }
-  const active = if m != 0 { m } elif hs != 0 { hs } else { vs }
-  const code   = if active#[11] != 0 { 11 }
+// InterruptFilter.scala gates the three target interrupt IDs before
+// registering them. Resolve M, HS, VS priority after that edge.
+pub mod Filter(
+  clock:Clock,
+  guest:U1,
+  guestId:U12,
+  host:U12,
+  machine:U12,
+  mie:U1,
+  mode:U2,
+  reset:Reset,
+  sie:U1,
+  virtualValid:U1,
+  vsie:U1,
+) -> (hs:U12@[], m:U12@[], valid:U1@[], vs:U12@[]) {
+  reg mi:U12:[reset_pin=reset] = 0
+  reg si:U12:[reset_pin=reset] = 0
+  reg vi:U12:[reset_pin=reset] = 0
+  reg ok:U1:[reset_pin=reset]  = 0
+  m     = mi
+  hs    = si
+  vs    = vi
+  valid = ok
+  const allow = guest != 0 and (mode == 0 or (mode == 1 and vsie != 0))
+  mi = if mode != 3 or guest != 0 or mie != 0 { machine } else { 0 }
+  si = if guest != 0 or mode == 0 or (mode == 1 and sie != 0) { host } else { 0 }
+  vi = if allow and virtualValid != 0 { guestId } else { 0 }
+  ok = U1(allow) & virtualValid
+}
+
+comb priority(active:U64) -> (code:U12) {
+  code = if active#[11] != 0 { 11 }
     elif active#[3] != 0 { 3 }
     elif active#[7] != 0 { 7 }
     elif active#[9] != 0 { 9 }
@@ -48,6 +70,29 @@ pub comb select(enabled:U64, guest:U1, hideleg:U64, mideleg:U64, mie:U1, mode:U2
     elif active#[10] != 0 { 10 }
     elif active#[2] != 0 { 2 }
     elif active#[6] != 0 { 6 }
-    else { 13 }
-  cause = if active != 0 { 0x8000000000000000 | code } else { 0 }
+    elif active#[13] != 0 { 13 }
+    else { 0 }
+}
+
+// VS physical interrupt IDs are remapped at trap entry.
+pub mod Select(
+  clock:Clock,
+  enabled:U64,
+  guest:U1,
+  hideleg:U64,
+  mideleg:U64,
+  mie:U1,
+  mode:U2,
+  pending:U64,
+  reset:Reset,
+  sie:U1,
+  vsie:U1,
+) -> (cause:U64@[]) {
+  const req    = pending & enabled
+  const m      = priority(active=req & (mideleg ^ 0xffffffffffffffff)).code
+  const hs     = priority(active=req & mideleg & (hideleg ^ 0xffffffffffffffff)).code
+  const vs     = priority(active=req & mideleg & hideleg).code
+  const target = Filter(clock, guest, guestId=vs, host=hs, machine=m, mie, mode, reset, sie, virtualValid=U1(vs != 0), vsie)
+  const code   = if target.m != 0 { target.m } elif target.hs != 0 { target.hs } elif target.valid != 0 { target.vs } else { 0 }
+  cause = if code != 0 { 0x8000000000000000 | code } else { 0 }
 }

@@ -1,6 +1,12 @@
 const cfg = import("../../common/pyrope2/XSConfig")
 pub type Ptr<C> = Unsigned(bits=C.ftqBits)
 
+// Release one row per cycle even if the training cache is held.
+pub comb release<C=cfg.standard>(head:Ptr<C>, last:Ptr<C>, prior:Ptr<C>, retired:U1) -> (commit:U1, upto:Ptr<C>) {
+  upto   = if retired != 0 { last } else { prior }
+  commit = U1((upto - head)#[0..<C.ftqBits] < C.ftqSize)
+}
+
 // Independent prediction, prefetch, fetch and commit pointers, including the wrap bit. Backend retirement
 // reports the last committed block and may repeat it or jump several ahead.
 pub mod FtqControl<C=cfg.standard>(
@@ -44,11 +50,11 @@ pub mod FtqControl<C=cfg.standard>(
   reg first:Ptr<C>:[reset_pin=reset]                                              = 0
   reg end:Ptr<C>:[reset_pin=reset]                                                = 2*n - 1
   reg stalled:Unsigned(bits=std.clog2(C.bpTrainStallLimit) + 1):[reset_pin=reset] = 0
-  const count = (tail - first)#[0..<w]
-  const depth = (tail - fetch)#[0..<w]
-  const used  = (fetch - first)#[0..<w]
-  const upto  = if retired != 0 { last } else { end }
-  const index = if override3 != 0 { at3 } else { at2 }
+  const count    = (tail - first)#[0..<w]
+  const depth    = (tail - fetch)#[0..<w]
+  const used     = (fetch - first)#[0..<w]
+  const retiring = release<C>(head=first, last, prior=end, retired)
+  const index    = if override3 != 0 { at3 } else { at2 }
   // Only the first FDIP request may still be overridden. Bundle a second
   // confirmed block when the two line ports can serve it on the same page.
   reg pf:Ptr<C>:[reset_pin=reset]   = 0
@@ -79,7 +85,7 @@ pub mod FtqControl<C=cfg.standard>(
   next   = tail
   tag    = fetch
   head   = first
-  commit = U1((upto - first)#[0..<w] < n)
+  commit = retiring.commit
   valid  = U1(depth != 0 and depth <= n and used < n - 1 and flush == 0)
   space  = U1(count < n and depth < C.ftqPrefetchDepth)
   // Training backpressure stops new predictions. Older IFU requests may drain.
@@ -108,7 +114,7 @@ pub mod FtqControl<C=cfg.standard>(
   } else {
     stalled = 0
   }
-  end = upto
+  end = retiring.upto
   if commit != 0 {
     wrap first += 1
   }

@@ -3,6 +3,26 @@ const rq  = import("ResolveQueue")
 const btb = import("MicroBtb")
 const pd  = import("PreDecode")
 
+// Ftq.scala masks a younger cached update immediately. The resolve
+// queue itself sees the redirect a cycle later, so check both cuts.
+pub comb gate<C=cfg.standard>(
+  cut:rq.Tag<C>,
+  incoming:rq.Tag<C>,
+  offer:U1,
+  previous:rq.Tag<C>,
+  ready:U1,
+  recent:U1,
+  redirect:U1,
+  resident:U1,
+  saved:rq.Tag<C>,
+) -> (accept:U1, capture:U1, drop:U1, valid:U1) {
+  drop   = redirect & resident & rq.younger<C>(a=saved, b=cut).yes
+  valid  = resident & (drop ^ 1)
+  accept = (resident ^ 1) | (valid & ready)
+  const stale = (redirect & rq.younger<C>(a=incoming, b=cut).yes) | (recent & rq.younger<C>(a=incoming, b=previous).yes)
+  capture = accept & offer & (stale ^ 1)
+}
+
 // Fold concurrent EXU resolutions by FTQ tag. As in Ftq, a miss cuts
 // off the younger CFIs in its row. Serialize that row to the predictor
 // train port and keep the current branch stable when a bank is busy.
@@ -11,14 +31,13 @@ pub mod ResolveTrain<C=cfg.standard>(
   cut:rq.Tag<C>,
   early:btb.Update<C>,
   enqueue:U1,
-  head:rq.Tag<C>,
   hold:U1,
   ports:[C.branches]rq.Resolve<C>,
   redirect:U1,
   repair:U1,
   reset:Reset,
   tail:rq.Tag<C>,
-) -> (checks:U2@[], miss:U1@[], out:btb.Update<C>@[], tag:rq.Tag<C>@[]) {
+) -> (capture:U1@[], checks:U2@[], index:rq.Tag<C>@[], miss:U1@[], out:btb.Update<C>@[]) {
   comptime const n = C.ftqSize
   comptime const k = std.clog2(C.halfwords)
   comptime const m = C.resolveSlots
@@ -42,29 +61,48 @@ pub mod ResolveTrain<C=cfg.standard>(
   reg saved:rq.Tag<C>:[reset_pin=reset]          = 0
   reg branches:[m]rq.Branch<C>                   = nil
   reg start:rq.Pc<C>                             = nil
-  const active = pending != 0 and (tail - saved)#[0..<C.ftqBits] <= (tail - head)#[0..<C.ftqBits] and saved != tail
+  // Ftq.trainCache owns the metadata after dequeue. A redirect kills
+  // only younger rows, including a row arriving on the following edge.
+  reg recent:U1:[reset_pin=reset] = 0
+  reg previous:rq.Tag<C>          = nil
+  const active = pending != 0
   mut pos:Unsigned(bits=std.clog2(m)) = 0
   for i in 0..<m {
     if pending#[i] != 0 and (pending#[pos] == 0 or branches[i].position < branches[pos].position) {
       pos = i
     }
   }
-  const e      = branches[pos]
-  const left   = pending & (((1 << m) - 1) ^ (1 << pos))#[0..<m]
-  const accept = U1(!active or (hold == 0 and left == 0))
-  const q      = rq.ResolveQueue<C>(clock, reset, resolve=group, at=cut, enqueue, reused=tail%n, redirect, accept)
+  const e    = branches[pos]
+  const left = pending & (((1 << m) - 1) ^ (1 << pos))#[0..<m]
+  wire accept:U1 = nil
+  const q = rq.ResolveQueue<C>(clock, reset, resolve=group, at=cut, enqueue, reused=tail%n, redirect, accept)
   checks = q.checks
-  tag    = saved
-  miss   = e.miss
-  out    = (
-    valid=e.valid & U1(active and redirect == 0),
+  const ctrl = gate<C>(
+    cut,
+    incoming=q.tag,
+    offer=q.offer,
+    previous,
+    ready=U1(hold == 0 and left == 0),
+    recent,
+    redirect,
+    resident=U1(active),
+    saved,
+  )
+  accept   = ctrl.accept
+  capture  = ctrl.capture
+  index    = q.tag
+  miss     = e.miss
+  out      = (
+    valid=e.valid & ctrl.valid,
     taken=e.taken,
     position=e.position,
     attr=(e.ras << 2) | e.kind,
     start=(start#sext[0..+(C.vaBits - 1)] << 1)#[0..+64],
     target=(e.target#sext[0..+(C.vaBits - 1)] << 1)#[0..+64],
   )
-  if redirect != 0 {
+  recent   = redirect
+  previous = cut
+  if ctrl.drop != 0 {
     pending = 0
   } elif accept != 0 {
     mut keep:Unsigned(bits=m) = 0
@@ -79,7 +117,7 @@ pub mod ResolveTrain<C=cfg.standard>(
       }
       keep#[i] = valid
     }
-    pending  = if q.offer != 0 { keep } else { 0 }
+    pending  = if capture != 0 { keep } else { 0 }
     branches = q.branches
     start    = q.start
     saved    = q.tag

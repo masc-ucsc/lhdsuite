@@ -101,7 +101,9 @@ pub mod IntBackend<C=cfg.standard>(
   )
   wire fpLoads:Unsigned(bits=C.loads)       = nil
   wire storeRead:[C.storePipes]u.Operand<C> = nil
+  wire cut:u.Cut<C>                         = nil
   const flt = floats<C>(
+    cut,
     loads=loadResults,
     loadValid=fpLoads,
     stores=storeRead,
@@ -140,6 +142,7 @@ pub mod IntBackend<C=cfg.standard>(
     floating = fpData#[i]
   }
   const sq  = stores<C>(
+    cut,
     clock,
     reset,
     ops,
@@ -161,6 +164,7 @@ pub mod IntBackend<C=cfg.standard>(
   reg decode:[C.decodeWidth]Unsigned(bits=std.clog2(C.waitTableSize)) = nil
   wire enable:Unsigned(bits=C.decodeWidth) = nil
   const lq = loads<C>(
+    cut,
     fpEnabled=enabled,
     sharedBeat,
     decode,
@@ -234,11 +238,23 @@ pub mod IntBackend<C=cfg.standard>(
   ldTags = lq.tags
   wb     = complete
   const recovery = redirectGen.RedirectGenerator<C>(clock, reset, head=ring.head, wb, clear=ring.flush)
+  cut   = recovery.cut
   early = recovery.frontend
   // If a branch retires immediately after writeback, its redirect still
   // has to cross the second register on the way to the FTQ.
   delay = U1(recovery.exu.valid != 0 and ring.count != 0 and (ring.head + ring.count)%C.opSlots == (recovery.exu.slot + 1)%C.opSlots)
-  const queues = scheduler<C>(clock, reset, ops, fire, busy=dp.busy, granted=dp.granted, block=dp.block, reserve=dp.reserve, flush=ring.flush)
+  const queues = scheduler<C>(
+    clock,
+    reset,
+    cut,
+    ops,
+    fire,
+    busy=dp.busy,
+    granted=dp.granted,
+    block=dp.block,
+    reserve=dp.reserve,
+    flush=ring.flush,
+  )
   // CtrlBlock.renamePipeDispatch holds a complete renamed group until
   // all destination queues can accept it. Replay and redirect discard it.
   reg pending:Unsigned(bits=C.renameWidth):[reset_pin=reset] = 0
@@ -250,7 +266,7 @@ pub mod IntBackend<C=cfg.standard>(
   const allowed = blocking == 0 and (serializing == 0 or ring.occupancy == 0)
   const space   = ring.space & flt.accept & queues.accept & sq.space & lq.space & U1(allowed)
   const advance = U1(pending == 0 or space != 0)
-  const issue   = if space != 0 and ring.flush == 0 { pending } else { 0 }
+  const issue   = if space != 0 and ring.flush == 0 and cut.valid == 0 { pending } else { 0 }
   mut count:Unsigned(bits=std.clog2(C.renameWidth + 1)) = 0
   for i in 0..<C.renameWidth {
     count += issue#[i]

@@ -1,3 +1,4 @@
+const source = import("SourceB")
 const cfg    = import("../../common/pyrope2/XSConfig")
 const line   = import("Line")
 const lsu    = import("../../mem/pyrope2/ScalarAccess")
@@ -46,6 +47,7 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
   reads:[C.loads]line.Read,
   sample:[C.loads]line.Read,
   probe:line.Query,
+  probeEnable:U1=1,
 ) -> (
   pfReady:U1@[],
   bankRetry:Unsigned(bits=C.loads)@[],
@@ -56,6 +58,8 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
   commit:line.Reply@[],
   readback:U64@[],
   events:Events@[],
+  probeReady:U1@[],
+  probeDone:U1@[],
   snoop:line.Block@[],
   fetchWays:Unsigned(bits=2*std.clog2(C.iWays))@[],
   packet:Unsigned(bits=16*C.halfwords)@[],
@@ -69,6 +73,30 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
   wire reserve:U1            = nil
   wire grant:line.Block      = nil
   wire invalidate:line.Query = nil
+  // The host presents a line address, while each SourceB queue holds
+  // a slice-local tag and set. Allow one probe onto the shared L1 port.
+  wire grants:[C.l2Banks*C.l2Misses]source.Grant<C> = nil
+  const local = probe.key/C.l2Banks
+  comptime const tagBits = C.paBits - C.offsetBits - std.clog2(C.l2Banks) - std.clog2(C.l2Sets)
+  const request:source.Probe<C> = (alias=0, index=local%C.l2Sets, opcode=6, param=2, tag=(local/C.l2Sets)#[0..+tagBits])
+  mut issued:line.Query = line.idle
+  probeReady = 0
+  for bank in 0..<C.l2Banks {
+    mut grantTable:[C.l2Misses]source.Grant<C> = nil
+    for i in 0..<C.l2Misses {
+      grantTable[i] = grants[bank*C.l2Misses + i]
+    }
+    const selected = probe.key%C.l2Banks == bank
+    const allow    = probeEnable & (issued.valid ^ 1)
+    const b        = source.SourceB<C>(clock, reset, grant=grantTable, ready=allow, req=request, valid=probe.valid & U1(selected))
+    if selected {
+      probeReady = b.accept
+    }
+    if allow != 0 and b.issue != 0 {
+      issued = (key=(((b.address >> C.offsetBits)*C.l2Banks) + bank)#[0..+58], valid=1)
+    }
+  }
+  probeDone = issued.valid
   const d               = dCache<C=C, words=words>(
     clock,
     reset,
@@ -84,7 +112,7 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
     fill=grant,
     offer=reserve,
     drop=invalidate,
-    probe=probe.valid,
+    probe=issued.valid,
   )
   const code:line.Query = if d.write.valid != 0 { (key=d.write.key, valid=1) } else { invalidate }
   const i               = iCache<C=C, words=words>(
@@ -109,7 +137,7 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
     slot,
     word,
     load=load & (run ^ 1),
-    inspect=U1(run == 0 and load == 0 and probe.valid == 0),
+    inspect=U1(run == 0 and load == 0 and issued.valid == 0),
     fetch=i.request,
     iHint=i.hints,
     dHint=d.hints,
@@ -117,8 +145,9 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
     dGrant=d.grant,
     data=d.request,
     store=d.write,
-    probe,
+    probe=issued,
   )
+  grants    = l2.grants
   iAccepted = l2.iAccepted
   fetch     = l2.iFill
   upcoming  = l2.upcoming
@@ -134,7 +163,7 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
   fetchWays       = i.fetchWays
   packet          = i.packet
   available       = i.available
-  ready           = i.ready & (probe.valid ^ 1)
+  ready           = i.ready & (issued.valid ^ 1)
   commit          = d.commit
   bankRetry       = d.bankRetry
   handled         = d.handled

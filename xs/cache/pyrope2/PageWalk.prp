@@ -36,7 +36,7 @@ pub mod PageWalk<C=cfg.standard>(
   satp:U64,
   sum:U1,
   tablePmp:prot.Table,
-) -> (cause:U6@[], done:U1@[], gpa:U64@[], physical:U64@[], pte:U64@[], request:U1@[]) {
+) -> (cause:U6@[], done:U1@[], gpa:U64@[], physical:U64@[], pte:U64@[], request:U1@[], span:U3@[]) {
   // phases 1, 2, 3 read a VS PTE, translate a VS PTE address, or
   // translate the final GPA. Phase 4 holds the result under backpressure.
   reg phase:U3:[reset_pin=reset] = 0
@@ -44,8 +44,12 @@ pub mod PageWalk<C=cfg.standard>(
   reg vsDepth:U2                 = nil
   reg cursor:U64                 = nil
   reg guest:U64                  = nil
-  reg resolved:U64               = nil
-  reg fault:U6                   = nil
+  // In a nested walk the smaller leaf limits the combined mapping.
+  // Encode pages in increasing order (4 KiB, NAPOT, 2 MiB, 1 GiB, 512 GiB).
+  reg firstSpan:U3 = nil
+  reg extent:U3    = nil
+  reg resolved:U64 = nil
+  reg fault:U6     = nil
   const first               = satp#[60..+4] != 0
   const second              = C.hasH and hgatp#[60..+4] != 0
   const table               = (hgatp#[0..+44] << 12)#[0..+64]
@@ -79,6 +83,7 @@ pub mod PageWalk<C=cfg.standard>(
     ),
   )
   const napot               = data#[63] != 0 and data#[10..+4] == 8 and level == 0 and (data#[1] | data#[3]) != 0
+  const size:U3             = if napot { 1 } elif level == 0 { 0 } else { level + 1 }
   const base                = if napot { (data#[14..+40] << 16) | (target & 0xf000) } else { data#[10..+44] << 12 }
   const mask                = ((1 << (12 + 9*level)) - 1)#[0..+64]
   const leaf                = data#[1] != 0 or data#[3] != 0
@@ -107,6 +112,7 @@ pub mod PageWalk<C=cfg.standard>(
   // its response at the edge, independently of the next fetch PC.
   request  = U1(fetching and !overflow and !denied)
   pte      = cursor
+  span     = extent
   physical = if bypass { addr } else { resolved }
   done     = U1(bypass or phase == 4)
   cause    = if !bypass and phase == 4 { fault } else { 0 }
@@ -152,17 +158,19 @@ pub mod PageWalk<C=cfg.standard>(
       phase  = 1
       cursor = translated
     } elif !guestStep and second {
-      phase   = if leaf { 3 } else { 2 }
-      guest   = ga
-      vsDepth = down
-      depth   = top
-      cursor  = pteAddress(base=table, level=top, target=ga, wide=1)
+      firstSpan = size
+      phase     = if leaf { 3 } else { 2 }
+      guest     = ga
+      vsDepth   = down
+      depth     = top
+      cursor    = pteAddress(base=table, level=top, target=ga, wide=1)
     } elif !leaf {
       cursor  = child
       vsDepth = down
     } else {
       phase    = 4
       resolved = translated
+      extent   = if first and second and firstSpan < size { firstSpan } else { size }
     }
   }
 }

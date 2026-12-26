@@ -2,6 +2,32 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Recovery, training and translated fetch
+
+[The recovery run](recovery.csv) compares byte-identical images with the
+saved stock DefaultConfig Verilator traces. All 10,034 retirement PCs,
+signatures and breakpoints match. Four separate trap runs (pages, nestedvm,
+softirq and privilege) also match through their final breakpoints. The I-cache
+now accepts a preview only if its physical banks cover the requested bytes
+through the aligned fetch end. The old window returned stale instructions
+in pages and nestedvm.
+
+| Retirement span in cycles | Stock | Store drain checkpoint | Recovery checkpoint |
+|---|---:|---:|---:|
+| poison | 497 | 640 | 442 |
+| calls | 181 | 155 | 180 |
+| nested | 230 | 231 | 298 |
+| recurse | 419 | 395 | 445 |
+| copy | 78 | 79 | 79 |
+
+Freeing committed FTQ entries independently of training removes the long
+poison gap at retirement 281 (49 cycles down to one, matching stock).
+The overall run now finishes 55 cycles early. On nested, retirements
+33, 43 and 50 have gaps of 16, 17 and 16 cycles where stock retires
+in the same cycle. These intervals include fetch redirects and training
+conflicts. Further work should separate predictor history, queue stalls
+and return-stack recovery on the alternating branch at the nested call.
+
 ## Copy, store drains and D-cache bank arbitration
 
 [The new run](store-drain.csv) matches all 10,034 retirement PCs across

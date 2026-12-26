@@ -16,15 +16,8 @@ def misc(name, _rtl):
     ref += "VectorFloatMisc dut(" + ",".join(f".{k}({v})" for k, v in pins.items()) + ");"
     body = f"""
   const fn=if kind==0 {{4}} elif kind==1 {{6}} elif kind==2 {{8}} elif kind==3 {{9}} elif kind==4 {{10}} else {{19}}
-  result=0
-  for i in 0..<{64 // w} {{
-    const q=vfp.misc<E={e},F={f}>(a=a#[i*{w}..+{w}],b=b#[i*{w}..+{w}],fn)
-    result#[i*{w}..+{w}]=q.data
-    for j in 0..<{w // 8} {{
-      const pos=64+5*(i*{w // 8}+j)
-      result#[pos..+5]=q.flags
-    }}
-  }}"""
+  const q=vfp.packed<E={e},F={f}>(a,b,fn)
+  result=(q.flags<<64)|q.data"""
     return {"a": 64, "b": 64, "kind": 3}, 104, 0, ref, body
 
 

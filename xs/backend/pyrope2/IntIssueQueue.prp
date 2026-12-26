@@ -8,6 +8,7 @@ pub mod IntIssueQueue<C=cfg.standard, N=18>(
   block:U1,
   busy:Unsigned(bits=C.intPregs),
   clock:Clock,
+  cut:u.Cut<C>=(head=0, slot=0, valid=0),
   enq:[2]u.Issue<C>,
   flush:U1,
   grant:U2,
@@ -21,7 +22,7 @@ pub mod IntIssueQueue<C=cfg.standard, N=18>(
   mut br:Unsigned(bits=N)                  = 0
   for i in 0..<N {
     const e     = entries[i]
-    const ready = valid#[i] != 0 and busy#[e.a] == 0 and busy#[e.b] == 0
+    const ready = valid#[i] != 0 and u.squash<C>(cut, slot=e.slot).kill == 0 and busy#[e.a] == 0 and busy#[e.b] == 0
     // BJU has no integer write port. Link-producing jumps use the
     // integer result path, retaining their control-flow metadata.
     const control = e.unit == u.branch and e.dst == 0
@@ -42,6 +43,7 @@ pub mod IntIssueQueue<C=cfg.standard, N=18>(
     free     = free ^ place[p]
   }
   const picked = ages<N=N>(clock, reset, enq=place, eligible)
+  mut link = false
   for p in 0..<2 {
     mut idx:Unsigned(bits=std.clog2(N)) = 0
     for i in 0..<N {
@@ -49,7 +51,13 @@ pub mod IntIssueQueue<C=cfg.standard, N=18>(
         idx = i
       }
     }
-    issue[p] = (op=entries[idx], valid=U1(picked.oldest[p] != 0 and flush == 0))
+    // The link result uses the integer write port but shares the
+    // branch resolution port. Keep a simultaneous BJU candidate queued.
+    const send = picked.oldest[p] != 0 and flush == 0 and !link
+    issue[p] = (op=entries[idx], valid=U1(send))
+    if p == 0 {
+      link = send and entries[idx].unit == u.branch
+    }
   }
   for p in 0..<2 {
     mut target:Unsigned(bits=std.clog2(N)) = 0
@@ -62,6 +70,6 @@ pub mod IntIssueQueue<C=cfg.standard, N=18>(
       entries[target] = enq[p].op
     }
   }
-  const pop = (if grant#[0] != 0 { picked.oldest[0] } else { 0 }) | (if grant#[1] != 0 { picked.oldest[1] } else { 0 })
+  const pop = (if grant#[0] != 0 { picked.oldest[0] } else { 0 }) | (if grant#[1] != 0 and !link { picked.oldest[1] } else { 0 })
   valid = if flush != 0 { 0 } else { (valid ^ pop) | place[0] | place[1] }
 }

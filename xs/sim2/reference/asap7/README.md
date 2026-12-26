@@ -1,5 +1,27 @@
 # DefaultConfig ASAP7 structural comparison
 
+## Recovery checkpoint
+
+[Current WideSystem counts](recovery.csv) reuse the saved XSTile columns
+from blocks.csv. Run with LIVEHD and LHD set as below.
+
+```sh
+python3 -B sweep.py "$work" default --jobs 16
+python3 -B recovery.py "$work/default" > "$work/recovery.csv"
+```
+
+Tile totals include every instance. Detail rows overlap. CoupledL2 includes
+the four probe queues in the parent hierarchy. FPRegion counts the scalar
+FP backend. Translation counts both private paths. CommitUnit also contains
+vector execution and data translation. Empty stock columns indicate no
+isolated stock boundary here. The default port maps to 5,924,194 cells
+including 215,214 flops, with 924 opaque arrays holding 23,801,333 bits.
+The structural gaps include differences in array inference and incomplete
+execution and control paths. These counts cannot establish IPC or area parity.
+
+## Earlier mapping
+
+
 [Block counts](blocks.csv) compare the elaborated XSTile and WideSystem,
 including private L2. [Large subtrees](hotspots.csv) list occurrences
 with at least 20,000 cells through six instance levels. All counts include

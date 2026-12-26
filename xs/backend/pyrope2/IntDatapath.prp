@@ -196,28 +196,33 @@ pub mod IntDatapath<C=cfg.standard>(
       reserve#[i] = ex.reserve
     }
     wb[i] = ex.wb
-    if i >= C.alus {
-      const e    = op.inst
-      const attr = pd.decode<C>(inst=e.x, rvc=0, valid=1)
-      const base = (e.pc + 2*U1(e.rvc == 0) - 2*e.offset)#[0..+64]
-      resolutions[i - C.alus] = (
-        tag=e.ftq#[0..<C.ftqBits],
-        offset=e.offset#[0..+std.clog2(C.halfwords)],
-        pc=base#[1..<C.vaBits],
-        valid=U1(ex.wb.valid != 0 and ex.wb.trap == 0 and op.unit == u.branch and flush == 0),
-        kind=attr.kind,
-        ras=attr.ras,
-        miss=ex.wb.redirect,
-        taken=ex.wb.taken,
-        target=ex.wb.next#[1..<C.vaBits],
-      )
-    }
     if i < C.alus {
       done[i%C.alus] = ex.wb
     }
     if i == 0 {
       held = U1(orderedOk != 0 and flush == 0 and ex.reserve == 0 and ex.block == 0)
     }
+  }
+  // Link-producing jumps use the ALU for writeback. Feed their
+  // resolutions to the paired branch port before capturing new ops.
+  for j in 0..<C.branches {
+    const link   = pipeOps[j].unit == u.branch and wb[j].valid != 0 and wb[j].slot == pipeOps[j].slot
+    const op     = if link { pipeOps[j] } else { pipeOps[C.alus + j] }
+    const result = if link { wb[j] } else { wb[C.alus + j] }
+    const e      = op.inst
+    const attr   = pd.decode<C>(inst=e.x, rvc=0, valid=1)
+    const base   = (e.pc + 2*U1(e.rvc == 0) - 2*e.offset)#[0..+64]
+    resolutions[j] = (
+      tag=e.ftq#[0..<C.ftqBits],
+      offset=e.offset#[0..+std.clog2(C.halfwords)],
+      pc=base#[1..<C.vaBits],
+      valid=U1(result.valid != 0 and result.trap == 0 and op.unit == u.branch and flush == 0),
+      kind=attr.kind,
+      ras=attr.ras,
+      miss=result.redirect,
+      taken=result.taken,
+      target=result.next#[1..<C.vaBits],
+    )
   }
   for i in 0..<C.exus {
     if capture#[i] != 0 {
