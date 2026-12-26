@@ -1,0 +1,131 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const arb = import("LlcRequestBuffer")
+
+pub type Id<C> = Unsigned(bits=std.clog2(C.l2Misses))
+
+// A slice receives at most one S3 miss per edge. L2 retains the
+// payload in the MSHR. Queue its ID until the outer read is issued.
+mod readSlice<C>(
+  clock:Clock,
+  enable:U1,
+  id:Id<C>,
+  request:U1,
+  reset:Reset,
+  sent:U1,
+) -> (lookup:U1@[], row:Id<C>@[], selected:Id<C>@[], valid:U1@[]) {
+  comptime const w = std.clog2(C.l2Misses)
+  reg waiting:Unsigned(bits=C.l2Misses):[reset_pin=reset] = 0
+  mut pending = waiting
+  if request != 0 {
+    pending#[id] = 1
+  }
+  mut index:Id<C> = 0
+  for j in 0..<C.l2Misses {
+    comptime const i = C.l2Misses - 1 - j
+    if pending#[i] != 0 {
+      index = i
+    }
+  }
+
+  // Stage 3 writes the directory. Its SRAM port is shared with S1.
+  reg active:U3:[reset_pin=reset]                                       = 0
+  reg stages:[3]Id<C>                                                   = nil
+  reg count:Unsigned(bits=std.clog2(C.llcMemory + 1)):[reset_pin=reset] = 0
+  const accept = enable & (active#[1] ^ 1) & U1(count < C.llcMemory)
+  const queue  = arb.LlcRequestBuffer<N=C.llcQueue, W=w>(clock, reset, enq=U1(pending != 0), data=index, accept)
+  if queue.ready != 0 {
+    pending#[index] = 0
+  }
+  waiting = pending
+  const launch = queue.valid & accept
+  lookup = launch
+  row    = queue.out
+  // The memory unit also rotates its TXREQ selector under backpressure.
+  const mem = arb.LlcRequestBuffer<N=C.llcMemory, W=w>(clock, reset, enq=active#[2], data=stages[2], accept=sent)
+  selected  = mem.out
+  valid     = mem.valid
+  count     = (count + launch - (sent & mem.valid))#[0..<std.clog2(C.llcMemory + 1)]
+  active    = ((active << 1) | launch)#[0..+3]
+  stages[2] = stages[1]
+  stages[1] = stages[0]
+  stages[0] = queue.out
+}
+
+// Cold read arbitration from OpenLLC RequestBuffer through SNXbar.
+// One slice per L2 bank. The timed RAM backend retains CHI issue
+// order while the response port transfers a line over several beats.
+pub mod LlcReadPath<C=cfg.standard>(
+  accept:U1,
+  clock:Clock,
+  ids:[C.l2Banks]Id<C>,
+  request:Unsigned(bits=C.l2Banks),
+  reset:Reset,
+  run:U1,
+) -> (
+  dispatch:Unsigned(bits=C.l2Banks)@[],
+  grant:Unsigned(bits=C.l2Banks)@[],
+  id:Id<C>@[],
+  lookups:Unsigned(bits=C.l2Banks)@[],
+  rows:[C.l2Banks]Id<C>@[],
+  tx:Id<C>@[],
+  valid:U1@[],
+) {
+  comptime const n     = C.l2Banks
+  comptime const width = std.clog2(C.l2Misses)
+  comptime const size  = std.clog2(n*C.l2Misses)
+  comptime const depth = 1 << size
+  comptime const delay = C.ramCycles
+  comptime const beats = 64/C.beatBytes + C.ramTurnaround
+  reg sweep:Unsigned(bits=std.clog2(C.llcSets + 1)):[reset_pin=reset] = 0
+  const enabled = U1(sweep == C.llcSets)
+  if run != 0 and enabled == 0 {
+    wrap sweep += 1
+  }
+  wire sent:Unsigned(bits=n) = nil
+  mut offers:Unsigned(bits=n)          = 0
+  mut sending:Unsigned(bits=width + n) = 0
+  for i in 0..<n {
+    const part = readSlice<C>(clock, enable=enabled, id=ids[i], request=request#[i], reset, sent=sent#[i])
+    offers#[i]  = part.valid
+    lookups#[i] = part.lookup
+    rows[i]     = part.row
+    if sent#[i] != 0 {
+      sending = ((1 << i) << width) | part.selected
+    }
+  }
+  const pick = arb.select<n>(clock, reset, valid=offers, advance=1)
+  sent     = pick.grant
+  dispatch = pick.grant
+  tx       = sending#[0..<width]
+
+  // Each L2 MSHR has at most one read in flight. Delay the producer
+  // pointer independently of stalls at the output.
+  reg fifo:[depth]Unsigned(bits=width + n)                       = nil
+  reg head:Unsigned(bits=size + 1):[reset_pin=reset]             = 0
+  reg tail:Unsigned(bits=size + 1):[reset_pin=reset]             = 0
+  reg mature:[delay]Unsigned(bits=size + 1):[reset_pin=reset]    = 0
+  reg busy:Unsigned(bits=std.clog2(beats + 1)):[reset_pin=reset] = 0
+  const item    = fifo[head%depth]
+  const present = mature[delay - 1] != head and busy == 0
+  valid = U1(present)
+  id    = item#[0..<width]
+  grant = if present and accept != 0 { item#[width..+n] } else { 0 }
+  if present and accept != 0 {
+    wrap head += 1
+    busy = beats - 1
+  } elif busy != 0 {
+    wrap busy -= 1
+  }
+  if offers != 0 {
+    fifo[tail%depth] = sending
+    wrap tail += 1
+  }
+  for k in 0..<delay {
+    comptime const i = delay - 1 - k
+    if i == 0 {
+      mature[i] = tail
+    } else {
+      mature[i] = mature[i - 1]
+    }
+  }
+}

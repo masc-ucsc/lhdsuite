@@ -45,7 +45,7 @@ test Boot.{name}{'Training' if training else 'Long' if long else ''} {{
   mut peak:U16=0
   mut seen:U8=0
   mut retries:U16=0
-  tick 2048 {
+  tick 10240 {
     d.run=U1(!finished)
     d.fetchEnable=U1(clock%4!=0)
     d.dataEnable=U1(clock%8>=3)

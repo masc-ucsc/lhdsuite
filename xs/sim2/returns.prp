@@ -4,7 +4,7 @@ const micro = import("../frontend/pyrope2/MicroRas")
 const u     = import("../backend/pyrope2/IntUop")
 
 // Exercise the adapter between S3 snapshots and the wide retirement prefix.
-pub mod returns(clock:Clock, reset:Reset, addr:U32, action:U2, flush:U1, retire:U2) -> (ready:U1@[], top:U64@[]) {
+pub mod returns(clock:Clock, reset:Reset, addr:U32, action:U2, flush:U1, retire:U2, tagged:U1=0, tag:U3=0) -> (ready:U1@[], top:U64@[]) {
   const C = cfg.params(rasDepth=4, rasQueue=8, rasCounter=2)
   mut arch:[C.retireWidth]u.Retire<C> = nil
   for i in 0..<C.retireWidth {
@@ -12,7 +12,23 @@ pub mod returns(clock:Clock, reset:Reset, addr:U32, action:U2, flush:U1, retire:
   }
   const op:micro.Prediction<C> = (start=addr >> 1, position=addr#[1..+4], action=action)
   wire fire:U1 = nil
-  const r = ras<C>(clock, reset, arch, flush, fire1=0, fire2=0, fire3=fire, first=op, second=op, override2=0, third=op, override3=0)
+  const r = ras<C>(
+    clock,
+    reset,
+    arch,
+    flush,
+    tag,
+    offset=op.position,
+    repair=(tag=tag, valid=tagged, offset=op.position, taken=1),
+    fire1=0,
+    fire2=0,
+    fire3=fire,
+    first=op,
+    second=op,
+    override2=0,
+    third=op,
+    override3=0,
+  )
   fire  = U1(flush == 0 and r.ready != 0 and action != 0)
   top   = r.late
   ready = r.ready
@@ -40,6 +56,10 @@ test returns.prefix {
   d.retire = 2
   d.flush  = 1
   step
+  assert(d.ready == 0)
+  d.retire = 0
+  d.flush  = 0
+  step
   assert(d.top == 48, "keep both calls retired with the redirect")
   d.retire = 0
   d.flush  = 0
@@ -48,11 +68,11 @@ test returns.prefix {
   assert(d.top == 32)
   d.flush = 1
   step
-  assert(d.top == 48, "undo wrong-path pop")
+  assert(d.ready == 0)
   d.action = 0
   d.flush  = 0
   step
-  assert(d.top == 48)
+  assert(d.top == 48, "undo wrong-path pop")
 }
 
 test returns.pressure {
@@ -81,4 +101,44 @@ test returns.pressure {
   d.action = 0
   step
   assert(d.top == 6, "discard speculative suffix")
+}
+
+test returns.redirect {
+  mut d = returns
+  d.reset  = true
+  d.tagged = 0
+  d.tag    = 0
+  d.addr   = 0
+  d.flush  = 0
+  d.retire = 0
+  d.action = 0
+  step
+  d.reset  = false
+  d.addr   = 30
+  d.action = 2
+  step
+  d.tag  = 1
+  d.addr = 46
+  step
+  assert(d.top == 48)
+  // The repairing call at tag 1 survives. Drop only the younger pop.
+  d.tag    = 2
+  d.action = 1
+  step
+  assert(d.top == 32)
+  d.tag    = 1
+  d.tagged = 1
+  d.flush  = 1
+  d.action = 0
+  step
+  assert(d.ready == 0)
+  d.flush  = 0
+  d.tagged = 0
+  step
+  assert(d.ready == 1 and d.top == 48)
+  // A second pop distinguishes a replay from pushing the call twice.
+  d.tag    = 2
+  d.action = 1
+  step
+  assert(d.top == 32)
 }

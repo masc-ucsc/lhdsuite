@@ -1,3 +1,4 @@
+const arb         = import("L2Request")
 const source      = import("SourceB")
 const replacement = import("Refill")
 const cfg         = import("../../common/pyrope2/XSConfig")
@@ -7,9 +8,11 @@ const directory   = import("Directory.L2Arrays")
 // S1 schedules one local set. S3 resolves tags and starts the two-cycle
 // data access. S5 queues a hit. GrantBuffer sends one beat per cycle.
 // Each occupied slot remembers its original L1 clients through arbitration.
-pub mod L2Slice<C=cfg.standard, words=512, linked=false>(
+pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
   ack:U2,
   allow:U1,
+  enabled:U1=1,
+  reply:Unsigned(bits=std.clog2(C.l2Misses))=0,
   clients:U2,
   clock:Clock,
   hint:U1,
@@ -31,6 +34,7 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false>(
   grants:[C.l2Misses]source.Grant<C>@[],
   hit:U1@[],
   miss:U1@[],
+  missId:Unsigned(bits=std.clog2(C.l2Misses))@[],
   offer:U1@[],
   owners:U2@[],
   readback:U64@[],
@@ -125,18 +129,20 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false>(
   // outer bus. Keep its data private to the MSHR until S3 succeeds.
   for i in 0..<m {
     rows[i] = (keys[i]/C.l2Banks)%C.l2Sets
-    reg delay:Unsigned(bits=std.clog2(C.ramCycles + 1)):[reset_pin=reset] = 0
-    if busy#[i] == 0 {
-      delay = 0
-    } elif missed != 0 and s3 == i {
-      delay = C.ramCycles
-    } elif delay > 1 {
-      wrap delay -= 1
-    } elif delay == 1 and !pending {
-      outer   = i
-      pending = true
-      if allow != 0 and store.valid == 0 and probe.valid == 0 {
+    if !outerBus {
+      reg delay:Unsigned(bits=std.clog2(C.ramCycles + 1)):[reset_pin=reset] = 0
+      if busy#[i] == 0 {
         delay = 0
+      } elif missed != 0 and s3 == i {
+        delay = C.ramCycles
+      } elif delay > 1 {
+        wrap delay -= 1
+      } elif delay == 1 and !pending {
+        outer   = i
+        pending = true
+        if allow != 0 and store.valid == 0 and probe.valid == 0 {
+          delay = 0
+        }
       }
     }
     const candidate = replacement.Retry(
@@ -150,6 +156,13 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false>(
       first = i
       issue = true
     }
+  }
+  // The shared LLC returns exactly the transaction it accepted.
+  // A standalone slice still exposes its timed local response.
+  missId = s3
+  if outerBus {
+    outer   = reply
+    pending = allow != 0
   }
   waiting = U1(pending)
   const received = U1(pending and allow != 0 and store.valid == 0 and probe.valid == 0)
@@ -348,20 +361,44 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false>(
 
   // RequestArb enforces MCP2 at S1. Directory writes (including the
   // S3 replacement state) block reads of their own local set bank.
-  const row       = request.key/C.l2Banks
+  wire hold:U1   = nil
+  wire launch:U1 = nil
+  const idx = free#[0..<b]
+  mut queued:U1 = 0
+  mut idle:U1   = 1
+  mut room:U1   = 0
+  mut candidate = idx
+  mut key       = request.key
+  if outerBus {
+    const waiters = arb.buffer<C>(clock, reset, put=hold, id=idx, take=launch)
+    queued = waiters.valid
+    idle   = waiters.empty
+    room   = waiters.room
+    if queued != 0 {
+      candidate = waiters.out
+      key       = keys[waiters.out%m]
+    }
+  }
+  const row       = key/C.l2Banks
   const bank      = row%C.dirSetSplit
   const hazard    = prev.valid != 0 and (prev.key/C.l2Banks)%C.dataSetSplit == row%C.dataSetSplit
   const writeBusy = (put.valid != 0 and (put.key/C.l2Banks)%C.dirSetSplit == bank) or (hit != 0 and (tagKey/C.l2Banks)%C.dirSetSplit == bank)
   const want      = request.valid != 0 and !duplicate and free < m
+  const access    = inspect == 0 and probe.valid == 0 and start == 0
+  const permit    = access and enabled != 0 and !hazard and !writeBusy
+  const flow      = idle != 0 and permit
   bankBusy  = U1(want and (hazard or writeBusy))
-  accepted  = U1(inspect == 0 and want and !hazard and !writeBusy and probe.valid == 0 and start == 0)
+  accepted  = U1(access and want and (flow or room != 0))
+  hold      = U1(accepted != 0 and !flow)
+  launch    = U1((queued != 0 and permit) or (flow and want))
   allocated = accepted
-  prev      = (key=request.key, valid=accepted)
-  lookup    = ((lookup << 1) | accepted)#[0..+2]
+  prev      = (key=key, valid=launch)
+  lookup    = ((lookup << 1) | launch)#[0..+2]
   s3        = s2
+  if launch != 0 {
+    s2 = candidate
+  }
   if accepted != 0 {
-    const idx = free#[0..<b]
-    s2            = idx
     next#[idx]    = 1
     invalid#[idx] = 0
     keys[idx%m]   = request.key

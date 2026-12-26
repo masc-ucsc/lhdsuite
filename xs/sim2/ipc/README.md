@@ -2,6 +2,88 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## L2 arbitration, OpenLLC reads and return prediction
+
+[Pipeline spans](llc-pipeline.csv) and [execution differences](llc-execute.csv)
+use the same 14 binaries and pinned DefaultConfig as the preceding checkpoint.
+All 10,034 retirement PCs matched. Each span runs from the first guest
+retirement through the last. The execution file aligns on first decode and
+compares uniquely paired integer operations.
+
+- On widealu, the first ten refills agree on order and spacing in the
+  integrated cores. The first unequal integer execution time moved from
+  instruction 20 to 38 and the first unequal retirement from 17 to 41.
+  Instruction 41 retires at +29/+28 (stock/Pyrope). The first decode
+  difference is now instruction 152, +70/+51. Spans are 771/761 cycles.
+- On calls, IFU repair now cancels speculative misses through the FTQ
+  redirect path. The first call target at 0x80000030 decodes at +33/+33,
+  executes at +39/+39 and retires at +45/+45. The return destination at
+  instruction 8 executes at +55/+55 but retires at +61/+57. The second
+  call target decodes at +67/+51. Spans are 181/174, previously 181/141.
+- Nested calls regressed from 230/261 to 230/283. The first unequal
+  retirement is instruction 9, +62/+58. Replay also regressed from
+  75/72 to 75/67. Copy remains 78/91. These differences preclude
+  an IPC equivalence claim.
+
+### Reproduce the arbitration checks
+
+The [cold trace](llc-events.csv) records the first ten lines of widealu.
+Build the stock emulator with `llc_probe.py` in place of `frontend_probe.py`
+and run `python3 llc_trace.py widealu.log`. Pass the pipeline trace file
+`widealu.events.csv` as a second argument to check both cores against
+the stock order and spacing. The probe requires the stock
+four-slice hierarchy. It reads the row of a new transaction from the
+allocated buffer slot on the following edge. This decoder assumes distinct
+cold sets within the three observed slots per bank. For a Pyrope trace, run
+`cache_monitor.py` on the private build directory after `pipeline_monitor.py`
+and before simulation. The BUS record carries the kernel, clock, packed
+cache signals and packed control-flow signals.
+
+In `../llc.prp`, `llc.cold` replays arrivals at the LLC. The second test
+`outerRead.cold` starts with the original ten L2 input transfers. Both use
+SimTop tick 50 as the first sweep edge. The L2 chooses slots while its
+1,024 rows reset. At tick 1077, slot zero is still eligible on the
+dequeue edge. Its duplicate selection is canceled on the following
+edge. The two-level arbiter selects slot two ahead of slot one. A
+four-credit link carries the shared request stream to OpenLLC.
+
+After the 8,192-row LLC sweep, TXREQ dispatch starts at 8246. The model
+uses 28 cycles from dispatch to L2 response, followed by the L2 refill
+and I-side grant stages. The observed first ten fills are 0, 5, 6, 7, 4,
+1, 2, 3, 8, 9 at ticks 8283 through 8310, every three cycles.
+The replay checks every cycle, including gaps. Only cold reads use this
+timing model. Repeated L2 misses still access the timed backing store.
+LLC tag hits, evictions, coherence traffic and DDR scheduling remain open.
+
+### Reproduce the bounded checks
+
+Run in `sim2/reference` with the same environment as below.
+
+```sh
+python3 frontend_hierarchy.py reads TwoLevelRRArbiter_18 TwoLevelRRArbiter_45 FastArbiter_116 FastArbiter_118 FastArbiter_119 RequestBuffer_4 --rtl "$RTL" --jobs 6 --bound 5 --budget 200 --timeout 420
+python3 frontend_hierarchy.py micro MicroRas --rtl "$RTL" --bound 6 --budget 200 --timeout 420
+python3 frontend_hierarchy.py main RasStack Ras --rtl "$RTL" --bound 2 --budget 120 --timeout 390
+python3 frontend_hierarchy.py returns BpuReturns FrontendReturns --rtl "$RTL" --bound 3 --budget 200 --timeout 420
+```
+
+All six read-path blocks passed through five cycles. These swaps compare
+complete port payloads. They do not prove the entire read path.
+MicroRas passed six cycles. Verilator replay reproduced two RasStack
+counterexamples involving the forwarded address and near-full flag.
+Both replays pass after separating the bypass from the delayed queue
+write. RasStack and its Ras wrapper passed two cycles. Longer main
+stack checks timed out. The wide adapter saves FTQ checkpoints and
+replays the surviving operation on repair. `../returns.prp` exercises
+a redirect that keeps the call while undoing a younger pop.
+
+FrontendReturns passed three cycles with MicroRas, FallThroughPredictor,
+PrefetchQueue and IfuUncacheUnit replaced simultaneously. The surrounding
+frontend is stock RTL. BpuReturns also passed three cycles. Adding Ras
+in BpuStack or FrontendStack, or adding the two decode replacements in
+FrontendInstructions, exhausted the checking budget. All three outcomes
+are inconclusive.
+
+
 ## Cache refill and redirect recovery
 
 [Retirement spans](frontend-pipeline.csv) and [first differences](frontend-execute.csv)

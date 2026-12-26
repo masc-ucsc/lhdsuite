@@ -7,7 +7,7 @@ pub type Count<C> = Unsigned(bits=C.rasCounter)
 pub type Meta<C>  = (ssp:Index<C>, sctr:Count<C>, tosw:Ptr<C>, tosr:Ptr<C>, nos:Ptr<C>)
 pub type Entry<C> = (addr:ras.Addr<C>, count:Count<C>)
 
-comb before<C>(x:Ptr<C>, y:Ptr<C>) -> (yes:U1) {
+pub comb before<C>(x:Ptr<C>, y:Ptr<C>) -> (yes:U1) {
   yes = U1(x%C.rasQueue < y%C.rasQueue) ^ U1(x/C.rasQueue != y/C.rasQueue)
 }
 
@@ -50,21 +50,31 @@ pub mod RasStack<C=cfg.standard>(
   reg slot:Ptr<C>                                 = nil
   reg data:Entry<C>                               = nil
   reg previous:Ptr<C>                             = nil
-  const nos              = if pending != 0 { previous } else { link[reader%q] }
+  // Forwarding and the physical queue write have separate enables.
+  reg bypass:U1:[reset_pin=reset] = 0
+  reg forwarded:Entry<C>          = nil
+  reg bypassNos:Ptr<C>            = nil
+  const nos              = if bypass != 0 { bypassNos } else { link[reader%q] }
   const snapshot:Meta<C> = (ssp=ssp, sctr=count, tosr=reader, tosw=writer, nos=nos)
   top      = address
   nearFull = full
   meta     = snapshot
   const m              = if redirect != 0 { restore } else { snapshot }
   const op             = if redirect != 0 { repair } else { spec }
-  const push           = op.action == ras.push
-  const pop            = op.action == ras.pop
+  const push           = op.action#[1] != 0
+  const pop            = op.action#[0] != 0
   const live           = before<C>(x=m.tosr, y=bottom) == 0 and before<C>(x=m.tosr, y=m.tosw) != 0
   const nextLive       = before<C>(x=m.nos, y=bottom) == 0 and before<C>(x=m.nos, y=m.tosw) != 0
-  const current        = if redirect == 0 and pending != 0 { data } elif live { queue[m.tosr%q] } else { committed[m.ssp] }
+  const current        = if redirect == 0 and bypass != 0 { forwarded } elif live { queue[m.tosr%q] } else { committed[m.ssp] }
   const same           = current.addr == op.addr
   const inc            = (m.sctr + 1)#[0..<C.rasCounter]
-  const entry:Entry<C> = (addr=op.addr, count=if same and current.count < maxCount { inc } else { 0 })
+  const replayCall     = redirect != 0 and repair.action#[1] != 0
+  const write          = spec.action#[1] != 0 or replayCall
+  const addr           = if replayCall { repair.addr } else { spec.addr }
+  const pointer        = if replayCall { restore } else { snapshot }
+  const inflight       = before<C>(x=reader, y=bottom) == 0 and before<C>(x=reader, y=writer) != 0
+  const prior          = if replayCall { current } elif bypass != 0 { forwarded } elif inflight { queue[reader%q] } else { committed[ssp] }
+  const entry:Entry<C> = (addr=addr, count=if prior.addr == addr and prior.count < maxCount { (pointer.sctr + 1)#[0..<C.rasCounter] } else { 0 })
   const lower          = (m.ssp - 1)#[0..<std.clog2(depth)]
   const below          = if nextLive { queue[m.nos%q] } else { committed[lower] }
   const old            = committed[sp]
@@ -73,12 +83,20 @@ pub mod RasStack<C=cfg.standard>(
 
   // The timing register anticipates the new top after a pop, including
   // a repeated return address that still occupies the same committed slot.
-  if push {
-    address = op.addr
+  const forward = if redirect != 0 { repair.action#[1] } elif fire != 0 { spec.action#[1] } else { bypass }
+  if forward != 0 {
+    address = if write { entry.addr } else { forwarded.addr }
   } elif pop {
     address = if !nextLive and m.sctr != 0 { committed[m.ssp].addr } else { below.addr }
+  } elif redirect == 0 and pending != 0 {
+    address = data.addr
   } else {
     address = current.addr
+  }
+  bypass = U1(replayCall or (redirect == 0 and fire != 0 and spec.action#[1] != 0))
+  if write {
+    forwarded = entry
+    bypassNos = pointer.tosr
   }
   reader = m.tosr
   writer = m.tosw
@@ -93,12 +111,13 @@ pub mod RasStack<C=cfg.standard>(
       wrap ssp += 1
       count = 0
     }
-  } elif pop {
+  }
+  if pop {
     if live {
       reader = m.nos
     }
     if m.sctr != 0 {
-      wrap count -= 1
+      count = (m.sctr - 1)#[0..<C.rasCounter]
     } else {
       ssp   = lower
       count = below.count
@@ -109,34 +128,33 @@ pub mod RasStack<C=cfg.standard>(
     queue[slot%q] = data
     link[slot%q]  = previous
   }
-  pending = U1(push and (fire != 0 or redirect != 0))
-  if push {
-    data     = entry
-    slot     = m.tosw
-    previous = m.tosr
+  pending = U1(write)
+  if fire != 0 or repair.action#[1] != 0 {
+    data = entry
   }
-  if commit != 0 {
-    if action == ras.push {
-      bottom = commitPtr
-      if old.count < maxCount and old.addr == pushed {
-        committed[commitSp].count = (old.count + 1)#[0..<C.rasCounter]
-        sp                        = commitSp
-      } else {
-        committed[nextSp] = (addr=pushed, count=0)
-        sp                = nextSp
-      }
+  if fire != 0 or replayCall {
+    slot     = pointer.tosw
+    previous = pointer.tosr
+  }
+  // Commit actions are already qualified at the parent boundary.
+  if action#[0] != 0 {
+    if old.count != 0 {
+      committed[commitSp].count = (old.count - 1)#[0..<C.rasCounter]
+      sp                        = commitSp
     } else {
-      if distance<C>(head=bottom, tail=commitPtr) > 2 {
-        bottom = (commitPtr - 1)#[0..+(std.clog2(q) + 1)]
-      }
-      if action == ras.pop {
-        if old.count != 0 {
-          committed[commitSp].count = (old.count - 1)#[0..<C.rasCounter]
-          sp                        = commitSp
-        } else {
-          sp = (commitSp - 1)#[0..<std.clog2(depth)]
-        }
-      }
+      sp = (commitSp - 1)#[0..<std.clog2(depth)]
     }
+  }
+  if action#[1] != 0 {
+    bottom = commitPtr
+    if old.count < maxCount and old.addr == pushed {
+      committed[commitSp].count = (old.count + 1)#[0..<C.rasCounter]
+      sp                        = commitSp
+    } else {
+      committed[nextSp] = (addr=pushed, count=0)
+      sp                = nextSp
+    }
+  } elif commit != 0 and distance<C>(head=bottom, tail=commitPtr) > 2 {
+    bottom = (commitPtr - 1)#[0..+(std.clog2(q) + 1)]
   }
 }

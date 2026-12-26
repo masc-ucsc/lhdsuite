@@ -1,0 +1,61 @@
+// OpenLLC FastArbiter. Pending requests above the last winner get
+// priority. If that winner disappeared, restart at the first live port.
+pub mod select<N>(advance:U1, clock:Clock, reset:Reset, valid:Unsigned(bits=N)) -> (grant:Unsigned(bits=N)@[]) {
+  reg pending:Unsigned(bits=N):[reset_pin=reset] = 0
+  reg higher:Unsigned(bits=N):[reset_pin=reset]  = 0
+  const before                  = pending & higher
+  const rotation                = before & (-before)#[0..<N]
+  const first                   = valid & (-valid)#[0..<N]
+  const chosen:Unsigned(bits=N) = if (rotation & valid) != 0 { rotation } else { first }
+  grant = chosen
+  if advance != 0 and valid != 0 {
+    pending = valid & ~chosen
+    higher  = (-(chosen << 1))#[0..<N]
+  }
+}
+
+// RequestBuffer.scala always drives the internal arbiter ready, even
+// while the directory is sweeping. Only a real transfer frees a slot.
+pub mod LlcRequestBuffer<N=8, W=4>(
+  accept:U1,
+  clock:Clock,
+  data:Unsigned(bits=W),
+  enq:U1,
+  reset:Reset,
+) -> (out:Unsigned(bits=W)@[], ready:U1@[], valid:U1@[]) {
+  reg live:Unsigned(bits=N):[reset_pin=reset] = 0
+  const which                   = select<N>(advance=1, clock, reset, valid=live)
+  const space                   = (~live)#[0..<N]
+  const insert                  = if enq != 0 { space & (-space)#[0..<N] } else { 0 }
+  const remove:Unsigned(bits=N) = if accept != 0 { which.grant } else { 0 }
+  mut chosen:Unsigned(bits=W) = 0
+  for i in 0..<N {
+    reg payload:Unsigned(bits=W):[reset_pin=reset] = 0
+    if which.grant#[i] != 0 {
+      chosen = payload
+    }
+    if insert#[i] != 0 {
+      payload = data
+    }
+  }
+  out   = chosen
+  ready = U1(space != 0)
+  valid = U1(live != 0)
+  live  = (live | insert) & ~remove
+}
+
+// CoupledL2 TwoLevelRRArbiter. Each half remembers its own pending
+// mask and advances only on a transfer from that half.
+pub mod choose<N>(accept:U1, clock:Clock, reset:Reset, valid:Unsigned(bits=N)) -> (grant:Unsigned(bits=N)@[]) {
+  comptime const mid = N/2
+  reg preferLow:U1:[reset_pin=reset] = 0
+  const low   = valid#[0..<mid]
+  const high  = valid#[mid..<N]
+  const first = U1(low != 0 and (high == 0 or preferLow != 0))
+  const a     = select<mid>(advance=accept & first, clock, reset, valid=low)
+  const b     = select<(N - mid)>(advance=accept & (first ^ 1), clock, reset, valid=high)
+  grant = if first != 0 { a.grant } else { b.grant << mid }
+  if accept != 0 and valid != 0 {
+    preferLow = if first != 0 { U1(high == 0) } else { U1(low != 0) }
+  }
+}

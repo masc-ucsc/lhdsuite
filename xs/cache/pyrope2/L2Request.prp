@@ -1,0 +1,91 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const arb  = import("LlcRequestBuffer")
+const path = import("LlcReadPath")
+
+// RequestBuffer reserves a slot through chosenQ until S1 accepts it.
+// MSHRs own the request address and L1 destinations, so only IDs move.
+pub mod buffer<C>(clock:Clock, id:path.Id<C>, put:U1, reset:Reset, take:U1) -> (empty:U1@[], out:path.Id<C>@[], room:U1@[], valid:U1@[]) {
+  comptime const n = C.l2Buffer
+  reg live:Unsigned(bits=n):[reset_pin=reset]   = 0
+  reg chosen:Unsigned(bits=n):[reset_pin=reset] = 0
+  const advance = take | U1(chosen == 0)
+  const next    = arb.choose<n>(clock, reset, valid=live, accept=advance)
+  const free    = (~live)#[0..<n]
+  const insert  = if put != 0 { free & (-free)#[0..<n] } else { 0 }
+  mut item:path.Id<C> = 0
+  for i in 0..<n {
+    reg slot:path.Id<C> = nil
+    if chosen#[i] != 0 {
+      item = slot
+    }
+    if insert#[i] != 0 {
+      slot = id
+    }
+  }
+  out   = item
+  room  = U1(free != 0)
+  empty = U1(live == 0)
+  valid = U1(chosen != 0)
+  live  = (live | insert) & ~(if take != 0 { chosen } else { 0 })
+  if advance != 0 {
+    // The retiring entry participates in this arbitration. A duplicate
+    // winner is canceled in chosenQ when its slot loses readiness.
+    chosen = next.grant & ~(if take != 0 { chosen } else { 0 })
+  }
+}
+
+// A slice queues misses behind its TXREQ port. Two additional inputs
+// on the CHI arbiter are reserved for MMIO and stash prefetch.
+pub mod transmit<C>(
+  accept:U1,
+  clock:Clock,
+  ids:[C.l2Banks]path.Id<C>,
+  request:Unsigned(bits=C.l2Banks),
+  reset:Reset,
+) -> (data:[C.l2Banks]path.Id<C>@[], sent:Unsigned(bits=C.l2Banks)@[]) {
+  comptime const n     = C.l2Banks
+  comptime const b     = std.clog2(C.l2Misses)
+  comptime const depth = 1 << b
+  wire grant:Unsigned(bits=n) = nil
+  // A credit becomes reusable on the edge after RXREQ. Track the
+  // accepted transactions in the link, including empty pipeline slots.
+  comptime const d = C.chiStages
+  reg credits:Unsigned(bits=std.clog2(C.chiCredits + 1)):[reset_pin=reset] = C.chiCredits
+  reg link:[d]Unsigned(bits=n):[reset_pin=reset]                           = 0
+  reg tags:[d]path.Id<C>                                                   = nil
+  const ready = accept & U1(credits != 0)
+  const rx    = link[d - 1]
+  sent    = rx
+  credits = (credits + U1(rx != 0) - U1(grant != 0))#[0..<std.clog2(C.chiCredits + 1)]
+  mut tag:path.Id<C>          = 0
+  mut offers:Unsigned(bits=n) = 0
+  for i in 0..<n {
+    reg queue:[depth]path.Id<C>                       = nil
+    reg head:Unsigned(bits=b + 1):[reset_pin=reset]   = 0
+    reg tail:Unsigned(bits=b + 1):[reset_pin=reset]   = 0
+    reg issued:Unsigned(bits=b + 1):[reset_pin=reset] = 0
+    offers#[i] = U1(head != issued)
+    data[i]    = tags[d - 1]
+    if grant#[i] != 0 {
+      tag = queue[head%depth]
+      wrap head += 1
+    }
+    issued = tail
+    if request#[i] != 0 {
+      queue[tail%depth] = ids[i]
+      wrap tail += 1
+    }
+  }
+  const pick = arb.choose<(n + 2)>(clock, reset, valid=offers, accept=ready)
+  grant = if ready != 0 { pick.grant#[0..<n] } else { 0 }
+  for k in 0..<d {
+    comptime const j = d - 1 - k
+    if j == 0 {
+      link[j] = grant
+      tags[j] = tag
+    } else {
+      link[j] = link[j - 1]
+      tags[j] = tags[j - 1]
+    }
+  }
+}

@@ -10,6 +10,8 @@ from pathlib import Path
 
 import hierarchy_lec as hier
 import ifu_swap
+import llc_swap
+import ras_swap
 
 BLOCKS = (
     "PrefetchQueue",
@@ -36,6 +38,11 @@ CLUSTERS["Frontend"] = (
 )
 CLUSTERS["FrontendLeaves"] = ("Frontend", ("FallThroughPredictor", "PrefetchQueue", "IfuUncacheUnit"))
 CLUSTERS["FrontendDecode"] = ("Frontend", (*CLUSTERS["FrontendLeaves"][1], "RvcExpander", "VTypeGen"))
+CLUSTERS["BpuReturns"] = ("Bpu", ("MicroRas", "FallThroughPredictor"))
+CLUSTERS["FrontendReturns"] = ("Frontend", (*CLUSTERS["FrontendLeaves"][1], "MicroRas"))
+CLUSTERS["FrontendStack"] = ("Frontend", (*CLUSTERS["FrontendReturns"][1], "Ras"))
+CLUSTERS["FrontendInstructions"] = ("Frontend", (*CLUSTERS["FrontendReturns"][1], "RvcExpander", "VTypeGen"))
+CLUSTERS["BpuStack"] = ("Bpu", (*CLUSTERS["BpuReturns"][1], "Ras"))
 
 
 def closure(rtl, root, swaps):
@@ -65,6 +72,12 @@ def check(args, name):
     root, targets = CLUSTERS.get(name, (name, [name]))
     substitutions = {}
     for block in targets:
+        if block in ("MicroRas", "RasStack", "Ras"):
+            substitutions[block] = ras_swap.emit(args, work, block)
+            continue
+        if block in llc_swap.BLOCKS:
+            substitutions[block] = llc_swap.emit(args, work, block)
+            continue
         if block == "FallThroughPredictor":
             substitutions[block] = hier.compiled_adapter(
                 work,
@@ -142,7 +155,18 @@ def main():
     args = parser.parse_args()
     if min(args.jobs, args.budget, args.timeout, args.bound) < 1:
         parser.error("jobs, budget, timeout and bound must be positive")
-    allowed = {*BLOCKS, *CLUSTERS, "FallThroughPredictor", "ICacheReplacer", "RvcExpander", "VTypeGen"}
+    allowed = {
+        "MicroRas",
+        "RasStack",
+        "Ras",
+        *llc_swap.BLOCKS,
+        *BLOCKS,
+        *CLUSTERS,
+        "FallThroughPredictor",
+        "ICacheReplacer",
+        "RvcExpander",
+        "VTypeGen",
+    }
     if len(set(args.cases)) != len(args.cases) or set(args.cases) - allowed:
         parser.error("Select distinct cases from " + ", ".join(sorted(allowed)))
     args.work.mkdir(parents=True)

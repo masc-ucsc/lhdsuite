@@ -1,0 +1,143 @@
+const shared = import("../cache/pyrope2/SharedL2.SharedL2")
+const entry  = import("../cache/pyrope2/Line")
+const cfg    = import("../common/pyrope2/XSConfig")
+const path   = import("../cache/pyrope2/LlcReadPath")
+
+// In this trace all outstanding lines fit in three rows per bank.
+// Use the set as an opaque MSHR identifier to observe the chosen row.
+pub mod llc(
+  clock:Clock,
+  reset:Reset,
+  valid:U1,
+  line:U4,
+  accept:U1,
+) -> (issued:U1@[], lookup:U4@[], response:U4@[], returned:U1@[], sets:U8@[], tx:U4@[]) {
+  const C = cfg.standard
+  mut ids:[4]path.Id<C> = 0
+  ids[line%4] = line/4
+  const q = path.LlcReadPath<C>(clock, reset, run=1, request=(valid << (line%4))#[0..+4], ids, accept)
+  mut first:U4 = 0
+  mut last:U4  = 0
+  mut rows:U8  = 0
+  for i in 0..<4 {
+    if q.dispatch#[i] != 0 {
+      first = ((q.tx << 2) | i)#[0..+4]
+    }
+    if q.grant#[i] != 0 {
+      last = ((q.id << 2) | i)#[0..+4]
+    }
+    if q.lookups#[i] != 0 {
+      rows#[i*2..+2] = q.rows[i]#[0..+2]
+    }
+  }
+  reg observed:U22 = nil
+  issued   = observed#[0]
+  tx       = observed#[1..+4]
+  returned = observed#[5]
+  response = observed#[6..+4]
+  lookup   = observed#[10..+4]
+  sets     = observed#[14..+8]
+  observed = (rows << 14) | (q.lookups << 10) | (last << 6) | (U1(q.grant != 0) << 5) | (first << 1) | U1(q.dispatch != 0)
+}
+
+// DefaultConfig widealu cold trace. Time zero of the sweep is edge
+// 50 of SimTop. These are accepted RN inputs, before either selector.
+test llc.cold {
+  mut d = llc
+  tick 8280 {
+    const t = clock + 49
+    d.reset  = clock == 0
+    d.accept = 1
+    d.valid  = U1(t >= 1085 and t <= 1096 and t != 1089 and t != 1094)
+    d.line   = if t == 1085 { 3 }
+      elif t == 1086 { 0 }
+      elif t == 1087 { 1 }
+      elif t == 1088 { 7 }
+      elif t == 1090 { 2 }
+      elif t == 1091 { 8 }
+      elif t == 1092 { 9 }
+      elif t == 1093 { 6 }
+      elif t == 1095 { 4 }
+      else { 5 }
+    step
+    if t >= 1085 {
+      const target = if t == 8242 or t == 8243 { 15 } elif t == 8246 { 3 } else { 0 }
+      assert(d.lookup == target)
+      if t == 8242 {
+        assert(d.sets == 0x44)
+      }
+      if t == 8243 {
+        assert(d.sets == 0x12)
+      }
+      if t == 8246 {
+        assert(d.sets == 9)
+      }
+      assert(d.issued == U1(t >= 8246 and t <= 8255))
+      if t >= 8246 and t <= 8255 {
+        const order = 0x9832147650
+        assert(d.tx == ((order >> (4*(t - 8246))#[0..+6]) & 15))
+      }
+      const beat = t >= 8274 and t <= 8301 and t%3 == 0
+      assert(d.returned == U1(beat))
+      if beat {
+        const order = 0x9832147650
+        assert(d.response == ((order >> (4*((t - 8274)/3))#[0..+6]) & 15))
+      }
+    }
+  }
+}
+
+// Replay from the L2 sink, before both levels of arbitration.
+pub mod outerRead(clock:Clock, reset:Reset, valid:U1, row:U4) -> (accepted:U1@[], filled:U1@[], result:U4@[]) {
+  const C = cfg.standard
+  mut none:[C.channels]entry.Query = nil
+  for j in 0..<C.channels {
+    none[j] = entry.idle
+  }
+  const q = shared<C>(
+    clock,
+    reset,
+    run=1,
+    load=0,
+    slot=0,
+    word=0,
+    iHint=1,
+    dHint=0,
+    fetch=(key=(C.resetVector >> 6) + row, valid=valid),
+    iGrant=1,
+    dGrant=1,
+    data=none,
+    store=entry.empty,
+    probe=entry.idle,
+  )
+  reg sample:U6 = nil
+  accepted = sample#[0]
+  filled   = sample#[1]
+  result   = sample#[2..+4]
+  sample   = (q.iFill.key#[0..+4] << 2) | (q.iFill.valid << 1) | q.iAccepted
+}
+
+test outerRead.cold {
+  mut d        = outerRead
+  mut index:U4 = 0
+  tick 8280 {
+    const t = clock + 49
+    d.reset = clock == 0
+    const request = t == 929 or t == 931 or t == 933 or t == 935 or t == 937 or t == 938 or t == 940 or t == 941 or t == 943 or t == 944
+    d.valid = U1(request)
+    d.row   = index
+    step
+    if request {
+      assert(d.accepted == 1)
+      wrap index += 1
+    }
+    if t >= 929 {
+      const beat = t >= 8283 and t <= 8310 and t%3 == 0
+      assert(d.filled == U1(beat))
+      if beat {
+        const order = 0x9832147650
+        assert(d.result == ((order >> (4*((t - 8283)/3))#[0..+6]) & 15))
+      }
+    }
+  }
+}

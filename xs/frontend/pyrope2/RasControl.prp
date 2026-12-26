@@ -1,0 +1,64 @@
+const cfg   = import("../../common/pyrope2/XSConfig")
+const stack = import("RasStack")
+const micro = import("MicroRas")
+
+// The BPU presents its speculative operation directly. Commit and
+// redirect metadata arrive on separate registered ports one edge later.
+pub mod RasControl<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  enable:U1,
+  fire:U1,
+  start:Unsigned(bits=C.vaBits + 1),
+  position:Unsigned(bits=std.clog2(C.halfwords)),
+  specAction:U2,
+  commit:U1,
+  action:U2,
+  commitPtr:stack.Ptr<C>,
+  commitSp:stack.Index<C>,
+  redirect:U1,
+  redirectPc:micro.Addr<C>,
+  redirectAction:U2,
+  restore:stack.Meta<C>,
+) -> (meta:stack.Meta<C>@[], savedPtr:stack.Ptr<C>@[], savedSp:stack.Index<C>@[], savedTop:micro.Addr<C>@[], top:micro.Addr<C>@[]) {
+  reg retired:U1:[reset_pin=reset]                           = 0
+  reg saved:(action:U2, ptr:stack.Ptr<C>, sp:stack.Index<C>) = nil
+  reg redirected:U1:[reset_pin=reset]                        = 0
+  reg undo:stack.Meta<C>                                     = nil
+  reg repair:micro.Pending<C>                                = nil
+  wire full:U1             = nil
+  wire writer:stack.Ptr<C> = nil
+  const spec:micro.Prediction<C> = (start=start#[1..+C.vaBits], position=position, action=specAction)
+  const take                     = fire != 0 and full == 0 and specAction != 3
+  const recover                  = redirected & enable & (stack.before<C>(x=undo.tosw, y=writer).yes | (full ^ 1))
+  const main                     = stack.RasStack<C>(
+    clock,
+    reset,
+    fire=fire & enable,
+    spec=(action=if take { specAction } else { 0 }, addr=micro.link<C>(p=spec)),
+    commit=retired,
+    action=if retired != 0 and saved.action != 3 { saved.action } else { 0 },
+    commitPtr=saved.ptr,
+    commitSp=saved.sp,
+    redirect=recover,
+    restore=undo,
+    repair,
+  )
+  full     = main.nearFull
+  writer   = main.meta.tosw
+  meta     = main.meta
+  top      = main.top
+  savedTop = main.top
+  savedPtr = main.meta.tosw
+  savedSp  = main.meta.ssp
+
+  retired = commit & enable
+  if commit != 0 and enable != 0 {
+    saved = (action=action, ptr=commitPtr, sp=commitSp)
+  }
+  redirected = redirect
+  if redirect != 0 {
+    undo   = restore
+    repair = (action=if redirectAction == 3 { 0 } else { redirectAction }, addr=(redirectPc + 1)#[0..<C.vaBits])
+  }
+}

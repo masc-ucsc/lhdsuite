@@ -1,3 +1,5 @@
+const arb    = import("L2Request")
+const llc    = import("LlcReadPath")
 const source = import("SourceB")
 const cfg    = import("../../common/pyrope2/XSConfig")
 const line   = import("Line")
@@ -9,6 +11,7 @@ const slice  = import("L2Slice.L2Slice")
 pub mod SharedL2<C=cfg.standard, words=512>(
   clock:Clock,
   reset:Reset,
+  run:U1,
   load:U1,
   slot:Unsigned(bits=std.clog2(words)),
   word:U64,
@@ -37,12 +40,18 @@ pub mod SharedL2<C=cfg.standard, words=512>(
   wake:[C.l2Banks]line.Query@[],
   writeback:U1@[],
 ) {
-  comptime const n     = C.l2Banks
-  comptime const bits  = if n == 1 { 1 } else { std.clog2(n) }
-  comptime const beats = 64/C.beatBytes
-  reg turn:U1:[reset_pin=reset]                                                        = 0
-  reg cursor:Unsigned(bits=bits):[reset_pin=reset]                                     = 0
-  reg occupied:Unsigned(bits=std.clog2(beats + C.ramTurnaround + 1)):[reset_pin=reset] = 0
+  comptime const n    = C.l2Banks
+  comptime const bits = if n == 1 { 1 } else { std.clog2(n) }
+  reg turn:U1:[reset_pin=reset] = 0
+  // L2 reset reaches RequestArb three stages after the outer reset.
+  comptime const init = C.l2Sets + 3
+  reg sweep:Unsigned(bits=std.clog2(init + 1)):[reset_pin=reset] = 0
+  const enabled = U1(sweep == init)
+  if run != 0 and enabled == 0 {
+    wrap sweep += 1
+  }
+  wire reply:llc.Id<C> = nil
+  mut ids:[n]llc.Id<C> = nil
   wire allow:Unsigned(bits=n) = nil
   mut pending:Unsigned(bits=n) = 0
   wire ack:Unsigned(bits=2*n) = nil
@@ -93,13 +102,15 @@ pub mod SharedL2<C=cfg.standard, words=512>(
     if drop.valid != 0 {
       req.valid = 0
     }
-    const part = slice<C=C, linked=true, words=words>(
+    const part = slice<C=C, linked=true, outerBus=true, words=words>(
       clock,
       reset,
       host,
       inspect=U1(inspect != 0 and host%n == bank),
       word,
+      enabled,
       allow=allow#[bank],
+      reply,
       request=req,
       hint,
       ack=ack#[bank*2..+2],
@@ -115,7 +126,8 @@ pub mod SharedL2<C=cfg.standard, words=512>(
     iAccepted      |= U1(wantI and fetch.key == req.key) & part.accepted
     wake[bank]     = part.wake
     blocks[bank]   = part.response
-    pending#[bank] = part.waiting
+    pending#[bank] = part.miss
+    ids[bank]      = part.missId
     offers#[bank]  = part.offer
     owners[bank]   = part.owners
     last#[bank]    = part.finalBeat
@@ -133,15 +145,10 @@ pub mod SharedL2<C=cfg.standard, words=512>(
     miss      |= part.miss
     hit       |= part.hit
   }
-  mut choose:Unsigned(bits=n)      = 0
-  mut rank:Unsigned(bits=bits + 1) = n
-  for bank in 0..<n {
-    const order = (bank + n - cursor)%n
-    if pending#[bank] != 0 and order < rank {
-      choose = 1 << bank
-      rank   = order
-    }
-  }
+  const bus   = arb.transmit<C>(clock, reset, request=pending, ids, accept=1)
+  const outer = llc.LlcReadPath<C>(clock, reset, run, request=bus.sent, ids=bus.data, accept=U1(probe.valid == 0 and store.valid == 0))
+  allow = outer.grant
+  reply = outer.id
   // TLArbiter.roundRobin masks indices at or above the last winner.
   // Search down from the next lower index, wrapping to the top.
   // Separate I and D arbiters lock a winning slice until its final
@@ -197,24 +204,6 @@ pub mod SharedL2<C=cfg.standard, words=512>(
     active    = ((kept << 1) | i.valid)#[0..+3]
   } else {
     active = kept
-  }
-  const take = occupied == 0 and probe.valid == 0 and store.valid == 0 and choose != 0
-  allow = if take { choose } else { 0 }
-  if take {
-    // Stock CHI memory sustains one two-beat line per three edges
-    // under a full queue. The gap is independent of request latency.
-    occupied = beats + C.ramTurnaround - 1
-  } elif occupied != 0 {
-    wrap occupied -= 1
-  }
-  // Arbitration advances on service. Host loading and idle clocks
-  // must not set the priority of the first guest transaction.
-  if take {
-    for bank in 0..<n {
-      if choose#[bank] != 0 {
-        cursor = (bank + 1)%n
-      }
-    }
   }
   if conflict != 0 {
     turn = turn ^ 1

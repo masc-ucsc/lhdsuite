@@ -1,10 +1,11 @@
-const cfg   = import("../../common/pyrope2/XSConfig")
-const micro = import("MicroRas")
-const stack = import("RasStack")
-const pd    = import("PreDecode")
-const u     = import("../../backend/pyrope2/IntUop")
+const cfg     = import("../../common/pyrope2/XSConfig")
+const micro   = import("MicroRas")
+const control = import("RasControl.RasControl")
+const stack   = import("RasStack")
+const pd      = import("PreDecode")
+const u       = import("../../backend/pyrope2/IntUop")
 
-type Checkpoint<C> = (snapshot:stack.Meta<C>, action:U2)
+type Checkpoint<C> = (snapshot:stack.Meta<C>, action:U2, pc:micro.Addr<C>)
 
 // Save the stack cursor at each FTQ boundary. An EXU redirect keeps
 // older unretired calls, including the redirecting call itself.
@@ -32,7 +33,8 @@ pub mod Ras<C=cfg.standard>(
   reg tail:stack.Ptr<C>:[reset_pin=reset]    = 0
   const room  = (tail - head)#[0..+(std.clog2(q) + 1)] < q - 2
   const track = C.ras and (third.action == micro.push or third.action == micro.pop)
-  ready = U1(room or !track)
+  reg recovering:U1:[reset_pin=reset] = 0
+  ready = U1((room or !track) and recovering == 0)
   mut after = retired
   for i in 0..<C.retireWidth {
     const item    = arch[i]
@@ -48,27 +50,33 @@ pub mod Ras<C=cfg.standard>(
   const index    = repair.tag%C.ftqSize
   const keep     = actions#[index] & U1(positions[index] <= repair.offset)
   const boundary = if repair.valid != 0 { (cursors[index] + keep)#[0..+(std.clog2(q) + 1)] } else { after }
-  const undo     = history[boundary%q]
-  const recover  = flush != 0 and boundary != tail
+  // Restore the cursor immediately before the redirecting call or
+  // return and replay that operation on the registered repair port.
+  const redo    = repair.valid & keep
+  const undo    = history[(boundary - redo)#[0..<std.clog2(q)]]
+  const recover = flush != 0 and (boundary != tail or redo != 0)
+  recovering = U1(recover)
   if fire3 != 0 {
     cursors[tag%C.ftqSize]   = tail
     actions#[tag%C.ftqSize]  = U1(track)
     positions[tag%C.ftqSize] = offset
   }
   const save = fire3 != 0 and track
-  const cmd:micro.Pending<C> = (action=if save { third.action } else { 0 }, addr=micro.link<C>(p=third))
-  const none:micro.Pending<C> = (action=0, addr=0)
-  const main = stack.RasStack<C>(
+  const main = control<C>(
     clock,
     reset,
+    enable=U1(C.ras),
     fire=fire3,
-    spec=cmd,
+    start=third.start << 1,
+    position=third.position,
+    specAction=if save { third.action } else { 0 },
     commit=U1(retired != head),
     action=oldest.action,
     commitPtr=oldest.snapshot.tosw,
     commitSp=oldest.snapshot.ssp,
     redirect=U1(recover),
-    repair=none,
+    redirectPc=undo.pc,
+    redirectAction=if redo != 0 { undo.action } else { 0 },
     restore=undo.snapshot,
   )
   const fast = micro.MicroRas<C>(clock, reset, first, second, third, fire1, fire2, fire3, override2, override3, redirect=flush, top=main.top)
@@ -84,7 +92,7 @@ pub mod Ras<C=cfg.standard>(
   if flush != 0 {
     tail = boundary
   } elif save {
-    history[tail%q] = (action=third.action, snapshot=main.meta)
+    history[tail%q] = (action=third.action, snapshot=main.meta, pc=(micro.link<C>(p=third).addr - 1)#[0..<C.vaBits])
     wrap tail += 1
   }
 }

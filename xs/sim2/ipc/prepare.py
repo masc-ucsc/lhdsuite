@@ -41,7 +41,7 @@ test Monitor.{name} {{
         print('''  d.load=0
   d.run=1
   mut done=false
-  tick 3072 {
+  tick 11264 {
     d.run=U1(!done)
     step
     if !done {
@@ -62,8 +62,8 @@ test Monitor.{name} {{
         return
     print(f'''  d.load=0
   mut done=false
-  // Allow the TAGE reset walk before the 4096-cycle guest budget.
-  tick {6144 if name == 'chaos' else 4609} {{
+  // Allow the 8192-set OpenLLC directory sweep before guest execution.
+  tick {14336 if name == 'chaos' else 12801} {{
     d.run=U1(!done)
     step
     if !done {{
