@@ -370,6 +370,8 @@ def run(args, name):
         'const f=import("../xs/backend/pyrope2/FpPorts")\nconst lane=import("../xs/backend/pyrope2/FpLane")\nconst timing=import("../xs/backend/pyrope2/FpTiming")\nconst cfg=import("../xs/common/pyrope2/XSConfig")\n'
         + f"pub mod Check({clock}{inputs})->({outputs}) {{\n{body}\n}}\n"
     )
+    if getattr(args, "prepare_only", False):
+        return ref, "Check", impl, "Check.Check"
     if args.sim:
         return simulate(args, work, name, ref, impl)
     if args.depth and generate is scheduler:

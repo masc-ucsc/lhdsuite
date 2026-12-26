@@ -729,6 +729,9 @@ def emit(block, work, rtl, livehd, lhd, source_path=None):
     return write_swap(work/f"{block}.sv", rtl, standalone(generated, block, livehd) + "\n" + adapter(stock, generated, block))
 
 
+BLOCKS = (*serial_swap.BLOCKS, *lsu_swap.STAGES, "CachePaths", "SourceB", "MSHRSelector", "Ifu", "IfuUncacheUnit", "FrontendTrigger", "IBuffer", "FetchPath", "PrefetchQueue", "ResolveQueue", "FtqQueues", "Ftq", "CMOUnit", "Directory", "MissEntry", "ICacheMainPipe", "ICachePrefetchPipe", "ICacheMissUnit", "DataStorage", "DCacheEccCorrect", "DCacheEccDetect", "DCacheEccDetect_160", *icache_arrays.ARRAYS, *cache_hierarchy.ROOTS)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rtl", type=Path, help="directory containing DefaultConfig Ifu.sv and its dependencies")
@@ -741,7 +744,7 @@ def main():
                         help="reuse the simulators for additional seeds, each with --cycles post-reset cycles")
     parser.add_argument("-j", type=int, default=8)
     parser.add_argument("--emit-only", action="store_true")
-    parser.add_argument("--block", choices=(*serial_swap.BLOCKS, *lsu_swap.STAGES, "CachePaths", "SourceB", "MSHRSelector", "Ifu", "IfuUncacheUnit", "FrontendTrigger", "IBuffer", "FetchPath", "PrefetchQueue", "ResolveQueue", "FtqQueues", "Ftq", "CMOUnit", "Directory", "MissEntry", "ICacheMainPipe", "ICachePrefetchPipe", "ICacheMissUnit", "DataStorage", "DCacheEccCorrect", "DCacheEccDetect", "DCacheEccDetect_160", *icache_arrays.ARRAYS, *cache_hierarchy.ROOTS), default="Ifu")
+    parser.add_argument("--block", choices=BLOCKS, default="Ifu")
     args = parser.parse_args()
     block = args.block
     rtl, work, livehd = (p.resolve() for p in (args.rtl, args.work, args.livehd))

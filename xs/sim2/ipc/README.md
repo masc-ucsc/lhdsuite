@@ -2,6 +2,51 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Executing the reset stub
+
+On `chaos`, the direct guest reset skips six firmware instructions.
+The stock trace shows those six retirements in ROB slots 0 through 5.
+The first eight guest instructions compress into entry 6, instructions
+9–14 enter slot 7, and 15–16 enter slot 8. The last two groups straddle
+an eight-entry commit row. Starting at slot 0 instead lets both groups
+retire together. The [three-way comparison](chaos-reset.csv) uses the same
+reference, guest image and cycle origin for each run.
+
+| Guest instructions | Stock commit | Direct reset | Empty ROB at 6 | Firmware executed |
+|---|---:|---:|---:|---:|
+| 1–8 | 10 | 10 | 10 | 10 |
+| 9–14 | 20 | 19 | 20 | 20 |
+| 15–16 | 21 | 19 | 21 | 21 |
+
+Instruction 9 at `0x80000020` decodes at 1, renames at 2, dispatches at 3
+and executes at 9 on both cores in all three runs. Moving the empty ROB
+alone reproduces this retirement effect. Executing the firmware from
+reset independently reproduces it with unmodified ROB reset values.
+
+To repeat the experiment, replace `--boot-reference "$REF"` below with
+`--boot-rom "$REF"`. The [simulation fixture](boot_rom.py) verifies
+the six instruction words in each reference trace, serves one uncached
+word at a time at `0x10000000`, and checks the retired prefix before
+guest comparison. The backend executes the CSR writes and jump.
+The stub's first instruction sets NMIE. CSR reads and writes of mnstatus
+passed eight cycles of bounded comparison with trap and return inputs
+inactive. This check excludes RNMI entry and return. The simulated ROM
+does not reproduce SimTop bus latency.
+
+The [firmware run](firmware-execute.csv) matched all 10,332 guest PCs
+and checked signatures on 16 programs. In the [128-instruction suite](firmware-prefix.csv),
+only `counter` meets both timing goals. See the [individual stages](firmware-instructions.csv).
+On `chaos`, the first dispatch difference is at 64. Execute and retire
+agree through 79, counting two moves eliminated on both sides. Branch
+79 at `0x80000048` reaches the correct next PC on both cores, but the
+next decode takes three cycles on stock and two on Pyrope. Instruction
+80 executes at 135/134 and retires at 148/147. On `widealu`, the refill
+of `0x80000080` arrives 12 cycles later relative to guest entry. The
+first execution and retirement differences are both at instruction 33.
+These results keep the effect of actually executing firmware separate
+from the earlier ROB-only alignment experiment.
+
+
 ## Predictor decisions and the 128-instruction goal
 
 The [firmware-aligned results](boot-prefix.csv) and [normal reset results](timing-prefix.csv)

@@ -360,10 +360,14 @@ def check(args, name, focused=False, mutate=None):
     return ok, (*row, count)
 
 
+def supported_modules():
+    return set(rename_swap.TABLES) | {"RenameTableWrapper"} | set(CASES) | set(PATHS) | REPLACEMENTS | set(blocks.PATHS) | blocks.SWAPS | set(blocks.FREE)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", type=Path)
-    supported = set(rename_swap.TABLES) | {"RenameTableWrapper"} | set(CASES) | set(PATHS) | REPLACEMENTS | set(blocks.PATHS) | blocks.SWAPS | set(blocks.FREE)
+    supported = supported_modules()
     parser.add_argument("cases", nargs="*", help=", ".join(sorted(supported)))
     parser.add_argument("--rtl", type=Path, required=True, help="Unmodified split MinimalConfig or DefaultConfig RTL")
     parser.add_argument("--lhd", default=os.getenv("LHD", "lhd"))

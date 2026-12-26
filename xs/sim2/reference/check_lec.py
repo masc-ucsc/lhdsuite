@@ -65,12 +65,12 @@ def grant():
 """
     pins = {"clock": "clock", "reset": "reset"}
     for i in range(3):
-        body += f"  wire [8:0] pos{i} = head % 8'd160 + offset[{8*i}+:8] % 8'd160;\n"
+        body += f"  wire [8:0] pos{i} = {{1'b0,head}} % 9'd160 + {{1'b0,offset[{8*i}+:8]}} % 9'd160;\n"
         root = f"io_in_{i}_"
         pins[root + "valid"] = f"valid[{i}]"
         pins[root + "ready"] = f"ready[{i}]"
-        fields = dict(addr="'0", issueValid=f"valid[{i}]", robIdx_flag=f"pos{i} >= 160",
-                      robIdx_value=f"pos{i} % 160", robIdx_isFormer=f"!latter[{i}]",
+        fields = dict(addr="'0", issueValid=f"valid[{i}]", robIdx_flag=f"pos{i} >= 9'd160",
+                      robIdx_value=f"8'(pos{i} % 9'd160)", robIdx_isFormer=f"!latter[{i}]",
                       chanelIdx=f"{{late[{i}],2'd{i}}}")
         for field, value in fields.items():
             pins[root + "bits_" + field] = value
@@ -179,6 +179,8 @@ def check(name, root, rtl, args):
         bound = 6
     else:
         ref, impl, top, bound = prepare(name, rtl, work, args.small)
+    if getattr(args, "prepare_only", False):
+        return ref, ref_top, impl, top
     if name == "ICacheReplacer":
         bound = args.cache_bound
     result = work / "result.json"

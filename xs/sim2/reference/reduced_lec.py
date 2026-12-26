@@ -681,6 +681,8 @@ def run(args, name, cases=CASES):
             source.write_text(impl + "\n")
             impl = source
         top = impl.stem + "." + impl.stem
+        if getattr(args, "prepare_only", False):
+            return ref, "Ref", impl, top
         result = work / "result.json"
         cmd = [
             args.lhd,
@@ -720,6 +722,8 @@ def run(args, name, cases=CASES):
     except subprocess.TimeoutExpired:
         verdict = "wall-timeout"
     except Exception:  # noqa: BLE001 - preserve the remaining independent checks
+        if getattr(args, "prepare_only", False):
+            raise
         (work / "error").write_text(traceback.format_exc())
         print(name, traceback.format_exc().splitlines()[-1], flush=True)
     return area, name, scope, verdict, actual, bound or ""

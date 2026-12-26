@@ -80,6 +80,9 @@ def longest_recovery(events, last):
 
 
 def analyze(work, reference, log, name):
+    if (work / "boot-rom").exists():
+        from boot_rom import check_retirement
+        check_retirement(log, name)
     # Run the same image, signature, exception and expanded-PC checks as compare.py.
     for suffix in ('log', 'txt'):
         src = reference / f'{name}.{suffix}'

@@ -6,6 +6,56 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Linting matched interfaces
+
+[The per-case report](sim2/reference/lint-pairs.csv) covers 558 comparisons.
+Each row identifies a suite and a case. These include multiple configurations,
+operations on the same datapath, reduced designs, direct replacements and mixed
+hierarchies with common RTL on both sides. For example, the default XSCore
+cut exposes 48,627 ports including cut wires. Its implementation retains stock
+parents and replaces selected children. This does not establish whole-core
+equivalence.
+
+[The runner](sim2/reference/lint_pairs.py) builds each pair using the same
+adapters as the LEC and swap tests. It compares names, directions and widths
+in LiveHD's normalized Verilog, compiles both sides and runs Verilator lint.
+For SV adapters Verilator sees the adapter source. For direct Pyrope cases
+it sees emitted Verilog. The IFU's internal SimTop performance probes are
+excluded as in the hierarchy tests. Source lint directives still apply.
+
+All 558 interfaces matched, all graph checks completed, and neither compiler
+reported errors in the final runs. 143 pairs had no recorded findings on
+either side. The report distinguishes LiveHD graph suggestions, front-end
+diagnostics (`compiler-warning`) and Verilator warnings (`v-`). Verilator
+reported warnings on 149 reference cases and 209 implementation cases.
+The most frequent implementation categories are UNOPTFLAT (181 cases),
+PINMISSING (157) and CASEOVERLAP (72). Some overlap reports involve repeated
+constant-false choices after specialization. Missing-pin reports include
+unobserved outputs in wrappers. Feedback paths still need inspection,
+especially around free-list and memory bypass logic. Counts overlap and
+recur in parent modules.
+
+Use a fresh work directory and the pinned split DefaultConfig and MinimalConfig
+RTL. Build the two smaller reference sets with the pinned checkout in NOOP_HOME.
+
+```sh
+python3 -B sim2/reference/emit_lec.py "$WORK/small"
+python3 -B sim2/reference/emit_lec.py --reduced "$WORK/reduced"
+python3 -B sim2/reference/lint_pairs.py "$WORK/lint" --livehd "$LIVEHD" \
+  --rtl "$DEFAULT_RTL" --minimal "$MINIMAL_RTL" --small "$WORK/small" \
+  --reduced "$WORK/reduced" --jobs 10
+```
+
+Use `--select '^(default|swap)/ICache$'` for a subset. The runner writes
+`summary.csv`, individual compile and lint logs, and `delta.json` for a port
+difference. A tool error or interface difference makes the run fail.
+Warnings are retained for review. LiveHD 5b09bbd6a fixed one-entry memory
+address widths after the initial run at 3979cec17. The affected RatRecovery,
+RenameTable1 and WritebackWithRedirectDelayQueue cases were rerun. The
+writeback test now defines the stock queue outside its checking module.
+The queue passed 10 cycles of bounded LEC and the Grant check passed six.
+
+
 ## Snapshot and memory transaction checks
 
 [New results](sim2/reference/transactions-lec.csv) extend the reduced

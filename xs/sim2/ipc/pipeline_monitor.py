@@ -38,7 +38,7 @@ def match_boot(root, reference, names):
     print(f"Starting the empty physical ROB at firmware slot {slot}")
 
 
-def instrument(directory, reference=None, predictor=False):
+def instrument(directory, reference=None, predictor=False, rom=None):
     root = Path(directory) / 'xs'
     bundle = 'trace:U2068@[], '
 
@@ -93,6 +93,9 @@ def instrument(directory, reference=None, predictor=False):
         raise ValueError('Expected prepare.py IPC tests')
     if reference is not None:
         match_boot(root, reference, names)
+    if rom is not None:
+        from boot_rom import install
+        install(root, rom, names)
     if predictor:
         import predictor_monitor
         predictor_monitor.instrument(edit, names)
@@ -123,7 +126,9 @@ def instrument(directory, reference=None, predictor=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--boot-reference", type=Path, help="match the empty ROB after firmware retirement")
+    boot = parser.add_mutually_exclusive_group()
+    boot.add_argument("--boot-rom", type=Path, help="execute the SimTop reset stub and verify its reference image")
+    boot.add_argument("--boot-reference", type=Path, help="match the empty ROB after firmware retirement")
     parser.add_argument("--predictor", action="store_true", help="log prediction stages, corrections and training")
     args = parser.parse_args()
-    instrument(args.directory, args.boot_reference, args.predictor)
+    instrument(args.directory, args.boot_reference, args.predictor, args.boot_rom)

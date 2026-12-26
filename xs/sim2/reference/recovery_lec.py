@@ -239,8 +239,9 @@ def writeback(name, rtl):
     # Keep the real queue, compare valid and ROB ID. Drive a same-row
     # flush through level=1 for a symbolic cancellation on any cycle.
     text = (rtl / (name + ".sv")).read_text()
-    _, ins, _ = mmu_lec.interface(text, name)
-    pins = {key: "1'b0" for key in ins}
+    _, ins, outs = mmu_lec.interface(text, name)
+    pins = {key: "'0" for key in ins}
+    pins.update({key: "" for key in outs})
     pins.update(
         clock="clock",
         reset="reset",
@@ -255,8 +256,7 @@ def writeback(name, rtl):
     )
     bindings = ", ".join(f".{k}({v})" for k, v in pins.items())
     ref = (
-        text
-        + "\nwire sent; wire [7:0] id;\n"
+        "wire sent; wire [7:0] id;\n"
         + name
         + " dut("
         + bindings
@@ -289,7 +289,7 @@ def run(args, name):
         "ft": "frontend/pyrope2/FtqControl",
         "tlb": "cache/pyrope2/Translation",
     }
-    return mmu_lec.run(args, name, CASES, imports, cut=True)
+    return mmu_lec.run(args, name, CASES, imports, cut=name != "WritebackWithRedirectDelayQueue")
 
 
 if __name__ == "__main__":

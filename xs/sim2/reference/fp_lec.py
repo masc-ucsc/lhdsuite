@@ -303,6 +303,8 @@ def run(args, name):
         (work / (side + ".sv")).write_text(
             chr(96) + "define SYNTHESIS\n" + body + "\n" + HEADER + logic + "\nendmodule\n"
         )
+    if getattr(args, "prepare_only", False):
+        return work / "ref.sv", "Check", work / "impl.sv", "Check"
     if args.sim:
         passed = simulate(work, unit, fmt, family, args.sim)
         print(name, passed, flush=True)

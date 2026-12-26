@@ -70,17 +70,17 @@ pub comb Check(load:U{bits * 6},arriving:U12)->(selected:U36) {{
     )
 
 
+CASES = {
+    "ties": (1, "Six ALUs, one-bit pre-sort loads, two-bit arrivals", 0, lambda s, w: rank(s, w, 1)),
+    "full": (
+        1,
+        "Six ALUs with 0 to 20 resident entries and two-bit arrivals",
+        0,
+        lambda s, w: rank(s, w, 5),
+    ),
+    "rank": (1, "Six ALUs, four-bit pre-sort loads, two-bit arrivals", 0, lambda s, w: rank(s, w, 4)),
+}
+
+
 if __name__ == "__main__":
-    main(
-        {
-            "ties": (1, "Six ALUs, one-bit pre-sort loads, two-bit arrivals", 0, lambda s, w: rank(s, w, 1)),
-            "full": (
-                1,
-                "Six ALUs with 0 to 20 resident entries and two-bit arrivals",
-                0,
-                lambda s, w: rank(s, w, 5),
-            ),
-            "rank": (1, "Six ALUs, four-bit pre-sort loads, two-bit arrivals", 0, lambda s, w: rank(s, w, 4)),
-        },
-        __doc__,
-    )
+    main(CASES, __doc__)

@@ -143,7 +143,7 @@ def pmp_address(name, rtl):
         reset="reset",
         io_in_wen="enable",
         io_in_ren="1'b1",
-        io_in_addr="12'h3b0+indexIn",
+        io_in_addr="12'h3b0+{7'b0,indexIn}",
         io_in_wdata="data",
     )
     for i in range(32):
@@ -214,6 +214,7 @@ def timer(_name, _rtl):
 
 
 VMCSR = {
+    "MnstatusModule": 0x744,
     "MenvcfgModule": 0x30A,
     "HenvcfgModule": 0x60A,
     "SenvcfgModule": 0x10A,
@@ -239,6 +240,10 @@ def vmcsr(name, rtl):
     initial = {0x30A: 0x80000000000000F0, 0x60A: 0x80000000000000F0, 0x10A: 0xF0}.get(address, 0)
     expression = f"vm.env(id={address},data,prior=q)"
     read = "q"
+    if address == 0x744:
+        _, ins, _ = interface((rtl / (name + ".sv")).read_text(), name)
+        pins.update({k: "'0" for k in ins if k.startswith(("trapToMN_", "retFromMN_"))})
+        expression = "vm.mnstatus(data,prior=q)"
     if address == 0x280:
         fields.update(virt=1, hmode=4)
         pins.update(v="virt", hgatp_MODE="hmode")
@@ -323,6 +328,8 @@ def run(args, name, cases=CASES, imports=None, cell=None, *, cut=False):
         + body
         + "\n}\n"
     )
+    if getattr(args, "prepare_only", False):
+        return rtl, "Check", impl, "Check.Check"
     result = root / "result.json"
     cmd = [
         args.lhd,

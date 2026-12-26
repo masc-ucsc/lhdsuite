@@ -2,6 +2,7 @@
 
 import unittest
 
+from boot_rom import PCS, WORDS, check_image, check_retirement
 from branch_timing import following
 from instruction_timing import changes
 from pipeline_monitor import boot_slot
@@ -16,6 +17,21 @@ def row(number, shifts):
 
 
 class Timing(unittest.TestCase):
+    def test_boot_word_and_order(self):
+        records = [f"PC {i} {pc} {word} 0 0 0" for i, (pc, word) in enumerate(zip(PCS, WORDS, strict=True))]
+        trace = "\n".join([*records, "PC 20 2147483648 19 0 0 0"])
+        check_image(trace)
+        with self.assertRaises(ValueError):
+            check_image(trace.replace(str(WORDS[0]), "19"))
+        boot = [f"puts:BOOT chaos {i} {pc}" for i, pc in enumerate(PCS)]
+        first = "puts:PC chaos 10 2147483648"
+        check_retirement("\n".join([*boot, first]), "chaos")
+        for bad in (boot[1:], [*boot, boot[-1]], list(reversed(boot))):
+            with self.assertRaises(ValueError):
+                check_retirement("\n".join([*bad, first]), "chaos")
+        with self.assertRaises(ValueError):
+            check_retirement("\n".join([*boot, first.replace("10 ", "5 ")]), "chaos")
+
     def test_inherited_delay_and_missing_execution(self):
         a, b, c = changes([row(1, [0] * 5), row(2, [2] * 5), row(3, [2, 2, 2, None, 1])])
         self.assertIsNone(a["retire_gap"])

@@ -111,6 +111,8 @@ def check(args, name):
 
 
 def prove(args, work, root, targets):
+    if getattr(args, "prepare_only", False):
+        return work / "ref.sv", root, work / "impl.sv", root
     result = work / "result.json"
     cmd = [
         args.lhd,
@@ -146,6 +148,22 @@ def prove(args, work, root, targets):
     return data["verdict"], data.get("bound", ""), " ".join(targets)
 
 
+def supported_modules():
+    return {
+        "MicroRas",
+        "RasStack",
+        "Ras",
+        *llc_swap.BLOCKS,
+        *control_cuts.BLOCKS,
+        *BLOCKS,
+        *CLUSTERS,
+        "FallThroughPredictor",
+        "ICacheReplacer",
+        "RvcExpander",
+        "VTypeGen",
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", type=Path)
@@ -163,19 +181,7 @@ def main():
     args = parser.parse_args()
     if min(args.jobs, args.budget, args.timeout, args.bound) < 1:
         parser.error("jobs, budget, timeout and bound must be positive")
-    allowed = {
-        "MicroRas",
-        "RasStack",
-        "Ras",
-        *llc_swap.BLOCKS,
-        *control_cuts.BLOCKS,
-        *BLOCKS,
-        *CLUSTERS,
-        "FallThroughPredictor",
-        "ICacheReplacer",
-        "RvcExpander",
-        "VTypeGen",
-    }
+    allowed = supported_modules()
     if len(set(args.cases)) != len(args.cases) or set(args.cases) - allowed:
         parser.error("Select distinct cases from " + ", ".join(sorted(allowed)))
     args.work.mkdir(parents=True)
