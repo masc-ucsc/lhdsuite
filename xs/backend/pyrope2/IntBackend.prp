@@ -1,5 +1,6 @@
 const rq          = import("../../frontend/pyrope2/ResolveQueue")
 const floats      = import("FpBackend.FpBackend")
+const delayed     = import("RedirectWriteback.RedirectWriteback")
 const redirectGen = import("RedirectGenerator")
 const rarQ        = import("../../mem/pyrope2/LoadQueueRAR.LoadQueueRAR")
 const order       = import("../../mem/pyrope2/Order")
@@ -55,6 +56,9 @@ pub mod IntBackend<C=cfg.standard>(
   flush:U1@[],
   next:U64@[],
   correction:u.Inst@[],
+  head:u.Index<C>@[],
+  branch:u.Inst@[],
+  taken:U1@[],
   early:redirectGen.Redirect<C>@[],
   delay:U1@[],
   progress:u.Cursor<C>@[],
@@ -78,7 +82,11 @@ pub mod IntBackend<C=cfg.standard>(
   wire stAddr:[C.storePipes]u.Operand<C> = nil
   wire stData:[C.storePipes]u.Operand<C> = nil
   wire loadResults:[C.loads]u.Result<C>  = nil
-  const ring   = rob<C>(clock, reset, ops, fire, wb, serial, poison, irq)
+  wire recover:U1                        = nil
+  wire probe:u.Index<C>                  = nil
+  const ring = rob<C>(clock, reset, ops, fire, wb, serial, poison, irq, probe, recover)
+  head   = ring.head
+  branch = ring.branch
   const opcode = ring.ordered.op.inst.x#[0..+7]
   const st     = opcode == 0x23 or u.fpStore(x=ring.ordered.op.inst.x)
   wire fpWrite:u.Result<C> = nil
@@ -236,10 +244,43 @@ pub mod IntBackend<C=cfg.standard>(
     complete[C.exus + C.loads + i] = flt.wb[i]
   }
   ldTags = lq.tags
-  wb     = complete
-  const recovery = redirectGen.RedirectGenerator<C>(clock, reset, head=ring.head, wb, clear=ring.flush)
-  cut   = recovery.cut
-  early = recovery.frontend
+  // The datapath wakes consumers on writeback. CtrlBlock forwards a
+  // registered, redirect-filtered copy to the ROB one cycle later.
+  mut delivered:[C.completions]u.Result<C> = nil
+  for i in 0..<C.completions {
+    reg payload:u.Result<C>        = nil
+    reg ready:U1:[reset_pin=reset] = 0
+    const event   = complete[i]
+    const current = payload
+    const killed  = u.squash<C>(cut, slot=current.slot)
+    if i < C.exus {
+      const q = delayed<T=u.Result<C>, delay=C.redirectWriteBackDelay>(
+        clock,
+        reset,
+        flush=ring.flush,
+        valid=ready,
+        redirect=current.redirect,
+        value=current,
+        killed=killed.kill,
+      )
+      delivered[i]       = q.out
+      delivered[i].valid = q.active & (u.squash<C>(cut, slot=q.out.slot).kill ^ 1)
+    } else {
+      delivered[i]       = current
+      delivered[i].valid = ready & (killed.kill ^ 1)
+    }
+    ready = event.valid & (ring.flush ^ 1)
+    if event.valid != 0 {
+      payload = event
+    }
+  }
+  wb = delivered
+  const recovery = redirectGen.RedirectGenerator<C>(clock, reset, head=ring.head, wb=complete, clear=ring.flush)
+  taken   = recovery.frontend.taken
+  cut     = recovery.cut
+  early   = recovery.frontend
+  probe   = recovery.frontend.slot
+  recover = recovery.frontend.valid
   // If a branch retires immediately after writeback, its redirect still
   // has to cross the second register on the way to the FTQ.
   delay = U1(recovery.exu.valid != 0 and ring.count != 0 and (ring.head + ring.count)%C.opSlots == (recovery.exu.slot + 1)%C.opSlots)
@@ -295,6 +336,9 @@ pub mod IntBackend<C=cfg.standard>(
     clock,
     reset,
     inst=batch,
+    head=ring.head,
+    retired=ring.count,
+    redirect=ring.flush & (ring.retry ^ 1) & (ring.trap ^ 1),
     valid=take,
     mapped,
     arch=ring.arch,

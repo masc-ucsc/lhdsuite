@@ -140,29 +140,36 @@ pub mod FpLane<C=cfg.standard, divider=false, integer=false, convert=false>(
   reg pending:U3:[reset_pin=reset]   = 0
   reg remaining:U5:[reset_pin=reset] = 0
   reg slow:Completion<C>             = nil
-  const returning = divider and remaining == 1 and pending#[0] == 0
+  const is1 = active#[0] & (u.squash<C>(cut, slot=s1.slot).kill ^ 1)
+  const is2 = active#[1] & (u.squash<C>(cut, slot=s2.slot).kill ^ 1)
+  mut valid = pending
+  for j in 0..<3 {
+    valid#[j] = pending#[j] & (u.squash<C>(cut, slot=stages[j].slot).kill ^ 1)
+  }
+  const cancelSlow = u.squash<C>(cut, slot=slow.slot).kill
+  const returning  = divider and remaining == 1 and cancelSlow == 0 and valid#[0] == 0
   mut out = if returning { slow } else { stages[0] }
-  out.valid     = U1(returning or pending#[0] != 0)
+  out.valid     = U1(returning or valid#[0] != 0)
   result        = out
   forward       = stages[1]
-  forward.valid = pending#[1]
+  forward.valid = valid#[1]
   const run = accept != 0
   const one = timing.decode(inst=s1.inst)
   const two = timing.decode(inst=s2.inst)
   // Do not promise a wakeup which a blocked cross-domain write could
   // cancel. The final two bypass stages also wake the queue directly.
-  wake[0]      = (op=s1, valid=active#[0] & U1(run and one.delay == 1))
-  wake[1]      = (op=s2, valid=active#[1] & U1(run and two.delay != 0 and two.delay <= 2 and !two.toX))
-  early[0]     = (op=s1, valid=active#[0] & U1(run and one.delay == 2))
-  early[1]     = (op=s2, valid=active#[1] & U1(run and two.delay == 3 and !two.toX))
+  wake[0]      = (op=s1, valid=is1 & U1(run and one.delay == 1))
+  wake[1]      = (op=s2, valid=is2 & U1(run and two.delay != 0 and two.delay <= 2 and !two.toX))
+  early[0]     = (op=s1, valid=is1 & U1(run and one.delay == 2))
+  early[1]     = (op=s2, valid=is2 & U1(run and two.delay == 3 and !two.toX))
   future       = stages[2]
-  future.valid = pending#[2]
+  future.valid = valid#[2]
   // Capture the issue decision in the same cycle as its reservation.
   // A stall freezes the table and the associated result stages together.
   wire book:U1  = nil
   wire start:U1 = nil
   wire slot:U4  = nil
-  const startSlow = active#[1] != 0 and two.slow
+  const startSlow = is2 != 0 and two.slow
   const latency   = if divider { timing.divide(a=values[0], b=values[1], inst=s2.inst) } else { 0 }
   const table     = ports.Reservations<divider=divider>(
     clock,
@@ -203,7 +210,7 @@ pub mod FpLane<C=cfg.standard, divider=false, integer=false, convert=false>(
   // I2F has already passed through the integer scheduler and register
   // read. Launch it directly when ALU2 supplies its operand.
   const execute = if integer { selected } else { s2 }
-  const launch  = if integer { issue } else { active#[1] != 0 }
+  const launch  = if integer { issue } else { is2 != 0 }
   const length  = if integer { 3 } else { two.delay }
   read = execute
   comptime const arithmetic = !integer
@@ -226,7 +233,7 @@ pub mod FpLane<C=cfg.standard, divider=false, integer=false, convert=false>(
     trap=U1(enabled == 0 or !e.valid),
     valid=1,
   )
-  mut mask      = pending >> 1
+  mut mask      = valid >> 1
   mut following = stages
   following[0] = stages[1]
   following[1] = stages[2]
@@ -240,7 +247,7 @@ pub mod FpLane<C=cfg.standard, divider=false, integer=false, convert=false>(
     pending   = 0
     remaining = 0
   } elif run {
-    active  = if integer { 0 } else { (active#[0] << 1) | U1(issue) }
+    active  = if integer { 0 } else { (is1 << 1) | U1(issue) }
     pending = mask
     stages  = following
     s2      = s1
@@ -249,6 +256,8 @@ pub mod FpLane<C=cfg.standard, divider=false, integer=false, convert=false>(
       if startSlow {
         slow      = done
         remaining = latency
+      } elif cancelSlow != 0 {
+        remaining = 0
       } elif remaining > 1 or returning {
         remaining = (remaining - 1)#[0..+5]
       }

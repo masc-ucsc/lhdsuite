@@ -7,6 +7,7 @@ const cfg  = import("../../common/pyrope2/XSConfig")
 // goes through queue selection. C_RAR waits for space or the load frontier.
 pub mod LoadQueueReplay<C=cfg.standard>(
   clock:Clock,
+  canceled:Unsigned(bits=C.loadQueue)=0,
   wake:[C.l2Banks + 1]line.Query,
   keys:[C.loads]line.Key,
   reset:Reset,
@@ -38,14 +39,15 @@ pub mod LoadQueueReplay<C=cfg.standard>(
       fast#[idx] = 0
     }
   }
-  retried = if flush != 0 { 0 } else { fast }
+  retried = if flush != 0 { 0 } else { fast & ~canceled }
   comptime const depth = (n + C.loads - 1)/C.loads
   wire selected:Unsigned(bits=C.loads*depth) = nil
-  mut grants:Unsigned(bits=C.loads*depth) = nil
-  mut inserted:Unsigned(bits=n)           = 0
-  mut eligible:Unsigned(bits=n)           = 0
-  mut missed:Unsigned(bits=n)             = 0
-  mut slots:[n]Unsigned(bits=bits)        = nil
+  mut dropped:Unsigned(bits=C.loads*depth) = 0
+  mut grants:Unsigned(bits=C.loads*depth)  = nil
+  mut inserted:Unsigned(bits=n)            = 0
+  mut eligible:Unsigned(bits=n)            = 0
+  mut missed:Unsigned(bits=n)              = 0
+  mut slots:[n]Unsigned(bits=bits)         = nil
   for i in 0..<n {
     comptime const j = i%C.loads
     reg saved:Unsigned(bits=bits) = nil
@@ -63,8 +65,9 @@ pub mod LoadQueueReplay<C=cfg.standard>(
     }
     const grant = wake[C.l2Banks]
     const fill  = grant.valid != 0 and grant.key == key
-    if flush != 0 {
-      left = 0
+    if flush != 0 or (left != 0 and canceled#[saved] != 0) {
+      dropped#[j*depth + i/C.loads] = 1
+      left                          = 0
     } elif left != 0 {
       blocked#[saved] = 1
       if waiting != 0 {
@@ -129,7 +132,7 @@ pub mod LoadQueueReplay<C=cfg.standard>(
       clock,
       reset,
       enq=arrivals,
-      deq=if flush != 0 { (1 << depth) - 1 } else { selected#[j*depth..+depth] },
+      deq=if flush != 0 { (1 << depth) - 1 } else { selected#[j*depth..+depth] | dropped#[j*depth..+depth] },
       ready=if urgent != 0 { urgent } else { ready },
     )
     const priority = if head != 0 { head } else { nearby }

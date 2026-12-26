@@ -29,12 +29,24 @@ pub mod IntScheduler<C=cfg.standard>(
   for i in 0..<banks {
     comptime const depth = if i < C.branches { C.branchEntries } else { C.issueEntries }
     mut pair:[2]u.Issue<C> = nil
-    pair[0] = ports[2*i]
-    pair[1] = ports[2*i + 1]
+    // Reserve both enqueue ports during the transfer from dispatch
+    // to the issue bank. Already resident entries still wake on bypass.
+    reg arrival:[2]u.Op<C>            = nil
+    reg arriving:U2:[reset_pin=reset] = 0
+    const held = arriving
+    for j in 0..<2 {
+      pair[j] = (op=arrival[j], valid=held#[j])
+      const transfer = ports[2*i + j]
+      arriving#[j] = transfer.valid & (flush ^ 1)
+      if transfer.valid != 0 {
+        arrival[j] = transfer.op
+      }
+    }
     const grant = (if i < C.branches { granted#[banks + i%C.branches] << 1 } else { 0 }) | granted#[i]
     const q     = iq<C=C, N=depth>(clock, reset, cut, flush, busy, grant, block=block#[i], reserve=reserve#[i], enq=pair)
-    room[i]  = q.capacity
-    load[i]  = q.occupancy
+    const used  = q.occupancy + held#[0] + held#[1]
+    room[i]  = if used >= depth { 0 } elif used + 1 == depth { 1 } else { 2 }
+    load[i]  = used#[0..+std.clog2(slots + 1)]
     issue[i] = q.issue[0]
     if i < C.branches {
       issue[banks + i] = q.issue[1]
@@ -82,7 +94,7 @@ pub mod IntScheduler<C=cfg.standard>(
   accept = U1(left == 0)
   mut next:Unsigned(bits=w) = 0
   for j in 0..<w {
-    next#[j] = fire#[j] & U1(ops[j].unit < u.ordered or ops[j].unit == u.i2f)
+    next#[j] = fire#[j] & U1(!u.move(inst=ops[j].inst)) & U1(ops[j].unit < u.ordered or ops[j].unit == u.i2f)
   }
   if flush != 0 {
     pending = 0

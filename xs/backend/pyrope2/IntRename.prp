@@ -1,17 +1,20 @@
-const buffer = import("RenameBuffer.RenameBuffer")
-const cfg    = import("../../common/pyrope2/XSConfig")
-const u      = import("IntUop")
-const rat    = import("RenameTable")
-const free   = import("StdFreeList")
-const snap   = import("Snapshot")
+const buffer     = import("RenameBuffer.RenameBuffer")
+const cfg        = import("../../common/pyrope2/XSConfig")
+const u          = import("IntUop")
+const rat        = import("RenameTable")
+const free       = import("StdFreeList")
+const checkpoint = import("RenameCheckpoint.RenameCheckpoint")
 
 // Pipelined RAT reads plus the within-group bypass from Rename.scala.
-// On redirect, rewind both maps to the architectural boundary. The two
+// Use a matching branch snapshot or rewind both maps to commit. The two
 // recovery stages correspond to the d1 and d2 registers in each table.
 pub mod IntRename<C=cfg.standard>(
   arch:[C.retireWidth]u.Retire<C>,
   clock:Clock,
   flush:U1,
+  redirect:U1=0,
+  head:u.Index<C>=0,
+  retired:Unsigned(bits=std.clog2(C.retireWidth + 1))=0,
   inst:[C.renameWidth]u.Inst,
   mapped:U1=0,
   reset:Reset,
@@ -25,12 +28,27 @@ pub mod IntRename<C=cfg.standard>(
   reg recovery:U2:[reset_pin=reset]           = 0
   reg held:Unsigned(bits=w):[reset_pin=reset] = 0
   mut decoded:[w]u.Decode = nil
-  const ctrl:snap.Control<C> = (deq=0, enq=0, flush=0, select=0, useSaved=0)
+  wire branches:Unsigned(bits=w) = nil
   mut nextReads:[2*w]rat.Read<32> = nil
-  wire spec:[w]rat.Write<32,b> = nil
-  const rab = buffer<C>(clock, reset, flush, arch, add=spec)
+  wire aliases:Unsigned(bits=w) = nil
+  wire spec:[w]rat.Write<32,b>  = nil
+  const rab  = buffer<C>(clock, reset, flush, arch, aliases, add=spec)
+  const cp   = checkpoint<C>(clock, reset, flush, redirect, head, tail, retired, branches, aliases, add=spec)
+  const ctrl = cp.control
+  reg saved:U1:[reset_pin=reset] = 0
+  if flush != 0 {
+    saved = ctrl.useSaved
+  } elif rab.recovering == 0 {
+    saved = 0
+  }
+  const restore = ctrl.useSaved | (rab.restore & (saved ^ 1))
+  mut updates:[w]rat.Write<32,b> = nil
+  for i in 0..<w {
+    updates[i] = if recovery#[1] != 0 { cp.walk[i] } else { spec[i] }
+  }
   wire update:U1 = nil
-  mut commit:Unsigned(bits=w)  = 0
+  mut moves:Unsigned(bits=w)   = 0
+  mut writes:Unsigned(bits=w)  = 0
   mut request:Unsigned(bits=w) = 0
   for i in 0..<w {
     reg lane:u.Decode = nil
@@ -45,10 +63,12 @@ pub mod IntRename<C=cfg.standard>(
     if update != 0 {
       lane = input
     }
-    commit#[i]  = rab.write[i].enable
-    request#[i] = held#[i] & U1(decoded[i].rd != 0)
+    moves#[i]   = U1(u.move(inst=decoded[i].inst))
+    writes#[i]  = held#[i] & U1(decoded[i].rd != 0)
+    request#[i] = writes#[i] & (moves#[i] ^ 1)
   }
-  const table = rat.RenameTable<B=b, C=C>(clock, reset, reads=nextReads, spec, control=ctrl, arch=rab.write, redirect=rab.restore)
+  aliases = moves
+  const table = rat.RenameTable<B=b, C=C>(clock, reset, reads=nextReads, spec=updates, control=ctrl, arch=rab.write, redirect=restore)
   mut previous:[w]u.Tag<C>     = nil
   mut release:Unsigned(bits=w) = 0
   for i in 0..<w {
@@ -63,14 +83,14 @@ pub mod IntRename<C=cfg.standard>(
     reset,
     allocate,
     control=ctrl,
-    redirect=rab.restore,
+    redirect=restore,
     commit=1,
-    archAlloc=commit,
+    archAlloc=rab.allocated,
     request,
     release,
     tags=previous,
     walk=recovery#[1],
-    walkReq=0,
+    walkReq=cp.request,
   )
   available = tags.available
   const running = flush == 0 and recovery == 0 and rab.recovering == 0
@@ -78,34 +98,37 @@ pub mod IntRename<C=cfg.standard>(
   accept   = U1((held == 0 or send) and running)
   allocate = U1(send or recovery#[1] != 0)
   fire     = if send { held } else { 0 }
-  recovery = (recovery#[0] << 1) | rab.restore
+  recovery = (recovery#[0] << 1) | restore
   if flush != 0 {
     held = 0
   } elif accept != 0 {
     held = valid
   }
   update = accept
+  mut eligible:Unsigned(bits=w)   = 0
   mut nextSpec:[w]rat.Write<32,b> = nil
   for i in 0..<w {
     const d = decoded[i]
+    eligible#[i] = fire#[i] & U1(d.unit == u.branch)
     mut a    = table.result[2*i]
     mut bTag = table.result[2*i + 1]
     // AMOCAS reads the pre-rename destination, including same-group bypass.
     mut compare = table.base#[d.rd*b..+b]
     for j in 0..<i {
-      if request#[j] != 0 and decoded[j].rd == d.rs1 {
-        a = tags.candidate[j]
+      if writes#[j] != 0 and decoded[j].rd == d.rs1 {
+        a = nextSpec[j].data
       }
-      if request#[j] != 0 and decoded[j].rd == d.rd {
-        compare = tags.candidate[j]
+      if writes#[j] != 0 and decoded[j].rd == d.rd {
+        compare = nextSpec[j].data
       }
-      if request#[j] != 0 and decoded[j].rd == d.rs2 {
-        bTag = tags.candidate[j]
+      if writes#[j] != 0 and decoded[j].rd == d.rs2 {
+        bTag = nextSpec[j].data
       }
     }
-    const dest = if request#[i] != 0 { tags.candidate[i] } else { 0 }
-    nextSpec[i] = (addr=d.rd, data=dest, enable=U1(send) & request#[i])
+    const dest = if moves#[i] != 0 { a } elif request#[i] != 0 { tags.candidate[i] } else { 0 }
+    nextSpec[i] = (addr=d.rd, data=dest, enable=U1(send) & writes#[i])
     ops[i]      = (inst=d.inst, unit=d.unit, rd=d.rd, a=a, b=bTag, compare=compare, dst=dest, slot=(tail + i)%C.opSlots)
   }
-  spec = nextSpec
+  spec     = nextSpec
+  branches = eligible
 }

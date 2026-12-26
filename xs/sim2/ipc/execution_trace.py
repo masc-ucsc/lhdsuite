@@ -1,0 +1,144 @@
+"""Correlate integer execute inputs and native ROB retirement with pipeline_trace."""
+
+import argparse
+import csv
+import re
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import pipeline_trace as pipe
+
+
+def rtl_events(log, image):
+    dispatched = defaultdict(list)
+    executing = defaultdict(list)
+    eliminated = {(int(t) - 1, int(i)) for t, i in re.findall(r"^MOVE (\d+) (\d+)$", log, re.MULTILINE)}
+    users = Counter()
+    native = set()
+    packets = {}
+    for t, head, mask in re.findall(r"^RETIRE (\d+) (\d+) (\d+)$", log, re.MULTILINE):
+        for lane in range(8):
+            if int(mask) & (1 << lane):
+                native.add((int(t), (int(head) + lane) % 160))
+    for t, unit, lane, rob, epoch, half, dst, ftq, offset in re.findall(
+        r"^EXEC (\d+) (E|ALU|BJU) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)$", log, re.MULTILINE
+    ):
+        t = int(t)
+        row = (int(rob), epoch, half)
+        if unit == "E":
+            packets[t - 1, int(lane)] = (row, dst, ftq, offset)
+        else:
+            key = (row, dst) if unit == "ALU" else (row, ftq, offset)
+            executing[key].append((t, unit + lane))
+    owners = set()
+    for stage, t, lane, pc, tag in pipe.stock(log, image):
+        if stage == "C":
+            # The pinned DiffTest endpoint is four registered edges later.
+            # Check the real ROB bit for every expanded retirement.
+            owners.add((t - 4, tag))
+        if stage == "E":
+            row, dst, ftq, offset = packets[t, lane]
+            if tag != row[0]:
+                raise ValueError("ROB tag disagrees with enqueue")
+            if (t, lane) in eliminated:
+                dispatched[t, pc].append(())
+            else:
+                keys = ((row, dst), (row, ftq, offset))
+                dispatched[t, pc].append(keys)
+                users.update((t, key) for key in keys)
+    # A compressed row can contain multiple operations with the same
+    # destination. Do not use a single execution to explain both.
+    for (t, pc), items in dispatched.items():
+        if len(items) == 1 and items[0]:
+            items[0] = tuple(key for key in items[0] if users[t, key] == 1) or None
+    if not owners <= native:
+        raise ValueError(f"Missing native commit {sorted(owners - native)[:5]}")
+    return dispatched, executing
+
+
+def port_events(log, name):
+    dispatched = defaultdict(list)
+    executing = defaultdict(list)
+    for t, index, pc, slot in re.findall(rf"puts:LANE {name} (\d+) (\d+) (\d+) (\d+)", log):
+        if 16 <= int(index) < 24:
+            dispatched[int(t), int(pc)].append((int(slot),))
+    for t, lane, slot in re.findall(rf"puts:EXEC {name} (\d+) (\d+) (\d+)", log):
+        unit = f"ALU{lane}" if int(lane) < 6 else f"BJU{int(lane) - 6}"
+        executing[int(slot)].append((int(t), unit))
+    return dispatched, executing
+
+
+def unique(events, row, pc, side, retire):
+    tick = row[side + "_dispatch_tick"]
+    if not tick:
+        return None, ""
+    t = int(tick)
+    dispatched, executing = events
+    packets = dispatched[t, pc]
+    if len(packets) != 1 or packets[0] is None:
+        return None, ""
+    if not packets[0]:
+        return None, "MOVE"
+    found = [(at, lane) for key in packets[0] for at, lane in executing[key] if t < at <= retire]
+    # A busy divider holds the same slot and lane until it finishes.
+    # A gap or a change of lane is a separate attempt and stays ambiguous.
+    if found and all(item == (found[0][0] + i, found[0][1]) for i, item in enumerate(found)):
+        return found[0]
+    return None, ""
+
+
+def analyze(work, name, log):
+    image = (work / f"{name}.bin").read_bytes()
+    rtl = rtl_events((work / f"{name}.log").read_text(), image)
+    port = port_events(log, name)
+    with (work / f"{name}.pipeline.csv").open() as src:
+        rows = list(csv.DictReader(src))
+    origin = [int(rows[0][side + "_decode_tick"]) for side in ("xs", "port")]
+    first = ["-", "-"]
+    matched = 0
+    with (work / f"{name}.execute.csv").open("w") as out:
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow(
+            ["instruction", "pc", "xs_unit", "port_unit"]
+            + [
+                f"{side}_{stage}"
+                for stage in ("decode", "rename", "dispatch", "execute", "retire")
+                for side in ("xs", "port")
+            ]
+        )
+        for row in rows:
+            pc = int(row["pc"], 16)
+            ticks = []
+            units = []
+            for side, events, delay, start in zip(("xs", "port"), (rtl, port), (4, 0), origin):
+                retire = int(row[side + "_commit_tick"]) - delay
+                ex, unit = unique(events, row, pc, side, retire)
+                transfer = [
+                    int(row[side + "_" + s + "_tick"] or 0) or None for s in ("decode", "rename", "dispatch")
+                ]
+                ticks.append([t - start if t is not None else None for t in [*transfer, ex, retire]])
+                units.append(unit)
+            pairs = list(zip(*ticks))
+            writer.writerow([row["instruction"], row["pc"], *units, *[t for pair in pairs for t in pair]])
+            matched += None not in pairs[3]
+            for i, (a, b) in enumerate(pairs[3:]):
+                if first[i] == "-" and a is not None and b is not None and a != b:
+                    first[i] = f"{row['instruction']}@{pc:#x}({a}/{b})"
+    return [name, len(rows), matched, *first]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("work", type=Path)
+    parser.add_argument("names", nargs="+")
+    args = parser.parse_args()
+    log = (args.work / "run").read_text()
+    with (args.work / "execute.csv").open("w") as out:
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow(["program", "retired", "paired_integer_execute", "first_execute", "first_retire"])
+        for name in args.names:
+            writer.writerow(analyze(args.work, name, log))
+
+
+if __name__ == "__main__":
+    main()

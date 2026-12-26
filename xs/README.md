@@ -6,6 +6,54 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Execution and recovery checkpoint
+
+The [native pipeline comparison](sim2/ipc/README.md#first-execution-and-native-retirement)
+traces the first differing integer execution and ROB retirement in each
+of 14 kernels. The [LEC inventory](sim2/reference/execution-lec.csv)
+records the scope and bound for each result. The latest
+[ASAP7 counts](sim2/reference/asap7/execution.csv) include the architectural
+value trace registers. Array macros are opaque. These are diagnostic
+checkpoints for the partial core.
+
+* **Recovery.** The rename map and free list share branch checkpoints.
+  A saved prefix includes a link destination, with separate bookkeeping
+  for tag aliases. The ROB walks compressed rows after a redirect. Its
+  RAB and vector-type completion inputs currently default to ready.
+  Reduced snapshots passed through 10 edges, both free lists through
+  six and the single-port rename table through four. RatRecovery and
+  RenameTable2 exhausted their budgets.
+* **Execution and fetch.** The integer scheduler registers transfers,
+  the ROB sees registered completions, and a correcting branch uses a
+  writeback delay queue. FTQ and RAS can begin recovery before commit.
+  Dispatch still waits for commit confirmation. The ADDI alias detector
+  passed with non-ADDI may-be-operations tied off. The 10-cycle
+  writeback harness covers one port, one delay edge and same-slot
+  cancellation. Dispatch LEC cuts 495 pins. Whole-pipeline behavior
+  remains unproven.
+* **Memory.** Younger entries leave replay selection on a redirect.
+  The S3 writeback gate filters both integer and FP results. Reduced
+  replay age and probe arbitration passed through 10 edges, and the
+  load datapath passed through six. The serial conflict chain exposes
+  distinct warm misses and writeback rejections.
+* **Vector, FP and translation.** Four packed adder widths and the
+  three floating predicate widths passed their operator checks. The
+  scalar FloatCompare reference requires NaN-boxed narrow inputs.
+  A vector-to-vector FP mask operation now reads its second vector.
+  Four FP scheduler checks timed out. Comparative simulation matched
+  4,160 cycles per queue. The TLB now uses registered pseudo-LRU touches.
+  The 48-way check covers victim selection and all 47 next-state bits,
+  with the state reordered by tree split. The interrupt gate passed
+  through 10 cycles. These checks exclude the full walks, exception
+  pipeline, predictor arrays and outstanding cache transactions.
+
+Of 134 harness results, 63 are full proofs within their interfaces,
+65 are bounded proofs and six are inconclusive. The two rename and
+four FP timeouts produced no counterexamples. The directed
+[recovery tests](sim2/redirect.prp) cover a second redirect across
+wrap, a delayed write collision, link recovery and chained moves.
+[Replay tests](sim2/releaseOrder.prp) cover cancellation while blocked.
+
 ## Entry points
 
 | Directory | Chisel reference | Pyrope coverage |

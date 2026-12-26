@@ -31,9 +31,39 @@ def probe(header):
              pin(pipe + '__DOT__data_debug_pc'), pin(rename + '_bits_robIdx_value'))
         enq = f'enqRob_req_{i}'
         emit('E', i, pin(enq + '_valid'), pin(enq + '_bits_r_debug_pc'), pin(enq + '_bits_r_robIdx_value'))
+    # E is ROB enqueue. X observes the integer ALU and branch input
+    # registers in Region, whose rightOutFire is their output valid.
+    def record(kind, lane, valid, fields):
+        args = ', '.join(f'unsigned({x})' for x in fields)
+        lines.append(f'if ({valid}) fprintf(stderr, "EXEC %u {kind} {lane} %u %u %u %u %u %u\\n", tick, {args});')
+
+    for i in range(8):
+        p = f'enqRob_req_{i}'
+        lines.append(f'if ({pin(p + "_valid")} && {pin(p + "_bits_r_isMove")}) '
+                     f'fprintf(stderr, "MOVE %u {i}\\n", tick);')
+        record('E', i, pin(p + '_valid'), [pin(p + '_bits_r_' + f) for f in
+               ('robIdx_value', 'robIdx_flag', 'robIdx_isFormer', 'pdest', 'ftqPtr_value', 'ftqOffset')])
+    for kind, count in [('ALU', 6), ('BJU', 3)]:
+        for i in range(count):
+            prefix = CORE + f'backend__DOT__inner_intRegion__DOT__pipeTo{kind}{i}__DOT__'
+            fields = [pin('data_robIdx_' + f, prefix) for f in ('value', 'flag', 'isFormer')]
+            if kind == 'ALU':
+                fields.extend([pin('data_toRF_pdest', prefix), '0', '0'])
+            else:
+                fields.extend(['0', pin('data_ctrl_ftqIdx_value', prefix), pin('data_ctrl_ftqOffset', prefix)])
+            record(kind, i, pin('valid', prefix), fields)
+
+    mask = ' | '.join(f'({pin(f"_rob_out_commits_commitValid_{i}")} << {i})' for i in range(8))
+    head = pin('rob__DOT__deqPtrGenModule__DOT__deqPtrVec_0_value')
+    lines.append(f'if ({pin("_rob_out_commits_isCommit")} && ({mask})) '
+                 f'fprintf(stderr, "RETIRE %u %u %u\\n", tick, unsigned({head}), unsigned({mask}));')
+
     for i in range(16):
         field = ENDPOINT + str(2 + 2*i) + '_'
         emit('C', i, pin('valid', field), pin('pc', field), pin('robIdx', field), pin('nFused', field))
+    from replay_probe import probe as loads
+    lines.append("}")
+    lines.append("{" + loads(header))
     return '\n'.join(lines + ['}'])
 
 

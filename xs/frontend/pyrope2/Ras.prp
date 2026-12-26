@@ -6,9 +6,8 @@ const u     = import("../../backend/pyrope2/IntUop")
 
 type Checkpoint<C> = (snapshot:stack.Meta<C>, action:U2)
 
-// WideCore redirects at retirement. Keep a checkpoint before every S3
-// call and return. A flush restores the first discarded operation after
-// the retiring prefix, which already includes the resolved branch.
+// Save the stack cursor at each FTQ boundary. An EXU redirect keeps
+// older unretired calls, including the redirecting call itself.
 pub mod Ras<C=cfg.standard>(
   arch:[C.retireWidth]u.Retire<C>,
   clock:Clock,
@@ -16,6 +15,9 @@ pub mod Ras<C=cfg.standard>(
   fire2:U1,
   fire3:U1,
   first:micro.Prediction<C>,
+  repair:u.Cursor<C>=(offset=0, tag=0, taken=0, valid=0),
+  tag:Unsigned(bits=C.ftqBits)=0,
+  offset:Unsigned(bits=std.clog2(C.halfwords))=0,
   flush:U1,
   override2:U1,
   override3:U1,
@@ -39,13 +41,24 @@ pub mod Ras<C=cfg.standard>(
       wrap after += 1
     }
   }
-  const oldest                = history[head%q]
-  const undo                  = history[after%q]
-  const recover               = flush != 0 and after != tail
-  const save                  = fire3 != 0 and track
-  const cmd:micro.Pending<C>  = (action=if save { third.action } else { 0 }, addr=micro.link<C>(p=third))
+  const oldest = history[head%q]
+  reg cursors:[C.ftqSize]stack.Ptr<C>                            = nil
+  reg positions:[C.ftqSize]Unsigned(bits=std.clog2(C.halfwords)) = nil
+  reg actions:Unsigned(bits=C.ftqSize)                           = nil
+  const index    = repair.tag%C.ftqSize
+  const keep     = actions#[index] & U1(positions[index] <= repair.offset)
+  const boundary = if repair.valid != 0 { (cursors[index] + keep)#[0..+(std.clog2(q) + 1)] } else { after }
+  const undo     = history[boundary%q]
+  const recover  = flush != 0 and boundary != tail
+  if fire3 != 0 {
+    cursors[tag%C.ftqSize]   = tail
+    actions#[tag%C.ftqSize]  = U1(track)
+    positions[tag%C.ftqSize] = offset
+  }
+  const save = fire3 != 0 and track
+  const cmd:micro.Pending<C> = (action=if save { third.action } else { 0 }, addr=micro.link<C>(p=third))
   const none:micro.Pending<C> = (action=0, addr=0)
-  const main                  = stack.RasStack<C>(
+  const main = stack.RasStack<C>(
     clock,
     reset,
     fire=fire3,
@@ -58,20 +71,7 @@ pub mod Ras<C=cfg.standard>(
     repair=none,
     restore=undo.snapshot,
   )
-  const fast                  = micro.MicroRas<C>(
-    clock,
-    reset,
-    first,
-    second,
-    third,
-    fire1,
-    fire2,
-    fire3,
-    override2,
-    override3,
-    redirect=flush,
-    top=main.top,
-  )
+  const fast = micro.MicroRas<C>(clock, reset, first, second, third, fire1, fire2, fire3, override2, override3, redirect=flush, top=main.top)
   early  = (fast.target#sext[0..<C.vaBits] << 1)#[0..+64]
   late   = (main.top#sext[0..<C.vaBits] << 1)#[0..+64]
   usable = U1(C.ras and fast.usable != 0)
@@ -82,7 +82,7 @@ pub mod Ras<C=cfg.standard>(
   }
   retired = after
   if flush != 0 {
-    tail = after
+    tail = boundary
   } elif save {
     history[tail%q] = (action=third.action, snapshot=main.meta)
     wrap tail += 1

@@ -87,12 +87,14 @@ pub mod WideCore<C=cfg.standard>(
   wire resolutions:[C.branches]rq.Resolve<C> = nil
   wire progress:u.Cursor<C>                  = nil
   wire resolve:btb.Update<C>                 = nil
+  wire repair:u.Cursor<C>                    = nil
   wire steer:U1                              = nil
   wire earlyPC:U64                           = nil
   wire decodeTags:Unsigned(bits=w*C.ftqBits) = nil
   const front = pipeFetch<C>(
     decodeTags,
-    preview=steer,
+    repair,
+    preview=0,
     provisional=earlyPC,
     clock,
     reset,
@@ -188,8 +190,8 @@ pub mod WideCore<C=cfg.standard>(
       q.valid
     },
   )
-  stages = (back.dispatched << 7) | (back.renamed << 6) | ((q.valid#[0] & back.accept) << 5) | front.stages
-  accept = back.accept
+  accept = back.accept & (speculative ^ 1) & (steer ^ 1)
+  stages = (back.dispatched << 7) | (back.renamed << 6) | ((q.valid#[0] & accept) << 5) | front.stages
   const op = back.ordered.op
   wire change:U1 = nil
   const issue = serialIssue<C>(clock, reset, valid=back.ordered.valid, x=op.inst.x, slot=op.slot, change)
@@ -244,23 +246,33 @@ pub mod WideCore<C=cfg.standard>(
   // Train on a retiring misprediction. The position names the last parcel
   // relative to a half-block boundary, including 32-bit straddlers.
   resolutions = back.resolutions
-  const branch                 = back.correction
+  const branch                 = if steer != 0 { back.branch } else { back.correction }
   const endPC                  = (branch.pc + 2*U1(branch.rvc == 0))#[0..+64]
   const start                  = (endPC - 2*branch.offset)#[0..+64]
   const where                  = (start%C.halfwords)/2 + branch.offset
   const kind                   = pd.decode<C>(inst=branch.x, rvc=0, valid=1)
   const resolved:btb.Update<C> = (
-    valid=U1(back.flush != 0 and back.trap == 0 and back.progress.valid != 0 and kind.kind != 0 and where < C.halfwords),
+    valid=U1(
+      (back.flush != 0 or steer != 0) and back.trap == 0 and (steer != 0 or back.progress.valid != 0) and kind.kind != 0 and where < C.halfwords
+    ),
     start=start,
-    target=back.next,
+    target=if steer != 0 { earlyPC } else { back.next },
     position=where#[0..<std.clog2(C.halfwords)],
     attr=(kind.ras << 2) | kind.kind,
-    taken=back.progress.taken,
+    taken=if steer != 0 { back.taken } else { back.progress.taken },
   )
   reg held:btb.Update<C>           = nil
   reg cursor:u.Cursor<C>           = nil
   reg delayed:U1:[reset_pin=reset] = 0
-  const waitBranch = resolved.valid & back.delay
+  reg repaired:u.Index<C>          = nil
+  const confirmed  = U1(
+    speculative != 0 and back.flush != 0 and resolved.valid != 0 and repaired == (back.head + back.retired + C.opSlots - 1)%C.opSlots
+  )
+  const waitBranch = resolved.valid & back.delay & (confirmed ^ 1) & (steer ^ 1)
+  repair = (offset=branch.offset, tag=branch.ftq#[0..<C.ftqBits], taken=back.taken, valid=steer)
+  if steer != 0 {
+    repaired = back.early.slot
+  }
   resolve     = if delayed != 0 { held } else { resolved }
   progress    = if delayed != 0 { cursor } elif waitBranch != 0 { (offset=0, tag=0, taken=0, valid=0) } else { back.progress }
   provisional = steer
@@ -275,9 +287,13 @@ pub mod WideCore<C=cfg.standard>(
   const modeChange = back.flush & unit.change & unit.commit
   const pending    = recovery
   const target     = resumePC
-  clear    = back.flush | U1(pending != 0) | delayed | provisional | speculative
-  redirect = (back.flush & (modeChange ^ 1) & (waitBranch ^ 1)) | pending#[1] | delayed
-  restart  = if delayed != 0 { held.target } elif pending#[1] != 0 { target } elif back.trap != 0 { unit.handler } else { back.next }
+  clear    = (back.flush & (confirmed ^ 1)) | U1(pending != 0) | delayed | provisional
+  redirect = steer | (back.flush & (confirmed ^ 1) & (modeChange ^ 1) & (waitBranch ^ 1)) | pending#[1] | delayed
+  restart  = if steer != 0 { earlyPC }
+    elif delayed != 0 { held.target }
+    elif pending#[1] != 0 { target }
+    elif back.trap != 0 { unit.handler }
+    else { back.next }
   delayed  = waitBranch
   if waitBranch != 0 {
     held   = resolved

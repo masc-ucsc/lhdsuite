@@ -55,3 +55,131 @@ test redirect.age {
   step
   assert(d.valid == 0 and d.kill == 0)
 }
+
+const walk        = import("../backend/pyrope2/RobWalk.RobWalk")
+const checkpoints = import("../backend/pyrope2/RenameCheckpoint.RenameCheckpoint")
+const rat         = import("../backend/pyrope2/RenameTable")
+const delay       = import("../backend/pyrope2/RedirectWriteback.RedirectWriteback")
+
+pub mod drain(clock:Clock, reset:Reset, start:U1, ready:U1, first:U4, last:U4) -> (busy:U1@[], row:U4@[], valid:U1@[]) {
+  const d = walk<C=cfg.small>(clock, reset, redirect=start, first, last, clear=0, rabDone=ready)
+  reg sampleBusy:U1  = nil
+  reg sampleRow:U4   = nil
+  reg sampleValid:U1 = nil
+  busy        = sampleBusy
+  row         = sampleRow
+  valid       = sampleValid
+  sampleBusy  = d.busy
+  sampleValid = d.valid
+  sampleRow   = d.row
+}
+test drain.wraparound {
+  mut d = drain
+  tick 11 {
+    d.reset = clock == 0
+    d.start = U1(clock == 1 or clock == 4)
+    d.first = if clock == 1 { 11 } else { 4 }
+    d.last  = if clock == 1 { 3 } else { 6 }
+    d.ready = U1(clock >= 9)
+    step
+    if clock > 0 {
+      assert(d.busy == U1(clock < 10))
+      assert(d.valid == U1(clock == 3 or clock == 6 or clock == 7))
+      if clock == 3 {
+        assert(d.row == 5)
+      }
+      if clock == 6 {
+        assert(d.row == 2)
+      }
+      if clock == 7 {
+        assert(d.row == 3)
+      }
+    }
+  }
+}
+
+pub mod checkpoint(clock:Clock, reset:Reset, send:U1, flush:U1) -> (link:U5@[], mask:U2@[], useSaved:U1@[]) {
+  const C = cfg.small
+  mut add:[C.renameWidth]rat.Write<32,C.tagBits> = nil
+  add[0] = (addr=1, data=3, enable=send)
+  add[1] = (addr=2, data=4, enable=send)
+  const s = checkpoints<C>(clock, reset, head=C.opSlots - 1, tail=C.opSlots - 1, retired=flush, redirect=flush, flush, branches=send, add)
+  reg saved:U1 = nil
+  useSaved = saved
+  saved    = s.control.useSaved
+  mask     = s.request#[0..+2]
+  link     = s.walk[0].addr
+}
+test checkpoint.link {
+  mut d = checkpoint
+  tick 5 {
+    d.reset = clock == 0
+    d.send  = U1(clock == 1)
+    d.flush = U1(clock == 3)
+    step
+    if clock == 3 {
+      assert(d.useSaved == 1)
+    }
+    if clock == 4 {
+      assert(d.mask == 1 and d.link == 1)
+    }
+  }
+}
+
+pub mod delayed(clock:Clock, reset:Reset, id:U4, branch:U1, kill:U1) -> (value:U4@[]) {
+  const d = delay<T=U4>(clock, reset, redirect=branch, killed=kill, valid=U1(id != 0), value=id, flush=0)
+  reg captured:U4 = nil
+  value    = captured
+  captured = if d.active != 0 { d.out } else { 0 }
+}
+test delayed.collision {
+  mut d = delayed
+  tick 7 {
+    d.reset  = clock == 0
+    d.id     = if clock == 4 or clock >= 6 { 0 } else { clock }
+    d.branch = U1(clock == 1 or clock == 5)
+    d.kill   = U1(clock == 5)
+    step
+    if clock >= 2 and clock <= 4 {
+      assert(d.value == clock - 1)
+    } elif clock != 0 {
+      assert(d.value == 0)
+    }
+  }
+}
+
+const ring = import("../backend/pyrope2/IntRob.IntRob")
+
+// ADDI x1,x0,42 then MV x2,x1 retire together. A later pair reads
+// the committed x2 and the just forwarded x3 without another writeback.
+pub mod aliases(clock:Clock, reset:Reset, t:U4) -> (a:U64@[], b:U64@[], mask:U2@[]) {
+  const C      = cfg.small
+  const second = t >= 5
+  mut ops:[C.renameWidth]u.Op<C> = nil
+  for i in 0..<C.renameWidth {
+    const code        = if second { if i == 0 { 0x10193 } else { 0x18213 } } elif i == 0 { 0x2a00093 } else { 0x8113 }
+    const inst:u.Inst = (fault=0, ftq=0, offset=0, pc=0, predTaken=0, predicted=0, rvc=0, x=code)
+    ops[i] = (inst=inst, rd=code#[7..+5], unit=u.alu, a=1, b=0, compare=0, dst=1, slot=if second { i + 2 } else { i })
+  }
+  const idle:u.Result<C> = (cause=0, dst=1, next=0, redirect=0, slot=0, taken=0, trap=0, tval=0, valid=0, value=42)
+  mut wb:[C.completions]u.Result<C> = nil
+  for i in 0..<C.completions {
+    wb[i] = idle
+  }
+  wb[0].valid = U1(t == 2)
+  const d = ring<C>(clock, reset, serial=idle, ops, wb, poison=0, fire=if t == 1 or t == 5 { 3 } else { 0 })
+  mask = (d.arch[1].valid << 1) | d.arch[0].valid
+  a    = d.arch[0].value
+  b    = d.arch[1].value
+}
+test aliases.retire {
+  mut d = aliases
+  tick 7 {
+    d.reset = clock == 0
+    d.t     = clock
+    step
+    if clock == 2 or clock == 5 {
+      assert(d.mask == 3 and d.a == 42 and d.b == 42)
+    }
+  }
+}

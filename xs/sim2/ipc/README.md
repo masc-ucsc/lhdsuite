@@ -2,6 +2,83 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## First execution and native retirement
+
+[Before](execution-baseline.csv) and [after](execution.csv) use the same 14 images
+and stock DefaultConfig at `d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2`.
+The baseline is lhdsuite `d91d0b8b` with the diagnostic probes and a longer
+chaos watchdog. Compare [baseline spans](execution-baseline-pipeline.csv)
+and [current spans](execution-pipeline.csv) separately from instruction timing.
+
+Each side starts at the first accepted guest decode. The notation
+`7@0x80000010(23/24)` means dynamic instruction 7 executed at +23 in XS
+and +24 in Pyrope. The initial instruction previously entered the ALU
+at +6/+5 on every image. Registering the dispatch transfer to the issue
+bank gives +6/+6. Native commit agrees for instruction 1 on ten images.
+All 10,034 expanded retirement PCs agree. There are 9,613 comparable
+integer execution events. A blank execution cycle covers eliminated moves,
+other execution domains and ambiguous matches. It does not establish a
+timing match. The first unequal execution is the first **paired** one.
+
+| Image | First unequal execution | First unequal retirement | Earliest observation |
+|---|---|---|---|
+| [counter](counter.execute.csv) | 7 at 23/24 | 7 at 30/31 | The first target returns to decode at 17/18. |
+| [copy](copy.execute.csv) | 13 at 25/31 | 8 at 23/22 | Pyrope retires the following add with the first load/store group. The next iteration reaches decode at 19/25. |
+| [calls](calls.execute.csv) | 6 at 39/11 | 1 at 13/9 | The JAL goes to BJU1 in XS and ALU0 in Pyrope. Pyrope repairs the direct target in fetch. Target decode is 33/5. |
+| widealu | 20 at 21/8 | 17 at 23/10 | The second line refills 15/3 cycles after the first. Its first instruction decodes at 15/2. |
+| [replay](replay.execute.csv) | 9 at 60/66 | 7 at 61/67 | The first dependent load has already diverged at S2. |
+| conflict | 16 at 120/121 | 15 at 122/123 | The second load takes one additional cycle to retry. |
+
+The intermediate counter trace was especially diagnostic. XS eliminates
+`addi x10,x0,0` at rename. Issuing it to an ALU in Pyrope delayed the
+dependent increment and branch by one edge. The misprediction then
+reached recovery after the older prefix could commit. With tag aliasing,
+the branch executes at +7 and both ROBs release instructions 1–6 at +13.
+The remaining one-cycle offset starts before rename. In copy the
+eliminated move shares its producer's destination tag and ROB half.
+The RTL move bit keeps that producer from being counted twice.
+
+[Copy memory events](copy.memory.csv) show a common first S2 miss at +10.
+The stock retry hits at +18. Pyrope sees the hint at +14 and reissues at
++17, putting S2 at +19. For [replay](replay.memory.csv), the stock S2
+attempt at +10 also reports a store/load ordering hazard. The successful
+attempt is +58. The Pyrope hint arrives at +59, the fill and reissue at
++62, and the forwarded result at +64. Pyrope event flags aggregate the
+ports. Avoid assigning concurrent requests to a particular lane from
+these flags alone.
+
+[Serial conflict attempts](execution-conflict.csv) isolate the replay
+difference. Load 1 retries at +52 in both. Loads 2–5 retry at +48/+49.
+On load 6 XS sees two writeback-queue rejections and S2 offsets
+0/3/8/16. Pyrope has offsets 0/9. The final successful attempt is
+1,010/969 cycles from the first S2. The first difference precedes that
+writeback contention. Exact bank arbitration and the earlier hint
+schedule still need investigation.
+
+The first-to-last retirement span improves on counter (183 to 178 versus
+177), but regresses on copy (79 to 92 versus 78) and chaos (3,823 to
+4,076 versus 3,882). Similar aggregate spans can hide large individual
+errors, as in calls (181/180).
+
+### Reproduce
+
+Use the stock build and the probe procedure below with these names.
+
+```sh
+PIPELINE=1 EMU="$work/probe/emu" sim2/ipc/check.sh chaos poison widealu calls nested pattern recurse counter copy dependent hot conflict throughput replay
+python3 -B sim2/ipc/memory_trace.py "$run" copy conflict replay hot
+python3 -B sim2/ipc/replay_trace.py "$run" > "$run/attempts.csv"
+```
+
+Set `run` to the log directory printed by the first command. The probe
+samples execution-unit inputs after the rising edge. It joins ROB index,
+wrap and half with the physical destination for ALUs and FTQ index and
+offset for BJUs. A divider holding one lane continuously counts once.
+Disjoint attempts are ambiguous. Pyrope uses the dispatched operation
+slot. The stock commit mask and dequeue pointer must confirm every
+expanded DiffTest retirement exactly four edges earlier. A missing bit
+fails the run. This offset is specific to this build.
+
 ## Recovery, training and translated fetch
 
 [The recovery run](recovery.csv) compares byte-identical images with the
@@ -194,7 +271,7 @@ at **each stage**. The summary reports the first unequal relative cycle as
 `instruction@PC(stock/port)`. A dash means all comparable points agree.
 The stock dispatch probe observes registered ROB enqueue one edge later,
 so the script subtracts that edge. Commit taps are at different distances
-from the ROB, so compare retirement intervals. Absolute pipeline depth needs aligned ROB taps.
+from the ROB. The separate execution report checks the native ROB taps.
 
 The last four stage deltas give the relative cycle on the last instruction
 in Pyrope minus stock. The final column measures the longest completed

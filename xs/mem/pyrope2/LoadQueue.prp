@@ -116,6 +116,7 @@ pub mod LoadQueue<C=cfg.standard>(
   mut lines:[p]line.Key                    = nil
   mut frontier:Unsigned(bits=C.opBits + 1) = C.opSlots
   mut waitingNext                          = waiting
+  mut canceled:Unsigned(bits=n)            = 0
   mut best:[p]Unsigned(bits=C.opBits + 1)  = nil
   mut pick:[p]Unsigned(bits=b)             = 0
   for j in 0..<p {
@@ -125,19 +126,14 @@ pub mod LoadQueue<C=cfg.standard>(
     comptime const j = i%p
     const op   = queue[i]
     const rank = order.distance<C>(head, slot=op.slot)
-    if unfinished#[i] != 0 and rank < frontier {
+    canceled#[i] = u.squash<C>(cut, slot=op.slot).kill
+    if unfinished#[i] != 0 and canceled#[i] == 0 and rank < frontier {
       frontier    = rank
       oldestIndex = i
     }
     const dependent = waiting#[i] != 0 and unresolved#[op.store] != 0
     waitingNext#[i] = U1(dependent)
-    if u.squash<C>(cut, slot=op.slot).kill == 0
-      and !dependent
-      and ready#[i] != 0
-      and defer#[i] == 0
-      and busy#[op.base] == 0
-      and op.barrier == served
-      and rank < best[j] {
+    if canceled#[i] == 0 and !dependent and ready#[i] != 0 and defer#[i] == 0 and busy#[op.base] == 0 and op.barrier == served and rank < best[j] {
       best[j] = rank
       pick[j] = i
     }
@@ -289,10 +285,11 @@ pub mod LoadQueue<C=cfg.standard>(
     reg resultS3:u.Result<C>         = nil
     reg validS3:U1:[reset_pin=reset] = 0
     reg floating:U1                  = nil
-    fpWrite#[j]   = floating & validS3
+    const live = validS3 & (u.squash<C>(cut, slot=resultS3.slot).kill ^ 1)
+    fpWrite#[j]   = floating & live
     floating      = U1(fp)
     wb[j]         = resultS3
-    wb[j].valid   = validS3
+    wb[j].valid   = live
     validS3       = U1(finish and flush == 0)
     resultS3      = (
       cause=if invalid { 2 } elif misaligned { 4 } else { 5 },
@@ -327,6 +324,7 @@ pub mod LoadQueue<C=cfg.standard>(
     }
   }
   const replayQ = replay<C>(
+    canceled,
     clock,
     reset,
     flush,

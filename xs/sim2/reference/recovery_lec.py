@@ -193,11 +193,95 @@ def squash(name, rtl):
     return {"enabled": 1, "head": 8, "slot": 8, "boundary": 8}, 1, 0, ref, body
 
 
-CASES = {"InterruptGate": interrupt, "Cancel": squash, "TrainGate": recovery, "Release": recovery, "Leaf": lookup}
+def eliminate(name, rtl):
+    # The ADDI path in SimpleDecodeChannel, with MOP and the other
+    # exception bits tied off. Any asserted exception prevents aliasing.
+    src = (rtl / "SimpleDecodeChannel.sv").read_text()
+    decode = assignment(src, "out_uop_0_bits_isMove")
+    decode = substitute(decode, {"result_isMop": "1'b0", "_GEN_3": "(" + assignment(src, "_GEN_3") + ")"})
+    guard = assignment((rtl / "Rename.sv").read_text(), "isMove_0")
+    guard = re.sub(r"io_in_0_bits_exceptionVec_\d+", "fault", guard)
+    ref = "assign result=" + guard.replace("io_in_0_bits_isMove", "(" + decode + ")") + ";"
+    body = """  const inst:u.Inst=(pc=0,x=in_rawInst,rvc=0,fault=fault,ftq=0,offset=0,predicted=0,predTaken=0)
+  result=U1(u.move(inst))"""
+    return {"in_rawInst": 32, "fault": 1}, 1, 0, ref, body
+
+
+def replacement(name, rtl):
+    # TlbStorageWrapper uses postorder for the same 48 leaves. Connect
+    # every state bit by its split point, keeping all 47 bits symbolic.
+    def order(n, start=0):
+        if n == 1:
+            return []
+        low = 1 << ((n - 1).bit_length() - 1)
+        return order(low, start) + order(n - low, start + low) + [start + low - 1]
+
+    nodes = order(48)
+    bits = ",".join(f"tree[{i}]" for i in reversed(nodes))
+    restored = ",".join(f"updated[{nodes.index(i)}]" for i in reversed(range(47)))
+    src = (rtl / "TlbStorageWrapper.sv").read_text()
+    victim = re.search(r"\.io_w_bits_wayIdx\s*\((\{refill_idx_state_reg\[46\].*?\})\s*\),", src, re.DOTALL)[1]
+    update = (
+        src.split("refill_idx_state_reg <=\n")[1]
+        .split(";")[0]
+        .replace("_page_itlb_storage_fa_io_access_0_touch_ways_bits", "way")
+    )
+    ref = f"""wire [5:0] way=raw<48?raw:0;
+wire [46:0] refill_idx_state_reg={{{bits}}};
+wire [46:0] updated={update};
+assign result={{{restored},{victim}}};"""
+    body = """  const m=tlb.replace<N=48>(tree,way=if raw<48 {raw} else {0})
+  result=(m.updated<<6)|m.victim"""
+    return {"tree": 47, "raw": 6}, 53, 0, ref, body
+
+
+def writeback(name, rtl):
+    # Keep the real queue, compare valid and ROB ID. Drive a same-row
+    # flush through level=1 for a symbolic cancellation on any cycle.
+    text = (rtl / (name + ".sv")).read_text()
+    _, ins, _ = mmu_lec.interface(text, name)
+    pins = {key: "1'b0" for key in ins}
+    pins.update(
+        clock="clock",
+        reset="reset",
+        io_in_valid="request",
+        io_in_bits_redirect_valid="redirect",
+        io_in_bits_robIdx_value="slot",
+        io_redirects_0_valid="killed",
+        io_redirects_0_bits_level="1'b1",
+        io_redirects_0_bits_robIdx_value="slot",
+        io_out_valid="sent",
+        io_out_bits_robIdx_value="id",
+    )
+    bindings = ", ".join(f".{k}({v})" for k, v in pins.items())
+    ref = (
+        text
+        + "\nwire sent; wire [7:0] id;\n"
+        + name
+        + " dut("
+        + bindings
+        + ");\nassign result={sent,sent?id:8'b0};"
+    )
+    body = """  const q=wb<T=U8,delay=1>(clock,reset,valid=request,redirect,value=slot,killed,flush=0)
+  result=(q.active<<8) | (if q.active!=0 {q.out} else {0})"""
+    return {"request": 1, "redirect": 1, "slot": 8, "killed": 1}, 9, 10, ref, body
+
+
+CASES = {
+    "EliminateMove": eliminate,
+    "TlbPLRU": replacement,
+    "WritebackWithRedirectDelayQueue": writeback,
+    "InterruptGate": interrupt,
+    "Cancel": squash,
+    "TrainGate": recovery,
+    "Release": recovery,
+    "Leaf": lookup,
+}
 
 
 def run(args, name):
     imports = {
+        "wb": "backend/pyrope2/RedirectWriteback.RedirectWriteback",
         "u": "backend/pyrope2/IntUop",
         "cfg": "common/pyrope2/XSConfig",
         "irq": "backend/pyrope2/Interrupts",

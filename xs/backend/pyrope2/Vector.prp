@@ -154,7 +154,8 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const compareMask = op == 0x57 and !mv and !floating and fn >= 24 and fn <= 31
   const predicate   = maskF or prefix or compareMask or bitOp
   const packedF     = floating and (fn == 4 or fn == 6 or (fn >= 8 and fn <= 10) or (fn == 19 and vs1 == 16))
-  const parallel    = packedF or vid or compareMask or divide or merge or reduction
+  const packedInt   = op == 0x57 and (form == 0 or form == 3 or form == 4) and (fn == 0 or fn == 2 or fn == 3 or (fn >= 9 and fn <= 11))
+  const parallel    = packedInt or maskF or packedF or vid or compareMask or divide or merge or reduction
   const maskBit     = regs[0]#[index#[0..<std.clog2(C.vlen)]]
   const enabled     = vm != 0 or maskBit != 0 or merge or mergeF
   const single      = fromInt or toInt or moveF
@@ -263,15 +264,21 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     sew,
     fn,
   )
-  const computed = if packedF { packed.data } elif merge { moved.result } elif fn#[1] != 0 { unit.remainder } else { unit.quotient }
+  const integer  = alu.vector<V=C.vlen>(a=regs[left.row], b=moved.operand, size=sew, fn)
+  const computed = if packedInt { integer.data }
+    elif packedF { packed.data }
+    elif merge { moved.result }
+    elif fn#[1] != 0 { unit.remainder }
+    else { unit.quotient }
   const progress = issue and (!startDiv or unit.done != 0) and (!needs or shorten or (memReady != 0 and memFault == 0))
   const advance  = !needs or shorten or field == access.last
   const group    = indices<C>(vid=U1(vid), computed, index, length, sew, vm=vm | U1(merge), vta=kind#[6], vma=kind#[7], mask=regs[0], prior)
   const cmp      = compare<C>(
     a=regs[left.row],
     b=regs[right.row],
-    scalar=operand,
-    broadcast=U1(form != 0),
+    scalar=if maskF { boxed } else { operand },
+    floating=U1(maskF),
+    broadcast=U1(if maskF { vf } else { form != 0 }),
     fn=fn#[0..+3],
     index,
     length,
@@ -329,7 +336,8 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     else { fl.data }
   reg accrued:U5:[reset_pin=reset] = 0
   const raise  = progress and floating and enabled and body and !mergeF and !moveF and !slideF
-  const status = (if index == 0 { 0 } else { accrued }) | (if packedF and progress and body { packed.flags } elif raise { fl.flags } else { 0 })
+  const status = (if index == 0 { 0 } else { accrued })
+    | (if maskF and progress and body { cmp.flags } elif packedF and progress and body { packed.flags } elif raise { fl.flags } else { 0 })
   flags   = if done != 0 and floating { status } else { 0 }
   fpWrite = U1(moveF and !vf)
   if progress and floating {
@@ -366,7 +374,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       regs[dest.row] = reduced
     }
   } elif progress and !shorten and body and parallel {
-    regs[dest.row] = if compareMask { cmp.result } else { group.result }
+    regs[dest.row] = if compareMask or maskF { cmp.result } else { group.result }
   } elif progress and !shorten and body and change and !set and !toInt and op != 39 {
     const clear  = (bits << dest.shift)#[0..<C.vlen]
     const insert = ((output & bits) << dest.shift)#[0..<C.vlen]

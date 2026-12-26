@@ -1,3 +1,4 @@
+const walk       = import("RobWalk.RobWalk")
 const robEntries = import("RobEntries.RobEntries")
 const cfg        = import("../../common/pyrope2/XSConfig")
 const compress   = import("CompressUnit.CompressUnit")
@@ -14,6 +15,8 @@ pub mod IntRob<C=cfg.standard>(
   irq:U64=0,
   ops:[C.renameWidth]u.Op<C>,
   poison:Unsigned(bits=C.opSlots),
+  probe:u.Index<C>=0,
+  recover:U1=0,
   reset:Reset,
   serial:u.Result<C>,
   wb:[C.completions]u.Result<C>,
@@ -27,6 +30,7 @@ pub mod IntRob<C=cfg.standard>(
   flush:U1@[],
   next:U64@[],
   correction:u.Inst@[],
+  branch:u.Inst@[],
   progress:u.Cursor<C>@[],
   trap:U1@[],
   cause:U64@[],
@@ -47,6 +51,8 @@ pub mod IntRob<C=cfg.standard>(
   reg boundary:Unsigned(bits=n)                              = nil
   reg completed:Unsigned(bits=n):[reset_pin=reset]           = 0
   reg used:Unsigned(bits=std.clog2(n + 1)):[reset_pin=reset] = 0
+  // The selected branch has already written its result by the FTQ edge.
+  branch = entries[probe%n].inst
   mut solo:Unsigned(bits=w)   = 0
   mut simple:Unsigned(bits=w) = 0
   for i in 0..<w {
@@ -63,7 +69,7 @@ pub mod IntRob<C=cfg.standard>(
   mut written:Unsigned(bits=C.completions)            = 0
   mut resultsAt:Unsigned(bits=C.completions*C.opBits) = 0
   for i in 0..<w {
-    orderedMask#[i]               = U1(ops[i].unit == u.ordered)
+    orderedMask#[i]               = U1(ops[i].unit == u.ordered or u.move(inst=ops[i].inst))
     slots#[i*C.opBits..+C.opBits] = ops[i].slot
   }
   for i in 0..<C.completions {
@@ -75,6 +81,7 @@ pub mod IntRob<C=cfg.standard>(
     reset,
     fire,
     slots,
+    probe,
     written,
     results=resultsAt,
     serial=orderedMask,
@@ -156,9 +163,13 @@ pub mod IntRob<C=cfg.standard>(
   // already started can have externally visible side effects.
   reg inFlight:U1:[reset_pin=reset] = 0
   const interrupt = irq#[63] != 0 and used != 0 and issued == 0 and inFlight == 0 and poison#[start] == 0
+  // Never split a serial operation that has already reached the external
+  // interface. Its own completion is the next precise recovery boundary.
+  const walking = walk<C>(clock, reset, clear, redirect=recover, first=banks.firstEntry, last=banks.lastEntry)
+  const pause   = walking.busy != 0 and inFlight == 0 and issued == 0
   mut select = first
-  mut active = special and issued == 0
-  mut prefix = true
+  mut active = special and issued == 0 and !pause
+  mut prefix = !pause
   for i in 0..<r {
     const slot     = (start + i)%n
     const entry    = window[i]
@@ -180,7 +191,7 @@ pub mod IntRob<C=cfg.standard>(
   occupancy = banks.occupancy
   mut released:Unsigned(bits=bits)                     = 0
   mut done:Unsigned(bits=std.clog2(C.retireWidth + 1)) = 0
-  mut stop:Bool                                        = false
+  mut stop:Bool                                        = pause
   mut redirect:Bool                                    = false
   mut exception:Bool                                   = false
   mut target:U64                                       = 0
@@ -188,6 +199,10 @@ pub mod IntRob<C=cfg.standard>(
   progress   = (offset=0, tag=0, taken=0, valid=0)
   const oldest = if issued != 0 { saved } elif special { serial } else { statusWindow[0] }
   mut hold = false
+  // Commit trace only. An eliminated ADDI has no execution value.
+  // Read its architectural source including earlier lanes of this retire group.
+  wire trace:U2048 = nil
+  mut commits:[r]u.Retire<C> = nil
   cause = if interrupt { irq } else { oldest.cause }
   tval  = if interrupt { 0 } else { oldest.tval }
   for i in 0..<r {
@@ -201,7 +216,17 @@ pub mod IntRob<C=cfg.standard>(
     const defer     = available and slow and entry.inst.x#[0..+7] == 0x23 and status.trap == 0 and paired#[i] != 0
     hold = hold or defer
     const take = available and status.trap == 0 and !defer
-    arch[i] = (dst=entry.dst, pc=entry.inst.pc, rd=entry.rd, valid=U1(take), value=status.value, x=entry.inst.x)
+    const src  = entry.inst.x#[15..+5]
+    mut data = status.value
+    if u.move(inst=entry.inst) {
+      data = trace#[src*64..+64]
+      for j in 0..<i {
+        if commits[j].valid != 0 and commits[j].rd == src and src != 0 {
+          data = commits[j].value
+        }
+      }
+    }
+    commits[i] = (dst=entry.dst, pc=entry.inst.pc, rd=entry.rd, valid=U1(take), value=data, x=entry.inst.x)
     if i == 0 and available and status.trap != 0 {
       exception = true
     }
@@ -226,6 +251,20 @@ pub mod IntRob<C=cfg.standard>(
   flush    = U1(interrupt or exception or redirect or redo)
   next     = if redo { first.inst.pc } else { target }
   count    = done
+  arch     = commits
+  mut history:U2048 = nil
+  for addr in 0..<32 {
+    reg value:U64:[reset_pin=reset] = 0
+    history#[addr*64..+64] = value
+    if addr > 0 {
+      for j in 0..<r {
+        if commits[j].valid != 0 and commits[j].rd == addr {
+          value = commits[j].value
+        }
+      }
+    }
+  }
+  trace = history
   mut readyBits = completed
   for i in 0..<C.completions {
     const result = wb[i]
@@ -239,10 +278,14 @@ pub mod IntRob<C=cfg.standard>(
   for i in 0..<C.renameWidth {
     const op = ops[i]
     if fire#[i] != 0 {
-      entries[op.slot%n]    = op
-      ends#[op.slot%n]      = layout.tails#[i]
-      readyBits#[op.slot%n] = 0
-      added                 += 1
+      entries[op.slot%n] = op
+      ends#[op.slot%n]   = layout.tails#[i]
+      const alias = u.move(inst=op.inst)
+      readyBits#[op.slot%n] = U1(alias)
+      if alias {
+        results[op.slot%n] = (cause=0, dst=op.dst, next=0, redirect=0, slot=op.slot, taken=0, trap=0, tval=0, valid=1, value=0)
+      }
+      added += 1
     }
   }
   const after = (start + done)%n

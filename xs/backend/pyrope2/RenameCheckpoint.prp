@@ -1,0 +1,75 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const u    = import("IntUop")
+const rat  = import("RenameTable")
+const snap = import("Snapshot")
+
+// The RAT and free list snapshot the start of the same rename group.
+// Store the surviving prefix alongside that slot. Walking this prefix
+// includes a link destination and excludes every younger mapping.
+pub mod RenameCheckpoint<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  flush:U1,
+  redirect:U1,
+  head:u.Index<C>,
+  tail:u.Index<C>,
+  retired:Unsigned(bits=std.clog2(C.retireWidth + 1)),
+  branches:Unsigned(bits=C.renameWidth),
+  aliases:Unsigned(bits=C.renameWidth)=0,
+  add:[C.renameWidth]rat.Write<32,C.tagBits>,
+) -> (control:snap.Control<C>@[], request:Unsigned(bits=C.rabWidth)@[], walk:[C.rabWidth]rat.Write<32,C.tagBits>@[]) {
+  comptime const n      = C.snapshots
+  comptime const w      = C.renameWidth
+  comptime const b      = C.tagBits
+  comptime const stride = b + 7
+  reg rows:[n]Unsigned(bits=w*stride)                  = nil
+  reg released:Unsigned(bits=n):[reset_pin=reset]      = 0
+  reg picked:Unsigned(bits=w*stride):[reset_pin=reset] = 0
+  mut packed:Unsigned(bits=w*stride) = 0
+  mut found:U1                       = 0
+  mut branch:u.Index<C>              = tail
+  for i in 0..<w {
+    const r = add[i]
+    if found == 0 {
+      packed#[i*stride..+stride] = (aliases#[i] << (b + 6)) | (r.data << 6) | (r.addr << 1) | r.enable
+      if branches#[i] != 0 {
+        branch = (tail + i)%C.opSlots
+        found  = 1
+      }
+    }
+    const one = picked#[i*stride..+stride]
+    walk[i]     = (addr=one#[1..+5], data=one#[6..+b], enable=one#[0])
+    request#[i] = one#[0] & (one#[b + 6] ^ 1)
+  }
+  // Use the same queue control for all three state arrays. A wide
+  // commit can pass several checkpoints before the one-port dequeue.
+  wire ctrl:snap.Control<C> = nil
+  const ring  = snap.Snapshot<C=C, T=u.Index<C>>(clock, reset, control=ctrl, redirect=flush, data=branch, read=0)
+  const first = ring.deqPtr#[0..<std.clog2(n)]%n
+  const index = ring.enqPtr#[0..<std.clog2(n)]%n
+  mut done                                 = released
+  mut hit:U1                               = 0
+  mut selected:Unsigned(bits=std.clog2(n)) = 0
+  for i in 0..<n {
+    const distance = (ring.entries[i] + C.opSlots - head)%C.opSlots
+    if ring.valid#[i] != 0 and released#[i] == 0 and distance < retired {
+      done#[i] = 1
+      if redirect != 0 and distance + 1 == retired {
+        selected = i
+        hit      = 1
+      }
+    }
+  }
+  const push = found & U1(flush == 0 and ring.valid#[index] == 0)
+  const pop  = ring.valid#[first] & done#[first] & (flush ^ 1)
+  ctrl    = (enq=push, deq=pop, flush=if flush != 0 { (1 << n) - 1 } else { 0 }, useSaved=hit, select=selected)
+  control = ctrl
+  if flush != 0 {
+    picked = if hit != 0 { rows[selected%n] } else { 0 }
+  }
+  if push != 0 {
+    rows[index]  = packed
+    done#[index] = 0
+  }
+  released = if flush != 0 { 0 } else { done }
+}

@@ -15,9 +15,41 @@ pub comb leaf(page:U52, span:U3, tag:U52, vpn:U52) -> (matched:U1, ppn:U52) {
   ppn     = (page & (~mask)#[0..+52]) | (vpn & mask)
 }
 
-pub mod Entries<N>(clock:Clock, flush:U1, key:Key, page:U52, refill:U1, reset:Reset, span:U3) -> (hit:U1@[], ppn:U52@[]) {
+// TLBFA PLRU. Split at the largest power of two below the subtree
+// size. Number a node by the boundary between its adjacent ways.
+pub comb replace<N>(
+  tree:Unsigned(bits=N - 1),
+  way:Unsigned(bits=std.clog2(N)),
+) -> (victim:Unsigned(bits=std.clog2(N)), updated:Unsigned(bits=N - 1)) {
+  comptime const w = std.clog2(N)
+  mut pick:Unsigned(bits=w) = 0
+  mut state                 = tree
+  for l in 0..<w {
+    comptime const b    = w - 1 - l
+    comptime const size = 2 << b
+    for g in 0..<((N + size - 1)/size) {
+      comptime const boundary = g*size + size/2
+      if boundary < N {
+        if (pick >> (b + 1)) == g {
+          pick#[b] = tree#[boundary - 1]
+        }
+        if (way >> (b + 1)) == g {
+          state#[boundary - 1] = way#[b] ^ 1
+        }
+      }
+    }
+  }
+  victim  = pick
+  updated = state
+}
+
+pub mod Entries<N>(access:U1=1, clock:Clock, flush:U1, key:Key, page:U52, refill:U1, reset:Reset, span:U3) -> (hit:U1@[], ppn:U52@[]) {
   cassert(N >= 2)
-  reg victim:Unsigned(bits=std.clog2(N)):[reset_pin=reset] = 0
+  reg tree:Unsigned(bits=N - 1):[reset_pin=reset] = 0
+  reg touched:U1:[reset_pin=reset]                = 0
+  reg prev:Unsigned(bits=std.clog2(N))            = nil
+  const choice = replace<N>(tree, way=prev)
+  mut foundWay:Unsigned(bits=std.clog2(N)) = 0
   hit = 0
   ppn = 0
   for i in 0..<N {
@@ -37,23 +69,25 @@ pub mod Entries<N>(clock:Clock, flush:U1, key:Key, page:U52, refill:U1, reset:Re
       and tag.mxr == key.mxr
       and tag.guestMxr == key.guestMxr
       and tag.hlvx == key.hlvx {
-      hit = 1
-      ppn = found.ppn
+      foundWay = i
+      hit      = 1
+      ppn      = found.ppn
     }
     if flush != 0 {
       present = 0
-    } elif refill != 0 and victim == i {
+    } elif refill != 0 and choice.victim == i {
       present = 1
       tag     = key
       extent  = span
       value   = page
     }
   }
-  if flush != 0 {
-    victim = 0
-  } elif refill != 0 {
-    victim = (victim + 1)%N
+  // The FA response and its replacement touch are registered.
+  if touched != 0 {
+    tree = choice.updated
   }
+  touched = U1(flush == 0 and (refill != 0 or (access != 0 and hit != 0)))
+  prev    = if refill != 0 { choice.victim } else { foundWay }
 }
 
 pub mod Translation<C=cfg.standard, fetch=false>(
@@ -97,17 +131,18 @@ pub mod Translation<C=cfg.standard, fetch=false>(
   wire page:U52  = nil
   mut cached:U52 = 0
   hit = 0
+  const early  = pre.pf | pre.gpf | pre.af
+  const lookup = active & U1(!bare and early == 0)
   if fetch {
-    const i = Entries<N=C.itlbWays>(clock, flush, key, page, refill, reset, span)
+    const i = Entries<N=C.itlbWays>(access=lookup, clock, flush, key, page, refill, reset, span)
     hit    = i.hit
     cached = i.ppn
   } else {
-    const ld = Entries<N=C.ldtlbWays>(clock, flush, key, page, refill=refill & U1(cmd == 0), reset, span)
-    const st = Entries<N=C.sttlbWays>(clock, flush, key, page, refill=refill & U1(cmd == 1), reset, span)
+    const ld = Entries<N=C.ldtlbWays>(access=lookup & U1(cmd == 0), clock, flush, key, page, refill=refill & U1(cmd == 0), reset, span)
+    const st = Entries<N=C.sttlbWays>(access=lookup & U1(cmd == 1), clock, flush, key, page, refill=refill & U1(cmd == 1), reset, span)
     hit    = if cmd == 2 { 0 } elif cmd == 1 { st.hit } else { ld.hit }
     cached = if cmd == 1 { st.ppn } else { ld.ppn }
   }
-  const early   = pre.pf | pre.gpf | pre.af
   const walking = active != 0 and !bare and hit == 0 and early == 0
   const walk    = ptw<C>(
     clock,

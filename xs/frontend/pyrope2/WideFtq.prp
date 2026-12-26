@@ -44,6 +44,7 @@ pub mod WideFtq<C=cfg.standard>(
   progress:u.Cursor<C>,
   push:U1,
   ready:U1,
+  repair:u.Cursor<C>=(offset=0, tag=0, taken=0, valid=0),
   reserve:U1,
   reset:Reset,
   resolutions:[C.branches]rq.Resolve<C>,
@@ -88,7 +89,7 @@ pub mod WideFtq<C=cfg.standard>(
     repair=meta.miss,
     tail,
     redirect=flush,
-    cut=if progress.valid != 0 { progress.tag } else { committed },
+    cut=if repair.valid != 0 { repair.tag } elif progress.valid != 0 { progress.tag } else { committed },
     hold,
   )
   // Snapshot metadata before the FTQ slot can be reused. Resolutions
@@ -118,7 +119,7 @@ pub mod WideFtq<C=cfg.standard>(
   const keep                        = retired or partial != 0
   const after                       = (cursor + 1)#[0..<C.ftqBits]
   const cutoff                      = ((saved.branch.start%C.halfwords)/2 + end)#[0..<k]
-  const override                    = resolve.valid != 0 and retired
+  const override                    = resolve.valid != 0 and retired and repair.valid == 0
   const finalBranch:micro.Update<C> = if override { resolve } else { saved.branch }
   const path                        = b.advance<C>(
     history=saved.history,
@@ -146,8 +147,36 @@ pub mod WideFtq<C=cfg.standard>(
   committedSc = restoreSc
   restore     = recovered
   history     = recovered
-  const restart  = if keep { after } else { cursor }
-  const finished = (retired and complete) or (flush != 0 and keep)
+  // Rewind prediction and fetch at resolution. Commit may be retiring
+  // an older packet on this edge and must not release the branch yet.
+  const correcting = repair.valid != 0
+  const restart    = if correcting { (repair.tag + 1)#[0..<C.ftqBits] } elif keep { after } else { cursor }
+  if correcting {
+    mut packetMeta = entries[repair.tag%n]
+    const prefix = ((1 << (resolve.position + 1)) - 1)#[0..<C.halfwords]
+    packetMeta.conditional &= prefix
+    packetMeta.branch      = resolve
+    packetMeta.endOffset   = repair.offset#[0..<k]
+    packetMeta.miss        = 1
+    restore                = b.advance<C>(
+      history=packetMeta.history,
+      start=resolve.start,
+      position=resolve.position,
+      target=resolve.target,
+      taken=resolve.taken,
+    )
+    restoreSc              = b.advanceSc<C>(
+      state=packetMeta.banks.sc,
+      conditional=packetMeta.conditional,
+      start=resolve.start,
+      target=resolve.target,
+      position=resolve.position,
+      taken=resolve.taken,
+      kind=resolve.attr#[0..+2],
+    )
+    entries[repair.tag%n]  = packetMeta
+  }
+  const finished = (retired and complete) or (flush != 0 and keep and !correcting)
   wire paired:U1  = nil
   wire consume:U1 = nil
   const pointers = ctrl<C>(
@@ -223,7 +252,9 @@ pub mod WideFtq<C=cfg.standard>(
     committed = if complete { after } else { cursor }
     partial   = U1(!complete)
   }
-  if flush != 0 {
+  if correcting {
+    tail = restart
+  } elif flush != 0 {
     committed = restart
     tail      = restart
     partial   = 0

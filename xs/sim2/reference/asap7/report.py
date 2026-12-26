@@ -39,11 +39,13 @@ def collect(folder, audit, top):
 
     instances = {}
     names = {}
+    local_flops = {}
     ram = Counter()
 
     def visit(path, t):
         m = modules[t]
         names[path] = m["name"]
+        local_flops[path] = mapped[t].flops
         # Exclude the entire single-array leaf including any internal
         # registered address, enable gating and X-generation logic.
         if m["ram"]:
@@ -69,11 +71,28 @@ def collect(folder, audit, top):
 
     visit("", db["root"])
     expected = Counter()
+    packed = Counter()
+    emitted = None
     for line in audit.read_text().splitlines():
         r = json.loads(line)
         if r.get("realization") == "inferred-ram":
             p = r["path"].removeprefix(top + ".").removesuffix("." + r["name"])
+            # Whole-array transfers with no row ports can become a packed
+            # register in emitted SV. Verify the exact owner and both packed
+            # dimensions before accounting for these bits as standard cells.
+            if r.get("whole_array_read") and r.get("whole_array_write") and r.get("ports") == []:
+                if emitted is None:
+                    emitted = (folder.parent / "WideSystem.v").read_text()
+                tag = "__lhdmem_h" + r["name"].encode().hex() + "_e_data"
+                declaration = f'reg [{r["depth"]-1}:0][{r["width"]-1}:0] {tag};'
+                body = emitted.partition("module " + names[p] + "(")[2].partition("endmodule")[0]
+                if declaration in body and not r["reads"] and not r["writes"]:
+                    packed[p] += r["bits"]
+                    continue
             expected[p, r["depth"], r["width"]] += 1
+    for path, bits in packed.items():
+        if local_flops[path] < bits:
+            raise ValueError(f"{path} has fewer mapped flops than packed state bits")
     if ram != expected:
         raise ValueError((ram - expected, expected - ram))
     return instances, names
