@@ -6,6 +6,58 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Reduced equivalence checks
+
+[The results](sim2/reference/reduced-lec.csv) cover 14 areas at specific
+interfaces. Each row names the logic compared. Some checks use a whole
+unit such as the micro-BTB. Others extract a transition or output from
+the generated RTL, for example the walk control in the ROB. Elaboration
+of a parent module does not establish equivalence of the parent.
+
+Use a populated, clean checkout at the revision above with its Mill
+and firtool environment. Set `NOOP_HOME` to that checkout, `LIVEHD` to
+the LiveHD checkout and `LHD` to its executable. Choose fresh directories.
+
+```sh
+python3 -B sim2/reference/emit_lec.py --reduced "$WORK/refs"
+python3 -B sim2/reference/reduced_lec.py "$WORK/checks" --small "$WORK/refs" --jobs 7
+python3 -B sim2/reference/reduced_lec.py "$WORK/recheck" trap cause force --small "$WORK/refs"
+```
+
+The [elaborator](sim2/reference/ReducedReference.scala) starts from
+`MinimalConfig` and emits separate roots. Decode, rename and commit
+are two-wide with eight ROB and rename-buffer entries. The issue check
+has four slots and two selections. Three load ports need eight entries
+for the read-after-read queue and six for replay. The scalar SRT divider
+requires 32 or 64 bits. The vector unit retains the 128-bit interface.
+The harness takes the actual store thresholds from the emitted
+Constantin defaults, including values that wrap on narrow ports.
+
+`proven-full` applies to the named comparison. `proven-bounded` covers
+the reported cycles from reset. A solver timeout is inconclusive and
+does not count as a completed bound. The runner saves each miter, log
+and result under the case name and writes `summary.csv`. A counterexample,
+unverified proof, build error or external wall timeout returns nonzero.
+
+
+The reduced checks exposed two implementation errors. With two stores
+in use and force-write previously asserted, the eight-entry queue kept
+the request high. Chisel truncates the lower threshold of −1 to four
+bits, so the request clears. The store buffer also uses its runtime
+threshold of nine, even when the structural parameter is two.
+For a delegated guest interrupt with ID 48 the vector was four bytes
+early. Only IDs 2, 6 and 10 are renumbered. Both the PC and VS cause
+checks exclude injected interrupts.
+
+A separate micro-BTB witness at step four used address bits absent from
+the Chisel port. The corrected test supplies both sides a 51-bit byte
+address and compares the full target on a hit. It exercises fast and
+misprediction training. The read-after-read test holds redirects low,
+uses a fixed ROB head and supplies data-valid queries. The VSTD check
+covers aligned full-register stores with masking disabled. End-to-end
+issue selection, translation, vector memory and cache coherence require
+additional checks before making a core-level equivalence claim.
+
 ## Execution and recovery checkpoint
 
 The [native pipeline comparison](sim2/ipc/README.md#first-execution-and-native-retirement)

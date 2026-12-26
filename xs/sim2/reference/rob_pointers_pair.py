@@ -1,7 +1,7 @@
 """Wire all eight enqueue, dequeue and next-dequeue pointers to the stock wrappers."""
 
 
-def bindings(destination="target"):
+def bindings(destination="target", lanes=8, bits=8):
     py = [r".\priority (cond)", r".\exceptionPtr.value (exc)", r".\exceptionPtr.flag (excFlag)",
           r".\exceptionPtr.former (1'b1)", r".\redirect.valid (redirect)", r".\redirect.selfFlush (selfFlush)",
           r".\redirect.at.value (target)", r".\redirect.at.flag (flag)", r".\redirect.at.former (former)", ".*"]
@@ -14,18 +14,18 @@ def bindings(destination="target"):
            ".in_excp_state_bits_robIdx_value(exc)", ".in_excp_state_bits_robIdx_flag(excFlag)",
            ".in_excp_state_bits_replayInst(notCommit)", ".in_intrBitSetReg(interrupt)",
            ".in_interruptSafe(interruptSafe)"]
-    for i in range(8):
+    for i in range(lanes):
         enq.append(f".in_enq_{i}(enqueue[{i}])")
         deq.extend([f".in_deq_v_{i}(valid[{i}])", f".in_deq_w_{i}(ready[{i}])",
                     f".in_hasCommitted_{i}(committed[{i}])"])
         for index, (pins, pp, stock) in enumerate([(enq, "enq", "ptrVec"), (deq, "deq", "ptrVec"),
                                                    (deq, "nextDeq", "nextPtrVec")]):
-            for field, name, off, width in [("value", "value", 0, 8), ("flag", "flag", 8, 1),
-                                            ("former", "isFormer", 9, 1)]:
-                bits = f"[{80*index+10*i+off}+:{width}]"
-                py.append(f".\\{pp}.{i}.{field} (ptr{bits})")
-                pins.append(f".out_{stock}_{i}_{name}(refPtr{bits})")
-    deq.extend(f".out_canCommitPriorityCond_{i}(refCond[{i}])" for i in range(9))
+            for field, name, off, width in [("value", "value", 0, bits), ("flag", "flag", bits, 1),
+                                            ("former", "isFormer", bits + 1, 1)]:
+                part = f"[{(lanes*index + i)*(bits + 2) + off}+:{width}]"
+                py.append(f".\\{pp}.{i}.{field} (ptr{part})")
+                pins.append(f".out_{stock}_{i}_{name}(refPtr{part})")
+    deq.extend(f".out_canCommitPriorityCond_{i}(refCond[{i}])" for i in range(lanes+1))
     return py, enq, deq
 
 

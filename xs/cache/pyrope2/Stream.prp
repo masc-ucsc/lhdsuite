@@ -6,6 +6,24 @@ pub comb hash(tag:U54) -> (value:U15) {
   value = ((tag#[10..+5] ^ tag#[15..+5] ^ tag#[20..+5]) << 10) | tag#[0..+10]
 }
 
+// StreamBitVectorBundle.alloc and update. Count a line only on its first visit.
+pub comb trainRegion<T=12>(
+  active:U1,
+  count:U5,
+  down:U1,
+  hit:U1,
+  inherit:U1,
+  lane:U4,
+  reverse:U1,
+  seen:U16,
+) -> (backwards:U1, enable:U1, fresh:U1, history:U16, total:U5) {
+  fresh     = (hit ^ 1) | (seen#[lane] ^ 1)
+  history   = (if hit != 0 { seen } else { 0 }) | (1 << lane)
+  total     = if hit != 0 { (count + fresh)#[0..+5] } else { 1 }
+  enable    = inherit | (hit & (active | U1(total >= T)))
+  backwards = down | (hit & reverse)
+}
+
 // StreamBitVectorArray trains on distinct blocks in 1 KiB regions.
 // A dense neighbor activates the next region in either direction.
 pub mod Stream<C=cfg.standard>(clock:Clock, reset:Reset, train:line.Query) -> (first:line.Query@[], second:line.Query@[]) {
@@ -42,19 +60,23 @@ pub mod Stream<C=cfg.standard>(clock:Clock, reset:Reset, train:line.Query) -> (f
       inherit    = inherit or ((upper or tags[i] == below) and active#[i] != 0 and counts[i] >= C.streamThreshold)
     }
   }
-  const history   = if hit { seen[index] } else { 0 }
-  const lane      = request.key#[0..+4]
-  const fresh     = history#[lane] == 0
-  const count     = if hit { (counts[index] + U1(fresh))#[0..+5] } else { 1 }
-  const enable    = inherit or (hit and (active#[index] != 0 or count >= C.streamThreshold))
-  const backwards = descending or (hit and reverse#[index] != 0)
+  const entry = trainRegion<C.streamThreshold>(
+    active=active#[index],
+    count=counts[index],
+    down=U1(descending),
+    hit=U1(hit),
+    inherit=U1(inherit),
+    lane=request.key#[0..+4],
+    reverse=reverse#[index],
+    seen=seen[index],
+  )
   if request.valid != 0 {
     valid#[index]   = 1
     tags[index]     = current
-    seen[index]     = history | (1 << lane)
-    active#[index]  = U1(enable)
-    reverse#[index] = U1(backwards)
-    counts[index]   = count
+    seen[index]     = entry.history
+    active#[index]  = entry.enable
+    reverse#[index] = entry.backwards
+    counts[index]   = entry.total
     for level in 0..<b {
       const node = (1 << level) - 1 + (index >> (b - level))
       plru#[node] = index#[b - level - 1] ^ 1
@@ -72,8 +94,8 @@ pub mod Stream<C=cfg.standard>(clock:Clock, reset:Reset, train:line.Query) -> (f
   const neighbor = if down != 0 { (target - 1)#[0..+58] } else { (target + 1)#[0..+58] }
   a       = (key=target, valid=issue)
   z       = (key=neighbor, valid=issue & U1(neighbor >> 4 == target >> 4))
-  issue   = U1(request.valid != 0 and fresh and enable)
-  target  = if backwards { (request.key - C.streamDistance)#[0..+58] } else { (request.key + C.streamDistance)#[0..+58] }
-  down    = U1(backwards)
+  issue   = request.valid & entry.fresh & entry.enable
+  target  = if entry.backwards != 0 { (request.key - C.streamDistance)#[0..+58] } else { (request.key + C.streamDistance)#[0..+58] }
+  down    = entry.backwards
   request = train
 }
