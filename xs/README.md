@@ -6,6 +6,53 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Connected recovery and replay checks
+
+Use the same reduced RTL and environment as below. Run the following
+in a fresh directory after generating `$WORK/refs`.
+
+```sh
+python3 -B sim2/reference/connected_lec.py "$WORK/connected" \
+  trim walk recovery wrapped initial stores tuned prefix sustained burst deep0 deep1 deep2 \
+  --small "$WORK/refs" --jobs 6 --budget 180 --timeout 420
+python3 -B sim2/reference/connected_lec.py "$WORK/short" bank0 bank1 bank2 replay \
+  --small "$WORK/refs" --jobs 4 --budget 90 --timeout 300
+```
+
+[Results by case](sim2/reference/connected-lec.csv) use three interfaces.
+
+* **ROB recovery.** A walk of entries 1 through 0 in an eight-entry ROB
+  visits the same physical row twice with different masks. Comparing
+  only row addresses ended the walk early. The corrected walk retains
+  the wrap bit. The connected check drives both generated RenameBuffer
+  and VTypeBuffer instances from the ROB walk logic. Row destination
+  counts and type changes are symbolic. Snapshots and pending commits
+  are disabled. A separate combinational check covers the surviving
+  destination count when a redirect splits a pair.
+* **Load replay.** Six entries feed three age detectors. The comparison
+  observes each selection, held request, valid bit, advance and cooldown
+  counter. It starts at the arrival, eligibility, priority, slot and
+  cancellation inputs. Per-bank checks project these same signals with
+  independent ready and kill inputs. The 21-cycle tests place all slots
+  at the frontier with ready high. One varies the eligible mask, the
+  other requires one candidate per bank per cycle.
+* **Store pressure.** The eight-entry store queue drives the four-entry
+  store buffer through the registered force and pressure decisions,
+  eviction state machine and S0 issue check. Victim index, timeout and
+  conflict are input boundaries. The integrated Pyrope buffer still
+  drains in FIFO order with a single outstanding request.
+
+The combinational check proved fully. Fifteen sequential cases reached
+their bounds. The combined 18-cycle replay query exhausted its budget.
+Splitting by output bank proved all three projections through cycle 18
+with the full set of inputs. Each bank has independent state and reads
+the same frontier. The combined query remains in the suite as a check
+of the interleaving. LiveHD initializes unmatched state for these reset
+runs. The results do not cover arbitrary initial state or deeper cycles.
+
+See the [kernel traces](sim2/ipc/README.md) for the timing impact on
+the wide core. The checks above cover control paths within each block.
+
 ## Reduced equivalence checks
 
 [The results](sim2/reference/reduced-lec.csv) cover 14 areas at specific

@@ -2,6 +2,34 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Connected ROB recovery and load replay
+
+[Pipeline spans](connected-pipeline.csv) and [execution differences](connected-execute.csv)
+use the same 14 programs and pinned DefaultConfig traces as the nested
+call checkpoint. All 10,034 retirement PCs agree. Stage matching covers
+10,032 instructions, with one incomplete record each in `throughput`
+and `replay`.
+
+| First-to-last retirement span in cycles | Stock | Before | After |
+|---|---:|---:|---:|
+| copy | 78 | 91 | 92 |
+| dependent | 271 | 284 | 283 |
+| chaos | 3,882 | 3,850 | 3,850 |
+
+The other 11 spans are unchanged. In separate runs of these three
+programs, changing only the ROB reproduced both shifts. Changing only
+replay reproduced the previous spans. Counting both destinations of
+a compressed pair after flushing its second half had shortened the
+intermediate `chaos` span to 3,782 cycles. Trimming the count restored
+the prior span.
+
+Relative to first decode, the first changed retirement in `copy` is
+instruction 107 at PC 0x80000018, from cycle 89 to 90 versus stock 85.
+In `dependent` the first retirement moved from 14 to 15, matching
+stock. The shorter span comes from this later start. The observed
+decode, dispatch and integer execution cycles are unchanged in both
+programs relative to the preceding port.
+
 ## Nested calls and exclusive LLC ownership
 
 [Pipeline spans](coherence-pipeline.csv) and [execution differences](coherence-execute.csv)

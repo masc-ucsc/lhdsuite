@@ -662,8 +662,8 @@ pub comb Check(raw:U64)->(code:U64) {
     )
 
 
-def run(args, name):
-    area, scope, bound, build = CASES[name]
+def run(args, name, cases=CASES):
+    area, scope, bound, build = cases[name]
     work = args.work / name
     work.mkdir()
     verdict = "error"
@@ -725,8 +725,8 @@ def run(args, name):
     return area, name, scope, verdict, actual, bound or ""
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
+def main(cases=CASES, description=__doc__):
+    p = argparse.ArgumentParser(description=description)
     p.add_argument("work", type=Path)
     p.add_argument("cases", nargs="*")
     p.add_argument("--small", type=Path, required=True)
@@ -737,14 +737,14 @@ def main():
     args = p.parse_intermixed_args()
     if min(args.jobs, args.budget, args.timeout) < 1:
         p.error("jobs, budget and timeout must be positive")
-    names = args.cases or list(CASES)
-    if len(set(names)) != len(names) or set(names) - CASES.keys():
-        p.error(f"choose distinct names from {list(CASES)}")
+    names = args.cases or list(cases)
+    if len(set(names)) != len(names) or set(names) - cases.keys():
+        p.error(f"choose distinct names from {list(cases)}")
     args.work = args.work.resolve()
     args.work.mkdir(parents=True)
     shutil.copytree(XS.parent / "chipyard/pyrope2", args.work / "chipyard/pyrope2")
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        rows = sorted(pool.map(lambda name: run(args, name), names))
+        rows = sorted(pool.map(lambda name: run(args, name, cases), names))
     with (args.work / "summary.csv").open("w") as f:
         writer = csv.writer(f, lineterminator="\n")
         writer.writerow(("area", "case", "scope", "verdict", "cycles", "requested"))
