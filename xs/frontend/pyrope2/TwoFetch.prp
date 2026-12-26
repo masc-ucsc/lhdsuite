@@ -1,0 +1,63 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+
+pub type Banks<C> = Unsigned(bits=2*C.iBanks)
+pub type Ways<C>  = Unsigned(bits=2*std.clog2(C.iWays))
+pub type Sets<C>  = Unsigned(bits=2*std.clog2(C.iSets))
+
+// FTQ end positions include the last parcel and count from the aligned half-block.
+pub comb eligible<C=cfg.standard>(
+  a:U64,
+  b:U64,
+  endA:Unsigned(bits=std.clog2(C.halfwords)),
+  endB:Unsigned(bits=std.clog2(C.halfwords)),
+  safe:U1,
+  blocked:U1,
+) -> (ok:U1) {
+  comptime const w = std.clog2(C.halfwords) + 1
+  const x = (endA + 1 - (a%C.halfwords)/2)#[0..<w]
+  const y = (endB + 1 - (b%C.halfwords)/2)#[0..<w]
+  ok = safe & (blocked ^ 1) & U1(x + y <= C.halfwords and a >> 12 == b >> 12)
+}
+
+// ICacheMainPipe S0 compares both cache lines of each block. Reads
+// of the same SRAM row may fan out to both blocks.
+pub comb permit<B=8, W=4, S=8>(
+  banksA:Unsigned(bits=2*B),
+  banksB:Unsigned(bits=2*B),
+  fault:U6,
+  found:U1,
+  mmio:U2,
+  setsA:Unsigned(bits=2*S),
+  setsB:Unsigned(bits=2*S),
+  valid:U1,
+  waysA:Unsigned(bits=2*W),
+  waysB:Unsigned(bits=2*W),
+) -> (pair:U1) {
+  mut conflict = false
+  for i in 0..<2 {
+    for j in 0..<2 {
+      const overlap = (banksA#[i*B..+B] & banksB#[j*B..+B]) != 0
+      conflict = conflict or (overlap and waysA#[i*W..+W] == waysB#[j*W..+W] and setsA#[i*S..+S] != setsB#[j*S..+S])
+    }
+  }
+  pair = valid & found & U1(!conflict and mmio == 0 and fault == 0)
+}
+
+pub comb region<C>(start:U64, endOffset:Unsigned(bits=std.clog2(C.halfwords))) -> (banks:Banks<C>, sets:Sets<C>) {
+  comptime const bytes = 64/C.iBanks
+  comptime const s     = std.clog2(C.iSets)
+  const low   = start#[0..+6]/bytes
+  const high  = (start#[0..+6] + 2*endOffset)/bytes
+  const first = start#[6..+s]
+  sets  = first | ((first + 1)#[0..<s] << s)
+  banks = 0
+  for i in 0..<(2*C.iBanks) {
+    banks#[i] = U1(low <= i and i <= high)
+  }
+}
+
+pub comb fall<C=cfg.standard>(ip:U64) -> (limit:U64, position:Unsigned(bits=std.clog2(C.halfwords))) {
+  const next = (ip - ip%C.halfwords + 2*C.halfwords)#[0..+64]
+  limit    = if next >> 12 != ip >> 12 { next - next%4096 } else { next }
+  position = ((limit - ip + ip%C.halfwords)/2 - 1)#[0..<std.clog2(C.halfwords)]
+}

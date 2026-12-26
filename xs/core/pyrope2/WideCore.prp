@@ -1,3 +1,4 @@
+const rq          = import("../../frontend/pyrope2/ResolveQueue")
 const itlb        = import("../../cache/pyrope2/FetchTranslation")
 const vec         = import("../../mem/pyrope2/VectorAccess")
 const serialIssue = import("../../backend/pyrope2/SerialIssue.SerialIssue")
@@ -16,18 +17,19 @@ const commitUnit  = import("CommitUnit.CommitUnit")
 const lsu         = import("../../mem/pyrope2/ScalarAccess")
 
 // Fetch from a contiguous byte window starting at fetchPC. The window
-// supplies at most decodeWidth instructions, including mixed 16/32-bit code.
+// supplies a full fetch block, including mixed 16/32-bit code.
 // A redirect discards both held decode lanes and buffered instructions.
 pub mod WideCore<C=cfg.standard>(
   clock:Clock,
   reset:Reset,
+  fetchWays:Unsigned(bits=2*std.clog2(C.iWays))=0,
   fetchReady:U1,
   interrupts:U64=0,
   ticks:U64=0,
   running:U1=1,
   pfReady:U1=1,
-  packet:Unsigned(bits=32*C.decodeWidth),
-  available:Unsigned(bits=std.clog2(C.decodeWidth*4 + 1)),
+  packet:Unsigned(bits=16*C.halfwords),
+  available:Unsigned(bits=std.clog2(C.halfwords*2 + 1)),
   memData:U128,
   faultByte:U4,
   memReady:U1,
@@ -80,6 +82,7 @@ pub mod WideCore<C=cfg.standard>(
   wire ready:U1                              = nil
   wire restart:U64                           = nil
   wire commit:[C.retireWidth]u.Retire<C>     = nil
+  wire resolutions:[C.branches]rq.Resolve<C> = nil
   wire progress:u.Cursor<C>                  = nil
   wire resolve:btb.Update<C>                 = nil
   wire steer:U1                              = nil
@@ -92,6 +95,7 @@ pub mod WideCore<C=cfg.standard>(
     clock,
     reset,
     ready,
+    fetchWays,
     fetchReady,
     running,
     pfReady,
@@ -100,6 +104,7 @@ pub mod WideCore<C=cfg.standard>(
     arch=commit,
     flush=redirect,
     restart,
+    resolutions,
     resolve,
     progress,
   )
@@ -233,6 +238,7 @@ pub mod WideCore<C=cfg.standard>(
   )
   // Train on a retiring misprediction. The position names the last parcel
   // relative to a half-block boundary, including 32-bit straddlers.
+  resolutions = back.resolutions
   const branch                 = back.correction
   const endPC                  = (branch.pc + 2*U1(branch.rvc == 0))#[0..+64]
   const start                  = (endPC - 2*branch.offset)#[0..+64]

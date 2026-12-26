@@ -1,0 +1,90 @@
+const cfg  = import("../common/pyrope2/XSConfig")
+const b    = import("../frontend/pyrope2/Bpu")
+const tage = import("../frontend/pyrope2/Tage")
+const ut   = import("../frontend/pyrope2/MicroTage.MicroTage")
+const it   = import("../frontend/pyrope2/Ittage.Ittage")
+const sc   = import("../frontend/pyrope2/Corrector.Corrector")
+
+pub mod predictors(
+  clock:Clock,
+  reset:Reset,
+  read:U1,
+  write:U1,
+  attr:U4,
+  taken:U1,
+  addr:U64,
+  history:U16,
+) -> (busy:U1@[], direct:U1@[], direction:U1@[], hit:U1@[], target:U64@[], used:U1@[], vote:U1@[]) {
+  const C                = cfg.standard
+  const train:b.Train<C> = (
+    base=0,
+    branch=(valid=write, attr=attr, start=0, position=1, target=addr, taken=taken),
+    history=0,
+    hit=1,
+    lookup=(bias=8, chain=1, directions=0, early=2, earlyBase=0, even=0, micro=0, odd=0, provider=2, sc=b.empty, scTaken=0, scUsed=0, tagged=0),
+    miss=1,
+    strong=0,
+  )
+  comptime const n = 2*(C.mbtbWays + 1)
+  mut dir:[n]tage.Decision<C> = nil
+  mut ways:[n]b.Candidate<C>  = nil
+  for i in 0..<n {
+    ways[i] = (attr=1, hit=U1(i == 0), position=1, strong=0, taken=1, target=0)
+    dir[i]  = (alternate=0, counter=3, fast=1, finalTaken=1, index=0, provider=1, table=1, used=1)
+  }
+  const ind   = it<C>(clock, reset, lookup=read, start=0, history, train, stall=0)
+  const corr  = sc<C>(clock, reset, lookup=read, start=0, history, state=b.empty, train, stall=0, ways, dir)
+  const ahead = ut<C>(clock, reset, produce=read, start=0, history, train, hold=corr.conflict)
+  hit       = ind.hit
+  target    = ind.target
+  direct    = ahead.hit#[1]
+  direction = ahead.direction#[1]
+  used      = corr.used#[1]
+  vote      = corr.corrected[0]
+  busy      = ind.conflict | corr.conflict
+}
+
+test predictors.tables {
+  mut d = predictors
+  d.reset   = true
+  d.read    = 0
+  d.write   = 0
+  d.attr    = 3
+  d.taken   = 1
+  d.addr    = 0x80700100
+  d.history = 0
+  step
+  d.reset = false
+  d.read  = 1
+  d.write = 1
+  step
+  assert(d.busy == 1 and d.hit == 0)
+  d.read = 0
+  step
+  d.read  = 1
+  d.write = 0
+  assert(d.hit == 1 and d.target == 0x80700100)
+  d.history = 1
+  step
+  assert(d.hit == 0)
+  d.history = 0
+  d.attr    = 1
+  d.write   = 1
+  step
+  assert(d.busy == 1 and d.direct == 0)
+  d.read = 0
+  step
+  assert(d.direct == 1 and d.direction == 1 and d.used == 1 and d.vote == 1)
+  d.taken = 0
+  step
+  step
+  step
+  d.read  = 1
+  d.write = 0
+  step
+  assert(d.direct == 1 and d.direction == 0 and d.used == 1 and d.vote == 0)
+  d.reset = true
+  step
+  d.reset = false
+  assert(d.hit == 0 and d.direct == 0 and d.used == 0)
+}

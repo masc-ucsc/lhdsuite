@@ -1,0 +1,89 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const rq  = import("ResolveQueue")
+const btb = import("MicroBtb")
+const pd  = import("PreDecode")
+
+// Fold concurrent EXU resolutions by FTQ tag. As in Ftq, a miss cuts
+// off the younger CFIs in its row. Serialize that row to the predictor
+// train port and keep the current branch stable when a bank is busy.
+pub mod ResolveTrain<C=cfg.standard>(
+  clock:Clock,
+  cut:rq.Tag<C>,
+  early:btb.Update<C>,
+  enqueue:U1,
+  head:rq.Tag<C>,
+  hold:U1,
+  ports:[C.branches]rq.Resolve<C>,
+  redirect:U1,
+  repair:U1,
+  reset:Reset,
+  tail:rq.Tag<C>,
+) -> (checks:U2@[], miss:U1@[], out:btb.Update<C>@[], tag:rq.Tag<C>@[]) {
+  comptime const n = C.ftqSize
+  comptime const k = std.clog2(C.halfwords)
+  comptime const m = C.resolveSlots
+  mut group:[C.branches + 1]rq.Resolve<C> = nil
+  for i in 0..<C.branches {
+    group[i] = ports[i]
+  }
+  // A predecode repair can resolve a direct jump without waiting for EXU.
+  group[C.branches] = (
+    kind=pd.direct,
+    miss=1,
+    offset=(early.position - early.start%C.halfwords/2)#[0..<k],
+    pc=early.start#[1..<C.vaBits],
+    ras=early.attr#[2..+2],
+    tag=tail,
+    taken=early.taken,
+    target=early.target#[1..<C.vaBits],
+    valid=U1(repair != 0 and enqueue != 0 and early.valid != 0 and early.attr#[0..+2] == pd.direct),
+  )
+  reg pending:Unsigned(bits=m):[reset_pin=reset] = 0
+  reg saved:rq.Tag<C>:[reset_pin=reset]          = 0
+  reg branches:[m]rq.Branch<C>                   = nil
+  reg start:rq.Pc<C>                             = nil
+  const active = pending != 0 and (tail - saved)#[0..<C.ftqBits] <= (tail - head)#[0..<C.ftqBits] and saved != tail
+  mut pos:Unsigned(bits=std.clog2(m)) = 0
+  for i in 0..<m {
+    if pending#[i] != 0 and (pending#[pos] == 0 or branches[i].position < branches[pos].position) {
+      pos = i
+    }
+  }
+  const e      = branches[pos]
+  const left   = pending & (((1 << m) - 1) ^ (1 << pos))#[0..<m]
+  const accept = U1(!active or (hold == 0 and left == 0))
+  const q      = rq.ResolveQueue<C>(clock, reset, resolve=group, at=cut, enqueue, reused=tail%n, redirect, accept)
+  checks = q.checks
+  tag    = saved
+  miss   = e.miss
+  out    = (
+    valid=e.valid & U1(active and redirect == 0),
+    taken=e.taken,
+    position=e.position,
+    attr=(e.ras << 2) | e.kind,
+    start=(start#sext[0..+(C.vaBits - 1)] << 1)#[0..+64],
+    target=(e.target#sext[0..+(C.vaBits - 1)] << 1)#[0..+64],
+  )
+  if redirect != 0 {
+    pending = 0
+  } elif accept != 0 {
+    mut keep:Unsigned(bits=m) = 0
+    for i in 0..<m {
+      const current = q.branches[i]
+      mut valid = current.valid
+      for j in 0..<m {
+        const other = q.branches[j]
+        if other.valid != 0 and other.miss != 0 and (other.position < current.position or (j > i and other.position == current.position)) {
+          valid = 0
+        }
+      }
+      keep#[i] = valid
+    }
+    pending  = if q.offer != 0 { keep } else { 0 }
+    branches = q.branches
+    start    = q.start
+    saved    = q.tag
+  } elif hold == 0 {
+    pending = left
+  }
+}

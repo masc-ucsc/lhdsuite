@@ -6,13 +6,14 @@ module AheadBtbPair;
   bit [4:0] position, history;
   wire [7:0] index = previous[7:0] ^ {4'b0, history[3:0]};
   wire hit, direction;
+  wire [136:0] snapshot;
   wire [4:0] pos;
   wire [63:0] dest;
   wire [3:0] valid, predicted;
   wire [4:0] offset[4];
   wire [49:0] address[4];
 
-  PyAheadBtb port(.clock, .reset, .enable(1'b1), .index, .read(lookup), .readIndex(index), .start(pc), .update(index),
+  PyAheadBtb port(.clock, .reset, .enable(1'b1), .index, .read(lookup), .readIndex(index), .start(pc), .overrides(32'b0), .predicted(32'b0), .snapshot, .update(snapshot),
     .\fast.valid (train), .\fast.start (pc), .\fast.target (target), .\fast.position (position),
     .\fast.attr (4'd1), .\fast.taken (taken), .\prediction.hit (hit),
     .\prediction.position (pos), .\prediction.target (dest), .\prediction.taken (direction));

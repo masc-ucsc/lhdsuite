@@ -1,0 +1,230 @@
+const cfg     = import("../../common/pyrope2/XSConfig")
+const b       = import("Bpu")
+const regions = import("RegionWays.RegionWays")
+const pd      = import("PreDecode")
+
+type Token<C>    = (
+  tag:Unsigned(bits=C.itTag),
+  offset:Unsigned(bits=C.itTarget - 1),
+  region:Unsigned(bits=std.clog2(C.itRegions)),
+  local:U1,
+  counter:U2,
+)
+type Response<C> = (hit:U1, entry:Token<C>, useful:U1)
+type Key<C, N>   = (index:Unsigned(bits=std.clog2(N)), tag:Unsigned(bits=C.itTag))
+
+pub comb key<C, N, L>(history:b.History<C>, pc:U64) -> (value:Key<C,N>) {
+  comptime const w = std.clog2(N)
+  comptime const s = w - 1
+  comptime const t = C.itTag
+  comptime const h = t - 1
+  const path = history#[0..<L]
+  const idx  = pc#[2..+s] ^ b.fold<N=L, W=s>(value=path)
+  const tag  = pc#[(w + 1)..+t] ^ b.fold<N=L, W=t>(value=path) ^ (b.fold<N=L, W=h>(value=path) << 1)
+  value = (index=(idx << 1) | pc#[1], tag=tag#[0..<t])
+}
+
+mod Table<C, N, L>(
+  clear:U1,
+  clock:Clock,
+  history:b.History<C>,
+  pc:U64,
+  reset:Reset,
+  reward:U1,
+  train:b.Train<C>,
+  update:Token<C>,
+  write:U1,
+) -> (old:Response<C>@[], read:Response<C>@[], tag:Unsigned(bits=C.itTag)@[]) {
+  cassert(N >= 4 and N == 1 << std.clog2(N))
+  const req     = key<C=C, L=L, N=N>(history, pc)
+  const learned = key<C=C, L=L, N=N>(history=train.history, pc=train.branch.start)
+  reg live:Unsigned(bits=N):[reset_pin=reset] = 0
+  reg used:Unsigned(bits=N):[reset_pin=reset] = 0
+  mut useful = used
+  read = (entry=(counter=0, local=0, offset=0, region=0, tag=0), hit=0, useful=0)
+  old  = read
+  for i in 0..<2 {
+    reg entries:[N/2]Token<C> = nil
+    const fetch = entries[req.index >> 1]
+    const prior = entries[learned.index >> 1]
+    if req.index#[0] == i {
+      read = (entry=fetch, hit=live#[req.index] & U1(fetch.tag == req.tag), useful=used#[req.index])
+    }
+    if learned.index#[0] == i {
+      old = (entry=prior, hit=live#[learned.index] & U1(prior.tag == learned.tag), useful=used#[learned.index])
+      if write != 0 {
+        entries[learned.index >> 1] = update
+      }
+    }
+  }
+  tag = learned.tag
+  if write != 0 {
+    live#[learned.index]   = 1
+    useful#[learned.index] = reward
+  }
+  used = if clear != 0 { 0 } else { useful }
+}
+
+// Read and training both prefer the longest history. Only a provider
+// at minimum confidence may yield to the next shorter matching history.
+pub comb choose<N=5>(counts:Unsigned(bits=2*N), hits:Unsigned(bits=N)) -> (alternate:U3, found:U1, provider:U3, second:U1, useAlt:U1) {
+  provider  = 0
+  alternate = 0
+  found     = 0
+  second    = 0
+  for i in 0..<N {
+    if hits#[i] != 0 {
+      alternate = provider
+      second    = found
+      found     = 1
+      provider  = i
+    }
+  }
+  useAlt = second & U1(counts#[2*provider..+2] == 0)
+}
+
+pub comb expand<C=cfg.standard>(
+  local:U1,
+  offset:Unsigned(bits=C.itTarget - 1),
+  pc:U64,
+  region:Unsigned(bits=C.vaBits - C.itTarget),
+  valid:U1,
+) -> (address:U64) {
+  comptime const t = C.itTarget
+  const prefix = if valid != 0 and local == 0 { region } else { pc#[t..<C.vaBits] }
+  const value  = (pc#[C.vaBits] << C.vaBits) | (prefix << t) | (offset << 1)
+  address = value#sext[0..+(C.vaBits + 1)]#[0..+64]
+}
+
+pub comb needRow(alt:U1, correct:U2, counter:U2, fire:U1, found:U1, miss:U1) -> (need:U1) {
+  const fallback = alt != 0 and counter == 0
+  const selected = if fallback { correct#[1] } else { correct#[0] }
+  need = fire & miss & U1(found == 0 or (selected == 0 and !(counter == 0 and correct#[0] != 0)))
+}
+
+// Region pointers cover nonlocal targets. A stale pointer falls back to
+// the PC region. Training rereads both providers after bank arbitration.
+pub mod Ittage<C=cfg.standard>(
+  clock:Clock,
+  history:b.History<C>,
+  lookup:U1,
+  reset:Reset,
+  stall:U1,
+  start:U64,
+  train:b.Train<C>,
+) -> (conflict:U1@[], hit:U1@[], target:U64@[]) {
+  comptime const n = C.itTables
+  comptime const r = C.itRegions
+  comptime const w = std.clog2(r)
+  comptime const t = C.itTarget
+  comptime const h = C.vaBits - t
+  const x      = train.branch
+  const wanted = C.ittage and x.valid != 0 and x.taken != 0 and x.attr#[0..+2] == pd.indirect and x.attr#[2] == 0
+  reg age:Unsigned(bits=C.itTick):[reset_pin=reset] = 0
+  reg lfsr:U16:[reset_pin=reset]                    = 1
+  mut hits:Unsigned(bits=n)          = 0
+  mut prior:Unsigned(bits=n)         = 0
+  mut counts:Unsigned(bits=2*n)      = 0
+  mut previous:Unsigned(bits=2*n)    = 0
+  mut pointers:Unsigned(bits=n*w)    = 0
+  mut reads:[n]Response<C>           = nil
+  mut rows:[n]Response<C>            = nil
+  mut tags:[n]Unsigned(bits=C.itTag) = nil
+  wire change:Unsigned(bits=n) = nil
+  wire reward:Unsigned(bits=n) = nil
+  wire values:[n]Token<C>      = nil
+  wire clear:U1                = nil
+  for i in 0..<n {
+    comptime const count  = C.itEntries[i]
+    comptime const length = C.itLengths[i]
+    const table = Table<C=C, L=length, N=count>(
+      clear,
+      clock,
+      history,
+      pc=start,
+      reset,
+      reward=reward#[i],
+      train,
+      update=values[i],
+      write=change#[i],
+    )
+    pointers#[i*w..+w] = table.read.entry.region
+    reads[i]           = table.read
+    rows[i]            = table.old
+    tags[i]            = table.tag
+    hits#[i]           = table.read.hit
+    prior#[i]          = table.old.hit
+    counts#[2*i..+2]   = table.read.entry.counter
+    previous#[2*i..+2] = table.old.entry.counter
+  }
+  const fetch = choose<N=n>(counts, hits)
+  const learn = choose<N=n>(counts=previous, hits=prior)
+  const last  = learn.provider
+  const seen  = learn.found
+  conflict = U1(wanted and (seen != 0 or train.miss != 0) and lookup != 0 and x.start#[1] == start#[1])
+  const fire             = wanted and conflict == 0 and stall == 0
+  const current:Token<C> = rows[last].entry
+  const backup:Token<C>  = rows[learn.alternate].entry
+  const remote           = x.start#[t..<C.vaBits] != x.target#[t..<C.vaBits]
+  wire insert:U1 = nil
+  const directory       = regions<N=r, P=n, R=h>(
+    clock,
+    reset,
+    req=pointers,
+    train=(backup.region << w) | current.region,
+    write=insert,
+    region=x.target#[t..+h],
+  )
+  const pick            = if fetch.useAlt != 0 { fetch.alternate } else { fetch.provider }
+  const choice:Token<C> = reads[pick].entry
+  hit    = if C.ittage { fetch.found } else { 0 }
+  target = expand<C>(local=choice.local, offset=choice.offset, pc=start, region=directory.data#[pick*h..+h], valid=directory.hit#[pick])
+  mut correct:U2     = 0
+  mut targets:[2]U64 = nil
+  for i in 0..<2 {
+    const item = if i == 0 { current } else { backup }
+    targets[i]  = expand<C>(local=item.local, offset=item.offset, pc=x.start, region=directory.prior#[i*h..+h], valid=directory.present#[i])
+    correct#[i] = U1(targets[i] == x.target)
+  }
+  const differs  = learn.second != 0 and targets[0] != targets[1]
+  const fallback = learn.useAlt != 0 and train.miss != 0
+  const need     = needRow(alt=learn.second, correct, counter=current.counter, fire=U1(fire), found=seen, miss=train.miss) != 0
+  mut eligible:Unsigned(bits=n) = 0
+  for i in 0..<n {
+    eligible#[i] = U1((seen == 0 or i > last) and rows[i].hit == 0 and rows[i].useful == 0)
+  }
+  const random                   = eligible & lfsr#[0..<n]
+  const options:Unsigned(bits=n) = if random != 0 { random } else { eligible }
+  const allocate                 = if need { options & ((~options) + 1)#[0..<n] } else { 0 }
+  clear = U1(need and eligible == 0 and age == (1 << C.itTick) - 1)
+  if need {
+    age  = if clear != 0 { 0 } else { b.adjust<C.itTick>(value=age, up=U1(eligible == 0)) }
+    lfsr = (lfsr >> 1) ^ (if lfsr#[0] != 0 { 0xb400 } else { 0 })
+  }
+  mut writes:Unsigned(bits=n)  = 0
+  mut rewards:Unsigned(bits=n) = 0
+  mut updated:[n]Token<C>      = nil
+  mut put                      = false
+  for i in 0..<n {
+    const old     = rows[i].entry
+    const p       = fire and seen != 0 and i == last
+    const a       = fire and fallback and i == learn.alternate
+    const fresh   = allocate#[i] != 0
+    const replace = fresh or ((p or a) and old.counter == 0)
+    const good    = if p { correct#[0] } else { correct#[1] }
+    put         = put or replace
+    writes#[i]  = U1(fresh or p or a)
+    rewards#[i] = if fresh { 0 } elif p and differs { good } else { rows[i].useful }
+    updated[i]  = (
+      counter=if fresh { 2 } else { b.adjust<2>(value=old.counter, up=good) },
+      tag=tags[i],
+      local=if replace { U1(!remote) } else { old.local },
+      region=if replace { directory.pointer } else { old.region },
+      offset=if replace { x.target#[1..<t] } else { old.offset },
+    )
+  }
+  values = updated
+  change = writes
+  reward = rewards
+  insert = U1(put and remote)
+}

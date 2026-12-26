@@ -1,0 +1,49 @@
+const plru = import("../../common/pyrope2/TreePLRU")
+
+// RegionWays holds the high bits of remote indirect targets. Allocate
+// invalid slots first. Hits refresh the tree without creating aliases.
+pub mod RegionWays<N=16, R=30, P=5>(
+  clock:Clock,
+  reset:Reset,
+  req:Unsigned(bits=P*std.clog2(N)),
+  train:Unsigned(bits=2*std.clog2(N)),
+  write:U1,
+  region:Unsigned(bits=R),
+) -> (data:Unsigned(bits=P*R)@[], hit:Unsigned(bits=P)@[], prior:Unsigned(bits=2*R)@[], present:U2@[], pointer:Unsigned(bits=std.clog2(N))@[]) {
+  comptime const k = std.clog2(N)
+  cassert(N >= 2 and N == 1 << k)
+  reg live:Unsigned(bits=N):[reset_pin=reset]     = 0
+  reg rows:Unsigned(bits=N*R):[reset_pin=reset]   = 0
+  reg tree:Unsigned(bits=N - 1):[reset_pin=reset] = 0
+  mut dest  = plru.victim<N>(tree)
+  mut found = false
+  for j in 0..<N {
+    comptime const i = N - j - 1
+    if live#[i] != 0 and rows#[i*R..+R] == region {
+      found = true
+      dest  = i
+    } elif !found and live#[i] == 0 {
+      dest = i
+    }
+  }
+  data = 0
+  hit  = 0
+  for i in 0..<P {
+    const a = req#[i*k..+k]
+    data#[i*R..+R] = rows#[a*R..+R]
+    hit#[i]        = live#[a]
+  }
+  prior   = 0
+  present = 0
+  for i in 0..<2 {
+    const a = train#[i*k..+k]
+    prior#[i*R..+R] = rows#[a*R..+R]
+    present#[i]     = live#[a]
+  }
+  pointer = dest
+  if write != 0 {
+    live#[dest]       = 1
+    rows#[dest*R..+R] = region
+    tree              = plru.touch<N>(tree, way=dest)
+  }
+}

@@ -1,0 +1,166 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const b   = import("Bpu")
+const pd  = import("PreDecode")
+
+type Index<C> = Unsigned(bits=std.clog2(C.utEntries))
+type Entry<C> = (tag:U8, position:b.Position<C>, ctr:U3)
+
+pub comb hash<C, I>(history:b.History<C>, pc:U64) -> (index:Index<C>, tag:U8) {
+  comptime const k = std.clog2(C.utEntries)
+  comptime const n = C.utLengths[I]
+  comptime const t = if I == 0 { 5 } else { 8 }
+  comptime const h = t - 1
+  const value = history#[0..<n]
+  const addr  = pc >> 1
+  const low   = if I == 0 {
+    addr#[2] | (addr#[4] << 1) | (addr#[6] << 2) | (addr#[8] << 3) | (addr#[10] << 4)
+  } else {
+    addr#[0] | (addr#[2] << 1) | (addr#[4] << 2) | (addr#[6] << 3) | (addr#[8] << 4) | (addr#[10] << 5) | (addr#[12] << 6) | (addr#[14] << 7)
+  }
+  const high  = if I == 0 { addr#[1] | (addr#[2] << 1) | (addr#[3] << 2) } else { 0 }
+  tag   = (high << t) | (low ^ b.fold<N=n, W=t>(value) ^ (b.fold<N=n, W=h>(value) << 1))#[0..<t]
+  index = addr#[0..<k] ^ b.fold<N=n, W=k>(value)
+}
+
+// The eight pending rows bypass the single-port SRAM, newest first.
+// A full queue forces a drain. Duplicate writes remain ordered.
+mod Table<C, I>(
+  age:U1,
+  base:U1,
+  clock:Clock,
+  dest:Index<C>,
+  fresh:U1,
+  index:Index<C>,
+  position:b.Position<C>,
+  read:U1,
+  reset:Reset,
+  tag:U8,
+  taken:U1,
+  write:U1,
+) -> (live:U1@[], prior:Entry<C>@[], row:Entry<C>@[], useful:U2@[], valid:U1@[]) {
+  comptime const n = C.utEntries
+  reg entries:[n]Entry<C>                         = nil
+  reg present:Unsigned(bits=n):[reset_pin=reset]  = 0
+  reg scores:Unsigned(bits=2*n):[reset_pin=reset] = 0
+  reg slots:[8]Entry<C>                           = nil
+  reg tags:[8]Index<C>                            = nil
+  reg tail:U4:[reset_pin=reset]                   = 0
+  reg head:U4:[reset_pin=reset]                   = 0
+  const count = (tail - head)#[0..+4]
+  row    = entries[index]
+  prior  = entries[dest]
+  valid  = present#[index]
+  live   = present#[dest]
+  useful = scores#[2*dest..+2]
+  for i in 0..<8 {
+    const p = (head + i)%8
+    if i < count and tags[p] == index {
+      row = slots[p]
+    }
+    if i < count and tags[p] == dest {
+      prior = slots[p]
+    }
+  }
+  if count != 0 and (read == 0 or count >= 7) {
+    entries[tags[head%8]] = slots[head%8]
+    wrap head += 1
+  }
+  const alloc          = fresh != 0
+  const update         = U1(alloc or (write != 0 and prior.ctr#[2] != base))
+  const score          = if alloc { I + 1 } else { b.adjust<2>(value=useful, up=U1(prior.ctr#[2] == taken)) }
+  const value:Entry<C> = (tag, position, ctr=if alloc { if taken != 0 { 4 } else { 3 } } else { b.adjust<3>(value=prior.ctr, up=taken) })
+  if write != 0 {
+    present#[dest] = 1
+    slots[tail%8]  = value
+    tags[tail%8]   = dest
+    wrap tail += 1
+  }
+  if age != 0 {
+    for i in 0..<n {
+      const old = scores#[2*i..+2]
+      scores#[2*i..+2] = if I == 0 { b.adjust<2>(value=old, up=0) } else { old >> 1 }
+    }
+  } elif update != 0 {
+    scores#[2*dest..+2] = score
+  }
+}
+
+// The index is selected one block ahead. Tag and position are checked
+// against the current start PC, even after a taken predecessor.
+pub mod MicroTage<C=cfg.standard>(
+  clock:Clock,
+  history:b.History<C>,
+  hold:U1,
+  produce:U1,
+  reset:Reset,
+  start:U64,
+  train:b.Train<C>,
+) -> (direction:Unsigned(bits=C.halfwords)@[], hit:Unsigned(bits=C.halfwords)@[], indices:b.MicroIndex<C>@[]) {
+  comptime const k = std.clog2(C.utEntries)
+  reg age:Unsigned(bits=C.utTick + 1):[reset_pin=reset] = 0
+  reg prev:b.MicroIndex<C>:[reset_pin=reset]            = 0
+  indices = prev
+  const x     = train.branch
+  const valid = C.utage
+    and x.valid != 0
+    and hold == 0
+    and train.lookup.chain != 0
+    and train.lookup.early#[x.position] != 0
+    and x.attr#[0..+2] == pd.conditional
+  const base  = train.lookup.earlyBase#[x.position]
+  mut next:b.MicroIndex<C> = 0
+  mut matches:U2           = 0
+  mut available:U2         = 0
+  mut taken:U2             = 0
+  wire allocate:U2 = nil
+  wire selected:U2 = nil
+  hit       = 0
+  direction = 0
+  for i in 0..<2 {
+    const current = hash<C=C, I=i>(history, pc=start)
+    const back    = hash<C=C, I=i>(history=train.history, pc=x.start)
+    const index   = prev#[k*i..+k]
+    const dest    = train.lookup.micro#[k*i..+k]
+    next#[k*i..+k] = current.index
+    const q = Table<C=C, I=i>(
+      age=age#[C.utTick],
+      base,
+      clock,
+      dest,
+      fresh=allocate#[i],
+      index,
+      position=x.position,
+      read=produce,
+      reset,
+      tag=back.tag,
+      taken=x.taken,
+      write=selected#[i] | allocate#[i],
+    )
+    const e = q.row
+    if C.utage and q.valid != 0 and e.tag == current.tag {
+      hit#[e.position]       = 1
+      direction#[e.position] = e.ctr#[2]
+    }
+    const old = q.prior
+    matches#[i]   = U1(q.live != 0 and old.tag == back.tag and old.position == x.position)
+    taken#[i]     = old.ctr#[2]
+    available#[i] = U1(q.useful == 0)
+  }
+  const provider = if matches#[1] != 0 { 2 } else { matches }
+  const guess    = if provider == 0 { base } else { taken#[U1(provider == 2)] }
+  const need     = valid and guess != x.taken and provider != 2
+  selected = if valid { provider } else { 0 }
+  allocate = if !need { 0 } elif provider == 0 and available#[0] != 0 { 1 } elif available#[1] != 0 { 2 } else { 0 }
+  if age#[C.utTick] != 0 {
+    age = 0
+  } elif need {
+    if allocate == 0 {
+      wrap age += 1
+    } elif age != 0 {
+      wrap age -= 1
+    }
+  }
+  if produce != 0 {
+    prev = next
+  }
+}

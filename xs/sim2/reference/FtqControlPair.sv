@@ -16,7 +16,7 @@ module FtqControlPair;
   bit clock, reset, reserve, ready, two, override2, override3, retired;
   bit [6:0] at2, at3, last;
   wire [6:0] head, next, tag, bpu, fetch;
-  wire valid, space, commit, refValid, refSpace, refCommit;
+  wire canPredict, valid, space, commit, refValid, refSpace, refCommit;
   PyFtqControl port(.*, .hold(1'b0), .flush(1'b0), .restart(7'd0));
   Ftq reference(.clock, .reset,
     .io_fromBpu_meta_valid(s3), .io_fromBpu_prediction_valid(reserve || override2 || override3), .io_fromBpu_prediction_ready(refSpace),
@@ -68,7 +68,7 @@ module FtqControlPair;
       retired = n[8:6] != 5 && backlog >= 5 && $urandom_range(2) != 0;
       if (retired) last = last + $urandom_range(3);
       #2;
-      if ({next,tag,valid,space,commit} !== {bpu,fetch,refValid,refSpace,refCommit})
+      if (!canPredict || {next,tag,valid,space,commit} !== {bpu,fetch,refValid,refSpace,refCommit})
         $fatal(1, "cycle %d BPU %d/%d fetch %d/%d valid %b/%b space %b/%b commit %b/%b",
                n,next,bpu,tag,fetch,valid,refValid,space,refSpace,commit,refCommit);
       if ({pfValid,pfTag} !== {refPF,refTag} ||

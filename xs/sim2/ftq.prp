@@ -1,3 +1,4 @@
+const rq  = import("../frontend/pyrope2/ResolveQueue")
 const cfg = import("../common/pyrope2/XSConfig")
 const ft  = import("../frontend/pyrope2/WideFtq")
 const btb = import("../frontend/pyrope2/MicroBtb")
@@ -15,11 +16,15 @@ pub mod ftq(
   cursor:U3,
   end:U3,
   redirect:U1,
+  ex:U1=0,
   taken:U1,
 ) -> (
+  count:U4@[],
   direction:U1@[],
   first:U64@[],
   headPC:U64@[],
+  nextPC:U64@[],
+  pair:U1@[],
   restore:U16@[],
   second:U64@[],
   space:U1@[],
@@ -35,7 +40,21 @@ pub mod ftq(
   const branch:btb.Update<C>  = (attr=1, position=3, start=pc, taken=1, target=(pc + 32)#[0..+64], valid=1)
   const resolve:btb.Update<C> = (valid=redirect, start=pc, position=end, attr=1, target=256, taken=taken)
   const meta:ft.Meta<C>       = (
-    banks=(directions=0, even=0, odd=0, tagged=0),
+    banks=(
+      bias=0,
+      chain=0,
+      directions=0,
+      early=0,
+      earlyBase=0,
+      even=0,
+      micro=0,
+      odd=0,
+      provider=0,
+      sc=(backward=0, globalBits=0, iteration=0),
+      scTaken=0,
+      scUsed=0,
+      tagged=0,
+    ),
     history=5,
     branch=branch,
     matches=10,
@@ -43,10 +62,26 @@ pub mod ftq(
     base=8,
     strong=0,
     miss=0,
+    ways=0,
     endOffset=3,
   )
   const packet:ft.Packet<C>   = (data=0, faults=0, size=2, start=pc, taken=1)
-  const q                     = ft.WideFtq<C>(
+  mut resolutions:[C.branches]rq.Resolve<C> = nil
+  for i in 0..<C.branches {
+    resolutions[i] = (
+      valid=U1(i == 0 and ex != 0),
+      tag=cursor,
+      pc=pc#[1..<C.vaBits],
+      offset=end,
+      target=128,
+      taken=taken,
+      miss=redirect,
+      kind=1,
+      ras=0,
+    )
+  }
+  const q = ft.WideFtq<C>(
+    resolutions,
     clock,
     reset,
     push,
@@ -66,6 +101,9 @@ pub mod ftq(
     meta,
     packet,
   )
+  pair      = q.bundle.pair
+  nextPC    = q.bundle.second.start
+  count     = q.bundle.size
   valid     = q.valid
   headPC    = q.out.start
   first     = q.targets[0]
@@ -82,6 +120,7 @@ pub mod ftq(
 
 test ftq.recover {
   mut d = ftq
+  d.ex       = 0
   d.reset    = true
   d.push     = 0
   d.ready    = 0
@@ -149,4 +188,98 @@ test ftq.recover {
   assert(d.training == 1 and d.where == 1 and d.direction == 1 and d.target == 256)
   step
   assert(d.used == 0 and d.tag == 3)
+}
+
+test ftq.pair {
+  mut d = ftq
+  d.ex       = 0
+  d.reset    = true
+  d.push     = 0
+  d.ready    = 0
+  d.hold     = 0
+  d.flush    = 0
+  d.retire   = 0
+  d.cursor   = 0
+  d.end      = 3
+  d.redirect = 0
+  d.taken    = 0
+  d.pc       = 32
+  step
+  d.reset = false
+  d.push  = 1
+  step
+  d.pc = 64
+  step
+  assert(d.pair == 1 and d.nextPC == 64 and d.count == 4)
+  d.push = 0
+  step
+  assert(d.tag == 0 and d.pair == 1)
+  d.ready = 1
+  step
+  assert(d.tag == 2 and d.valid == 0)
+}
+
+test ftq.early {
+  mut d = ftq
+  d.ex       = 0
+  d.reset    = true
+  d.push     = 0
+  d.ready    = 0
+  d.hold     = 0
+  d.flush    = 0
+  d.retire   = 0
+  d.cursor   = 0
+  d.end      = 3
+  d.redirect = 0
+  d.taken    = 1
+  d.pc       = 32
+  step
+  d.reset = false
+  d.push  = 1
+  step
+  d.push = 0
+  d.ex   = 1
+  step
+  d.ex   = 0
+  d.hold = 1
+  step
+  step
+  assert(d.training == 1 and d.where == 3 and d.target == 256)
+  d.hold = 0
+  step
+  d.retire = 1
+  step
+  d.retire = 0
+  assert(d.training == 1 and d.where == 1 and d.direction == 0)
+  step
+  assert(d.training == 0)
+  step
+  assert(d.used == 0)
+}
+
+test ftq.page {
+  mut d = ftq
+  d.ex       = 0
+  d.reset    = true
+  d.push     = 0
+  d.ready    = 0
+  d.hold     = 0
+  d.flush    = 0
+  d.retire   = 0
+  d.cursor   = 0
+  d.end      = 3
+  d.redirect = 0
+  d.taken    = 0
+  d.pc       = 4080
+  step
+  d.reset = false
+  d.push  = 1
+  step
+  d.pc = 4112
+  step
+  assert(d.pair == 0 and d.valid == 1 and d.count == 2)
+  d.push  = 0
+  d.ready = 1
+  step
+  assert(d.valid == 1 and d.tag == 1 and d.headPC == 4112)
 }

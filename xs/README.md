@@ -26,13 +26,13 @@ Start with [XSConfig](common/pyrope2/XSConfig.prp). The `standard` profile uses 
 
 ### Wide core
 
-[WideSystem](core/pyrope2/WideSystem.prp) connects [WideCore](core/pyrope2/WideCore.prp) to the program SRAM through split L1s and a banked inclusive L2. The wide path fetches a contiguous byte window, identifies mixed 16/32-bit instructions and sends them through the instruction buffer. [FetchPipeline](frontend/pyrope2/FetchPipeline.prp) steers the next PC in three stages. The stages below indicate when a decision can redirect the stream. The Pyrope implementation computes candidate cuts together before registering them.
+[WideSystem](core/pyrope2/WideSystem.prp) connects [WideCore](core/pyrope2/WideCore.prp) to the program SRAM through split L1s and a banked inclusive L2. The wide path scans an entire fetch block for 16/32-bit instruction boundaries independently of decode width. The FTQ can deliver two buffered responses to the instruction buffer on one edge. [FetchPipeline](frontend/pyrope2/FetchPipeline.prp) steers the next PC in three stages. The stages below indicate when a decision can redirect the stream. The Pyrope implementation computes candidate cuts together before registering them.
 
 * S1 uses the previous PC and four path bits to index [AheadBtb](frontend/pyrope2/AheadBtb.prp). A matching successor tag takes priority over [MicroBtb](frontend/pyrope2/MicroBtb.prp), including when all matching branches predict fall-through. The default has four banks, four ways, 1,024 entries and a four-slot write buffer per bank.
 * S2 checks both half-blocks in [MainBtb](frontend/pyrope2/MainBtb.prp) and applies the longest matching TAGE history to each conditional. The default has 8,192 entries, four ways, four internal banks per alignment bank and 32 victim entries. The address includes the internal bank. The storage uses logical rows with independent update access. S2 can change the selected branch or direction.
 * S3 checks the final direction and target, including the alternate provider, direct jumps and return stack. [Tage](frontend/pyrope2/Tage.prp) defaults to eight two-way tables with 4,096 entries each and 4, 9, 17, 29, 56, 109, 211 and 397 bits of path history. Training requires a conditional main BTB hit. A conflicting prediction read holds misprediction training. [XSConfig](common/pyrope2/XSConfig.prp) exposes table geometry, tag and target widths, history lengths, counter widths, replacement and enable settings. Each enabled TAGE table uses the same geometry.
 
-[FtqControl](frontend/pyrope2/FtqControl.prp) reserves S1 slots and rewinds younger reservations on S2 and S3 overrides. The defaults allow 64 slots, 32 ahead of fetch and eight consecutive training stalls. [Ftq](frontend/pyrope2/WideFtq.prp) retains packet responses during backpressure and saves prediction-time history and branch positions. The IBuffer and ROB carry a wrapping tag. At retirement a redirect repairs the last packet, drops its unretired suffix and restores history. Training drains the committed conditional branches and terminating jump in order. [The directed test](sim2/ftq.prp) exercises backpressure, full capacity, recovery following partial retirement, and an earlier taken branch.
+[FtqControl](frontend/pyrope2/FtqControl.prp) reserves S1 slots and rewinds younger reservations on S2 and S3 overrides. The defaults allow 64 slots, 32 ahead of fetch and eight consecutive training stalls. [Ftq](frontend/pyrope2/WideFtq.prp) retains packet responses during backpressure and saves prediction-time history and branch positions. The IBuffer and ROB carry a wrapping tag. At retirement a redirect repairs the last packet, drops its unretired suffix and restores history. Branch execution and direct-jump repair feed [ResolveTrain](frontend/pyrope2/ResolveTrain.prp). It groups simultaneous resolutions by FTQ tag, removes positions younger than the first miss and drains the row in position order. A bitmap suppresses duplicate retirement updates and retirement supplies any missing positions. [The directed test](sim2/ftq.prp) exercises backpressure, full capacity, recovery following partial retirement, and an earlier taken branch.
 
 [PredictionQueue](frontend/pyrope2/PredictionQueue.prp) advances the branch predictor and the prefetch pointer independently of demand bytes. It saves the early and late candidates, including the TAGE decisions. The next lookup uses the final candidate or a page-clipped fall-through. Each decode window consumes only its portion of the saved prediction. An empty queue bypasses a new prediction directly to the IFU. Corrections restore the path and discard younger predictions. The model computes the three candidates together and verifies them over three stages. It still lacks independent cycle-by-cycle BPU overrides ahead of the IFU and a speculative return stack for those requests.
 
@@ -51,6 +51,57 @@ Start with [XSConfig](common/pyrope2/XSConfig.prp). The `standard` profile uses 
 | oooSmall | 2 | 12 | 48 | 2 / 1 / 1 | 4 / 5 | 128 |
 
 Use `cfg.params` with equal `decodeWidth`, `renameWidth`, `rabWidth` and `commitWidth`. Set `robSize` to a multiple of that power-of-two width. Configure `intPregs`, `alus`, `branches`, `muls`, `branchEntries` and `issueEntries` independently within the constraints in XSConfig. Branch units share the first queues and multipliers use the last queues. The divider uses ALU1, or ALU0 on a one-ALU build. The predictor defaults to 32 entries, 22-bit tags and targets, and two-bit counters. Set `ubtb=false` to disable it or `ubtbFix=true` for target carry and borrow.
+
+### Fetch and branch prediction checks
+
+[PredictionQueue](frontend/pyrope2/PredictionQueue.prp) advances predictions
+and prefetch hints while the IFU waits. Bank conflicts eventually pause new
+predictions while older queued requests drain. [TwoFetch](frontend/pyrope2/TwoFetch.prp)
+checks the combined parcel count, virtual page, way, set and bank overlap.
+The integrated cache still accepts one contiguous demand window per cycle.
+The FTQ pairs confirmed responses and preserves both PCs, tags and branch
+boundaries through backpressure. The standalone stock-interface tests also
+exercise two independent request addresses.
+
+* [MicroTage](frontend/pyrope2/MicroTage.prp) uses two ahead-indexed
+  tables and forwards pending writes to the ahead BTB direction lookup.
+* [Corrector](frontend/pyrope2/Corrector.prp) combines path, global,
+  backward-branch, loop iteration and bias scores. S2/S3 corrections and
+  backend redirects restore the associated history.
+* [Ittage](frontend/pyrope2/Ittage.prp) selects a provider or alternate
+  for indirect transfers and tracks high target bits in a 16-way region
+  table. The return stack handles returns.
+
+Use `twoFetch`, `utage`, `sc` and `ittage` to switch these features
+independently. Predictor metadata follows each FTQ entry. The integrated
+predictor trains one resolved branch per cycle. XiangShan can update several
+in one group. Predictor SRAM port contention, replacement and write-buffer
+timing remain open comparisons.
+
+From `xs` with the pinned DefaultConfig RTL in `$RTL`, LiveHD in
+`$LIVEHD`, `LHD` set to the executable and a fresh `$WORK` directory, run
+
+```sh
+python3 -B sim2/reference/frontend_lec.py "$WORK/lec" --rtl "$RTL" --budget 40
+python3 -B sim2/reference/check_regions.py "$RTL" "$WORK/regions"
+for unit in Ftq ResolveQueue PrefetchQueue ICacheMainPipe Ifu IBuffer FetchPath
+do
+  python3 -B sim2/reference/ifu_swap.py "$RTL" "$WORK/$unit" --livehd "$LIVEHD" --lhd "$LHD" \
+    --block "$unit" --cycles 16385 --seed 441 --extra-seeds 442 443 444
+done
+for unit in ftq predictors fdip fetch ubtb cacheTiming
+do
+  "$LHD" sim "sim2/$unit.prp" --workdir "$WORK/test-$unit"
+done
+```
+
+[LEC results](sim2/reference/frontend-lec.csv) cover 24 combinational
+cuts from the generated RTL, plus three cycles of the complete region table.
+Pairing cuts assume the upstream pointer and exception decisions. Hash
+checks fold the raw history independently. [Region simulation](sim2/reference/regions-sim.csv)
+compares 32,768 transactions with Verilator. [Block replays](sim2/reference/frontend-sim.csv)
+compare 65,536 post-reset cycles per stock interface across four seeds. These
+checks leave the integrated predictor and core outside the proof boundary.
 
 ### Integer operand reads
 
@@ -733,7 +784,7 @@ registration, write masks and remaining port differences. The stock/Pyrope DataS
 
 * Select `hasA`, `hasC`, `hasM`, `hasDiv`, `hasVPU`, `vlen`, `elen` and `resetVector` with `XSConfig.params`. The disabled-extension profile checks that attempted operations trap. The vector tests use VLEN 128 and 256 and ELEN 64.
 * Scalar execution includes RV64 integer, multiply/divide, compressed integer expansion, LR/SC, AMOs and machine-mode synchronous traps with direct entry and `mret`. Vector execution includes configuration, integer arithmetic with a separate vector divider, reductions, masks, permutations, unit-stride, strided and indexed memory operations, mask and whole-register transfers, segmented accesses, fault-only-first loads and restart at `vstart`. Moves, merges, index, same-width integer reductions and divide operations apply the mask and tail policies at register writeback. Comparison masks retain earlier results across group boundaries and set tail bits to one. Element-serial operations preserve undisturbed lanes. The V bit in `misa` remains clear pending complete support.
-* The wide core still needs two-block fetch, full FTQ pairing and resolve queues, micro TAGE, statistical correction, ITTAGE, main BTB and TAGE SRAM write arbitration, early backend redirect and ROB walk, physical ROB packing, physical register port arbitration, full multi-agent coherence, translation, interrupts, additional privilege levels, out-of-order floating point and the remaining vector operations. The current system cannot boot an OS. The standalone SpecMissPath and FetchDecode blocks have separate tests. The [kernel results](sim2/ipc/results.csv) still show timing and IPC differences.
+* The wide core still needs concurrent noncontiguous I-cache demands, grouped updates to the predictor SRAMs, cycle-accurate redirect and ROB walk, physical ROB packing, register port arbitration, multi-agent coherence and broader privileged, translation and vector coverage. OS boot remains unverified. See the [frontend kernel results](sim2/ipc/frontend.csv) for the remaining timing differences.
 
 ## Verification
 

@@ -1,3 +1,4 @@
+const two   = import("TwoFetch")
 const ahead = import("AheadBtb")
 const cfg   = import("../../common/pyrope2/XSConfig")
 const line  = import("../../cache/pyrope2/Line")
@@ -5,6 +6,7 @@ const b     = import("Bpu")
 const q     = import("WideFtq")
 
 pub type Prediction<C> = (
+  conditional:q.Mask<C>,
   guess:b.Candidate<C>,
   quick:b.Candidate<C>,
   full:b.Candidate<C>,
@@ -39,10 +41,12 @@ pub mod PredictionQueue<C=cfg.standard>(
   redirect:U1,
   reset:Reset,
   restore:b.History<C>,
+  restoreSc:b.ScState=b.empty,
   running:U1,
   taken:U1,
   target:U64,
 ) -> (
+  common:b.ScState@[],
   endPC:U64@[],
   hints:[2]line.Query@[],
   history:b.History<C>@[],
@@ -68,6 +72,8 @@ pub mod PredictionQueue<C=cfg.standard>(
   reg path:b.History<C>:[reset_pin=reset]     = 0
   reg prior:b.AheadIndex<C>:[reset_pin=reset] = 0
   reg chain:U1:[reset_pin=reset]              = 0
+  reg state:b.ScState:[reset_pin=reset]       = b.empty
+  common  = state
   start   = ip
   history = path
   index   = prior
@@ -75,8 +81,7 @@ pub mod PredictionQueue<C=cfg.standard>(
   const depth = (tail - fetch)#[0..<w]
   // FallThroughPredictor clips a block to its starting 4 KiB page.
   const base            = ip - ip%C.halfwords
-  const fall            = (base + 2*C.halfwords)#[0..+64]
-  const limit           = if fall >> 12 != ip >> 12 { fall - fall%4096 } else { fall }
+  const limit           = two.fall<C>(ip).limit
   const branch          = prediction.full
   const jump            = U1(branch.hit != 0 and branch.taken != 0 and base + 2*branch.position < limit)
   const next            = if jump != 0 { branch.target } else { limit }
@@ -88,7 +93,8 @@ pub mod PredictionQueue<C=cfg.standard>(
   const aligned = head.pc - head.pc%C.halfwords
   const delta   = (pc - pc%C.halfwords - aligned)#[1..+std.clog2(C.halfwords)]
   const pkt     = head.prediction
-  out   = (
+  out    = (
+    conditional=pkt.conditional >> delta,
     guess=shift<C>(candidate=pkt.guess, offset=delta),
     quick=shift<C>(candidate=pkt.quick, offset=delta),
     full=shift<C>(candidate=pkt.full, offset=delta),
@@ -102,7 +108,7 @@ pub mod PredictionQueue<C=cfg.standard>(
     snapshot=pkt.snapshot,
   )
   queued = U1(depth != 0)
-  valid = U1(depth != 0 or running != 0)
+  valid  = U1(depth != 0 or running != 0)
   const leaving = consume != 0 and (taken != 0 or target >= head.limit)
   // A mixed-width window can extend past a fall-through boundary.
   // A predicted CFI which predecode rejected also ends speculation.
@@ -139,6 +145,7 @@ pub mod PredictionQueue<C=cfg.standard>(
     second = 0
     ip     = target
     path   = restore
+    state  = restoreSc
     chain  = 0
   } else {
     if (leaving and pf == fetch) or (offered and pfReady != 0 and (!crosses or second != 0)) {
@@ -154,6 +161,15 @@ pub mod PredictionQueue<C=cfg.standard>(
       entries[tail%n] = pushed
       prior           = b.ahead<C>(pc=ip, history=path)
       path            = advanced
+      state           = b.advanceSc<C>(
+        state,
+        conditional=prediction.conditional,
+        start=ip,
+        target=next,
+        position=branch.position,
+        taken=jump,
+        kind=branch.attr#[0..+2],
+      )
       chain           = 1
       ip              = next
       wrap tail += 1

@@ -2,6 +2,23 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Full fetch block and predictor checkpoint
+
+[The frontend run](frontend.csv) compares the integrated wide core in
+LiveHD simulation with the pinned DefaultConfig retirement traces. The
+binaries were checked byte for byte against the images from the reference
+runs. All 8,740 retirement PCs, checked signatures and final breakpoints
+agree. The table measures cycles from the first retirement through the
+last, inclusive. For example, `pattern` spans 565 cycles on XiangShan and
+572 on Pyrope. The largest relative gaps are `copy` (78 and 104 cycles)
+and `poison` (497 and 633). Both still need pipeline-level diagnosis.
+
+To repeat with a fresh reference run and the emulator described below, run
+
+```sh
+sim2/ipc/check.sh chaos poison widealu calls nested pattern recurse counter copy
+```
+
 ## FTQ demand and predictor startup
 
 [Pipeline results](ftq-start.csv) use the same eleven binaries, pinned

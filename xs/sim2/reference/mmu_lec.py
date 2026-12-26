@@ -277,11 +277,11 @@ CASES = {
 }
 
 
-def run(args, name, cases=CASES, imports=None, cell=None):
+def run(args, name, cases=CASES, imports=None, cell=None, *, cut=False):
     root = args.work / name
     root.mkdir()
     cell = cell or ("PMPEntryHandleModule" if name.startswith("PMPEntryHandleModule_") else name)
-    stock = (args.rtl / (cell + ".sv")).read_text()
+    stock = "" if cut else (args.rtl / (cell + ".sv")).read_text()
     fields, width, bound, ref, body = cases[name](name, args.rtl)
     if isinstance(ref, dict):
         _, ins, outs = interface(stock, cell)
@@ -364,7 +364,13 @@ def main(cases=CASES, worker=run):
     args = p.parse_intermixed_args()
     args.work = args.work.resolve()
     args.work.mkdir(parents=True, exist_ok=True)
-    for path in ("xs/backend/pyrope2", "xs/common/pyrope2", "xs/cache/pyrope2", "chipyard/pyrope2"):
+    for path in (
+        "xs/backend/pyrope2",
+        "xs/common/pyrope2",
+        "xs/cache/pyrope2",
+        "xs/frontend/pyrope2",
+        "chipyard/pyrope2",
+    ):
         shutil.copytree(XS.parent / path, args.work / path, dirs_exist_ok=True)
     dst = args.work / "xs/sim2/reference"
     dst.mkdir(parents=True)

@@ -1,0 +1,159 @@
+const b    = import("Bpu")
+const cfg  = import("../../common/pyrope2/XSConfig")
+const tage = import("Tage")
+const pd   = import("PreDecode")
+
+type Set<C> = Unsigned(bits=std.clog2(C.scSets))
+type Way<C> = Unsigned(bits=std.clog2(C.scWays))
+pub comb index<C, I>(path:b.History<C>, pc:U64, state:b.ScState) -> (addr:Set<C>) {
+  comptime const w   = std.clog2(C.scSets)
+  comptime const off = std.clog2(C.halfwords)
+  const base = pc#[off..+w]
+  if I == 7 {
+    addr = base
+  } else {
+    comptime const n = C.scLengths[I]
+    const raw = if I < 2 { path } elif I < 4 { state.globalBits } elif I < 6 { state.backward } else { state.iteration }
+    addr = base ^ b.fold<N=n, W=w>(value=raw#[0..<n])
+  }
+}
+
+pub comb way<C>(position:b.Position<C>) -> (idx:Way<C>) {
+  comptime const n = std.clog2(C.halfwords)
+  comptime const k = std.clog2(C.scWays)
+  idx = b.fold<N=n, W=k>(value=position)
+}
+
+// A signed six-bit counter contributes 2*ctr+1. Offset binary keeps
+// each term positive, so the eight-term sum is centered at 512.
+pub comb decide<K=3>(counter:Unsigned(bits=K), provider:U1, sum:U10, threshold:U13) -> (bias:U2, taken:U1, used:U1) {
+  const strong = counter == 0 or counter == (1 << K) - 1
+  const weak   = counter == (1 << (K - 1)) or counter == (1 << (K - 1)) - 1
+  const cut    = threshold >> (if strong { 4 } elif weak { 6 } else { 5 })
+  taken = sum#[9]
+  used  = provider & U1(sum > 512 + cut or sum + cut < 512)
+  bias  = if provider != 0 { (U1(weak) << 1) | counter#[K - 1] } else { 0 }
+}
+
+pub comb adjust(value:U6, up:U1) -> (result:U6) {
+  result = b.adjust<6>(value=value ^ 32, up) ^ 32
+}
+
+mod Scores<C, I, W>(
+  clock:Clock,
+  reset:Reset,
+  pc:U64,
+  path:b.History<C>,
+  state:b.ScState,
+  train:b.Train<C>,
+  slot:Unsigned(bits=std.clog2(W)),
+  write:U1,
+) -> (values:Unsigned(bits=W*6)@[]) {
+  comptime const n = C.scSets
+  const x  = train.branch
+  const rd = index<C=C, I=I>(path, pc, state)
+  const wr = index<C=C, I=I>(path=train.history, pc=x.start, state=train.lookup.sc)
+  values = 0
+  for bank in 0..<2 {
+    reg rows:[n]Unsigned(bits=W*6):[wensize=W]    = nil
+    reg live:Unsigned(bits=n*W):[reset_pin=reset] = 0
+    const data = rows[rd]
+    if pc#[1] == bank {
+      for j in 0..<W {
+        values#[j*6..+6] = if live#[rd*W + j] != 0 { data#[j*6..+6] } else { 0 }
+      }
+    }
+    if x.start#[1] == bank and write != 0 {
+      const old = if live#[wr*W + slot] != 0 { rows[wr]#[slot*6..+6] } else { 0 }
+      rows[wr]#[slot*6..+6] = adjust(value=old, up=x.taken)
+      live#[wr*W + slot]    = 1
+    }
+  }
+}
+
+pub mod Corrector<C=cfg.standard>(
+  clock:Clock,
+  dir:[2*(C.mbtbWays + 1)]tage.Decision<C>,
+  history:b.History<C>,
+  lookup:U1,
+  reset:Reset,
+  stall:U1,
+  start:U64,
+  state:b.ScState,
+  train:b.Train<C>,
+  ways:[2*(C.mbtbWays + 1)]b.Candidate<C>,
+) -> (
+  bias:Unsigned(bits=2*C.halfwords)@[],
+  conflict:U1@[],
+  corrected:[2*(C.mbtbWays + 1)]U1@[],
+  provided:Unsigned(bits=C.halfwords)@[],
+  taken:Unsigned(bits=C.halfwords)@[],
+  used:Unsigned(bits=C.halfwords)@[],
+) {
+  comptime const w  = C.scWays
+  comptime const bw = 4*w
+  const x      = train.branch
+  const old    = train.lookup
+  const pos    = x.position
+  const wrong  = x.taken != old.scTaken#[pos]
+  const valid  = C.sc and x.valid != 0 and x.attr#[0..+2] == pd.conditional and old.provider#[pos] != 0
+  const update = wrong or old.scUsed#[pos] == 0
+  const need   = valid and (update or old.scTaken#[pos] != old.directions#[pos])
+  conflict = U1(need and lookup != 0 and start#[1] == x.start#[1])
+  const write = U1(need and update and stall == 0 and conflict == 0)
+  const slot  = way<C>(position=pos)
+  mut sums:[w]U10 = 0
+  for i in 0..<7 {
+    comptime const on = if i < 2 { C.scPath } elif i < 4 { C.scGlobal } elif i < 6 { C.scBackward } else { C.scImli }
+    const row = Scores<C=C, I=i, W=w>(clock, path=history, pc=start, reset, slot, state, train, write=if on { write } else { 0 })
+    for j in 0..<w {
+      const ctr = if on { row.values#[6*j..+6] } else { 0 }
+      sums[j] = (sums[j] + ((ctr ^ 32) << 1) + 1)#[0..+10]
+    }
+  }
+  const biases = Scores<C=C, I=7, W=bw>(
+    clock,
+    path=history,
+    pc=start,
+    reset,
+    slot=(slot << 2) | old.bias#[2*pos..+2],
+    state,
+    train,
+    write=if C.scBias { write } else { 0 },
+  )
+  mut limits:[w]U13 = nil
+  for i in 0..<w {
+    reg threshold:U13:[reset_pin=reset] = C.scThreshold
+    limits[i] = threshold
+    if write != 0 and slot == i {
+      if wrong and threshold < 8064 {
+        wrap threshold += 1
+      } elif !wrong and threshold > 832 {
+        wrap threshold -= 1
+      }
+    }
+  }
+  used     = 0
+  taken    = 0
+  provided = 0
+  bias     = 0
+  for j in 0..<(2*(C.mbtbWays + 1)) {
+    const entry   = ways[j]
+    const at      = entry.position
+    const idx     = way<C>(position=at)
+    const d       = dir[j]
+    const present = U1(C.sc and entry.hit != 0 and entry.attr#[0..+2] == pd.conditional and d.provider != 0)
+    const low     = decide<K=C.tageCounter>(counter=d.counter, provider=present, sum=0, threshold=0).bias
+    const key     = (idx << 2) | low
+    const ctr     = if C.scBias { biases.values#[6*key..+6] } else { 0 }
+    const total   = (sums[idx] + ((ctr ^ 32) << 1) + 1)#[0..+10]
+    const vote    = decide<K=C.tageCounter>(counter=d.counter, provider=present, sum=total, threshold=limits[idx])
+    if present != 0 {
+      used#[at]       = vote.used
+      taken#[at]      = vote.taken
+      provided#[at]   = 1
+      bias#[2*at..+2] = low
+    }
+    corrected[j] = if vote.used != 0 { vote.taken } else { d.finalTaken }
+  }
+}

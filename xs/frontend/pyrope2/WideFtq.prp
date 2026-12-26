@@ -1,3 +1,6 @@
+const rt    = import("ResolveTrain.ResolveTrain")
+const rq    = import("ResolveQueue")
+const dual  = import("TwoFetch")
 const ctrl  = import("FtqControl.FtqControl")
 const cfg   = import("../../common/pyrope2/XSConfig")
 const b     = import("Bpu")
@@ -17,9 +20,12 @@ pub type Meta<C>   = (
   base:Mask<C>,
   strong:Mask<C>,
   miss:U1,
+  ways:dual.Ways<C>,
   endOffset:b.Position<C>,
 )
-pub type Packet<C> = (start:U64, data:Unsigned(bits=32*C.decodeWidth), faults:Mask<C>, size:ib.Size<C>, taken:U1)
+pub type Packet<C> = (start:U64, data:Unsigned(bits=16*C.halfwords), faults:Mask<C>, size:ib.Size<C>, taken:U1)
+
+pub type Bundle<C> = (first:Packet<C>, second:Packet<C>, pair:U1, size:ib.Size<C>)
 
 // Tail publishes a confirmed S3 packet. The IFU can bypass an empty queue
 // or consume a saved response after a stall. Retain prediction metadata
@@ -41,17 +47,21 @@ pub mod WideFtq<C=cfg.standard>(
   ready:U1,
   reserve:U1,
   reset:Reset,
+  resolutions:[C.branches]rq.Resolve<C>,
   resolve:micro.Update<C>,
   start:U64,
 ) -> (
-  targets:[C.decodeWidth]U64@[],
+  bundle:Bundle<C>@[],
+  canPredict:U1@[],
   next:Ptr<C>@[],
   occupancy:Ptr<C>@[],
   out:Packet<C>@[],
   predictReady:U1@[],
   restore:b.History<C>@[],
+  restoreSc:b.ScState@[],
   space:U1@[],
   tag:Ptr<C>@[],
+  targets:[C.decodeWidth]U64@[],
   train:b.Train<C>@[],
   valid:U1@[],
 ) {
@@ -75,9 +85,27 @@ pub mod WideFtq<C=cfg.standard>(
     const index = decodeTags#[i*C.ftqBits..+C.ftqBits]
     targets[i] = entries[index%n].branch.target
   }
-  const item    = entries[head%n]
-  const last    = item.branch
-  const pending = item.conditional & (~skip)#[0..<C.halfwords]
+  // EXU/IFU resolutions have priority. Keep a per-position receipt so
+  // retirement supplies only missing events (e.g. a full resolve queue).
+  const events = rt<C>(
+    clock,
+    reset,
+    ports=resolutions,
+    early=meta.branch,
+    enqueue=push,
+    repair=meta.miss,
+    tail,
+    head,
+    redirect=flush,
+    cut=if progress.valid != 0 { progress.tag } else { committed },
+    hold,
+  )
+  reg receipts:[n]Mask<C> = nil
+  const fresh     = events.out.valid != 0 and receipts[events.tag%n]#[events.out.position] == 0
+  const confirmed = entries[events.tag%n]
+  const item      = entries[head%n]
+  const last      = item.branch
+  const pending   = item.conditional & (~skip)#[0..<C.halfwords]
   mut pos = last.position
   for i in 0..<C.halfwords {
     comptime const j = C.halfwords - 1 - i
@@ -96,16 +124,20 @@ pub mod WideFtq<C=cfg.standard>(
     target=last.target,
     valid=U1(active and (pending != 0 or isTaken)),
   )
-  train = (
-    branch=branch,
-    history=item.history,
-    lookup=item.banks,
-    hit=item.matches#[pos],
-    miss=U1(item.miss != 0 and last.position == pos),
-    base=item.base#[pos],
-    strong=item.strong#[pos],
+  const prior                  = if fresh { confirmed } else { item }
+  const location               = if fresh { events.out.position } else { pos }
+  mut fallback = branch
+  fallback.valid = branch.valid & (receipts[head%n]#[pos] ^ 1)
+  train          = (
+    base=prior.base#[location],
+    branch=if fresh { events.out } else { fallback },
+    history=prior.history,
+    hit=prior.matches#[location],
+    lookup=prior.banks,
+    miss=if fresh { events.miss } else { U1(item.miss != 0 and last.position == pos) },
+    strong=prior.strong#[location],
   )
-  if active and hold == 0 {
+  if active and hold == 0 and (!fresh or fallback.valid == 0) {
     if more {
       skip#[pos] = 1
     } else {
@@ -134,10 +166,27 @@ pub mod WideFtq<C=cfg.standard>(
     taken=U1(finalBranch.taken != 0 and (override or complete)),
   )
   const recovered                   = if retired { path } else { history }
-  restore = recovered
-  history = recovered
+  reg committedSc:b.ScState:[reset_pin=reset] = b.empty
+  const before = saved.conditional & ((1 << (cutoff + 1)) - 1)#[0..<C.halfwords]
+  restoreSc   = if retired {
+    b.advanceSc<C>(
+      state=saved.banks.sc,
+      conditional=before,
+      start=finalBranch.start,
+      target=finalBranch.target,
+      position=finalBranch.position,
+      taken=U1(finalBranch.taken != 0 and (override or complete)),
+      kind=finalBranch.attr#[0..+2],
+    )
+  } else {
+    committedSc
+  }
+  committedSc = restoreSc
+  restore     = recovered
+  history     = recovered
   const restart  = if keep { after } else { cursor }
   const finished = (retired and complete) or (flush != 0 and keep)
+  wire paired:U1  = nil
   wire consume:U1 = nil
   const pointers = ctrl<C>(
     clock,
@@ -153,7 +202,7 @@ pub mod WideFtq<C=cfg.standard>(
     override3,
     at3,
     ready=consume,
-    two=0,
+    two=paired,
     retired=U1(finished),
     last=cursor,
     flush,
@@ -161,13 +210,47 @@ pub mod WideFtq<C=cfg.standard>(
   )
   next         = pointers.next
   predictReady = pointers.space
+  canPredict   = pointers.canPredict
   tag          = pointers.tag
   const bypass = tail == pointers.tag
   // A rewound prefetch pointer invalidates the matching way lookup.
   // Save the packet until the replacement request has crossed that port.
   const issued = pointers.pfTag != pointers.tag
   const send   = pointers.valid != 0 and (!bypass or (issued and push != 0 and override3 == 0))
-  out     = if bypass { packet } else { responses[pointers.tag%n] }
+  out = if bypass { packet } else { responses[pointers.tag%n] }
+  // Only pair confirmed responses behind the point of no return.
+  const firstTag  = pointers.tag%n
+  const secondTag = (pointers.tag + 1)%n
+  const other     = responses[secondTag]
+  const distance  = (tail - pointers.tag)#[0..<C.ftqBits]
+  const a         = entries[firstTag]
+  const bMeta     = entries[secondTag]
+  const eligible  = dual.eligible<C>(
+    a=out.start,
+    b=other.start,
+    endA=(out.start%C.halfwords/2 + a.endOffset)#[0..<k],
+    endB=(other.start%C.halfwords/2 + bMeta.endOffset)#[0..<k],
+    safe=U1(distance >= 2 and distance <= n),
+    blocked=U1(override2 != 0 or override3 != 0),
+  )
+  const lhs       = dual.region<C>(start=out.start, endOffset=a.endOffset)
+  const rhs       = dual.region<C>(start=other.start, endOffset=bMeta.endOffset)
+  comptime const wayBits = std.clog2(C.iWays)
+  comptime const setBits = std.clog2(C.iSets)
+  const follows = if out.taken != 0 { a.branch.target } else { (out.start + 2*(a.endOffset + 1))#[0..+64] }
+  paired  = dual.permit<B=C.iBanks, S=setBits, W=wayBits>(
+    banksA=lhs.banks,
+    banksB=rhs.banks,
+    waysA=a.ways,
+    waysB=bMeta.ways,
+    setsA=lhs.sets,
+    setsB=rhs.sets,
+    valid=eligible,
+    found=U1(send and other.start == follows and out.size + other.size <= C.halfwords and C.twoFetch),
+    fault=U6(out.faults != 0 or other.faults != 0),
+    mmio=0,
+  )
+  bundle  = (first=out, second=other, pair=paired, size=if paired != 0 { (out.size + other.size)#[0..+std.clog2(C.halfwords + 1)] } else { out.size })
   valid   = U1(send)
   consume = U1(send and ready != 0)
   if retired {
@@ -195,5 +278,11 @@ pub mod WideFtq<C=cfg.standard>(
       }
       wrap tail += 1
     }
+  }
+  if fresh and hold == 0 {
+    receipts[events.tag%n]#[events.out.position] = 1
+  }
+  if push != 0 {
+    receipts[tail%n] = 0
   }
 }

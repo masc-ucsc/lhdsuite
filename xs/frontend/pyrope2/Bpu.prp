@@ -11,7 +11,24 @@ pub type MainRow<C>    = Unsigned(
   bits=C.mbtbWays*(C.mbtbTag + std.clog2(C.halfwords/2) + 4 + C.mbtbTarget + (if C.mbtbFix { 2 } else { 0 }) + C.mbtbCounter + 1)
 )
 pub type TaggedRows<C> = Unsigned(bits=C.tageTables*C.tageWays*(C.tageTag + C.tageCounter + 1))
-pub type Lookup<C>     = (even:MainRow<C>, odd:MainRow<C>, tagged:TaggedRows<C>, directions:Unsigned(bits=C.halfwords))
+pub type ScState       = (globalBits:U16, backward:U8, iteration:U8)
+pub const empty:ScState = (backward=0, globalBits=0, iteration=0)
+pub type MicroIndex<C> = Unsigned(bits=2*std.clog2(C.utEntries))
+pub type Lookup<C>     = (
+  micro:MicroIndex<C>,
+  chain:U1,
+  early:Unsigned(bits=C.halfwords),
+  earlyBase:Unsigned(bits=C.halfwords),
+  sc:ScState,
+  provider:Unsigned(bits=C.halfwords),
+  bias:Unsigned(bits=2*C.halfwords),
+  scTaken:Unsigned(bits=C.halfwords),
+  scUsed:Unsigned(bits=C.halfwords),
+  even:MainRow<C>,
+  odd:MainRow<C>,
+  tagged:TaggedRows<C>,
+  directions:Unsigned(bits=C.halfwords),
+)
 pub type Train<C>      = (branch:btb.Update<C>, lookup:Lookup<C>, history:History<C>, hit:U1, miss:U1, base:U1, strong:U1)
 
 pub comb adjust<W>(up:U1, value:Unsigned(bits=W)) -> (next:Unsigned(bits=W)) {
@@ -56,4 +73,40 @@ pub comb carry<W>(pc:U64, target:U64) -> (value:U2) {
   const from = pc >> (W + 1)
   const to   = target >> (W + 1)
   value = if from == to { 0 } elif to > from { 1 } else { 2 }
+}
+
+pub comb backward<C>(start:U64, target:U64, position:Position<C>) -> (yes:U1) {
+  const cfi = start - start%C.halfwords + 2*position
+  yes = U1(cfi#[1..+C.mbtbTarget] > target#[1..+C.mbtbTarget])
+}
+
+// CommonHR shifts once for each earlier conditional, then injects
+// the selected conditional's outcome. Jumps never inject a history bit.
+pub comb advanceSc<C>(
+  conditional:Unsigned(bits=C.halfwords),
+  kind:U2,
+  position:Position<C>,
+  start:U64,
+  state:ScState,
+  taken:U1,
+  target:U64,
+) -> (next:ScState) {
+  mut count:Unsigned(bits=std.clog2(C.halfwords + 1)) = 0
+  for i in 0..<C.halfwords {
+    if conditional#[i] != 0 and (taken == 0 or i < position) {
+      count += 1
+    }
+  }
+  const outcome = U1(kind == 1 and taken != 0)
+  const back    = outcome & backward<C>(start, target, position)
+  const shift   = count + outcome
+  next = (
+    globalBits=((state.globalBits << shift) | outcome)#[0..+16],
+    backward=((state.backward << shift) | back)#[0..+8],
+    iteration=if back != 0 { bump(value=state.iteration) } else { 0 },
+  )
+}
+
+comb bump(value:U8) -> (result:U8) {
+  result = if value == 255 { 255 } else { (value + 1)#[0..+8] }
 }
