@@ -6,6 +6,49 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Snapshot and memory transaction checks
+
+[New results](sim2/reference/transactions-lec.csv) extend the reduced
+comparisons below. Generate the reduced RTL once, then use fresh output
+directories. The second command exercises harder bounds with a separate
+work budget. A timeout leaves the requested depth open.
+
+```sh
+python3 -B sim2/reference/transactions_lec.py "$WORK/transactions" \
+  prefix saved drain launch advance stores flight wake allocate \
+  --small "$WORK/refs" --jobs 6 --budget 130 --timeout 490
+python3 -B sim2/reference/transactions_lec.py "$WORK/deeper" pool slots rab \
+  --small "$WORK/refs" --jobs 6 --budget 17 --timeout 350
+```
+
+* **Rename.** The eight-entry RenameBuffer and two-slot snapshot
+  generator drive the reference pointers, commit and walk masks,
+  completion and enqueue permissions. Arbitrary control inputs pass
+  six cycles. Two 14-cycle cases capture two pointers, redirect on
+  cycle three and supply new walk work on cycle five. One restores
+  a selected pointer. The other drains pending commits first.
+  The comparison omits destination payloads, RAT contents and free
+  list data. The integrated integer RAT still selects checkpoints at
+  retirement.
+* **Stores.** Four entries track two allocation masks, the selected
+  victim, indexed hit and replay responses, same-address dependencies
+  and the five-bit retry timer. The 21-cycle run spans expiration.
+  Address comparators and victim choice are outside this check.
+  `StoreBuffer` supports independently tagged completions with
+  `tagged=true`. The wide system still uses its single held cache
+  request. The tagged interface has directed overlap, backpressure,
+  out-of-order completion and retry simulations in `sim2/buffered.prp`.
+* **Load replay.** The combinational allocation check compares all
+  six window entries, both pointers, count, reserved mask and three
+  candidate indices across one transition with legal index encodings.
+  The five-cycle check connects the registered allocator to port
+  ranking and the three arrival masks. The miss check covers delayed
+  fill history, forwarding and keyword order for ten cycles. It uses
+  the emitted four-bit MSHR identifiers. The integrated load queue
+  matches physical line keys and gets first-beat-first hints.
+  The slot exhaustion regression in `sim2/releaseOrder.prp` needs
+  the LiveHD fix for loop-carried bit indices.
+
 ## Connected recovery and replay checks
 
 Use the same reduced RTL and environment as below. Run the following

@@ -2,6 +2,36 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Rename snapshots and memory transactions
+
+The [pipeline spans](transactions-pipeline.csv) and
+[execution differences](transactions-execute.csv) compare all 14 programs
+against the same pinned DefaultConfig retirement traces. All 10,034
+retired PCs match. Two records still lack complete stage information.
+
+| Changed first-to-last retirement span in cycles | Stock | Before | After |
+|---|---:|---:|---:|
+| chaos | 3,882 | 3,850 | 3,790 |
+| pattern | 565 | 572 | 573 |
+| recurse | 419 | 392 | 395 |
+| dependent | 271 | 283 | 284 |
+| hot | 299 | 325 | 326 |
+| conflict | 1,018 | 990 | 991 |
+
+Separate runs of those six programs and `copy` isolated the changes
+to the rename buffer. With the earlier rename logic, the new memory
+logic reproduced all seven previous spans. With the earlier memory
+logic, the new rename buffer reproduced the new spans. The integrated
+system uses single-request store service. These programs do not measure
+the throughput of the new tagged interface.
+
+In `chaos` the first changed instruction is 17 at PC 0x80000044.
+Relative to first decode, the earlier port matched stock at decode,
+execution and retirement (23, 29 and 36). Each moved one cycle later.
+The final span is shorter. The difference accumulates in both directions,
+with the largest retirement gap changes at instructions 1,760 and
+1,785 at 0x80000038. The mismatch with stock grew from 32 to 92 cycles.
+
 ## Connected ROB recovery and load replay
 
 [Pipeline spans](connected-pipeline.csv) and [execution differences](connected-execute.csv)
