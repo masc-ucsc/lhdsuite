@@ -868,3 +868,20 @@ python3 -B sim2/ipc/miss_trace.py "$traces" floating
 ```
 
 The FP and pipeline monitors use the same trace output. Run them separately.
+
+## Isolated vector division
+
+Run `sim2/ipc/check.sh vfdivide` with the stock DefaultConfig emulator.
+The [summary](vfdivide-summary.csv) and [retirement log](vfdivide.csv)
+cover the 14 instructions through the last signature store. The breakpoint
+at 0x80000038 terminates the comparison. Both implementations store four
+single-precision ones and clear flags.
+
+The largest gap occurs between the first fence and the divide at
+0x80000024. The divide retires 27 cycles later in stock RTL and five
+cycles later in Pyrope. Each fence also takes 15 cycles between
+retirements on the reference and two on the port. The three gaps account
+for 48 of the 62 extra cycles. These intervals include scheduling, stalls
+and retirement. Isolating execution latency requires issue and writeback
+timestamps. See the [module checks](../../README.md#translation-protection-and-vector-fp)
+for coverage and the remaining failures in the broader guests.
