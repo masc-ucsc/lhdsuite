@@ -39,7 +39,22 @@ module LoadQueueRARPair;
   initial begin
     reset=1;
     repeat(4) cycle(0,0);
+    // Keep the last reset-cycle release for a load issued on the next edge.
+    dropped=48'hff9fffffffff;
+    drop=1;
+    cycle(0,0);
     reset=0;
+    drop=0;
+    oldest=1;
+    addr[2]=dropped;
+    cycle(4,5);
+    oldest=6;
+    addr[0]=48'hfffff3ffffc0;
+    cycle(1,2);
+    cycle(0,0);
+    if (observed!=1) $fatal(1,"lost release at reset exit");
+    oldest=7;
+    repeat(4) cycle(0,0);
     for (roundId=0; roundId<256; roundId++) begin
       bit [47:0] base;
       bit [2:0] retry;
