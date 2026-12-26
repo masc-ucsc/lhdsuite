@@ -16,7 +16,7 @@ DEFAULT = ['dependent', 'hot', 'conflict', 'throughput', 'divide', 'integer', 'r
 def source(name):
     if name in ('privilege', 'nestedvm'):
         return IMAGES / 'exceptions' / f'{name}.hex'
-    if name not in DEFAULT + STRESS + ['floating', 'bits']:
+    if name not in DEFAULT + STRESS + ['floating', 'fpissue', 'bits']:
         raise ValueError(f'Unsupported IPC program {name}')
     return next(p for p in [IMAGES / f'{name}.hex', IMAGES / 'ipc' / f'{name}.hex'] if p.is_file())
 

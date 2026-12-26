@@ -1,3 +1,4 @@
+const floats      = import("FpBackend.FpBackend")
 const redirectGen = import("RedirectGenerator")
 const rarQ        = import("../../mem/pyrope2/LoadQueueRAR.LoadQueueRAR")
 const order       = import("../../mem/pyrope2/Order")
@@ -18,6 +19,8 @@ pub mod IntBackend<C=cfg.standard>(
   bankRetry:Unsigned(bits=C.loads),
   clock:Clock,
   drained:U1,
+  enabled:U1=0,
+  frm:U3=0,
   handled:Unsigned(bits=C.loads),
   inst:[C.renameWidth]u.Inst,
   mapped:U1=0,
@@ -29,6 +32,8 @@ pub mod IntBackend<C=cfg.standard>(
   valid:Unsigned(bits=C.renameWidth),
   wake:[C.l2Banks + 1]line.Query,
 ) -> (
+  fpDirty:U1@[],
+  fpFlags:U5@[],
   sample:[C.loads]line.Read@[],
   ahead:u.Issue<C>@[],
   vectorBase:U64@[],
@@ -71,13 +76,15 @@ pub mod IntBackend<C=cfg.standard>(
   wire loadResults:[C.loads]u.Result<C>  = nil
   const ring   = rob<C>(clock, reset, ops, fire, wb, serial, poison)
   const opcode = ring.ordered.op.inst.x#[0..+7]
-  const st     = opcode == 0x23
-  const dp     = execute<C>(
+  const st     = opcode == 0x23 or u.fpStore(x=ring.ordered.op.inst.x)
+  wire fpWrite:u.Result<C> = nil
+  const dp = execute<C>(
     clock,
     reset,
     ops,
     fire,
     issue=grant,
+    fpWrite,
     ordered=(op=ring.ordered.op, valid=ring.ordered.valid & U1(!st)),
     head=ring.head,
     vector=(slot=ring.ahead.op.slot, tag=ring.ahead.op.a, valid=ring.ahead.valid),
@@ -88,25 +95,59 @@ pub mod IntBackend<C=cfg.standard>(
     storeData=stData,
     loads=loadResults,
   )
+  wire fpLoads:Unsigned(bits=C.loads)       = nil
+  wire storeRead:[C.storePipes]u.Operand<C> = nil
+  const flt = floats<C>(
+    loads=loadResults,
+    loadValid=fpLoads,
+    stores=storeRead,
+    clock,
+    reset,
+    ops,
+    fire,
+    head=ring.head,
+    arch=ring.arch,
+    ordered=ring.ordered,
+    serial,
+    flush=ring.flush,
+    fromInt=dp.fpRead,
+    grant=dp.fpGrant,
+    enabled,
+    frm,
+  )
+  fpWrite = flt.toInt
+  fpDirty = flt.dirty
+  fpFlags = flt.flags
   // OP-V consumes registers only. Let it overlap committed store drains.
   // Vector loads use the forwarding ports and can also overlap a drain.
   const vec      = u.vectorMemory(x=ring.ordered.op.inst.x) or opcode == 0x57
   const canOrder = drained != 0 or vec
-  const sq       = stores<C>(
+  wire fpData:Unsigned(bits=C.storePipes) = nil
+  mut granted:Unsigned(bits=C.storePipes) = 0
+  mut storeValues                         = dp.storeValues
+  for i in 0..<C.storePipes {
+    reg floating:U1:[reset_pin=reset] = 0
+    granted#[i] = if fpData#[i] != 0 { flt.storeGrant#[i] } else { dp.dataGrant#[i] }
+    if floating != 0 {
+      storeValues[i].data = flt.store[i]
+    }
+    floating = fpData#[i]
+  }
+  const sq  = stores<C>(
     clock,
     reset,
     ops,
     fire,
     busy=dp.busy,
     addrGrant=dp.addrGrant,
-    dataGrant=dp.dataGrant,
-    values=dp.storeValues,
+    dataGrant=granted,
+    values=storeValues,
     head=ring.head,
     flush=ring.flush,
     loads=lookup,
     retire=U1(st and ring.ordered.valid != 0 and serial.valid != 0 and serial.trap == 0),
   )
-  const raw      = track<C>(clock, reset, flush=ring.flush, watch, resolved=sq.resolved)
+  const raw = track<C>(clock, reset, flush=ring.flush, watch, resolved=sq.resolved)
   wire oldest:Unsigned(bits=C.opBits + 1) = nil
   wire query:Unsigned(bits=C.loads)       = nil
   const rar = rarQ<C>(clock, reset, flush=ring.flush, head=ring.head, oldest, loads=matches, query, release)
@@ -114,6 +155,7 @@ pub mod IntBackend<C=cfg.standard>(
   reg decode:[C.decodeWidth]Unsigned(bits=std.clog2(C.waitTableSize)) = nil
   wire enable:Unsigned(bits=C.decodeWidth) = nil
   const lq = loads<C>(
+    fpEnabled=enabled,
     sharedBeat,
     decode,
     wake,
@@ -144,17 +186,24 @@ pub mod IntBackend<C=cfg.standard>(
     resolving=raw.resolving,
     barrierDone=U1(!st and ring.ordered.valid != 0 and ring.arch[0].valid != 0),
   )
-  ahead       = (op=ring.ahead.op, valid=ring.ahead.valid & dp.vectorReady & (dp.pending#[ring.ahead.op.a] ^ 1))
-  vectorBase  = dp.vectorValue
-  sample      = lq.sample
-  lookup      = lq.lookup
-  matches     = lq.loads
-  watch       = lq.watch
-  poison      = raw.poison | rar.poison
-  oldest      = lq.oldest
-  query       = lq.query
-  stAddr      = sq.addrRequest
-  stData      = sq.dataRequest
+  ahead      = (op=ring.ahead.op, valid=ring.ahead.valid & dp.vectorReady & (dp.pending#[ring.ahead.op.a] ^ 1))
+  vectorBase = dp.vectorValue
+  sample     = lq.sample
+  lookup     = lq.lookup
+  matches    = lq.loads
+  watch      = lq.watch
+  poison     = raw.poison | rar.poison
+  oldest     = lq.oldest
+  query      = lq.query
+  stAddr     = sq.addrRequest
+  storeRead  = sq.dataRequest
+  fpData     = sq.floating
+  mut intStores = sq.dataRequest
+  for i in 0..<C.storePipes {
+    intStores[i].valid &= sq.floating#[i] ^ 1
+  }
+  stData      = intStores
+  fpLoads     = lq.fpWrite
   loadResults = lq.wb
   reads       = lq.reads
   memory      = (
@@ -173,6 +222,9 @@ pub mod IntBackend<C=cfg.standard>(
   for i in 0..<C.loads {
     complete[C.exus + i] = lq.wb[i]
   }
+  for i in 0..=C.fpLanes {
+    complete[C.exus + C.loads + i] = flt.wb[i]
+  }
   ldTags = lq.tags
   wb     = complete
   const recovery = redirectGen.RedirectGenerator<C>(clock, reset, head=ring.head, wb, clear=ring.flush)
@@ -185,7 +237,7 @@ pub mod IntBackend<C=cfg.standard>(
   // all destination queues can accept it. Replay and redirect discard it.
   mut dispatch:[C.renameWidth]u.Op<C> = nil
   reg pending:Unsigned(bits=C.renameWidth):[reset_pin=reset] = 0
-  const space   = ring.space & queues.accept & sq.space & lq.space
+  const space   = ring.space & flt.accept & queues.accept & sq.space & lq.space
   const advance = U1(pending == 0 or space != 0)
   const issue   = if space != 0 and ring.flush == 0 { pending } else { 0 }
   mut count:Unsigned(bits=std.clog2(C.renameWidth + 1)) = 0

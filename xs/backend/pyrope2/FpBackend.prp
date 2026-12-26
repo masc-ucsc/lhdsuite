@@ -1,0 +1,372 @@
+const cfg    = import("../../common/pyrope2/XSConfig")
+const u      = import("IntUop")
+const lane   = import("FpLane")
+const timing = import("FpTiming")
+
+// A ring of free tags retains speculative allocations until retirement
+// returns their predecessors. At recovery, all remaining entries are free,
+// beginning at the post-retire tail. No register (including f0) is constant.
+pub mod FpBackend<C=cfg.standard>(
+  arch:[C.retireWidth]u.Retire<C>,
+  clock:Clock,
+  enabled:U1,
+  fire:Unsigned(bits=C.renameWidth),
+  flush:U1,
+  frm:U3,
+  fromInt:u.Result<C>,
+  grant:U1,
+  head:u.Index<C>,
+  loadValid:Unsigned(bits=C.loads),
+  loads:[C.loads]u.Result<C>,
+  ops:[C.renameWidth]u.Op<C>,
+  ordered:u.Issue<C>,
+  reset:Reset,
+  serial:u.Result<C>,
+  stores:[C.storePipes]u.Operand<C>,
+) -> (
+  accept:U1@[],
+  dirty:U1@[],
+  flags:U5@[],
+  store:[C.storePipes]U64@[],
+  storeGrant:Unsigned(bits=C.storePipes)@[],
+  toInt:u.Result<C>@[],
+  wb:[C.fpLanes + 1]u.Result<C>@[],
+) {
+  comptime const W = C.renameWidth
+  comptime const K = C.fpLanes
+  comptime const N = C.fpPregs - 32
+  comptime const M = 2*C.opSlots
+  reg pool:[N]lane.Tag<C>                                      = nil
+  reg written:Unsigned(bits=N):[reset_pin=reset]               = 0
+  reg take:Unsigned(bits=C.fpBits):[reset_pin=reset]           = 0
+  reg put:Unsigned(bits=C.fpBits):[reset_pin=reset]            = 0
+  reg free:Unsigned(bits=C.fpBits):[reset_pin=reset]           = N
+  reg allocated:[C.opSlots]lane.Tag<C>                         = nil
+  reg exceptions:[C.opSlots]U5                                 = nil
+  reg waiters:Unsigned(bits=C.fpPregs):[reset_pin=reset]       = 0
+  reg file:[C.fpPregs]U64                                      = nil
+  reg issuedCSR:Unsigned(bits=C.opBits + 1):[reset_pin=reset]  = 0
+  reg retiredCSR:Unsigned(bits=C.opBits + 1):[reset_pin=reset] = 0
+  wire specNext:Unsigned(bits=32*C.fpBits) = nil
+  wire archNext:Unsigned(bits=32*C.fpBits) = nil
+  mut spec:[32]lane.Tag<C>      = nil
+  mut committed:[32]lane.Tag<C> = nil
+  for i in 0..<32 {
+    reg a:lane.Tag<C>:[reset_pin=reset] = i
+    reg s:lane.Tag<C>:[reset_pin=reset] = i
+    spec[i]      = s
+    committed[i] = a
+    a            = archNext#[i*C.fpBits..+C.fpBits]
+    s            = specNext#[i*C.fpBits..+C.fpBits]
+  }
+  const load      = serial.valid != 0 and serial.trap == 0 and ordered.op.inst.x#[0..+7] == 7 and !u.vectorMemory(x=ordered.op.inst.x)
+  const ldTag     = allocated[serial.slot%C.opSlots]
+  const sampleTag = allocated[fromInt.slot%C.opSlots]
+  mut retired                                              = retiredCSR
+  mut released:Unsigned(bits=std.clog2(C.retireWidth + 1)) = 0
+  mut accrued:U5                                           = 0
+  mut changed:U1                                           = 0
+  for i in 0..<C.retireWidth {
+    const x      = arch[i].x
+    const rd     = x#[7..+5]
+    const slot   = (head + i)%C.opSlots
+    const code   = x#[0..+7]
+    const arith  = code == 0x53 or (code & 0x73) == 0x43
+    const t      = timing.decode(inst=x)
+    const fpLoad = code == 7 and !u.vectorMemory(x)
+    if arch[i].valid != 0 {
+      if code == 0x73 {
+        retired = (retired + 1)%M
+      }
+      if arith {
+        accrued |= exceptions[slot]
+      }
+      if (arith and !t.toX) or fpLoad {
+        changed = 1
+        const p = (put + released)%N
+        pool[p]       = committed[rd]
+        written#[p]   = 1
+        committed[rd] = allocated[slot]
+        released      += 1
+      }
+    }
+  }
+  flags = accrued
+  dirty = changed | U1(accrued != 0)
+
+  const tail = (put + released)%N
+  put = tail
+  // The CSR ticket prevents speculative use of stale FS or frm state,
+  // including an older CSR in the very same dispatch group.
+  reg pending:Unsigned(bits=W):[reset_pin=reset] = 0
+  reg batch:[W]lane.Job<C>                       = nil
+  reg cross:Unsigned(bits=W):[reset_pin=reset]   = 0
+  wire ports:[2*(K + 1)]lane.Packet<C>   = nil
+  wire values:Unsigned(bits=192*(K + 1)) = nil
+  wire busy:Unsigned(bits=C.fpPregs)     = nil
+  wire late:Unsigned(bits=C.fpPregs)     = nil
+  wire permit:Unsigned(bits=K + 1)       = nil
+  mut room:[K + 1]U2                                        = nil
+  mut used:[K + 1]Unsigned(bits=std.clog2(C.fpEntries + 1)) = nil
+  mut reads:[K + 1]lane.Job<C>                              = nil
+  mut returns:[K + 1]lane.Completion<C>                     = nil
+  mut bypass:[K + 1]lane.Completion<C>                      = nil
+  mut wake:Unsigned(bits=C.fpPregs)                         = 0
+  // Only the queued I2F operations and one held group can own integer
+  // operands. Capture a value only if it cannot enter EX0 immediately.
+  comptime const S = C.fpEntries + W
+  reg tags:[S]lane.Tag<C>                     = nil
+  reg samples:[S]U64                          = nil
+  reg held:Unsigned(bits=S):[reset_pin=reset] = 0
+  mut consume:U1                       = 0
+  mut arrived:Unsigned(bits=C.fpPregs) = 0
+  for i in 0..<S {
+    if held#[i] != 0 {
+      arrived#[tags[i]] = 1
+    }
+  }
+  if fromInt.valid != 0 {
+    arrived#[sampleTag] = 1
+  }
+  mut third:Unsigned(bits=C.fpPregs) = 0
+  for i in 0..<(K + 1) {
+    mut pair:[2]lane.Packet<C> = nil
+    pair[0] = ports[2*i]
+    pair[1] = ports[2*i + 1]
+    mut operands:[3]U64 = nil
+    for j in 0..<3 {
+      operands[j] = values#[(3*i + j)*64..+64]
+    }
+    comptime const div     = (i == 1 or i == 2 or K == 1) and i < K
+    comptime const integer = i == K
+    comptime const convert = i == 0
+    const q = lane.FpLane<C=C, convert=convert, divider=div, integer=integer>(
+      clock,
+      reset,
+      head,
+      flush,
+      retired=retiredCSR,
+      enabled,
+      frm,
+      busy,
+      late,
+      sampled=arrived,
+      enq=pair,
+      values=operands,
+      accept=permit#[i],
+    )
+    if integer {
+      consume = q.launched
+    }
+    reads[i]   = q.read
+    returns[i] = q.result
+    bypass[i]  = q.forward
+    room[i]    = q.room
+    used[i]    = q.used
+    for j in 0..<2 {
+      if q.wake[j].valid != 0 {
+        wake#[q.wake[j].op.d] = 1
+      }
+      if q.early[j].valid != 0 {
+        third#[q.early[j].op.d] = 1
+      }
+    }
+    if i < K and q.future.valid != 0 and q.future.toX == 0 {
+      wake#[q.future.d] = 1
+    }
+    if q.forward.valid != 0 and q.forward.toX == 0 {
+      wake#[q.forward.d] = 1
+    }
+  }
+  // I2F has its own pipeline but shares FEX0's physical write port.
+  const run   = U1(returns[0].valid == 0 or returns[0].toX == 0 or grant != 0 or returns[0].dst == 0)
+  const share = U1(returns[0].valid == 0 or returns[0].toX != 0)
+  mut completed:Unsigned(bits=C.fpPregs) = 0
+  mut allow:Unsigned(bits=K + 1)         = 0
+  for i in 0..<(K + 1) {
+    const r = returns[i]
+    allow#[i] = if i == K { run & share } else { run }
+    const valid = r.valid & allow#[i]
+    wb[i] = (slot=r.slot, dst=r.dst, valid=valid, value=r.data, next=0, redirect=0, taken=0, trap=r.trap, cause=2, tval=r.inst)
+    if i == 0 {
+      toInt = (cause=2, dst=r.dst, next=0, redirect=0, slot=r.slot, taken=0, trap=r.trap, tval=r.inst, valid=r.valid & r.toX, value=r.data)
+    }
+    if valid != 0 and r.toX == 0 and r.trap == 0 {
+      completed#[r.d] = 1
+    }
+  }
+  permit = allow
+  // Translated loads serialize and borrow LDU0. All others use their
+  // actual LoadPipe S3 write port and wake the FP issue blocks.
+  mut ldValid:Unsigned(bits=C.loads)    = 0
+  mut destinations:[C.loads]lane.Tag<C> = nil
+  for i in 0..<C.loads {
+    const tag = if i == 0 and load { ldTag } else { allocated[loads[i].slot%C.opSlots] }
+    destinations[i] = tag
+    if (i == 0 and load) or (loadValid#[i] != 0 and loads[i].trap == 0) {
+      completed#[tag] = 1
+      ldValid#[i]     = 1
+    }
+  }
+  const waiting = waiters & (completed ^ ((1 << C.fpPregs) - 1))
+  busy = waiting & (wake ^ ((1 << C.fpPregs) - 1))
+  late = waiting & ((wake | third) ^ ((1 << C.fpPregs) - 1))
+
+  mut captured = held
+  mut operand  = fromInt.value
+  for i in 0..<S {
+    if held#[i] != 0 and tags[i] == reads[K].d {
+      operand = samples[i]
+      if consume != 0 {
+        captured#[i] = 0
+      }
+    }
+  }
+  const empty = captured ^ ((1 << S) - 1)
+  const first = empty & (-empty)#[0..+S]
+  if fromInt.valid != 0 and (consume == 0 or reads[K].d != sampleTag) {
+    for i in 0..<S {
+      if first#[i] != 0 {
+        tags[i]    = sampleTag
+        samples[i] = fromInt.value
+      }
+    }
+    captured |= first
+  }
+  held = if flush != 0 { 0 } else { captured }
+
+  // STD0 and STD1 share the file with the arithmetic units. Read after
+  // the grant edge so same-cycle writeback reaches the data queue.
+  for i in 0..<C.storePipes {
+    reg address:lane.Tag<C> = nil
+    const tag = allocated[stores[i].slot%C.opSlots]
+    storeGrant#[i] = U1(waiting#[tag] == 0)
+    store[i]       = file[address]
+    address        = tag
+  }
+  // The low three file ports of each lane serve A, B and the late
+  // addend. The addend can use the following cycle's return as well.
+  mut words:Unsigned(bits=192*(K + 1)) = nil
+  for i in 0..<K {
+    for j in 0..<3 {
+      const tag = if j == 0 { reads[i].a } elif j == 1 { reads[i].b } else { reads[i].c }
+      mut data = file[tag]
+      for k in 0..<(K + 1) {
+        const r = returns[k]
+        const b = bypass[k]
+        if r.valid != 0 and r.toX == 0 and r.d == tag {
+          data = r.data
+        }
+        if (j == 2 or k == K) and b.valid != 0 and b.toX == 0 and b.d == tag {
+          data = b.data
+        }
+      }
+      words#[(3*i + j)*64..+64] = data
+    }
+  }
+  words#[K*192..+64] = operand
+  values             = words
+  for i in 0..<(K + 1) {
+    const r = returns[i]
+    if allow#[i] != 0 and r.valid != 0 {
+      exceptions[r.slot%C.opSlots] = r.flags
+    }
+    if i < K {
+      const write = if i == 0 and share != 0 { returns[K] } else { r }
+      if run != 0 and write.valid != 0 and write.toX == 0 and write.trap == 0 {
+        file[write.d] = write.data
+      }
+    }
+  }
+  for i in 0..<C.loads {
+    if ldValid#[i] != 0 {
+      file[destinations[i]] = if i == 0 and load { serial.value } else { loads[i].value }
+    }
+  }
+  // Route two enqueues per block, balancing general operations by occupancy.
+  mut count:[K + 1]U2                  = 0
+  mut left                             = pending
+  mut routed:[2*(K + 1)]lane.Packet<C> = nil
+  for i in 0..<(2*(K + 1)) {
+    routed[i] = (op=batch[0], valid=0)
+  }
+  for j in 0..<W {
+    const t = timing.decode(inst=batch[j].inst)
+    mut best:Unsigned(bits=std.clog2(C.fpEntries + 1) + 1) = C.fpEntries + 1
+    mut target:Unsigned(bits=std.clog2(K + 2))             = K + 1
+    for i in 0..<(K + 1) {
+      const can  = if cross#[j] != 0 { i == K } elif t.slow { i < K and (i == 1 or i == 2 or K == 1) } elif t.convert { i == 0 } else { i < K }
+      const size = used[i] + count[i]
+      if can and count[i] < room[i] and size < best {
+        target = i
+        best   = size
+      }
+    }
+    if pending#[j] != 0 and target <= K {
+      left#[j] = 0
+      for i in 0..<(K + 1) {
+        if target == i {
+          routed[2*i + count[i]#[0]] = (op=batch[j], valid=1)
+          count[i]                   = if count[i] == 0 { 1 } else { 2 }
+        }
+      }
+    }
+  }
+  ports  = routed
+  accept = U1(left == 0 and free >= W)
+  mut num:Unsigned(bits=std.clog2(W + 1)) = 0
+  mut newBusy                             = waiting
+  mut next:Unsigned(bits=W)               = 0
+  mut fromX:Unsigned(bits=W)              = 0
+  mut ticket                              = issuedCSR
+  mut jobs:[W]lane.Job<C>                 = nil
+  for j in 0..<W {
+    const op              = ops[j]
+    const x               = op.inst.x
+    const code            = x#[0..+7]
+    const rd              = x#[7..+5]
+    const idx             = (take + num)%N
+    const tag:lane.Tag<C> = if written#[idx] != 0 { pool[idx] } else { idx + 32 }
+    const t               = timing.decode(inst=x)
+    const compute         = op.unit == u.fpu or op.unit == u.i2f
+    jobs[j]   = (inst=x, slot=op.slot, dst=op.dst, d=tag, a=spec[x#[15..+5]], b=spec[x#[20..+5]], c=spec[x#[27..+5]], ticket=ticket)
+    fromX#[j] = U1(op.unit == u.i2f)
+    if fire#[j] != 0 {
+      if code == 0x73 {
+        ticket = (ticket + 1)%M
+      }
+      next#[j] = U1(compute)
+      if u.fpStore(x=x) {
+        allocated[op.slot%C.opSlots] = spec[x#[20..+5]]
+      }
+      if (compute and !t.toX) or (code == 7 and !u.vectorMemory(x)) {
+        allocated[op.slot%C.opSlots] = tag
+        spec[rd]                     = tag
+        newBusy#[tag]                = 1
+        num                          += 1
+      }
+    }
+  }
+  mut snapshot:Unsigned(bits=32*C.fpBits) = 0
+  mut restored:Unsigned(bits=32*C.fpBits) = 0
+  for i in 0..<32 {
+    snapshot#[i*C.fpBits..+C.fpBits] = spec[i]
+    restored#[i*C.fpBits..+C.fpBits] = committed[i]
+  }
+  archNext   = restored
+  specNext   = if flush != 0 { restored } else { snapshot }
+  take       = if flush != 0 { tail } else { (take + num)%N }
+  free       = if flush != 0 { N } else { (free + released - num)#[0..+C.fpBits] }
+  waiters    = if flush != 0 { 0 } else { newBusy }
+  issuedCSR  = if flush != 0 { 0 } else { ticket }
+  retiredCSR = if flush != 0 { 0 } else { retired }
+  if flush != 0 {
+    pending = 0
+  } elif left == 0 {
+    pending = next
+    batch   = jobs
+    cross   = fromX
+  } else {
+    pending = left
+  }
+}

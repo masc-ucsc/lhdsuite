@@ -33,6 +33,7 @@ pub mod LoadQueue<C=cfg.standard>(
   arch:[C.retireWidth]u.Retire<C>,
   sharedBeat:U1,
   barrierDone:U1,
+  fpEnabled:U1=0,
   bankRetry:Unsigned(bits=C.loads),
   handled:Unsigned(bits=C.loads),
   wake:[C.l2Banks + 1]line.Query,
@@ -63,6 +64,7 @@ pub mod LoadQueue<C=cfg.standard>(
   again:U1@[],
   blocked:U1@[],
   forwarded:U1@[],
+  fpWrite:Unsigned(bits=C.loads)@[],
   issued:U1@[],
   loads:[C.loads]order.Match<C>@[],
   lookup:[C.loads]order.Match<C>@[],
@@ -183,12 +185,14 @@ pub mod LoadQueue<C=cfg.standard>(
     const addr                 = address[d - 1]
     const op                   = queue[index%n]
     const size                 = op.x#[12..+2]
+    const fp                   = op.x#[0..+7] == 7
+    const invalid              = fp and (fpEnabled == 0 or (8 << size) > C.fLen or (8 << size) < C.minFLen)
     const misaligned           = (addr & ((1 << size) - 1)) != 0
     const entry:order.Match<C> = (slot=op.slot, word=addr#[3..+61], mask=order.bytes(address=addr, size=size))
     reads[j] = (
       covered=(forward[j].mask >> addr#[0..+3])#[0..+8],
       age=order.distance<C>(head, slot=op.slot),
-      valid=U1(active and !misaligned),
+      valid=U1(active and !misaligned and !invalid),
       address=addr,
       size=size,
     )
@@ -239,7 +243,7 @@ pub mod LoadQueue<C=cfg.standard>(
     const route  = choose(
       valid=U1(active),
       killed=flush,
-      clean=U1(!misaligned),
+      clean=U1(!misaligned and !invalid),
       trouble=1,
       causes=cause.causes,
       any=U1(cause.causes != 0),
@@ -256,8 +260,8 @@ pub mod LoadQueue<C=cfg.standard>(
     const why    = route.selected
     const hazard = (f.blocked | f.multiple | waitingStore | nuke) != 0 or (deps and room#[j] == 0)
     const hold   = hazard or rarSpace#[j] == 0
-    const finish = active and (misaligned or route.required == 0)
-    const bad    = misaligned or reply[j].bad != 0
+    const finish = active and (invalid or misaligned or route.required == 0)
+    const bad    = invalid or misaligned or reply[j].bad != 0
     const track  = finish and !bad and deps
     query#[j]    = U1(active and !bad and !hazard and reply[j].ready != 0)
     finished#[j] = U1(finish)
@@ -276,20 +280,23 @@ pub mod LoadQueue<C=cfg.standard>(
     // register file and ROB at S3. Suppress the response on recovery.
     reg resultS3:u.Result<C>         = nil
     reg validS3:U1:[reset_pin=reset] = 0
+    reg floating:U1                  = nil
+    fpWrite#[j]   = floating & validS3
+    floating      = U1(fp)
     wb[j]         = resultS3
     wb[j].valid   = validS3
     validS3       = U1(finish and flush == 0)
     resultS3      = (
-      cause=if misaligned { 4 } else { 5 },
+      cause=if invalid { 2 } elif misaligned { 4 } else { 5 },
       dst=op.dst,
       next=0,
       redirect=0,
       slot=op.slot,
       taken=0,
       trap=U1(bad),
-      tval=addr,
+      tval=if invalid { op.x } else { addr },
       valid=U1(finish),
-      value=result,
+      value=if fp and size == 1 { 0xffffffffffff0000 | result#[0..+16] } elif fp and size == 2 { 0xffffffff00000000 | result#[0..+32] } else { result },
     )
     idx#[j*b..+b] = index
     if active and !finish {
@@ -333,7 +340,9 @@ pub mod LoadQueue<C=cfg.standard>(
   mut count = used
   mut begin = first
   for i in 0..<C.retireWidth {
-    if arch[i].valid != 0 and arch[i].x#[0..+7] == 3 {
+    const x      = arch[i].x
+    const queued = x#[0..+7] == 3 or (x#[0..+7] == 7 and x#[12..+3] >= 1 and x#[12..+3] <= 3)
+    if arch[i].valid != 0 and queued and !(i == 0 and barrierDone != 0) {
       begin = (begin + 1)%n
       wrap count -= 1
     }
@@ -360,7 +369,7 @@ pub mod LoadQueue<C=cfg.standard>(
         waitingNext#[end] = pred.prediction[i].wait
         end               = (end + 1)%n
         wrap count += 1
-      } elif op.unit == u.ordered and op.inst.x#[0..+7] != 0x23 {
+      } elif op.unit == u.ordered and op.inst.x#[0..+7] != 0x23 and !u.fpStore(x=op.inst.x) {
         if !overlap<C>(x=op.inst.x) {
           wrap ordered += 1
         } elif op.inst.x#[0..+7] != 0x57 {

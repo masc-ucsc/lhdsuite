@@ -1,0 +1,40 @@
+const ieee    = import("../../../chipyard/pyrope2/Float")
+const base    = import("../../../chipyard/pyrope2/FloatExec")
+const highest = import("../../../chipyard/pyrope2/FloatMath.highest")
+
+pub comb decode(inst:U32) -> (convert:Bool, delay:U3, fromX:Bool, fused:Bool, slow:Bool, toX:Bool, useB:Bool) {
+  const fn = inst#[27..+5]
+  fused   = (inst & 0x73) == 0x43
+  slow    = !fused and (fn == 3 or fn == 11)
+  fromX   = !fused and (fn == 26 or fn == 30)
+  toX     = !fused and (fn == 20 or fn == 24 or fn == 28)
+  convert = !fused and (fn == 8 or toX)
+  useB    = fused or fn <= 5 or fn == 20
+  delay   = if slow { 0 } elif fused or convert or fromX { 3 } elif fn == 2 { 2 } else { 1 }
+}
+
+// FloatDividerR64 takes an extra PRE cycle to normalize either operand,
+// and a second POST cycle for a subnormal quotient. Exact shortcuts
+// still have to wait for the three-cycle writeback reservation.
+comb latency<E, F, D, S>(a:U64, b:U64, sqrt:Bool) -> (cycles:U5) {
+  comptime const P = F + 1
+  const fa       = base.unbox<E=E, F=F>(raw=a)
+  const fb       = base.unbox<E=E, F=F>(raw=b)
+  const x        = ieee.unpack<E=E, F=F>(bits=fa)
+  const y        = ieee.unpack<E=E, F=F>(bits=fb)
+  const nx       = F - highest<N=P>(value=x.sig)
+  const ny       = F - highest<N=P>(value=y.sig)
+  const ax       = (x.sig << nx#[0..+6])#[0..+P]
+  const by       = (y.sig << ny#[0..+6])#[0..+P]
+  const exponent = x.scale - nx - y.scale + ny + (1 << (E - 1)) - 1 - U1(ax < by)
+  const fast     = x.nan or x.inf or x.zero or (if sqrt { x.sign != 0 or fa#[0..+F] == 0 } else { y.nan or y.inf or fb#[0..+F] == 0 })
+  cycles = if fast { 3 } elif sqrt { S + U1(x.subnormal) } else { D + U1(x.subnormal or y.subnormal) + U1(exponent <= 0) }
+}
+
+pub comb divide(a:U64, b:U64, inst:U32) -> (cycles:U5) {
+  const fmt  = inst#[25..+2]
+  const sqrt = inst#[30] != 0
+  cycles = if fmt == 2 { latency<D=4, E=5, F=10, S=4>(a, b, sqrt) }
+    elif fmt == 0 { latency<D=6, E=8, F=23, S=7>(a, b, sqrt) }
+    else { latency<D=11, E=11, F=52, S=14>(a, b, sqrt) }
+}

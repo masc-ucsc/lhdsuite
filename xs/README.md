@@ -97,13 +97,65 @@ differences between these isolated comparisons and the complete core.
 
 ### Scalar floating point and RVA23 coverage
 
-[CommitUnit](core/pyrope2/CommitUnit.prp) executes scalar H, S and D
-operations at the ROB head. The committed file includes f0. It uses
-NaN-boxed subwords, checks FS in machine and guest state and accumulates
-exception flags on successful retirement. Scalar FP loads and stores use
-the translated direct port. The width field separates these from vector
-requests. [Floating](backend/pyrope2/Floating.prp) adds Zfa to the shared
-Rocket arithmetic. Select `fLen`, `minFLen`, `divSqrt` and `hasZfa` in XSConfig.
+[FpBackend](backend/pyrope2/FpBackend.prp) renames scalar H, S and D
+destinations including f0. A recovering ROB restores the committed map
+and rewinds the allocation ring after retiring the surviving prefix.
+Each entry waits for older CSR operations. Only retiring instructions
+contribute flags and FS updates. The single-issue harness keeps a private
+architectural file in [CommitUnit](core/pyrope2/CommitUnit.prp).
+
+The default profile has four [issue blocks](backend/pyrope2/FpLane.prp),
+each with 20 entries, two enqueues and one oldest-ready select. Set
+`fpLanes`, `fpEntries` and `fpPregs` in XSConfig to resize them.
+The small profile uses two blocks of six and 64 physical registers.
+The register count must be a power of two with space for 32 architectural
+names and one rename group. The default file has 256 rows of 64 bits,
+14 registered read addresses and seven write ports. Twelve reads feed
+the execution blocks and two serve store data. Three load pipelines write
+the file alongside the four FP results. ALU2 supplies I2F, which shares
+the first FP write port. FEX0 sends integer results to integer port 3.
+
+| Operation | Default lane | Cycles from EX0 |
+|---|---|---:|
+| Add, subtract, sign and min/max | FEX0–3 | 1 |
+| Multiply | FEX0–3 | 2 |
+| Fused multiply-add with late addend bypass | FEX0–3 | 3 |
+| Compare, classify and convert | FEX0 | 3 |
+| Integer to FP | ALU2 | 3 |
+| Divide, ordinary H/S/D operands | FEX1–2 | 4 / 6 / 11 |
+| Square root, ordinary H/S/D operands | FEX1–2 | 4 / 7 / 14 |
+
+[Timing](backend/pyrope2/FpTiming.prp) also decodes short and subnormal
+paths. A busy iterative unit leaves the other operations selectable.
+The arithmetic uses combinational functions with scheduled result stages.
+The internal multiplier and divider stages, wakeup cancellation and
+cross-domain stalls still need cycle-by-cycle comparison. FP stores
+use the SQ and remain head-only at retirement. Translated loads still
+use the ordered walk path. [Floating](backend/pyrope2/Floating.prp)
+adds Zfa to the shared Rocket arithmetic. Select `fLen`, `minFLen`,
+`divSqrt` and `hasZfa` in XSConfig.
+
+From xs, set `rtl` to the split DefaultConfig RTL and `work` to a fresh
+output directory. The [arithmetic matrix](sim2/reference/fp-lec.csv)
+covers one transaction after reset per case with symbolic operands.
+Rounding uses RNE where selectable. The comparison includes flags and
+valid timing. Fixed pipelines receive their staged control inputs from
+the harness. FMA connects FMulFlt to FAluFlt. The scheduler, arbitration,
+flushes and back-to-back operations are outside this LEC boundary.
+
+```sh
+python3 -B sim2/reference/fp_lec.py "$work/lec" --rtl "$rtl" --check-rf --budget 25 --jobs 10
+python3 -B sim2/reference/fp_lec.py "$work/sim" --rtl "$rtl" --sim 2048 --jobs 10
+lhd sim sim2/fpIssue.prp --set sim.init_zero=true --set compile.unknown_zero=true
+```
+
+Of 112 cases, 87 passed bounded LEC through four to six cycles.
+The other 25 exhausted the budget, including all six 18-cycle
+divide/square-root checks. Verilator matched 229,376 transactions.
+Adding `--mutate` flips a result bit. LEC refuted `eq.h min.d fromw.s`
+with that control enabled. The register-file check compares the LiveHD
+memory inventory with the generated interface and debug row count.
+
 
 [BitManip](backend/pyrope2/BitManip.prp) decodes Zba, Zbb and Zbs
 with `hasB`. Separate switches select Zicond, Zimop, carryless multiplication,
@@ -114,20 +166,18 @@ renames the old destination and reuses the serial B port for a third read.
 The memory owner compares only the addressed lanes before writing.
 
 The target is the extension set in the pinned XiangShan decoder. This is
-partial coverage. The scalar FP path still needs physical FP register
-allocation, issue, bypass and unit-specific latencies. Vector FP, AMOCAS.Q,
-reservation waits, full cache-block operations, privileged behavior and
-the remaining vector and scalar extensions are open. Passing the four
-short programs does not establish profile compliance or matching IPC.
+partial coverage. Vector FP, AMOCAS.Q, reservation waits, full cache-block
+operations, privileged behavior and other extensions remain open.
 
-Run `python3 -B programs/assemble.py --qemu` with LLVM 19 and QEMU 10.
-The `floating`, `bits`, `profile` and `subword` images also run under
-instruction and data stalls in `sim2/check.sh`. For the first two images,
-`sim2/ipc/check.sh floating bits` compares retirement PCs, signature bytes
-and breakpoints on stock DefaultConfig. The [timing trace summary](sim2/ipc/scalar-extensions.csv)
-records 165 versus 186 cycles for FP and 18 versus 11 for bit manipulation,
-from first to last retirement. The largest FP gap occurs at the first FSD.
-The largest bit-manipulation gap occurs at CLMULR.
+`python3 -B programs/assemble.py --qemu` checks the signatures. The
+`fpports` image mixes integer and FP loads and stores. `fpissue` exercises
+repeated renaming, speculative recovery and dependent operations.
+`sim2/ipc/check.sh floating fpissue` compares retirement PCs, signatures
+and breakpoints against stock DefaultConfig. The [FP measurements](sim2/ipc/fp-issue.csv)
+span 165 versus 155 cycles for `floating` and 309 versus 304 for `fpissue`
+from first to last retirement, XiangShan first. The largest gap on
+`floating` is now the first FLD, 36 cycles versus five.
+[Earlier measurements](sim2/ipc/scalar-extensions.csv) used the serialized FP path.
 
 For the emitted RTL test, run from xs with the LiveHD source path in LIVEHD.
 This checks arithmetic and flags with 4,096 input triples per operation,

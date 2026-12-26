@@ -68,6 +68,7 @@ failed=0
 for name in "$@"; do
   case "$name" in
     floating) cycles=8429 ;;
+    fpissue) cycles=8573 ;;
     bits) cycles=8283 ;;
     counter) cycles=8445 ;;
     widealu) cycles=9035 ;;

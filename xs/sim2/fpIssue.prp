@@ -1,0 +1,149 @@
+const cfg     = import("../common/pyrope2/XSConfig")
+const u       = import("../backend/pyrope2/IntUop")
+const backend = import("../backend/pyrope2/FpBackend.FpBackend")
+
+pub mod fpIssue(
+  clock:Clock,
+  reset:Reset,
+  fire:U4,
+  x:U32,
+  y:U32,
+  flush:U1,
+  grant:U1,
+  index:U5,
+) -> (held:U1@[], result:U64@[], slot:U11@[], space:U1@[], valid:U5@[]) {
+  const C           = cfg.standard
+  const inst:u.Inst = (pc=0, rvc=0, x=x, fault=0, offset=0, ftq=0, predTaken=0, predicted=0)
+  mut ops:[C.renameWidth]u.Op<C>      = nil
+  mut arch:[C.retireWidth]u.Retire<C> = nil
+  for i in 0..<C.renameWidth {
+    ops[i] = (inst=inst, unit=u.fpu, a=0, b=0, dst=1, rd=1, compare=0, slot=(index + i)%C.opSlots)
+  }
+  ops[1].inst.x = y
+  for i in 0..<C.retireWidth {
+    arch[i] = (dst=0, pc=0, rd=0, valid=0, value=0, x=0)
+  }
+  const idle:u.Result<C> = (cause=0, dst=0, next=0, redirect=0, slot=0, taken=0, trap=0, tval=0, valid=0, value=0)
+  mut loads:[C.loads]u.Result<C>        = nil
+  mut stores:[C.storePipes]u.Operand<C> = nil
+  for i in 0..<C.loads {
+    loads[i] = idle
+  }
+  for i in 0..<C.storePipes {
+    stores[i] = (slot=0, tag=0, valid=0)
+  }
+  const q = backend<C>(
+    loads,
+    loadValid=0,
+    stores,
+    clock,
+    reset,
+    ops,
+    fire,
+    arch,
+    head=0,
+    flush,
+    serial=idle,
+    ordered=(op=ops[0], valid=0),
+    fromInt=idle,
+    grant,
+    enabled=1,
+    frm=0,
+  )
+  held   = U1(q.toInt.valid != 0 and q.toInt.slot == 8 and q.toInt.value == 1)
+  space  = q.accept
+  result = 0
+  slot   = 0
+  for i in 0..=C.fpLanes {
+    valid#[i] = q.wb[i].valid
+    if q.wb[i].valid != 0 {
+      result = q.wb[i].value
+      slot   = q.wb[i].slot
+    }
+  }
+}
+
+test fpIssue.latency {
+  mut d = fpIssue
+  d.reset = true
+  d.fire  = 0
+  d.flush = 0
+  d.x     = 0x02208053
+  d.y     = 0x02208053
+  d.index = 0
+  d.grant = 1
+  step
+  d.reset = false
+  // Four simultaneous adds to f0 are independent. All four lanes issue.
+  d.fire = 15
+  step
+  d.fire = 0
+  tick 4 {
+    assert(d.valid == 0)
+    step
+  }
+  assert(d.valid == 15, "four FEX ports")
+  step
+  assert(d.valid == 0)
+  // An add may wake another add in the next select cycle.
+  d.fire  = 3
+  d.index = 4
+  d.y     = 0x022001d3
+  step
+  d.fire = 0
+  tick 4 {
+    step
+  }
+  assert(d.valid == 1 and d.slot == 4)
+  step
+  assert(d.valid == 2 and d.slot == 5)
+  step
+  // A multiplier takes one more cycle. The addend of a fused operation
+  // can select a cycle before a regular A/B consumer.
+  d.fire  = 3
+  d.index = 6
+  d.x     = 0x12208053
+  d.y     = 0x022081c3
+  step
+  d.fire = 0
+  tick 5 {
+    step
+  }
+  assert(d.valid == 1 and d.slot == 6)
+  step
+  assert(d.valid == 0)
+  step
+  assert(d.valid == 2 and d.slot == 7)
+  step
+  // Only FEX0 handles FCMP. A busy integer port must retain its result.
+  d.fire  = 1
+  d.index = 8
+  d.x     = 0xa220a0d3
+  d.grant = 0
+  step
+  d.fire = 0
+  tick 8 {
+    assert(d.valid == 0)
+    step
+  }
+  assert(d.held == 1)
+  d.grant = 1
+  step
+  assert(d.valid == 0 and d.held == 0)
+  // Kill the next group after selection, before it writes anything.
+  d.fire  = 3
+  d.index = 9
+  d.x     = 0x02208053
+  step
+  d.fire = 0
+  tick 2 {
+    step
+  }
+  d.flush = 1
+  step
+  d.flush = 0
+  tick 8 {
+    assert(d.valid == 0 and d.space == 1)
+    step
+  }
+}

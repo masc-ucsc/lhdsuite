@@ -13,6 +13,7 @@ pub mod IntDatapath<C=cfg.standard>(
   clock:Clock,
   fire:Unsigned(bits=C.renameWidth),
   flush:U1,
+  fpWrite:u.Result<C>=(cause=0, dst=0, next=0, redirect=0, slot=0, taken=0, trap=0, tval=0, valid=0, value=0),
   head:u.Index<C>,
   issue:[C.exus]u.Issue<C>,
   loadTags:[C.loads]u.Operand<C>,
@@ -30,6 +31,8 @@ pub mod IntDatapath<C=cfg.standard>(
   busy:Unsigned(bits=C.intPregs)@[],
   compare:U64@[],
   dataGrant:Unsigned(bits=C.storePipes)@[],
+  fpGrant:U1@[],
+  fpRead:u.Result<C>@[],
   granted:Unsigned(bits=C.exus)@[],
   loadGrant:Unsigned(bits=C.loads)@[],
   loadValues:[C.loads]U64@[],
@@ -164,16 +167,21 @@ pub mod IntDatapath<C=cfg.standard>(
   early   = vectorOk & (flush ^ 1)
   reg waiting:Unsigned(bits=C.intPregs):[reset_pin=reset] = 0
   comptime const divPort = if C.alus == 1 { 0 } else { 1 }
-  mut done:[C.wbPorts]u.Result<C>   = nil
+  mut done:[C.wbPorts]u.Result<C> = nil
+  comptime const xPort = 2%C.alus
+  const source = pipeOps[xPort]
+  reg sent:U1:[reset_pin=reset] = 0
+  fpRead = (cause=0, dst=0, next=0, redirect=0, slot=source.slot, taken=0, trap=0, tval=0, valid=sent, value=left[xPort])
   mut capture:Unsigned(bits=C.exus) = 0
   for i in 0..<C.exus {
     comptime const multiply = i < C.alus and i + C.muls >= C.alus
     comptime const divider  = i == divPort
     reg valid:U1:[reset_pin=reset] = 0
-    const op = pipeOps[i]
-    const a  = left[i]
-    const b  = right[i]
-    const ex = execute<C=C, withDiv=divider, withMul=multiply>(clock, reset, flush, op=op, valid=valid, a=a, b=b)
+    const op    = pipeOps[i]
+    const a     = left[i]
+    const b     = right[i]
+    const cross = op.unit == u.i2f
+    const ex    = execute<C=C, withDiv=divider, withMul=multiply>(clock, reset, flush, op=op, valid=valid & U1(!cross), a=a, b=b)
     if flush != 0 {
       valid = 0
     } elif ex.block == 0 {
@@ -197,12 +205,20 @@ pub mod IntDatapath<C=cfg.standard>(
       pipeOps[i] = issue[i].op
     }
   }
+  sent    = capture#[xPort] & U1(issue[xPort].op.unit == u.i2f)
   pending = waiting
   for i in 0..<C.loads {
     done[C.alus + i] = loads[i]
   }
   if serial.valid != 0 and serial.dst != 0 and serial.trap == 0 {
     done[0] = serial
+  }
+  // FCMP/FCVT can only use the integer write port when its ALU is idle.
+  comptime const p = 3%C.alus
+  const free = done[p].valid == 0 or done[p].dst == 0 or done[p].trap != 0
+  fpGrant = U1(free)
+  if free and fpWrite.valid != 0 {
+    done[p] = fpWrite
   }
   mut wake:Unsigned(bits=C.intPregs)          = 0
   mut allocated:Unsigned(bits=C.intPregs)     = 0

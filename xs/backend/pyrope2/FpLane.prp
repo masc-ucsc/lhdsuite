@@ -1,0 +1,167 @@
+const cfg    = import("../../common/pyrope2/XSConfig")
+const u      = import("IntUop")
+const fp     = import("Floating")
+const timing = import("FpTiming")
+
+pub type Tag<C>        = Unsigned(bits=C.fpBits)
+pub type Job<C>        = (slot:u.Index<C>, inst:U32, dst:u.Tag<C>, a:Tag<C>, b:Tag<C>, c:Tag<C>, d:Tag<C>, ticket:Unsigned(bits=C.opBits + 1))
+pub type Packet<C>     = (op:Job<C>, valid:U1)
+pub type Completion<C> = (slot:u.Index<C>, dst:u.Tag<C>, d:Tag<C>, toX:U1, valid:U1, data:U64, flags:U5, trap:U1, inst:U32)
+
+// IS0 selects the oldest ready operation. IS1 reads the file and EX0
+// consumes the forwarded operands. Reserve the return port at selection,
+// leaving the iterative unit independent of the pipelined operations.
+pub mod FpLane<C=cfg.standard, divider=false, integer=false, convert=false>(
+  accept:U1,
+  busy:Unsigned(bits=C.fpPregs),
+  clock:Clock,
+  enabled:U1,
+  enq:[2]Packet<C>,
+  flush:U1,
+  frm:U3,
+  head:u.Index<C>,
+  late:Unsigned(bits=C.fpPregs),
+  reset:Reset,
+  retired:Unsigned(bits=C.opBits + 1),
+  sampled:Unsigned(bits=C.fpPregs),
+  values:[3]U64,
+) -> (
+  launched:U1@[],
+  room:U2@[],
+  used:Unsigned(bits=std.clog2(C.fpEntries + 1))@[],
+  read:Job<C>@[],
+  early:[2]Packet<C>@[],
+  future:Completion<C>@[],
+  wake:[2]Packet<C>@[],
+  result:Completion<C>@[],
+  forward:Completion<C>@[],
+) {
+  comptime const N = C.fpEntries
+  reg queue:[N]Job<C>                         = nil
+  reg live:Unsigned(bits=N):[reset_pin=reset] = 0
+  reg s1:Job<C>                               = nil
+  reg s2:Job<C>                               = nil
+  reg active:U2:[reset_pin=reset]             = 0
+  reg stages:[3]Completion<C>                 = nil
+  reg pending:U3:[reset_pin=reset]            = 0
+  reg remaining:U5:[reset_pin=reset]          = 0
+  reg slow:Completion<C>                      = nil
+  const returning = divider and remaining == 1 and pending#[0] == 0
+  mut out = if returning { slow } else { stages[0] }
+  out.valid     = U1(returning or pending#[0] != 0)
+  result        = out
+  forward       = stages[1]
+  forward.valid = pending#[1]
+  const run = accept != 0
+  const one = timing.decode(inst=s1.inst)
+  const two = timing.decode(inst=s2.inst)
+  // Do not promise a wakeup which a blocked cross-domain write could
+  // cancel. The final two bypass stages also wake the queue directly.
+  wake[0]      = (op=s1, valid=active#[0] & U1(run and one.delay == 1))
+  wake[1]      = (op=s2, valid=active#[1] & U1(run and two.delay != 0 and two.delay <= 2 and !two.toX))
+  early[0]     = (op=s1, valid=active#[0] & U1(run and one.delay == 2))
+  early[1]     = (op=s2, valid=active#[1] & U1(run and two.delay == 3 and !two.toX))
+  future       = stages[2]
+  future.valid = pending#[2]
+  const holding = remaining != 0 or (active#[0] != 0 and one.slow) or (active#[1] != 0 and two.slow)
+  mut count:Unsigned(bits=std.clog2(N + 1)) = 0
+  mut best:Unsigned(bits=C.opBits + 1)      = C.opSlots
+  mut index:Unsigned(bits=std.clog2(N))     = 0
+  for i in 0..<N {
+    const q        = queue[i]
+    const t        = timing.decode(inst=q.inst)
+    const conflict = (active#[0] != 0 and one.delay == t.delay + 1) or (active#[1] != 0 and two.delay == t.delay + 2)
+    const ready    = if integer {
+      sampled#[q.d] != 0
+    } else {
+      (t.fromX or busy#[q.a] == 0) and (!t.useB or busy#[q.b] == 0) and (!t.fused or late#[q.c] == 0)
+    }
+    const age      = (q.slot + C.opSlots - head%C.opSlots)%C.opSlots
+    const before   = (retired + 2*C.opSlots - q.ticket%(2*C.opSlots))%(2*C.opSlots) < C.opSlots
+    if live#[i] != 0 and ready and before and (if t.slow { !holding } else { !conflict }) and age < best {
+      best  = age#[0..+C.opBits]
+      index = i
+    }
+    count += live#[i]
+  }
+  used = count
+  room = if count == N { 0 } elif count + 1 == N { 1 } else { 2 }
+  mut free = live ^ ((1 << N) - 1)
+  mut next = live
+  const selected = queue[index%N]
+  const issue    = best < C.opSlots and run
+  launched = U1(issue)
+  if issue {
+    next#[index] = 0
+  }
+  for j in 0..<2 {
+    const first = free & (-free)#[0..<N]
+    mut place:Unsigned(bits=std.clog2(N)) = 0
+    for i in 0..<N {
+      if first#[i] != 0 {
+        place = i
+      }
+    }
+    if enq[j].valid != 0 {
+      queue[place%N] = enq[j].op
+      free           ^= first
+      next           |= first
+    }
+  }
+  live = if flush != 0 { 0 } else { next }
+  // I2F has already passed through the integer scheduler and register
+  // read. Launch it directly when ALU2 supplies its operand.
+  const execute = if integer { selected } else { s2 }
+  const launch  = if integer { issue } else { active#[1] != 0 }
+  const length  = if integer { 3 } else { two.delay }
+  read = execute
+  comptime const arithmetic = !integer
+  const e                  = fp.execute<C=C, arithmetic=arithmetic, convert=convert, divider=divider, fromInt=integer>(
+    inst=execute.inst,
+    a=values[0],
+    b=values[1],
+    c=values[2],
+    x=values[0],
+    frm,
+  )
+  const done:Completion<C> = (
+    d=execute.d,
+    data=e.data,
+    dst=execute.dst,
+    flags=e.flags,
+    inst=execute.inst,
+    slot=execute.slot,
+    toX=U1(!integer and two.toX),
+    trap=U1(enabled == 0 or !e.valid),
+    valid=1,
+  )
+  mut mask      = pending >> 1
+  mut following = stages
+  following[0] = stages[1]
+  following[1] = stages[2]
+  if launch and (integer or !two.slow) {
+    const pos = (length + 2)%3
+    following[pos] = done
+    mask#[pos]     = 1
+  }
+  const startSlow = active#[1] != 0 and two.slow
+  if flush != 0 {
+    active    = 0
+    pending   = 0
+    remaining = 0
+  } elif run {
+    active  = if integer { 0 } else { (active#[0] << 1) | U1(issue) }
+    pending = mask
+    stages  = following
+    s2      = s1
+    s1      = selected
+    if divider {
+      if startSlow {
+        slow      = done
+        remaining = timing.divide(a=values[0], b=values[1], inst=done.inst)
+      } elif remaining > 1 or returning {
+        remaining = (remaining - 1)#[0..+5]
+      }
+    }
+  }
+}
