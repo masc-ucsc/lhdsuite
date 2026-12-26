@@ -42,16 +42,116 @@ comb unpack<C, width>(bits:Unsigned(bits=width), count:Unsigned(bits=C.mbtbCount
   )
 }
 
+type CounterUpdate<C> = (index:Index<C>, lane:Unsigned(bits=std.clog2(C.mbtbWays)), value:Unsigned(bits=C.mbtbCounter))
+
+pub mod CounterWrites<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  read:U1,
+  update:U1,
+  wr:Index<C>,
+  dest:Unsigned(bits=std.clog2(C.mbtbWays)),
+  count:Unsigned(bits=C.mbtbCounter),
+) -> (valid:U1@[], row:Index<C>@[], way:Unsigned(bits=std.clog2(C.mbtbWays))@[], data:Unsigned(bits=C.mbtbCounter)@[]) {
+  comptime const n = C.mbtbWriteBuffer
+  reg used:Unsigned(bits=std.clog2(n + 1)):[reset_pin=reset] = 0
+  reg fifo:[n]CounterUpdate<C>                               = nil
+  const item:CounterUpdate<C> = (index=wr, lane=dest, value=count)
+  const head                  = if used == 0 { item } else { fifo[0] }
+  valid = U1(read == 0 and (used != 0 or update != 0))
+  row   = head.index
+  way   = head.lane
+  data  = head.value
+  const pop  = U1(read == 0 and used != 0)
+  const push = U1(update != 0 and (used != 0 or read != 0) and (used < n or pop != 0))
+  for i in 0..<n {
+    if push != 0 and used == i + pop {
+      fifo[i] = item
+    } elif pop != 0 and i + 1 < n {
+      fifo[i] = fifo[(i + 1)%n]
+    }
+  }
+  used = (used - pop + push)#[0..<std.clog2(n + 1)]
+}
+
+// The per-way payload port is independent of the counter port. Misses
+// read the victim, wait for snapshot arbitration, then write on an idle
+// bank cycle. A hit can skip the snapshot (MainBtbInternalBank.scala).
+type Payload<C, W> = (row:Index<C>, bits:Unsigned(bits=W), hit:U1)
+pub mod EntryWrites<C, W>(
+  bits:Unsigned(bits=W),
+  clock:Clock,
+  grant:U1,
+  hit:U1,
+  read:U1,
+  reset:Reset,
+  update:U1,
+  wr:Index<C>,
+) -> (data:Unsigned(bits=W)@[], request:U1@[], row:Index<C>@[], valid:U1@[]) {
+  comptime const n = C.mbtbWriteBuffer
+  comptime const k = std.clog2(n)
+  reg slots:[n]Payload<C,W>                       = nil
+  reg dirty:Unsigned(bits=n):[reset_pin=reset]    = 0
+  reg tree:Unsigned(bits=n - 1):[reset_pin=reset] = 0
+  reg state:U2:[reset_pin=reset]                  = 0
+  reg pending:Payload<C,W>                        = nil
+  mut first:Unsigned(bits=k) = 0
+  mut dest                   = plru.victim<n>(tree)
+  for j in 0..<n {
+    comptime const i = n - 1 - j
+    if dirty#[i] == 0 {
+      dest = i
+    }
+  }
+  for j in 0..<n {
+    comptime const i = n - 1 - j
+    if dirty#[i] != 0 {
+      first = i
+      if slots[i].row == wr {
+        dest = i
+      }
+    }
+  }
+  const head = slots[first]
+  const take = state == 0 and dirty != 0 and read == 0
+  const item = if state == 0 { head } else { pending }
+  row     = item.row
+  data    = item.bits
+  request = U1(state == 2)
+  valid   = U1((take and head.hit != 0) or (read == 0 and (state == 3 or (state == 2 and grant != 0))))
+  if take {
+    dirty#[first] = 0
+    if head.hit == 0 {
+      pending = head
+      state   = 1
+    }
+  } elif state == 1 {
+    state = 2
+  } elif state == 2 and grant != 0 {
+    state = if read != 0 { 3 } else { 0 }
+  } elif state == 3 and read == 0 {
+    state = 0
+  }
+  if update != 0 {
+    slots[dest]  = (row=wr, bits=bits, hit=hit)
+    dirty#[dest] = 1
+    tree         = plru.touch<n>(tree, way=dest)
+  }
+}
+
 // MainBtbInternalBank. A counter-only update suppresses payload writes.
 mod InternalBank<C>(
   clock:Clock,
+  reset:Reset,
+  read:U1,
   rd:Index<C>,
   wr:Index<C>,
   value:Entry<C>,
   dest:Unsigned(bits=std.clog2(C.mbtbWays)),
   update:U1,
   allocate:U1,
-) -> (lookup:[C.mbtbWays]Entry<C>@[]) {
+  hit:U1,
+) -> (lookup:[C.mbtbWays]Entry<C>@[], present:Unsigned(bits=C.mbtbWays)@[]) {
   comptime const w     = C.mbtbWays
   comptime const depth = C.mbtbEntries/(2*w*C.mbtbBanks)
   comptime const k     = C.mbtbCounter
@@ -61,20 +161,52 @@ mod InternalBank<C>(
   comptime const width = top + (if C.mbtbFix { 2 } else { 0 })
   reg counts:[depth]Unsigned(bits=w*k):[wensize=w]                      = nil
   reg fetch:Unsigned(bits=if depth > 1 { std.clog2(depth) } else { 1 }) = nil
-  const train      = wr/C.mbtbBanks
+
   const prediction = counts[fetch]
   const bits       = (value.low | (value.offset << t) | (value.attr << (h - 4)) | (value.tag << h) | (value.carry << top))#[0..<width]
-  if update != 0 {
-    counts[train]#[dest*k..+k] = value.counter
+
+  // The counterWriteBuffer is a flow-through FIFO.
+  // A lookup occupies this bank's single port even on a different row.
+  const pending = CounterWrites<C>(clock, count=value.counter, dest, read, reset, update, wr)
+  if pending.valid != 0 {
+    counts[pending.row/C.mbtbBanks]#[pending.way*k..+k] = pending.data
   }
-  for i in 0..<w {
-    reg entries:[depth]Unsigned(bits=width) = nil
-    lookup[i] = unpack<C=C, width=width>(bits=entries[fetch], count=prediction#[i*k..+k])
-    if update != 0 and allocate != 0 and dest == i {
-      entries[train] = bits
+  reg last:Unsigned(bits=std.clog2(w)):[reset_pin=reset] = w - 1
+  wire requests:Unsigned(bits=w) = nil
+  mut waiting:Unsigned(bits=w)             = 0
+  mut selected:Unsigned(bits=std.clog2(w)) = 0
+  for j in 0..<w {
+    const candidate = (last + w - j)%w
+    if requests#[candidate] != 0 {
+      selected = candidate
     }
   }
-  fetch = rd/C.mbtbBanks
+  if requests != 0 {
+    last = selected
+  }
+  for i in 0..<w {
+    reg live:Unsigned(bits=depth):[reset_pin=reset] = 0
+    const write = EntryWrites<C=C, W=width>(
+      bits,
+      clock,
+      grant=U1(selected == i),
+      hit,
+      read,
+      reset,
+      update=U1(update != 0 and allocate != 0 and dest == i),
+      wr,
+    )
+    waiting#[i] = write.request
+    present#[i] = live#[fetch]
+    reg entries:[depth]Unsigned(bits=width) = nil
+    lookup[i] = unpack<C=C, width=width>(bits=entries[fetch], count=prediction#[i*k..+k])
+    if write.valid != 0 {
+      entries[write.row/C.mbtbBanks] = write.data
+      live#[write.row/C.mbtbBanks]   = 1
+    }
+  }
+  requests = waiting
+  fetch    = rd/C.mbtbBanks
 }
 
 // The low bits of each row address select the internal bank. A victim
@@ -83,6 +215,7 @@ mod AlignBank<C>(
   clock:Clock,
   enable:U1,
   pc:U64,
+  read:U1,
   readPC:U64,
   reset:Reset,
   saved:b.MainRow<C>,
@@ -102,7 +235,8 @@ mod AlignBank<C>(
   wire replaceEntry:U1                      = nil
   wire store:U1                             = nil
   wire writeWay:Unsigned(bits=std.clog2(w)) = nil
-  reg live:Unsigned(bits=n*w):[reset_pin=reset] = 0
+  mut live:Unsigned(bits=w) = 0
+  wire existing:U1 = nil
   comptime const pairs = w*(w - 1)/2
   reg order:[n/C.mbtbBanks]Unsigned(bits=pairs)              = nil
   reg touched:Unsigned(bits=n/C.mbtbBanks):[reset_pin=reset] = 0
@@ -131,13 +265,17 @@ mod AlignBank<C>(
       allocate=replaceEntry,
       clock,
       dest=writeWay,
+      hit=existing,
       rd=readPC#[l..<h],
+      read=U1(read != 0 and readPC#[l..<h]%C.mbtbBanks == j),
+      reset,
       update=U1(store != 0 and wr%C.mbtbBanks == j),
       value=payload,
       wr,
     )
     if j == 0 or rd%C.mbtbBanks == j {
       lookup = ram.lookup
+      live   = ram.present
     }
   }
   // T1 uses the row seen at prediction time. The victim path needs
@@ -151,7 +289,7 @@ mod AlignBank<C>(
     comptime const off = i*stride
     const item = lookup[i]
     const bits = (item.low | (item.offset << t) | (item.attr << (t + a)) | (item.tag << (t + a + 4)) | (item.carry << top))#[0..<width]
-    snapshot#[off..+stride] = (bits, item.counter, live#[rd*w + i])#[..]
+    snapshot#[off..+stride] = (bits, item.counter, live#[i])#[..]
     prior[i]                = unpack<C=C, width=width>(bits=saved#[off..+width], count=saved#[(off + width)..+k])
     mask#[i]                = saved#[off + stride - 1]
   }
@@ -159,7 +297,7 @@ mod AlignBank<C>(
   for j in 0..<w {
     comptime const i = w - 1 - j
     const e   = lookup[i]
-    const hit = enable != 0 and live#[rd*w + i] != 0 and e.tag == pc#[h..+C.mbtbTag]
+    const hit = enable != 0 and live#[i] != 0 and e.tag == pc#[h..+C.mbtbTag]
     ways[i] = decode<C>(e, pc, second, valid=U1(hit))
     const old = prior[i]
     if mask#[i] != 0 and old.tag == tag and old.offset == offset {
@@ -204,6 +342,7 @@ mod AlignBank<C>(
   } elif x.attr#[0..+2] == pd.conditional {
     next.counter = b.adjust<k>(value=old.counter, up=x.taken)
   }
+  existing     = U1(found)
   payload      = next
   writeWay     = dest
   replaceEntry = U1(allocate)
@@ -218,7 +357,7 @@ mod AlignBank<C>(
         present#[victim] = 1
         tree             = plru.touch<v>(tree, way=victim)
       }
-      live#[wr*w + dest] = 1
+
       if x.taken != 0 {
         mut age = lru.choose<w>(state=oldOrder, valid=1, touch=dest).next
         if C.mbtbPlru {
@@ -234,6 +373,7 @@ mod AlignBank<C>(
 pub mod MainBtb<C=cfg.standard>(
   clock:Clock,
   hold:U1,
+  read:U1,
   readPC:U64,
   reset:Reset,
   start:U64,
@@ -254,6 +394,7 @@ pub mod MainBtb<C=cfg.standard>(
       clock,
       enable=U1(enable),
       pc,
+      read,
       readPC=look,
       reset,
       saved=if i == 0 { pending.lookup.even } else { pending.lookup.odd },

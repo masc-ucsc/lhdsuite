@@ -222,6 +222,10 @@ pub mod FetchPipeline<C=cfg.standard>(
   wire firstTaken:U1                 = nil
   wire trained:U1                    = nil
   wire restoreSc:b.ScState           = nil
+  // The queued S1 prediction is a cycle old when demand reads it.
+  // Steer the independent predictor on the fast result now. The FTQ
+  // still rewinds its request on override2, without a second BPU flush.
+  wire steer2:U1 = nil
   const bp = fdip.PredictionQueue<C>(
     clock,
     reset,
@@ -231,7 +235,7 @@ pub mod FetchPipeline<C=cfg.standard>(
     pc=ip,
     consume=fire1,
     taken=firstTaken,
-    redirect=flush | preview | override2 | override3,
+    redirect=flush | preview | steer2 | override3,
     target=upcoming,
     restore=restored,
     restoreSc,
@@ -283,8 +287,12 @@ pub mod FetchPipeline<C=cfg.standard>(
     }
   }
 
-  const lookup               = fire1 | override2 | override3 | flush | preview
-  const tiny                 = btb.MicroBtb<C>(clock, reset, lookup=bp.lookup, consume=bp.produce, start=bp.upcoming, fast, resolve)
+  const lookup = fire1 | override2 | override3 | flush | preview
+  // Only an accepted FTQ misprediction takes the micro BTB training port
+  // away from S3. A later ROB confirmation must not train it again.
+  mut learned = queue.train.branch
+  learned.valid = queue.train.branch.valid & queue.train.miss & (hold ^ 1)
+  const tiny                 = btb.MicroBtb<C>(clock, reset, lookup=bp.lookup, consume=bp.produce, start=bp.upcoming, fast, resolve=learned)
   const microDir             = ut<C>(clock, reset, produce=bp.produce, start=bp.start, history=bp.history, train=queue.train, hold)
   const abtb                 = ahead.AheadBtb<C>(
     clock,
@@ -308,7 +316,7 @@ pub mod FetchPipeline<C=cfg.standard>(
   if useStack {
     guess.target = ret.early
   }
-  const table = main<C>(clock, reset, start=bp.start, readPC=bp.upcoming, train=queue.train, hold)
+  const table = main<C>(clock, reset, start=bp.start, readPC=bp.upcoming, read=bp.lookup, train=queue.train, hold)
   wire otherStall:U1 = nil
   const dir = tage.Tage<C>(
     clock,
@@ -451,9 +459,11 @@ pub mod FetchPipeline<C=cfg.standard>(
   const two:Prediction<C>   = predict<C>(guess=saved.quick, lanes, pc=ip, repair=0).p
   const three:Prediction<C> = predict<C>(guess=saved.full, lanes, pc=ip, repair=1).p
   const changed             = different<C>(a=one, other=two)
-  const endPos              = ((ip%C.halfwords)/2 + three.endOffset)#[0..<bits]
-  const selected            = if changed != 0 { two.target } else { one.target }
-  const length              = if override3 != 0 { late.endOffset } elif override2 != 0 { second.endOffset } else { one.endOffset }
+  steer2 = fire1 & changed
+  const path     = if steer2 != 0 { two } else { one }
+  const endPos   = ((ip%C.halfwords)/2 + three.endOffset)#[0..<bits]
+  const selected = if changed != 0 { two.target } else { one.target }
+  const length   = if override3 != 0 { late.endOffset } elif override2 != 0 { second.endOffset } else { one.endOffset }
   position = ((source%C.halfwords)/2 + length)#[0..<bits]
   const group:Block<C> = (
     ways=fetchWays,
@@ -479,7 +489,7 @@ pub mod FetchPipeline<C=cfg.standard>(
     elif preview != 0 { provisional }
     elif override3 != 0 { actual }
     elif override2 != 0 { second.target }
-    else { one.target }
+    else { path.target }
   events     = (fire1 & one.taken)
     | (U1(fire1 != 0 and one.taken != 0 and saved.stack != 0) << 1)
     | (override3 << 2)
@@ -490,12 +500,14 @@ pub mod FetchPipeline<C=cfg.standard>(
     | (override2 << 7)
     | (hold << 8)
   const old   = if override3 != 0 { s3.history } elif override2 != 0 { s2.history } else { history }
-  const pos   = if override3 != 0 { late.cfi.position } elif override2 != 0 { second.cfi.position } else { one.cfi.position }
-  const taken = if override3 != 0 { taken3 } elif override2 != 0 { second.taken } else { one.taken }
+  const pos   = if override3 != 0 { late.cfi.position } elif override2 != 0 { second.cfi.position } else { path.cfi.position }
+  const taken = if override3 != 0 { taken3 } elif override2 != 0 { second.taken } else { path.taken }
   restored = if flush != 0 { queue.restore } else { b.advance<C>(history=old, start=source, position=pos, taken, target=upcoming) }
   const priorSc = if override3 != 0 { s3.banks.sc } elif override2 != 0 { s2.banks.sc } else { saved.banks.sc }
-  const seen    = if override3 != 0 { s3.conditional } elif override2 != 0 { s2.conditional } else { cond & ((1 << (position + 1)) - 1)#[0..<C.halfwords] }
-  const kind    = if override3 != 0 { late.kind } elif override2 != 0 { second.kind } else { one.kind }
+  const seen    = if override3 != 0 { s3.conditional }
+    elif override2 != 0 { s2.conditional }
+    else { cond & ((1 << ((ip%C.halfwords)/2 + path.endOffset + 1)) - 1)#[0..<C.halfwords] }
+  const kind    = if override3 != 0 { late.kind } elif override2 != 0 { second.kind } else { path.kind }
   restoreSc = if flush != 0 { queue.restoreSc }
     else { b.advanceSc<C>(state=priorSc, conditional=seen, start=source, target=upcoming, position=pos, taken, kind) }
   requestPC = if lookup != 0 { upcoming } else { ip }

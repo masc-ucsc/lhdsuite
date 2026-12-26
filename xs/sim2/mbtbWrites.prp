@@ -1,0 +1,70 @@
+const cfg  = import("../common/pyrope2/XSConfig")
+const bank = import("../frontend/pyrope2/MainBtb")
+
+pub mod buffer(clock:Clock, reset:Reset, read:U1, update:U1, id:U4) -> (seen:U8@[], valid:U1@[]) {
+  const C = cfg.params(mbtbEntries=128, mbtbWriteBuffer=2)
+  const w = bank.CounterWrites<C>(clock, reset, read, update, wr=id, dest=id#[0..+2], count=id#[2..+2])
+  reg snapshot:U9 = nil
+  valid    = snapshot#[8]
+  seen     = snapshot#[0..+8]
+  snapshot = (w.valid << 8) | (w.row << 4) | (w.data << 2) | w.way
+}
+
+test buffer.flow {
+  mut d = buffer
+  tick 11 {
+    d.reset  = clock == 0 or clock == 9
+    d.id     = clock#[0..+4]
+    d.read   = U1(clock == 2 or clock == 3 or clock == 4 or clock == 8)
+    d.update = U1((clock >= 1 and clock <= 5) or clock == 8)
+    step
+    // Flow through, queue two, drop on full, replace on simultaneous pop.
+    if clock == 1 {
+      assert(d.valid == 1 and d.seen == 0x11)
+    } elif clock == 5 {
+      assert(d.valid == 1 and d.seen == 0x22)
+    } elif clock == 6 {
+      assert(d.valid == 1 and d.seen == 0x33)
+    } elif clock == 7 {
+      assert(d.valid == 1 and d.seen == 0x55)
+    } elif clock != 0 and clock != 9 {
+      assert(d.valid == 0)
+    }
+  }
+}
+
+pub mod payload(clock:Clock, reset:Reset, id:U4, read:U1, update:U1, hit:U1, grant:U1) -> (request:U1@[], valid:U1@[], value:U8@[]) {
+  const C = cfg.params(mbtbEntries=128)
+  const w = bank.EntryWrites<C=C, W=4>(clock, reset, read, update, wr=id, hit, grant, bits=id ^ 15)
+  reg prior:U10 = nil
+  request = prior#[9]
+  valid   = prior#[8]
+  value   = prior#[0..+8]
+  prior   = (w.request << 9) | (w.valid << 8) | (w.row << 4) | w.data
+}
+
+test payload.snapshot {
+  mut d = payload
+  tick 13 {
+    d.reset  = clock == 0
+    d.id     = clock#[0..+4]
+    d.read   = U1(clock == 2 or clock == 6)
+    d.update = U1(clock == 1 or clock == 4 or clock == 9)
+    d.hit    = U1(clock == 4)
+    d.grant  = U1(clock != 5)
+    step
+    // Hold the first snapshot without grant, then grant during a read.
+    // The hit behind it writes directly. The second miss is uncontended.
+    if clock > 0 {
+      assert(d.request == U1(clock == 5 or clock == 6 or clock == 12))
+      assert(d.valid == U1(clock == 7 or clock == 8 or clock == 12))
+    }
+    if clock == 7 {
+      assert(d.value == 0x1e)
+    } elif clock == 8 {
+      assert(d.value == 0x4b)
+    } elif clock == 12 {
+      assert(d.value == 0x96)
+    }
+  }
+}
