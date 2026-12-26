@@ -1,0 +1,70 @@
+// Sbuffer.scala. Eviction pressure is registered before the state
+// transition. An in-flight store still counts towards a full buffer.
+pub comb pressure<N=16, T=9>(active:Unsigned(bits=std.clog2(N + 1)), full:U1, force:U1) -> (evict:U1) {
+  cassert(T > 0 and T < N)
+  evict = U1(active >= T - force or active == N - 1 or full != 0)
+}
+
+pub const idle    = 0
+pub const replace = 1
+pub const all     = 2
+pub const local   = 3
+
+pub comb transition(cmo:U1, complete:U1, empty:U1, flush:U1, internal:U1, pressureHigh:U1, sqEmpty:U1, state:U2) -> (next:U2) {
+  next = state
+  if state == all {
+    if complete != 0 and (cmo != 0 or sqEmpty != 0) {
+      next = idle
+    }
+  } elif flush != 0 {
+    next = all
+  } elif state == local {
+    if empty != 0 {
+      next = idle
+    }
+  } elif internal != 0 {
+    next = local
+  } else {
+    next = if pressureHigh != 0 { replace } else { idle }
+  }
+}
+
+// MemBlock registers the merge of qualified requests. In the integrated
+// core the same port also carries a host coherence request.
+pub mod StoreDrain(clock:Clock, direct:U1, granted:U1, ordered:U1, probe:U1, reset:Reset) -> (flush:U1@[]) {
+  reg pending:U1:[reset_pin=reset] = 0
+  flush   = pending
+  pending = ordered | (granted & direct) | probe
+}
+
+// NewStoreQueue.DeqModule requests earlier eviction under sustained SQ
+// pressure. Keep a nonempty hysteresis interval on reduced queues.
+pub comb forceWrite<N=64>(used:Unsigned(bits=std.clog2(N) + 2), prior:U1) -> (force:U1) {
+  comptime const high = if N > 4 { N - 4 } else { N }
+  comptime const low  = if high > 5 { high - 5 } else { 1 }
+  force = U1(used >= high or (prior != 0 and used >= low))
+}
+
+// Separate the pressure register and Sbuffer state from victim selection.
+// Sbuffer holds a drain even after a one-cycle flush request disappears.
+pub mod Control<N=16, T=9>(
+  clock:Clock,
+  reset:Reset,
+  active:Unsigned(bits=std.clog2(N + 1)),
+  full:U1,
+  force:U1,
+  flush:U1,
+  internal:U1,
+  empty:U1,
+  complete:U1,
+  cmo:U1,
+  sqEmpty:U1,
+) -> (evict:U1@[], mode:U2@[], send:U1@[]) {
+  reg state:U2:[reset_pin=reset] = 0
+  reg high:U1:[reset_pin=reset]  = 0
+  mode  = state
+  evict = high
+  send  = U1(state != idle or high != 0)
+  state = transition(cmo, complete, empty, flush, internal, pressureHigh=high, sqEmpty, state)
+  high  = pressure<N=N, T=T>(active, force, full)
+}

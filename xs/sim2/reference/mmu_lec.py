@@ -369,6 +369,7 @@ def main(cases=CASES, worker=run):
         "xs/common/pyrope2",
         "xs/cache/pyrope2",
         "xs/frontend/pyrope2",
+        "xs/mem/pyrope2",
         "chipyard/pyrope2",
     ):
         shutil.copytree(XS.parent / path, args.work / path, dirs_exist_ok=True)

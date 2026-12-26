@@ -66,3 +66,63 @@ test bankTiming.sameSetAndAge {
     }
   }
 }
+
+// Hold a committed store to a missing line while an independent load
+// hits the same banks of a resident line, as on the copy loop's retry.
+pub mod storeMiss(clock:Clock, reset:Reset, phase:U4) -> (loadReady:U1@[], miss:U1@[], retry:U1@[], value:U16@[], writes:U1@[]) {
+  const C                  = cfg.params(sets=8, ways=2, loadPipelineWidth=2, prefetch=false)
+  const base               = C.resetVector
+  const key                = base >> 6
+  const mem:scalar.Request = (address=base + 64, command=1, compare=0, data=91, size=3, store=1)
+  mut reads:[2]line.Read = nil
+  for j in 0..<2 {
+    reads[j] = (address=base, age=7, covered=0, size=3, valid=U1(j == 0 and phase >= 3))
+  }
+  const fill:line.Block = (bits=27, corrupt=0, key=key + U1(phase == 12), valid=U1(phase == 1 or phase == 12))
+  reg finished:U1:[reset_pin=reset] = 0
+  const d = data<C>(
+    clock,
+    reset,
+    mem,
+    run=1,
+    enable=1,
+    injectFault=0,
+    drop=line.idle,
+    fill,
+    offer=fill.valid,
+    sample=reads,
+    upcoming=(key=key + U1(phase == 11), valid=U1(phase == 0 or phase == 11)),
+    probe=0,
+    serial=U1(phase >= 2 and finished == 0),
+    reads,
+    update=line.noUpdate,
+  )
+  loadReady = d.reply[0].ready
+  retry     = d.bankRetry#[0]
+  value     = d.reply[0].data#[0..+16]
+  writes    = d.write.valid
+  miss      = d.miss
+  if d.commit.ready != 0 {
+    finished = 1
+  }
+}
+
+test storeMiss.concurrent {
+  mut d          = storeMiss
+  mut issued:U8  = 0
+  mut written:U8 = 0
+  tick 17 {
+    d.reset = clock == 0
+    d.phase = if clock == 0 { 0 } else { (clock - 1)#[0..+4] }
+    step
+    wrap issued  += d.miss
+    wrap written += d.writes
+    if clock >= 7 and clock <= 11 {
+      assert(d.retry == 0 and d.loadReady == 1 and d.value == 27)
+    }
+    if clock <= 12 {
+      assert(written == 0)
+    }
+  }
+  assert(issued == 1 and written == 1)
+}

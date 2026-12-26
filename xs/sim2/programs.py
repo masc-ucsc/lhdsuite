@@ -41,6 +41,7 @@ test Boot.{name}{'Training' if training else 'Long' if long else ''} {{
     print('''  mut served=false
   mut finished=false
   mut count:U32=0
+  mut lineAllocations:U16=0
   mut peak:U16=0
   mut seen:U8=0
   mut retries:U16=0
@@ -57,6 +58,7 @@ test Boot.{name}{'Training' if training else 'Long' if long else ''} {{
       seen|=d.events
       wrap retries+=d.events#[3]
       wrap count+=d.retired
+      wrap lineAllocations+=d.events#[6]
       if d.retired>peak {peak=d.retired}
     }
     if !finished and d.trap!=0 {
@@ -81,6 +83,10 @@ test Boot.{name}{'Training' if training else 'Long' if long else ''} {{
         print('  assert(seen#[4]!=0,"fully forwarded vector load")')
     if ooo and name == 'partial':
         print('  assert(seen#[5]!=0,"partially forwarded vector load")')
+    if name == 'copy' and profile in ('ooo', 'ooo256'):
+        # Four destination lines fit below the nine-line eviction threshold.
+        # Loads at the ROB head must not split a line by draining it early.
+        print('  assert(lineAllocations==4,"copy must coalesce all eight stores per line")')
     if name == 'throughput':
         print('  assert(count==426)')
         if ooo:
@@ -134,7 +140,7 @@ pub mod Boot(clock:Clock,reset:Reset,run:U1,load:U1,slot:U9,word:U64,fetchEnable
   readback=cpu.readback
 }'''.replace('CONFIG', config).replace('FAULTWIDTH', 'U16' if ooo else 'U1')
        .replace('PROBE', ',probe=0,probeKey=0' if ooo else '')
-       .replace('EVENTS', '(cpu.vectorPartial<<5)|(cpu.vectorFull<<4)|(cpu.lsq.replay<<3)|(cpu.lsq.violation<<2)|(cpu.lsq.speculative<<1)|cpu.lsq.forwarded' if ooo else '0')
+       .replace('EVENTS', '((cpu.storeAccepted & (cpu.combined ^ 1))<<6)|(cpu.vectorPartial<<5)|(cpu.vectorFull<<4)|(cpu.lsq.replay<<3)|(cpu.lsq.violation<<2)|(cpu.lsq.speculative<<1)|cpu.lsq.forwarded' if ooo else '0')
        .replace('PRESENT', 'U1(cpu.occupancy!=0)' if ooo else '1')
        .replace('RETIRED', 'cpu.retired' if ooo else 'cpu.commit'))
     images = sorted(ROOT.glob('*.hex'))

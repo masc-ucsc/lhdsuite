@@ -1,7 +1,8 @@
-const cfg  = import("../../common/pyrope2/XSConfig")
-const line = import("../../cache/pyrope2/Line")
-const lsu  = import("ScalarAccess")
-const cmd  = import("../../cache/pyrope2/MemoryOp")
+const control = import("StoreDrain")
+const cfg     = import("../../common/pyrope2/XSConfig")
+const line    = import("../../cache/pyrope2/Line")
+const lsu     = import("ScalarAccess")
+const cmd     = import("../../cache/pyrope2/MemoryOp")
 
 // Committed stores survive redirects. Combine writes to one cache line,
 // with a single FIFO drain to the main pipe. A draining line remains
@@ -13,6 +14,7 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
   enable:U1,
   exclude:[C.loads]U8=0,
   fault:U1,
+  forceWrite:U1=0,
   fragment:line.Fragment,
   lookup:[C.loads]U61,
   mem:lsu.Request,
@@ -49,7 +51,6 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
   cassert(limit >= 1 and C.storeTimeout > 0)
   reg age:[n]Unsigned(bits=ageBits) = nil
   reg inFlight:U1:[reset_pin=reset] = 0
-  reg pressure:U1:[reset_pin=reset] = 0
   const expired = age[first] >= C.storeTimeout
   mut used:Unsigned(bits=b + 1) = 0
   for i in 0..<n {
@@ -58,8 +59,23 @@ pub mod StoreBuffer<C=cfg.standard, words=512>(
       age[i] = (age[i] + 1)#[0..<ageBits]
     }
   }
-  pressure = U1(used >= limit)
-  const send = live != 0 and (inFlight != 0 or drainAll != 0 or pressure != 0 or expired)
+  const active = (used - inFlight)#[0..+(b + 1)]
+  // One drain can be outstanding. Its acknowledgement includes the
+  // miss response. All buffered stores are committed physical addresses.
+  const ctrl = control.Control<N=n, T=limit>(
+    clock,
+    reset,
+    active,
+    force=forceWrite,
+    full=U1(used == n),
+    flush=drainAll,
+    empty=U1(live == 0),
+    complete=U1(live == 0 and valid == 0),
+    internal=0,
+    cmo=0,
+    sqEmpty=1,
+  )
+  const send = live != 0 and (inFlight != 0 or ctrl.send != 0 or expired)
   draining = U1(send)
   const pop = send and done != 0
   inFlight = U1(send and !pop)

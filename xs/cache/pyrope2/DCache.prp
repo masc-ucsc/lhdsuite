@@ -1,3 +1,4 @@
+const banks     = import("DataBanks")
 const stream    = import("Stream.Stream")
 const mt        = import("MissTrack")
 const wbq       = import("WritebackQueue")
@@ -52,8 +53,14 @@ pub mod DCache<C=cfg.standard, words=512>(
   // The L2 victim depends on this cycle's committed store. Snoop it
   // on the following tag access and prevent stale hits until cleared.
   reg snoop:line.Query:[reset_pin=reset] = (key=0, valid=0)
+  // MainPipe hands a miss to the miss queue. The serial master holds
+  // valid until completion, but the pending miss no longer reads SRAM.
+  reg waiting:line.Query:[reset_pin=reset] = line.idle
+  const key0    = mem.address#[6..+58]
+  const parked  = waiting.valid != 0 and waiting.key == key0
+  const attempt = serial & U1(!parked)
   mut port:[p]line.Read = nil
-  port[0] = (address=mem.address, age=0, covered=0, size=mem.size, valid=serial)
+  port[0] = (address=mem.address, age=0, covered=0, size=mem.size, valid=attempt)
   for i in 0..<C.loads {
     port[i + 1] = reads[i]
   }
@@ -91,29 +98,31 @@ pub mod DCache<C=cfg.standard, words=512>(
     const stale = snoop.valid != 0 and snoop.key == addr#[6..+58]
     access#[i] = U1(response != 0 and probe == 0 and !stale)
   }
-  // BankedDataArray selects the oldest conflicting load. ROB distance
-  // orders in-flight loads even when their circular queue indices wrap.
-  mut clash:Unsigned(bits=p)             = 0
-  mut oldest:Unsigned(bits=std.clog2(p)) = 0
-  mut age:U17                            = 65536
-  for i in 0..<p {
-    for j in 0..<p {
-      if access#[i] != 0 and access#[j] != 0 and bad#[i] == 0 and bad#[j] == 0 and setsRead[i] != setsRead[j] and (row[i] & row[j]) != 0 {
-        clash#[i] = 1
-      }
-    }
-    if clash#[i] != 0 and port[i].age < age {
-      oldest = i
-      age    = port[i].age
-    }
+  // The load queue has already converted circular indices to ROB
+  // distances. A zero wrap bit preserves their full 16-bit order.
+  mut rows:Unsigned(bits=C.loads*C.indexBits)      = 0
+  mut requestsMask:Unsigned(bits=C.loads*C.dBanks) = 0
+  mut ages:Unsigned(bits=C.loads*17)               = 0
+  for i in 0..<C.loads {
+    rows#[i*C.indexBits..+C.indexBits]   = setsRead[i + 1]
+    requestsMask#[i*C.dBanks..+C.dBanks] = row[i + 1]
+    ages#[i*17..+17]                     = port[i + 1].age
   }
-  conflict = U1(clash != 0)
+  const active = access & (bad ^ ((1 << p) - 1))
+  const retry  = banks.arbitrate<A=17, B=C.dBanks, P=C.loads, S=C.indexBits>(
+    valid=active#[1..+C.loads],
+    sets=rows,
+    masks=requestsMask,
+    ages,
+    lineSet=setsRead[0],
+    lineMask=row[0],
+    lineValid=active#[0],
+  ).retry
+  conflict = U1(retry != 0)
+  access   = access & (((1 << p) - 1) ^ (retry << 1))
   for i in 0..<p {
     const addr = port[i].address
     const key  = addr#[6..+58]
-    if clash#[i] != 0 and oldest != i {
-      access#[i] = 0
-    }
     read[i]  = (key=key, valid=access#[i] & (bad#[i] ^ 1) & (full#[i] ^ 1))
     masks[i] = row[i]
     if i > 0 and read[i].valid != 0 and train.valid == 0 {
@@ -177,7 +186,7 @@ pub mod DCache<C=cfg.standard, words=512>(
     masks,
     early,
     invalidateNext=drop,
-    exclusive=upcoming.valid | (serial & mem.store),
+    exclusive=upcoming.valid | (attempt & mem.store),
     put,
     hint=0,
     refillHint=0,
@@ -210,7 +219,7 @@ pub mod DCache<C=cfg.standard, words=512>(
     misses[i]    = (key=read[i].key, valid=read[i].valid & tags.accepted#[i] & (hit.valid ^ 1))
   }
   for i in 0..<C.loads {
-    bankRetry#[i] = (clash#[i + 1] & U1(oldest != i + 1)) | (tags.displaced#[i + 1] & tags.result[i + 1].valid)
+    bankRetry#[i] = retry#[i] | (tags.displaced#[i + 1] & tags.result[i + 1].valid)
     reply[i]      = responses[i + 1]
   }
   reg reserved:U1:[reset_pin=reset] = 0
@@ -315,7 +324,9 @@ pub mod DCache<C=cfg.standard, words=512>(
     bypass#[j + 1] = track.spec#[j] & U1(sampledKey == requests[j + 1].key)
     sampledKey     = sample[j].address#[6..+58]
   }
-  const mq = file<N=C.misses, P=p, delay=2, pf=reserve, ports=C.channels>(clock, reset, grant=ack, hint, miss=requests, bypass)
+  const mq       = file<N=C.misses, P=p, delay=2, pf=reserve, ports=C.channels>(clock, reset, grant=ack, hint, miss=requests, bypass)
+  const released = ack.valid != 0 and ack.key == key0
+  waiting      = (key=key0, valid=U1(serial != 0 and !released and (parked or mq.handled#[0] != 0)))
   acceptedHint = tags.accepted#[p] & (tags.result[p].valid | mq.duplicateHint | mq.prefetched)
   handled      = mq.handled#[1..+C.loads]
   hints        = mq.hints

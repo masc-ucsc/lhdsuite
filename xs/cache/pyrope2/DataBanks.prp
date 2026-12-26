@@ -1,0 +1,40 @@
+// BankedDataArray.scala arbitrates conflicting load ports separately
+// from the main pipe line read. A load disjoint from that read may
+// proceed even when a different load conflicts with it.
+pub comb arbitrate<P=3, B=32, S=8, A=8>(
+  ages:Unsigned(bits=P*A),
+  lineMask:Unsigned(bits=B),
+  lineSet:Unsigned(bits=S),
+  lineValid:U1,
+  masks:Unsigned(bits=P*B),
+  sets:Unsigned(bits=P*S),
+  valid:Unsigned(bits=P),
+) -> (conflict:Unsigned(bits=P), retry:Unsigned(bits=P)) {
+  mut clash:Unsigned(bits=P)     = 0
+  mut older:Unsigned(bits=P)     = 0
+  mut prior:Unsigned(bits=A)     = 0
+  mut found                      = false
+  mut collision:Unsigned(bits=P) = 0
+  for k in 0..<P {
+    comptime const i = P - 1 - k
+    const banks = masks#[i*B..+B]
+    const row   = sets#[i*S..+S]
+    const age   = ages#[i*A..+A]
+    for j in 0..<P {
+      if i != j and valid#[i] != 0 and valid#[j] != 0 and row != sets#[j*S..+S] and (banks & masks#[j*B..+B]) != 0 {
+        clash#[i] = 1
+      }
+    }
+    // Fold from the last port so ties select the lower port number.
+    // The high bit is the wrap flag for circular load queue indices.
+    const later = age#[A - 1] ^ prior#[A - 1] ^ U1(age#[0..<(A - 1)] > prior#[0..<(A - 1)])
+    if clash#[i] != 0 and (!found or later == 0) {
+      older = 1 << i
+      prior = age
+      found = true
+    }
+    collision#[i] = valid#[i] & lineValid & U1(row != lineSet and (banks & lineMask) != 0)
+  }
+  conflict = clash ^ older
+  retry    = conflict | collision
+}

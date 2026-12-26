@@ -2,6 +2,58 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Copy, store drains and D-cache bank arbitration
+
+[The new run](store-drain.csv) matches all 10,034 retirement PCs across
+14 binaries, including the checked signatures and breakpoints. LiveHD
+ran the wide core against saved XiangShan DefaultConfig Verilator traces
+after a byte-for-byte comparison of the binaries. Spans include both
+endpoint retirements and exclude any subsequent store drain.
+
+| Measurement in cycles | XiangShan | Before | After |
+|---|---:|---:|---:|
+| First load from first retirement | 12 | 12 | 12 |
+| Gap before second load (retirement 11) | 9 | 54 | 18 |
+| Entire copy (165 retirements) | 78 | 104 | 79 |
+| Entire poison (583 retirements) | 497 | 633 | 640 |
+
+At cycle 562 the Pyrope ROB head decoded as a load. The serial port
+had no grant, but its direct bit still requested a store-buffer flush.
+At 565 a store to 0x80000400 missed and blocked a resident read at
+0x80000088. The next load retired at 603. Qualifying just that request
+with the grant moved the load to 567. The previous core allocated five
+entries for four destination lines. The boot regression now requires
+four on the two full-size out-of-order profiles.
+
+The cache also releases banks while an accepted serial miss waits for
+refill. The independent resident load in bankTiming failed on the old
+cache. The close total for copy hides compensating differences. The
+third load (retirement 16) follows a 17-cycle gap in XiangShan and a
+two-cycle gap in Pyrope. Poison regressed by seven cycles. Of the nine
+programs in the preceding run, the other seven spans were unchanged.
+
+[Eight LEC checks](../reference/copy-lec.csv) use logic extracted from
+the generated DeqModule, Sbuffer, MemBlock and BankedDataArray.
+Force-write hysteresis, eviction, state transition, set selection and
+three-port bank arbitration passed full LEC. The joined pressure/state
+controller and the granted and idle flush paths passed through ten
+cycles. IdleDrain produced a counterexample with the old ungated merge.
+The merge assumes quiet inputs on the reference reset edge and maps
+the three flush sources at the register inputs. StoreControl checks
+the state and pressure registers with entry status supplied externally.
+The selector proof uses circular queue indices. The integrated port
+uses ROB distances and one outstanding FIFO store drain. These checks
+leave the request producers, victim choice and miss service timing open.
+
+To repeat, set RTL to the generated DefaultConfig directory, WORK to a
+scratch directory and LHD to the LiveHD executable.
+
+~~~sh
+python3 -B sim2/reference/copy_lec.py "$WORK/lec" --rtl "$RTL" --lhd "$LHD" --budget 40
+"$LHD" sim sim2/bankTiming.prp --workdir "$WORK/banks" --set sim.init_zero=true --set compile.unknown_zero=true
+sim2/ipc/check.sh chaos poison widealu calls nested pattern recurse counter copy dependent hot conflict throughput replay
+~~~
+
 ## Full fetch block and predictor checkpoint
 
 [The frontend run](frontend.csv) compares the integrated wide core in
