@@ -1,3 +1,4 @@
+const u         = import("IntUop")
 const cfg       = import("../../common/pyrope2/XSConfig")
 const access    = import("CsrAccess.CsrAccess")
 const writeback = import("CsrWriteback")
@@ -17,23 +18,26 @@ pub mod SerialIssue<C=cfg.standard>(
   const setup     = C.hasVPU and op == 0x57 and x#[12..+3] == 7
   const dependent = op == 0x57 or op == 7 or op == 39
 
-  // From the previous retirement through drain and issue to CSR.in.
+  // Dispatch and the ordered operand read already cover the first two
+  // cycles for waitForward CSRs. ALU0 sees the request at +6 from the
+  // previous retirement. Other CSRs still use the head-only path.
   reg active:U1:[reset_pin=reset] = 0
   reg issue:U5:[reset_pin=reset]  = 0
   const launch  = valid & (active ^ 1)
   const request = issue#[4]
-  issue = (issue#[0..+4] << 1) | (launch & U1(csr))
+  const offset  = if u.csrWait(x) { 2 } else { 0 }
+  issue = (issue#[0..+4] << 1) | ((launch & U1(csr)) << offset)
   const reply = access(clock, reset, valid=request, external=0, arrived=0, killed=0, ready=1)
   const position:writeback.Position<C> = (flag=0, former=0, row=slot#[0..<C.robBits])
   const wb = writeback.CsrWriteback<C>(clock, reset, position, boundary=position, valid=reply.reply, flush=0, inclusive=0, xret=0)
-  // Writeback to ROB completion. A mode change must also complete the
-  // flush handshake before retirement can restart the fetch pipeline.
-  reg completion:U4:[reset_pin=reset] = 0
-  reg drain:U4:[reset_pin=reset]      = 0
-  const complete = completion#[3]
-  const flushed  = drain#[3]
-  completion = (completion#[0..+3] << 1) | wb.done
-  drain      = (drain#[0..+3] << 1) | (complete & change)
+  // NewCSR responds four cycles after issue. The ROB can commit two
+  // cycles later. A mode change adds the flush/redirect handshake.
+  reg completion:U2:[reset_pin=reset] = 0
+  reg drain:U6:[reset_pin=reset]      = 0
+  const complete = completion#[1]
+  const flushed  = drain#[5]
+  completion = (completion#[0] << 1) | wb.done
+  drain      = (drain#[0..+5] << 1) | (complete & change)
   const responded = if change != 0 { flushed } else { complete }
 
   // VSET issues on the integer side. Wakeup crosses into vector issue

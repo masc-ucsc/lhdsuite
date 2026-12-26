@@ -120,8 +120,10 @@ pub mod IntBackend<C=cfg.standard>(
   fpFlags = flt.flags
   // OP-V consumes registers only. Let it overlap committed store drains.
   // Vector loads use the forwarding ports and can also overlap a drain.
-  const vec      = u.vectorMemory(x=ring.ordered.op.inst.x) or opcode == 0x57
-  const canOrder = drained != 0 or vec
+  const vec = u.vectorMemory(x=ring.ordered.op.inst.x) or opcode == 0x57
+  // FP CSR accesses need completed arithmetic, not a store buffer fence.
+  const needsDrain = !st and !vec and !u.fpCsr(x=ring.ordered.op.inst.x)
+  const canOrder   = drained != 0 or !needsDrain
   wire fpData:Unsigned(bits=C.storePipes) = nil
   mut granted:Unsigned(bits=C.storePipes) = 0
   mut storeValues                         = dp.storeValues
@@ -235,21 +237,73 @@ pub mod IntBackend<C=cfg.standard>(
   const queues = scheduler<C>(clock, reset, ops, fire, busy=dp.busy, granted=dp.granted, block=dp.block, reserve=dp.reserve, flush=ring.flush)
   // CtrlBlock.renamePipeDispatch holds a complete renamed group until
   // all destination queues can accept it. Replay and redirect discard it.
-  mut dispatch:[C.renameWidth]u.Op<C> = nil
   reg pending:Unsigned(bits=C.renameWidth):[reset_pin=reset] = 0
-  const space   = ring.space & flt.accept & queues.accept & sq.space & lq.space
+  // Dispatch.waitForward admits a CSR write only into an empty ROB.
+  // Rob.hasBlockBackward holds younger operations until it drains again.
+  reg blocking:U1:[reset_pin=reset] = 0
+  mut dispatch:[C.renameWidth]u.Op<C> = nil
+  reg serializing:U1:[reset_pin=reset] = 0
+  const allowed = blocking == 0 and (serializing == 0 or ring.occupancy == 0)
+  const space   = ring.space & flt.accept & queues.accept & sq.space & lq.space & U1(allowed)
   const advance = U1(pending == 0 or space != 0)
   const issue   = if space != 0 and ring.flush == 0 { pending } else { 0 }
   mut count:Unsigned(bits=std.clog2(C.renameWidth + 1)) = 0
   for i in 0..<C.renameWidth {
     count += issue#[i]
   }
-  const rat = rename<C>(clock, reset, inst, valid, mapped, arch=ring.arch, tail=(ring.tail + count)%C.opSlots, flush=ring.flush, space=advance)
+  // Split the group before RAT reads so lane numbers in the SSIT and
+  // free list still agree. Keep the unconsumed suffix in the IBuffer.
+  comptime const w = C.renameWidth
+  reg skip:Unsigned(bits=std.clog2(w)):[reset_pin=reset] = 0
+  mut batch:[w]u.Inst                      = nil
+  mut take:Unsigned(bits=w)                = 0
+  mut used:Unsigned(bits=std.clog2(w + 1)) = 0
+  mut stop                                 = false
+  for i in 0..<w {
+    batch[i] = inst[(skip + i)%w]
+    const wait = u.csrWait(x=batch[i].x)
+    if !stop and (valid >> skip)#[i] != 0 {
+      if i == 0 or !wait {
+        take#[i] = 1
+        used     += 1
+      }
+      stop = if i == 0 { u.csrWrite(x=batch[i].x) } else { wait }
+    }
+  }
+  const done = take == (valid >> skip)
+  const rat  = rename<C>(
+    clock,
+    reset,
+    inst=batch,
+    valid=take,
+    mapped,
+    arch=ring.arch,
+    tail=(ring.tail + count)%C.opSlots,
+    flush=ring.flush,
+    space=advance,
+  )
   for i in 0..<C.renameWidth {
     reg lane:u.Op<C> = nil
     dispatch[i] = lane
     if advance != 0 and ring.flush == 0 {
       lane = rat.ops[i]
+    }
+  }
+  if ring.flush != 0 {
+    skip        = 0
+    blocking    = 0
+    serializing = 0
+  } else {
+    if rat.accept != 0 {
+      skip = if done { 0 } else { (skip + used)%w }
+    }
+    if issue != 0 and u.csrWrite(x=dispatch[0].inst.x) {
+      blocking = 1
+    } elif ring.occupancy == 0 {
+      blocking = 0
+    }
+    if advance != 0 {
+      serializing = rat.fire#[0] & U1(u.csrWait(x=rat.ops[0].inst.x))
     }
   }
   fire       = issue
@@ -262,15 +316,15 @@ pub mod IntBackend<C=cfg.standard>(
   }
   if rat.accept != 0 {
     for i in 0..<C.decodeWidth {
-      decode[i] = order.folded<C>(pc=inst[i].pc)
+      decode[i] = order.folded<C>(pc=batch[i].pc)
     }
   }
   grant      = queues.issue
   renamed    = rat.fire#[0]
-  accept     = rat.accept
+  accept     = rat.accept & U1(done)
   enable     = rat.fire
   arch       = ring.arch
-  drainAll   = U1(ring.ordered.valid != 0 and !st and !vec)
+  drainAll   = U1(ring.ordered.valid != 0 and needsDrain)
   ordered    = (
     op=ring.ordered.op,
     valid=U1(ring.ordered.valid != 0 and ((st and sq.headReady != 0) or (!st and canOrder and dp.orderedReady != 0))),

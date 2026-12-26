@@ -1,3 +1,4 @@
+const ports  = import("FpPorts")
 const cfg    = import("../../common/pyrope2/XSConfig")
 const u      = import("IntUop")
 const fp     = import("Floating")
@@ -7,6 +8,94 @@ pub type Tag<C>        = Unsigned(bits=C.fpBits)
 pub type Job<C>        = (slot:u.Index<C>, inst:U32, dst:u.Tag<C>, a:Tag<C>, b:Tag<C>, c:Tag<C>, d:Tag<C>, ticket:Unsigned(bits=C.opBits + 1))
 pub type Packet<C>     = (op:Job<C>, valid:U1)
 pub type Completion<C> = (slot:u.Index<C>, dst:u.Tag<C>, d:Tag<C>, toX:U1, valid:U1, data:U64, flags:U5, trap:U1, inst:U32)
+
+// Queue selection is independent of the execution datapath. Keep the
+// port reservations visible so the issue boundary can be checked alone.
+pub mod Queue<C=cfg.standard, integer=false>(
+  accept:U1,
+  block:U1,
+  blockDiv:U1,
+  busy:Unsigned(bits=C.fpPregs),
+  clock:Clock,
+  enq:[2]Packet<C>,
+  flush:U1,
+  head:u.Index<C>,
+  late:Unsigned(bits=C.fpPregs),
+  reserved:U12,
+  reset:Reset,
+  retired:Unsigned(bits=C.opBits + 1),
+  sampled:Unsigned(bits=C.fpPregs),
+) -> (pick:Packet<C>@[], used:Unsigned(bits=std.clog2(C.fpEntries + 1))@[], room:U2@[]) {
+  comptime const N = C.fpEntries
+  reg queue:[N]Job<C>                         = nil
+  reg live:Unsigned(bits=N):[reset_pin=reset] = 0
+  // FltIssueQueue retains a selected entry through IS0, IS1 and
+  // EX0 success. Track both enqueue slots by their row masks. Transfer
+  // ownership to the fast array without copying a packet between rows.
+  reg issued:Unsigned(bits=3*N):[reset_pin=reset]  = 0
+  reg ingress:Unsigned(bits=2*N):[reset_pin=reset] = 0
+  const incoming  = U1(ingress#[0..+N] != 0) + U1(ingress#[N..+N] != 0)
+  const executing = issued#[0..+N] | issued#[N..+N] | issued#[2*N..+N]
+  mut count:Unsigned(bits=std.clog2(N + 1)) = 0
+  mut best:Unsigned(bits=C.opBits + 1)      = C.opSlots
+  mut index:Unsigned(bits=std.clog2(N))     = 0
+  for i in 0..<N {
+    const q        = queue[i]
+    const t        = timing.decode(inst=q.inst)
+    const conflict = block != 0 or reserved#[t.delay + 4] != 0
+    const ready    = if integer {
+      sampled#[q.d] != 0
+    } else {
+      (t.fromX or busy#[q.a] == 0) and (!t.useB or busy#[q.b] == 0) and (!t.fused or late#[q.c] == 0)
+    }
+    const age      = (q.slot + C.opSlots - head%C.opSlots)%C.opSlots
+    const before   = (retired + 2*C.opSlots - q.ticket%(2*C.opSlots))%(2*C.opSlots) < C.opSlots
+    if live#[i] != 0 and executing#[i] == 0 and ready and before and (if t.slow { blockDiv == 0 } else { !conflict }) and age < best {
+      best  = age#[0..+C.opBits]
+      index = i
+    }
+    count += live#[i]
+  }
+  used = count
+  const available = if count == N { 0 } elif count + 1 == N { 1 } else { 2 }
+  room = if integer or N < 4 or count + 4 <= N + incoming { available } else { 0 }
+  mut free = live ^ ((1 << N) - 1)
+  mut next = live
+  const selected = queue[index%N]
+  const issue    = best < C.opSlots and accept != 0
+  pick = (op=selected, valid=U1(issue))
+  if integer {
+    if issue {
+      next#[index] = 0
+    }
+  } else {
+    next &= ~issued#[2*N..+N]
+    const selectedMask:Unsigned(bits=N) = U1(issue) << index
+    issued = if flush != 0 { 0 } else { (issued#[0..+2*N] << N) | selectedMask }
+  }
+  mut held:Unsigned(bits=2*N) = 0
+  for j in 0..<2 {
+    // EnqPolicy gives the second slot the second free fast entry.
+    if !integer and N >= 4 and count + 3 + j > N + incoming {
+      held#[j*N..+N] = ingress#[j*N..+N] & next
+    }
+    const first = free & (-free)#[0..<N]
+    mut place:Unsigned(bits=std.clog2(N)) = 0
+    for i in 0..<N {
+      if first#[i] != 0 {
+        place = i
+      }
+    }
+    if enq[j].valid != 0 {
+      held#[j*N..+N] = first
+      queue[place%N] = enq[j].op
+      free           ^= first
+      next           |= first
+    }
+  }
+  ingress = if flush != 0 or integer { 0 } else { held }
+  live    = if flush != 0 { 0 } else { next }
+}
 
 // IS0 selects the oldest ready operation. IS1 reads the file and EX0
 // consumes the forwarded operands. Reserve the return port at selection,
@@ -36,16 +125,13 @@ pub mod FpLane<C=cfg.standard, divider=false, integer=false, convert=false>(
   result:Completion<C>@[],
   forward:Completion<C>@[],
 ) {
-  comptime const N = C.fpEntries
-  reg queue:[N]Job<C>                         = nil
-  reg live:Unsigned(bits=N):[reset_pin=reset] = 0
-  reg s1:Job<C>                               = nil
-  reg s2:Job<C>                               = nil
-  reg active:U2:[reset_pin=reset]             = 0
-  reg stages:[3]Completion<C>                 = nil
-  reg pending:U3:[reset_pin=reset]            = 0
-  reg remaining:U5:[reset_pin=reset]          = 0
-  reg slow:Completion<C>                      = nil
+  reg s1:Job<C>                      = nil
+  reg s2:Job<C>                      = nil
+  reg active:U2:[reset_pin=reset]    = 0
+  reg stages:[3]Completion<C>        = nil
+  reg pending:U3:[reset_pin=reset]   = 0
+  reg remaining:U5:[reset_pin=reset] = 0
+  reg slow:Completion<C>             = nil
   const returning = divider and remaining == 1 and pending#[0] == 0
   mut out = if returning { slow } else { stages[0] }
   out.valid     = U1(returning or pending#[0] != 0)
@@ -63,52 +149,48 @@ pub mod FpLane<C=cfg.standard, divider=false, integer=false, convert=false>(
   early[1]     = (op=s2, valid=active#[1] & U1(run and two.delay == 3 and !two.toX))
   future       = stages[2]
   future.valid = pending#[2]
-  const holding = remaining != 0 or (active#[0] != 0 and one.slow) or (active#[1] != 0 and two.slow)
-  mut count:Unsigned(bits=std.clog2(N + 1)) = 0
-  mut best:Unsigned(bits=C.opBits + 1)      = C.opSlots
-  mut index:Unsigned(bits=std.clog2(N))     = 0
-  for i in 0..<N {
-    const q        = queue[i]
-    const t        = timing.decode(inst=q.inst)
-    const conflict = (active#[0] != 0 and one.delay == t.delay + 1) or (active#[1] != 0 and two.delay == t.delay + 2)
-    const ready    = if integer {
-      sampled#[q.d] != 0
-    } else {
-      (t.fromX or busy#[q.a] == 0) and (!t.useB or busy#[q.b] == 0) and (!t.fused or late#[q.c] == 0)
-    }
-    const age      = (q.slot + C.opSlots - head%C.opSlots)%C.opSlots
-    const before   = (retired + 2*C.opSlots - q.ticket%(2*C.opSlots))%(2*C.opSlots) < C.opSlots
-    if live#[i] != 0 and ready and before and (if t.slow { !holding } else { !conflict }) and age < best {
-      best  = age#[0..+C.opBits]
-      index = i
-    }
-    count += live#[i]
-  }
-  used = count
-  room = if count == N { 0 } elif count + 1 == N { 1 } else { 2 }
-  mut free = live ^ ((1 << N) - 1)
-  mut next = live
-  const selected = queue[index%N]
-  const issue    = best < C.opSlots and run
-  launched = U1(issue)
-  if issue {
-    next#[index] = 0
-  }
-  for j in 0..<2 {
-    const first = free & (-free)#[0..<N]
-    mut place:Unsigned(bits=std.clog2(N)) = 0
-    for i in 0..<N {
-      if first#[i] != 0 {
-        place = i
-      }
-    }
-    if enq[j].valid != 0 {
-      queue[place%N] = enq[j].op
-      free           ^= first
-      next           |= first
-    }
-  }
-  live = if flush != 0 { 0 } else { next }
+  // Capture the issue decision in the same cycle as its reservation.
+  // A stall freezes the table and the associated result stages together.
+  wire book:U1  = nil
+  wire start:U1 = nil
+  wire slot:U4  = nil
+  const startSlow = active#[1] != 0 and two.slow
+  const latency   = if divider { timing.divide(a=values[0], b=values[1], inst=s2.inst) } else { 0 }
+  const table     = ports.Reservations<divider=divider>(
+    clock,
+    reset,
+    advance=accept,
+    clear=flush,
+    issue=book,
+    slot,
+    start,
+    resolved=U1(startSlow),
+    delay=(latency + 1)#[0..+5],
+  )
+  const q         = Queue<C=C, integer=integer>(
+    accept,
+    block=table.block,
+    blockDiv=table.blockDiv | U1(remaining != 0),
+    busy,
+    clock,
+    enq,
+    flush,
+    head,
+    late,
+    reserved=table.busy,
+    reset,
+    retired,
+    sampled,
+  )
+  const selected  = q.pick.op
+  const issue     = q.pick.valid != 0
+  const t         = timing.decode(inst=selected.inst)
+  book     = U1(issue and !t.slow)
+  start    = U1(issue and t.slow)
+  slot     = t.delay + 3
+  launched = q.pick.valid
+  used     = q.used
+  room     = q.room
   // I2F has already passed through the integer scheduler and register
   // read. Launch it directly when ALU2 supplies its operand.
   const execute = if integer { selected } else { s2 }
@@ -144,7 +226,6 @@ pub mod FpLane<C=cfg.standard, divider=false, integer=false, convert=false>(
     following[pos] = done
     mask#[pos]     = 1
   }
-  const startSlow = active#[1] != 0 and two.slow
   if flush != 0 {
     active    = 0
     pending   = 0
@@ -158,7 +239,7 @@ pub mod FpLane<C=cfg.standard, divider=false, integer=false, convert=false>(
     if divider {
       if startSlow {
         slow      = done
-        remaining = timing.divide(a=values[0], b=values[1], inst=done.inst)
+        remaining = latency
       } elif remaining > 1 or returning {
         remaining = (remaining - 1)#[0..+5]
       }

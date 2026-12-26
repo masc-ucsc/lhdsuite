@@ -1,0 +1,107 @@
+// WBArbiter_3 raises the priority of a starved producer. The threshold
+// is sampled before updating the counters, including on idle cycles.
+pub mod Arbiter(clock:Clock, request:U2, reset:Reset) -> (ready:U2@[], valid:U1@[]) {
+  reg promote:U2:[reset_pin=reset] = 0
+  const high       = request & promote
+  const contenders = if high != 0 { high } else { request }
+  const winner     = contenders & (-contenders)#[0..+2]
+  ready = (request ^ 3) | winner
+  valid = U1(winner != 0)
+  mut priority:U2 = 0
+  for i in 0..<2 {
+    reg denied:U3:[reset_pin=reset] = 0
+    priority#[i] = U1(denied >= 6)
+    if request#[i] != 0 {
+      if winner#[i] == 0 {
+        denied = if denied >= 6 { 7 } else { (denied + 2)#[0..+3] }
+      } elif denied != 0 {
+        denied = (denied - 1)#[0..+3]
+      }
+    }
+  }
+  promote = priority
+}
+
+// WbFuBusyTable. A fixed operation books latency+3 at IS0. The next
+// select tests latency+4. An iterative operation blocks new reservations
+// until its latency is known, then occupies one future writeback slot.
+pub mod Reservations<divider=true>(
+  advance:U1,
+  clear:U1,
+  clock:Clock,
+  delay:U5,
+  issue:U1,
+  reset:Reset,
+  resolved:U1,
+  slot:U4,
+  start:U1,
+) -> (block:U1@[], blockDiv:U1@[], busy:U12@[]) {
+  reg fixed:U12:[reset_pin=reset]    = 0
+  reg variable:U36:[reset_pin=reset] = 0
+  reg hold:U1:[reset_pin=reset]      = 0
+  busy     = fixed | variable#[0..+12]
+  block    = hold
+  blockDiv = U1(hold != 0 or variable >> 4 != 0)
+  if clear != 0 {
+    fixed    = 0
+    variable = 0
+    hold     = 0
+  } elif advance != 0 {
+    fixed = (fixed >> 1) | (issue << slot)#[0..+12]
+    if divider {
+      variable = (variable >> 1) | (resolved << delay)
+      hold     = start | (hold & (resolved ^ 1))
+    }
+  }
+}
+
+// One register per physical write port. Inputs 0..P-1 are FEX and LDU.
+// The two extra inputs share the first and last ports respectively.
+// Upstream arbiters guarantee one hot enables on each shared port.
+pub mod Writeback<P=7, T=8>(
+  clock:Clock,
+  data:Unsigned(bits=(P + 2)*64),
+  enable:Unsigned(bits=P + 2),
+  reset:Reset,
+  tags:Unsigned(bits=(P + 2)*T),
+) -> (address:Unsigned(bits=P*T)@[], now:Unsigned(bits=P*64)@[], prior:Unsigned(bits=P*64)@[], wen:Unsigned(bits=P)@[]) {
+  for i in 0..<P {
+    reg live:U1:[reset_pin=reset] = 0
+    reg tag:Unsigned(bits=T)      = nil
+    reg word:U64                  = nil
+    mut hit   = enable#[i]
+    mut value = data#[i*64..+64]
+    mut dst   = tags#[i*T..+T]
+    if i == 0 or i == P - 1 {
+      comptime const j = if i == 0 { P } else { P + 1 }
+      dst   = (if hit != 0 { dst } else { 0 }) | (if enable#[j] != 0 { tags#[j*T..+T] } else { 0 })
+      value = (if hit != 0 { value } else { 0 }) | (if enable#[j] != 0 { data#[j*64..+64] } else { 0 })
+      hit   |= enable#[j]
+    }
+    wen#[i]           = live
+    address#[i*T..+T] = tag
+    prior#[i*64..+64] = word
+    now#[i*64..+64]   = value
+    live              = hit
+    if hit != 0 {
+      word = value
+      tag  = dst
+    }
+  }
+}
+
+// FltBypassNetwork. Delay zero selects this cycle's return. Delay one
+// selects the registered return. Older writes have reached the file.
+pub comb source<P=7>(
+  delay:U2,
+  index:Unsigned(bits=std.clog2(P) + 1),
+  now:Unsigned(bits=P*64),
+  prior:Unsigned(bits=P*64),
+  read:U1,
+  value:U64,
+) -> (data:U64) {
+  comptime const bits = std.clog2(P)
+  const port = if index#[0..+bits] < P { index#[0..+bits] } else { 0 }
+  const bus  = if delay == 0 { now } else { prior }
+  data = if read == 0 or delay >= 2 { value } else { (bus >> (port*64))#[0..+64] }
+}

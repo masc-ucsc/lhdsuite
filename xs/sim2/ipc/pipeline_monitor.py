@@ -26,8 +26,8 @@ def instrument(directory):
     edit(backend, '  fire       = issue', '''  cassert(C.renameWidth == 8 and C.decodeWidth == 8 and C.opSlots == 1280)
   mut lanes:U1960 = ring.head << 1944
   for j in 0..<8 {
-    if valid#[j] != 0 and rat.accept != 0 {
-      lanes |= ((inst[j].pc << 1) | 1) << (81*j)
+    if take#[j] != 0 and rat.accept != 0 {
+      lanes |= ((batch[j].pc << 1) | 1) << (81*j)
     }
     if rat.fire#[j] != 0 {
       lanes |= ((rat.ops[j].slot << 65) | (rat.ops[j].inst.pc << 1) | 1) << (81*(8+j))

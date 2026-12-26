@@ -1,7 +1,8 @@
-const cfg    = import("../../common/pyrope2/XSConfig")
-const u      = import("IntUop")
-const lane   = import("FpLane")
-const timing = import("FpTiming")
+const datapath = import("FpPorts")
+const cfg      = import("../../common/pyrope2/XSConfig")
+const u        = import("IntUop")
+const lane     = import("FpLane")
+const timing   = import("FpTiming")
 
 // A ring of free tags retains speculative allocations until retirement
 // returns their predecessors. At recovery, all remaining entries are free,
@@ -179,13 +180,16 @@ pub mod FpBackend<C=cfg.standard>(
     }
   }
   // I2F has its own pipeline but shares FEX0's physical write port.
-  const run   = U1(returns[0].valid == 0 or returns[0].toX == 0 or grant != 0 or returns[0].dst == 0)
-  const share = U1(returns[0].valid == 0 or returns[0].toX != 0)
+  const intReady = U1(returns[0].valid == 0 or returns[0].toX == 0 or grant != 0 or returns[0].dst == 0)
+  const direct   = U1(returns[0].valid != 0 and returns[0].toX == 0 and returns[0].trap == 0)
+  const crossing = U1(returns[K].valid != 0 and returns[K].trap == 0)
+  const arb      = datapath.Arbiter(clock, reset, request=direct | (crossing << 1))
+  const run      = intReady & arb.ready#[0]
   mut completed:Unsigned(bits=C.fpPregs) = 0
   mut allow:Unsigned(bits=K + 1)         = 0
   for i in 0..<(K + 1) {
     const r = returns[i]
-    allow#[i] = if i == K { run & share } else { run }
+    allow#[i] = if i == K { arb.ready#[1] } else { run }
     const valid = r.valid & allow#[i]
     wb[i] = (slot=r.slot, dst=r.dst, valid=valid, value=r.data, next=0, redirect=0, taken=0, trap=r.trap, cause=2, tval=r.inst)
     if i == 0 {
@@ -235,52 +239,79 @@ pub mod FpBackend<C=cfg.standard>(
   }
   held = if flush != 0 { 0 } else { captured }
 
-  // STD0 and STD1 share the file with the arithmetic units. Read after
-  // the grant edge so same-cycle writeback reaches the data queue.
-  for i in 0..<C.storePipes {
-    reg address:lane.Tag<C> = nil
-    const tag = allocated[stores[i].slot%C.opSlots]
-    storeGrant#[i] = U1(waiting#[tag] == 0)
-    store[i]       = file[address]
-    address        = tag
-  }
-  // The low three file ports of each lane serve A, B and the late
-  // addend. The addend can use the following cycle's return as well.
-  mut words:Unsigned(bits=192*(K + 1)) = nil
-  for i in 0..<K {
-    for j in 0..<3 {
-      const tag = if j == 0 { reads[i].a } elif j == 1 { reads[i].b } else { reads[i].c }
-      mut data = file[tag]
-      for k in 0..<(K + 1) {
-        const r = returns[k]
-        const b = bypass[k]
-        if r.valid != 0 and r.toX == 0 and r.d == tag {
-          data = r.data
-        }
-        if (j == 2 or k == K) and b.valid != 0 and b.toX == 0 and b.d == tag {
-          data = b.data
-        }
-      }
-      words#[(3*i + j)*64..+64] = data
-    }
-  }
-  words#[K*192..+64] = operand
-  values             = words
-  for i in 0..<(K + 1) {
+  // The registered writeback drives the physical file. FEX0 and I2F
+  // arrive at the same port after arbitration. The second shared input
+  // is reserved for the vector unit.
+  comptime const P = K + C.loads
+  comptime const T = C.fpBits
+  mut enable:Unsigned(bits=P + 2)              = 0
+  mut destinationsBus:Unsigned(bits=(P + 2)*T) = 0
+  mut data:Unsigned(bits=(P + 2)*64)           = 0
+  for i in 0..=K {
+    comptime const port = if i == K { P } else { i }
     const r = returns[i]
     if allow#[i] != 0 and r.valid != 0 {
       exceptions[r.slot%C.opSlots] = r.flags
     }
-    if i < K {
-      const write = if i == 0 and share != 0 { returns[K] } else { r }
-      if run != 0 and write.valid != 0 and write.toX == 0 and write.trap == 0 {
-        file[write.d] = write.data
-      }
-    }
+    enable#[port]                = U1(allow#[i] != 0 and r.valid != 0 and r.toX == 0 and r.trap == 0)
+    destinationsBus#[port*T..+T] = r.d
+    data#[port*64..+64]          = r.data
   }
   for i in 0..<C.loads {
-    if ldValid#[i] != 0 {
-      file[destinations[i]] = if i == 0 and load { serial.value } else { loads[i].value }
+    enable#[K + i]                  = ldValid#[i]
+    destinationsBus#[(K + i)*T..+T] = destinations[i]
+    data#[(K + i)*64..+64]          = if i == 0 and load { serial.value } else { loads[i].value }
+  }
+  const bus = datapath.Writeback<P=P, T=T>(clock, reset, enable, tags=destinationsBus, data)
+  // STD reads the registered port on the cycle it updates the file.
+  for i in 0..<C.storePipes {
+    reg address:lane.Tag<C> = nil
+    const tag = allocated[stores[i].slot%C.opSlots]
+    storeGrant#[i] = U1(waiting#[tag] == 0)
+    mut word = file[address]
+    for k in 0..<P {
+      if bus.wen#[k] != 0 and bus.address#[k*T..+T] == address {
+        word = bus.prior#[k*64..+64]
+      }
+    }
+    store[i] = word
+    address  = tag
+  }
+  mut words:Unsigned(bits=192*(K + 1)) = nil
+  for i in 0..<K {
+    for j in 0..<3 {
+      const tag = if j == 0 { reads[i].a } elif j == 1 { reads[i].b } else { reads[i].c }
+      mut delay:U2                               = 2
+      mut source:Unsigned(bits=std.clog2(P) + 1) = 0
+      for k in 0..<P {
+        if bus.wen#[k] != 0 and bus.address#[k*T..+T] == tag {
+          source = k
+          delay  = 1
+        }
+      }
+      for k in 0..=P {
+        if enable#[k] != 0 and destinationsBus#[k*T..+T] == tag {
+          source = if k == P { 0 } else { k }
+          delay  = 0
+        }
+      }
+      mut value = datapath.source<P=P>(read=1, index=source, delay, value=file[tag], now=bus.now, prior=bus.prior)
+      // The fused addend is consumed one stage later. A stalled I2F
+      // result can also be held at the penultimate stage.
+      for k in 0..=K {
+        const b = bypass[k]
+        if (j == 2 or k == K) and b.valid != 0 and b.toX == 0 and b.d == tag {
+          value = b.data
+        }
+      }
+      words#[(3*i + j)*64..+64] = value
+    }
+  }
+  words#[K*192..+64] = operand
+  values             = words
+  for i in 0..<P {
+    if bus.wen#[i] != 0 {
+      file[bus.address#[i*T..+T]] = bus.prior#[i*64..+64]
     }
   }
   // Route two enqueues per block, balancing general operations by occupancy.
