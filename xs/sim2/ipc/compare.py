@@ -216,12 +216,12 @@ def compare(work, name, log):
     if not ref or ref[0][1] != BASE:
         raise ValueError('missing entry instruction')
     with (work / f'{name}.events.csv').open('w') as out:
-        timeline = csv.writer(out)
+        timeline = csv.writer(out, lineterminator='\n')
         timeline.writerow(['design', 'cycle', 'since_entry', 'next_retirement', 'event'])
         xs_notes = annotate(ref, reference_events(trace), timeline, 'xs')
         port_notes = annotate(port, port_events(events), timeline, 'port')
     with (work / f'{name}.csv').open('w') as out:
-        rows = csv.writer(out)
+        rows = csv.writer(out, lineterminator='\n')
         rows.writerow(['retirement', 'pc', 'xs_cycle', 'port_cycle', 'xs_gap', 'port_gap',
                        'xs_events', 'port_events'])
         for i, (a, b) in enumerate(zip(ref, port)):
