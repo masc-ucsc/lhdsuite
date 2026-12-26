@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+from collections import Counter
 from pathlib import Path
 
 import pipeline_trace as pipe
@@ -30,7 +31,7 @@ def compare(rows, units, paths):
         if index + 1 == len(rows) or not unit["xs_unit"].startswith("BJU"):
             continue
         successor = rows[index + 1]
-        info = dict(instruction=index + 1, pc=row["pc"], successor=successor["pc"])
+        info = {"instruction": index + 1, "pc": row["pc"], "successor": successor["pc"]}
         for side in ("xs", "port"):
             tick = row[side + "_decode_tick"]
             live = successor[side + "_decode_tick"]
@@ -63,6 +64,10 @@ def main():
     paired = [r for r in rows if r["xs_first"] and r["port_first"]]
     different = [r for r in paired if r["xs_first"] != r["port_first"]]
     print(len(rows), "branches,", len(paired), "paired observations,", len(different), "different successors")
+    totals = Counter(r["pc"] for r in paired)
+    mismatches = Counter(r["pc"] for r in different)
+    for pc, total in sorted(totals.items()):
+        print(f"{pc}  {mismatches[pc]}/{total} different first decoded successors")
     for r in different[:3]:
         print(r)
 
