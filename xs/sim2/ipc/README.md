@@ -32,6 +32,16 @@ The final span is shorter. The difference accumulates in both directions,
 with the largest retirement gap changes at instructions 1,760 and
 1,785 at 0x80000038. The mismatch with stock grew from 32 to 92 cycles.
 
+The first provisional redirect and flush are unchanged at cycles 5 and
+9 relative to first retirement. The next decode pulse after that flush
+moves from 13 to 14. The provisional redirect and flush before
+retirement 17 then move from 22 and 26 to 23 and 27. Over the full trace,
+`provisional` events fall from 197 to 190 and `flush` events from 158
+to 154, while `fetchRedirect` events rise from 242 to 283. These event
+counts include speculative activity. To trace the changing control flow,
+compare predictor updates around retirement 69 where the new trace has
+a fetch redirect at cycle 107.
+
 ## Connected ROB recovery and load replay
 
 [Pipeline spans](connected-pipeline.csv) and [execution differences](connected-execute.csv)
