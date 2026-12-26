@@ -1,0 +1,41 @@
+"""Regression checks for dynamic timing comparisons and firmware alignment."""
+
+import unittest
+
+from instruction_timing import changes
+from pipeline_monitor import boot_slot
+
+
+def row(number, shifts):
+    result = {"instruction": str(number), "pc": "0x80000018"}
+    for stage, shift in zip(("decode", "rename", "dispatch", "execute", "retire"), shifts, strict=True):
+        result["xs_" + stage] = "100"
+        result["port_" + stage] = str(100 + shift) if shift is not None else ""
+    return result
+
+
+class Timing(unittest.TestCase):
+    def test_inherited_delay_and_missing_execution(self):
+        a, b, c = changes([row(1, [0] * 5), row(2, [2] * 5), row(3, [2, 2, 2, None, 1])])
+        self.assertIsNone(a["retire_gap"])
+        self.assertEqual(b["decode_gap"], 2)
+        self.assertEqual(b["dispatch_to_execute"], 0)
+        self.assertEqual(b["execute_to_retire"], 0)
+        self.assertIsNone(c["dispatch_to_execute"])
+        self.assertIsNone(c["execute_to_retire"])
+        self.assertEqual(c["retire_gap"], -1)
+
+    def test_new_delay_canceled_by_commit(self):
+        (r,) = changes([row(1, [0, 0, 0, -1, 0])])
+        self.assertEqual(r["dispatch_to_execute"], -1)
+        self.assertEqual(r["execute_to_retire"], 1)
+
+    def test_boot_only(self):
+        log = "RETIRE 4 0 3\nRETIRE 5 2 1\nPIPE 10 E 0 80000000 3 0\nRETIRE 20 3 7\n"
+        self.assertEqual(boot_slot(log), 3)
+        with self.assertRaises(ValueError):
+            boot_slot(log.replace("5 2 1", "5 3 1"))
+        with self.assertRaises(ValueError):
+            boot_slot(log.replace("80000000 3", "80000000 4"))
+        with self.assertRaises(ValueError):
+            boot_slot(log.replace("4 0 3", "4 0 5"))

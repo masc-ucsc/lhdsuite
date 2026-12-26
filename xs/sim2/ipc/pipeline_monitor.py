@@ -1,10 +1,44 @@
 """Add decode, rename and dispatch probes to a private prepare.py tree."""
+import argparse
 import re
-import sys
 from pathlib import Path
 
 
-def instrument(directory):
+def boot_slot(log):
+    """Require a drained, contiguous firmware prefix before the guest enqueue."""
+    first = re.search(r"^PIPE (\d+) E 0 80000000 (\d+) 0$", log, re.MULTILINE)
+    if not first:
+        raise ValueError("Missing first guest enqueue")
+    head = 0
+    for tick, start, mask in re.findall(r"^RETIRE (\d+) (\d+) (\d+)$", log[:first.start()], re.MULTILINE):
+        count = int(mask).bit_count()
+        if int(tick) >= int(first[1]) or int(start) != head or int(mask) != (1 << count) - 1:
+            raise ValueError("Unexpected firmware ROB prefix")
+        head = (head + count) % 160
+    if head != int(first[2]):
+        raise ValueError("Guest enqueue does not follow the committed boot prefix")
+    return head
+
+
+def match_boot(root, reference, names):
+    slots = {boot_slot((reference / f"{name}.log").read_text()) for name in names}
+    if len(slots) != 1:
+        raise ValueError(f"Inconsistent firmware ROB slots {slots}")
+    slot = slots.pop()
+    # Only the private simulation copy starts with an advanced empty ROB.
+    # Keep the logical instruction IDs zero-based and change no cycle counts.
+    path = root / "backend/pyrope2/RobEntries.prp"
+    source = path.read_text()
+    for pointer in ("head", "tail"):
+        pattern = rf"^(  reg {pointer}:Unsigned\(bits=C.robBits\):\[reset_pin=reset\]\s*= )0$"
+        source, n = re.subn(pattern, rf"\g<1>{slot}", source, flags=re.MULTILINE)
+        if n != 1:
+            raise ValueError(f"Unexpected {pointer} reset in {path}")
+    path.write_text(source)
+    print(f"Starting the empty physical ROB at firmware slot {slot}")
+
+
+def instrument(directory, reference=None):
     root = Path(directory) / 'xs'
     bundle = 'trace:U2068@[], '
 
@@ -57,6 +91,8 @@ def instrument(directory):
     names = re.findall(r'puts\("EVENT (\w+) ', path.read_text())
     if not names:
         raise ValueError('Expected prepare.py IPC tests')
+    if reference is not None:
+        match_boot(root, reference, names)
     for name in names:
         edit(monitor, f'      if d.flags!=0 {{ puts("EVENT {name} ', '''      for i in 0..<24 {
         const sample = d.trace#[i*81..+81]
@@ -81,4 +117,8 @@ def instrument(directory):
 
 
 if __name__ == '__main__':
-    instrument(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--boot-reference", type=Path, help="match the empty ROB after firmware retirement")
+    args = parser.parse_args()
+    instrument(args.directory, args.boot_reference)

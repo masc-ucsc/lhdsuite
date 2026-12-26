@@ -1,6 +1,7 @@
-const cfg = import("../../common/pyrope2/XSConfig")
-const u   = import("IntUop")
-const iq  = import("IntIssueQueue.IntIssueQueue")
+const rank = import("DispatchRank.rank")
+const cfg  = import("../../common/pyrope2/XSConfig")
+const u    = import("IntUop")
+const iq   = import("IntIssueQueue.IntIssueQueue")
 
 // Integer dispatch. Each block accepts two operations. Branch units share
 // the first queues, multipliers occupy the last queues and DIV uses ALU1.
@@ -24,8 +25,12 @@ pub mod IntScheduler<C=cfg.standard>(
   reg pending:Unsigned(bits=w):[reset_pin=reset] = 0
   reg batch:[w]u.Op<C>                           = nil
   wire ports:[2*banks]u.Issue<C> = nil
-  mut room:[banks]U2                                  = nil
-  mut load:[banks]Unsigned(bits=std.clog2(slots + 1)) = nil
+  mut room:[banks]U2 = nil
+  comptime const bits = std.clog2(slots + 3)
+  mut load:[banks]Unsigned(bits=bits)            = nil
+  mut branchLoad:[C.branches]Unsigned(bits=bits) = nil
+  mut arrivingAlu:[banks]U2                      = 0
+  mut arrivingBju:[C.branches]U2                 = 0
   for i in 0..<banks {
     comptime const depth = if i < C.branches { C.branchEntries } else { C.issueEntries }
     mut pair:[2]u.Issue<C> = nil
@@ -34,8 +39,12 @@ pub mod IntScheduler<C=cfg.standard>(
     reg arrival:[2]u.Op<C>            = nil
     reg arriving:U2:[reset_pin=reset] = 0
     const held = arriving
+    mut branches:U2 = 0
     for j in 0..<2 {
-      pair[j] = (op=arrival[j], valid=held#[j])
+      pair[j]  = (op=arrival[j], valid=held#[j])
+      branches += held#[j] & U1(arrival[j].unit == u.branch and arrival[j].dst == 0)
+    }
+    for j in 0..<2 {
       const transfer = ports[2*i + j]
       arriving#[j] = transfer.valid & (flush ^ 1)
       if transfer.valid != 0 {
@@ -45,31 +54,58 @@ pub mod IntScheduler<C=cfg.standard>(
     const grant = (if i < C.branches { granted#[banks + i%C.branches] << 1 } else { 0 }) | granted#[i]
     const q     = iq<C=C, N=depth>(clock, reset, cut, flush, busy, grant, block=block#[i], reserve=reserve#[i], enq=pair)
     const used  = q.occupancy + held#[0] + held#[1]
-    room[i]  = if used >= depth { 0 } elif used + 1 == depth { 1 } else { 2 }
-    load[i]  = used#[0..+std.clog2(slots + 1)]
-    issue[i] = q.issue[0]
+    room[i] = if used >= depth { 0 } elif used + 1 == depth { 1 } else { 2 }
+    // IQSort uses the previous load sample. IQSortUpdate sees the
+    // two incoming slots before they join the resident entries.
+    reg prior:Unsigned(bits=bits):[reset_pin=reset] = 0
+    load[i]        = prior
+    arrivingAlu[i] = (held#[0] + held#[1] - branches)#[0..+2]
+    prior          = if flush != 0 { 0 } else { (used - q.controls - branches)#[0..+bits] }
+    issue[i]       = q.issue[0]
     if i < C.branches {
+      arrivingBju[i] = branches
+      reg previous:Unsigned(bits=bits):[reset_pin=reset] = 0
+      branchLoad[i]    = previous
+      previous         = if flush != 0 { 0 } else { (q.controls + branches)#[0..+bits] }
       issue[banks + i] = q.issue[1]
     }
   }
+  const alu = rank<B=bits, N=banks>(load, arriving=arrivingAlu)
+  const bju = rank<B=bits, N=C.branches>(load=branchLoad, arriving=arrivingBju)
+  mut mulLoad:[C.muls]Unsigned(bits=bits) = nil
+  mut mulAdd:[C.muls]U2                   = nil
+  for i in 0..<C.muls {
+    mulLoad[i] = load[banks - C.muls + i]
+    mulAdd[i]  = arrivingAlu[banks - C.muls + i]
+  }
+  const mul = rank<B=bits, N=C.muls>(load=mulLoad, arriving=mulAdd)
+  mut arithmetic:Unsigned(bits=std.clog2(w + 1))        = 0
+  mut branches:Unsigned(bits=std.clog2(w + 1))          = 0
+  mut products:Unsigned(bits=std.clog2(w + 1))          = 0
   mut count:[banks]U2                                   = 0
   mut selected:[2*banks]Unsigned(bits=std.clog2(w + 1)) = 0
   mut left                                              = pending
   for j in 0..<w {
     const unit = batch[j].unit
-    mut best:Unsigned(bits=std.clog2(slots + 1) + 1) = slots + 1
-    mut target:Unsigned(bits=std.clog2(banks + 1))   = banks
+    // AUIPC uses the link unit on ALU0. Eliminated moves never
+    // enter the per-function prefix counts (CtrlBlock.renameIn).
+    const link = unit == u.alu and batch[j].inst.x#[0..+7] == 0x17
+    mut target:Unsigned(bits=std.clog2(banks + 1)) = banks
     for i in 0..<banks {
-      const supports    = unit == u.alu
+      const supports = (link and i == 0)
+        or (unit == u.alu and !link and alu.position[i] == arithmetic%banks)
         or (unit == u.i2f and i == 2%banks)
-        or (unit == u.branch and i < C.branches)
-        or (unit == u.multiply and i + C.muls >= banks)
+        or (unit == u.branch and i < C.branches and bju.position[i%C.branches] == branches%C.branches)
+        or (unit == u.multiply and i + C.muls >= banks and mul.position[(i + C.muls - banks%C.muls)%C.muls] == products%C.muls)
         or (unit == u.divide and i == divPort)
-      const utilization = load[i] + count[i]
-      if supports and count[i] < room[i] and utilization < best {
-        best   = utilization
+      if supports and count[i] < room[i] {
         target = i
       }
+    }
+    if pending#[j] != 0 {
+      arithmetic += U1(unit == u.alu and !link)
+      branches   += U1(unit == u.branch)
+      products   += U1(unit == u.multiply)
     }
     if pending#[j] != 0 and target != banks {
       left#[j] = 0
