@@ -50,7 +50,9 @@ if [[ ${RAS:-1} == 0 ]]; then options+=(--no-ras); fi
 if [[ ${ABTB:-1} == 0 ]]; then options+=(--no-abtb); fi
 if [[ ${TAGE:-1} == 0 ]]; then options+=(--no-tage); fi
 python3 -B prepare.py "${options[@]}" "$work" "$@"
-if [[ ${PIPELINE:-0} == 1 ]]; then
+if [[ ${FP_TRACE:-0} == 1 ]]; then
+  python3 -B fp_monitor.py "$work"
+elif [[ ${PIPELINE:-0} == 1 ]]; then
   python3 -B pipeline_monitor.py "$work"
 fi
 # A separately built emulator may have a different DiffTest record layout.

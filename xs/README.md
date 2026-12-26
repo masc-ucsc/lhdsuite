@@ -156,6 +156,36 @@ Adding `--mutate` flips a result bit. LEC refuted `eq.h min.d fromw.s`
 with that control enabled. The register-file check compares the LiveHD
 memory inventory with the generated interface and debug row count.
 
+The [FP control checks](sim2/reference/fp-control.csv) use the same split
+RTL and the queue and [writeback modules](backend/pyrope2/FpPorts.prp)
+instantiated in WideCore. The bypass data mux passed combinational LEC
+for symbolic selects and data. Generating those selects is outside this
+check. The two-producer arbiter and port reservations passed 16 cycles,
+and all seven writeback ports passed six. The test compares current data,
+registered enables and enabled registered data and tags. Replacing the
+arbiter with fixed FEX0 priority produced a counterexample.
+
+All four full-size issue queues exhausted the five-cycle LEC budget.
+A three-cycle retry with six Pyrope entries against the same stock
+RTL also timed out. No more than six operations can arrive in that window.
+[Verilator](sim2/reference/fp-control-sim.csv) compared the valid bit,
+destination, latency, occupancy, ability to accept another pair and
+writeback reservation each cycle. Each queue accepted and issued 8,274
+operations over 32,832 cycles. The 1,024 randomized bursts each allow
+eight enqueue cycles and 24 drain cycles. A final 64-cycle test fills all
+20 entries and continues offering pairs as EX0 releases them.
+Each burst starts empty and covers two enqueue ports,
+ADD/MUL, two independently timed source wakeups and writeback conflicts.
+Execution always succeeds. Issue cancellation, redirects and specialized
+operations remain outside this comparison.
+
+```sh
+python3 -B sim2/reference/fp_control.py "$work/control" --rtl "$rtl" --budget 90
+python3 -B sim2/reference/fp_control.py "$work/small" --rtl "$rtl" --small --budget 90
+python3 -B sim2/reference/fp_control.py "$work/queues" --rtl "$rtl" --sim 1024
+# Negative control, expect refuted-cex and a nonzero exit.
+python3 -B sim2/reference/fp_control.py "$work/static" --rtl "$rtl" --mutate
+```
 
 [BitManip](backend/pyrope2/BitManip.prp) decodes Zba, Zbb and Zbs
 with `hasB`. Separate switches select Zicond, Zimop, carryless multiplication,
@@ -172,11 +202,23 @@ operations, privileged behavior and other extensions remain open.
 `python3 -B programs/assemble.py --qemu` checks the signatures. The
 `fpports` image mixes integer and FP loads and stores. `fpissue` exercises
 repeated renaming, speculative recovery and dependent operations.
-`sim2/ipc/check.sh floating fpissue` compares retirement PCs, signatures
-and breakpoints against stock DefaultConfig. The [FP measurements](sim2/ipc/fp-issue.csv)
-span 165 versus 155 cycles for `floating` and 309 versus 304 for `fpissue`
-from first to last retirement, XiangShan first. The largest gap on
-`floating` is now the first FLD, 36 cycles versus five.
+The [retirement measurements](sim2/ipc/fp-issue.csv) compare stock
+DefaultConfig with WideCore. The two FP images matched retirement PCs,
+signatures and breakpoints. The interval includes both endpoint cycles.
+
+| Program | Instructions | Stock cycles | WideCore cycles |
+|---|---:|---:|---:|
+| floating | 30 | 165 | 173 |
+| fpissue | 353 | 309 | 317 |
+| vmove | 7 | 44 | 47 |
+| s2v | 13 | 75 | 91 |
+
+The vector regressions cover the same status change and store path.
+The reference still asserts an extra 0xff00 outside the eight checked
+bytes in `vmove`. See the [load trace](sim2/ipc/README.md#floating-point-load-replay)
+for the remaining retry discrepancy. On `fpissue`, operation 218 at
+0x80000042 retires after an 18-cycle gap in stock RTL and in the same
+cycle as its predecessor in WideCore. Total spans hide that difference.
 [Earlier measurements](sim2/ipc/scalar-extensions.csv) used the serialized FP path.
 
 For the emitted RTL test, run from xs with the LiveHD source path in LIVEHD.

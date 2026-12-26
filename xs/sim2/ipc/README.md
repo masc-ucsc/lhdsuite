@@ -825,3 +825,46 @@ WideSystem starts from a loaded SRAM, executes 287 counter cycles after
 setup and has a smaller hardware and verification scope. The measurements
 describe development turnaround. They cannot establish a language speedup
 or replace the guest retirement spans used to calculate IPC.
+
+## Floating-point load replay
+
+The first FSD and FLD in `floating` access 0x80000400. Both machines now
+launch their address operations together. At S2 the load has no SQ bytes,
+a cache miss and an overlapping newly resolved store. Stock S3 selects
+the miss (0x40). The [trace](fp-load.csv) measures retries and responses
+relative to each machine's first S2 attempt. The probes use different
+cycle origins from DiffTest.
+
+| Event | DefaultConfig | WideCore |
+|---|---:|---:|
+| L2 hint | +26 | +34 |
+| Last grant or refill | +30 | +37 |
+| Next S2 attempt | +30 | +39 |
+| Retirement gap from FSD to FLD | 36 | 41 |
+
+The stock instruction request for this line reached L2 S3 at −24,
+the instruction refill reached S3 at +18, and the data lookup hit at
++24. The WideCore instruction refill appeared at +32. The two refill
+points are at different pipeline boundaries. Comparing the L2 hint and
+retry intervals places eight of the nine extra cycles before the hint.
+
+The previous WideCore launched STA while a write to mstatus was pending.
+The load encountered a known store address with missing data and retired
+five cycles after the store. CSR writes now wait for the ROB to drain,
+block younger dispatch and flush on an FS enable transition. An address
+match alone cannot cover a D-cache access. The status write retires
+after 18 cycles in both cores. The writes to fflags and frm and the
+read of fcsr each have a 12-cycle retirement gap in both cores.
+
+Run from xs with a separate probe directory and the pinned stock build.
+Use the directory printed by check.sh for `traces`. The probe and monitor
+operate on a relinked emulator and an isolated copy of the Pyrope tree.
+
+```bash
+python3 -B sim2/ipc/fp_probe.py "$NOOP_HOME/build/verilator-compile" "$work/probe"
+FP_TRACE=1 EMU="$work/probe/emu" sim2/ipc/check.sh floating fpissue vmove s2v
+python3 -B sim2/ipc/fp_trace.py "$traces"
+python3 -B sim2/ipc/miss_trace.py "$traces" floating
+```
+
+The FP and pipeline monitors use the same trace output. Run them separately.
