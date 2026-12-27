@@ -1,4 +1,4 @@
-const monitor = import("Reservation.Reservation")
+const monitor   = import("Reservation.Reservation")
 const banks     = import("DataBanks")
 const stream    = import("Stream.Stream")
 const mt        = import("MissTrack")
@@ -20,6 +20,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   enable:U1,
   fill:line.Block,
   injectFault:U1,
+  install:line.Update=line.noUpdate,
   mem:lsu.Request,
   offer:U1,
   probe:U1,
@@ -30,24 +31,23 @@ pub mod DCache<C=cfg.standard, words=512>(
   serial:U1,
   upcoming:line.Query,
   update:line.Update,
-  install:line.Update=line.noUpdate,
 ) -> (
   bankRetry:Unsigned(bits=C.loads)@[],
   commit:line.Reply@[],
-  reserved:U1@[],
-  locked:line.Key@[],
+  commitMiss:U1@[],
+  commitReplay:U1@[],
   conflict:U1@[],
   grant:U1@[],
   handled:Unsigned(bits=C.loads)@[],
-  commitMiss:U1@[],
-  commitReplay:U1@[],
   hints:Unsigned(bits=C.channels)@[],
+  locked:line.Key@[],
   merged:U1@[],
   miss:U1@[],
   prefetch:U1@[],
   release:line.Query@[],
   reply:[C.loads]line.Reply@[],
   request:[C.channels]line.Query@[],
+  reserved:U1@[],
   wbKey:line.Key@[],
   wbState:U4@[],
   write:line.Block@[],
@@ -62,8 +62,8 @@ pub mod DCache<C=cfg.standard, words=512>(
   // MainPipe hands a miss to the miss queue. The serial master holds
   // valid until completion, but the pending miss no longer reads SRAM.
   reg waiting:line.Query:[reset_pin=reset] = line.idle
-  const key0    = mem.address#[6..+58]
-  const parked  = waiting.valid != 0 and waiting.key == key0
+  const key0   = mem.address#[6..+58]
+  const parked = waiting.valid != 0 and waiting.key == key0
   // AtomicsUnit holds subsequent LRs through the registered backoff.
   wire blocked:U1 = nil
   const admitted = serial & U1(mem.command != cmd.lr or blocked == 0)
@@ -111,7 +111,9 @@ pub mod DCache<C=cfg.standard, words=512>(
     if full#[i] != 0 {
       row[i] = 0
     }
-    bad#[i] = U1((addr - C.resetVector)#[0..+64] >= 8*words or addr#[0..+3] + (1 << size) > 8)
+    // A split probe covers bytes outside this beat in the load pipe.
+    const outside = ((need & (port[i].covered ^ 255)) << addr#[0..+3])#[8..+8]
+    bad#[i] = U1((addr - C.resetVector)#[0..+64] >= 8*words or outside != 0)
     const stale = snoop.valid != 0 and snoop.key == addr#[6..+58]
     access#[i] = U1(response != 0 and probe == 0 and !stale)
   }
@@ -239,21 +241,28 @@ pub mod DCache<C=cfg.standard, words=512>(
     bankRetry#[i] = retry#[i] | (tags.displaced#[i + 1] & tags.result[i + 1].valid)
     reply[i]      = responses[i + 1]
   }
-  const sc = mem.command == cmd.sc
-  const done    = responses[0].ready
-  const fault   = responses[0].bad
-  const success = access#[0] != 0 and tags.displaced#[0] == 0 and enable != 0 and tags.result[0].valid != 0 and fault == 0
+  const sc         = mem.command == cmd.sc
+  const done       = responses[0].ready
+  const fault      = responses[0].bad
+  const success    = access#[0] != 0 and tags.displaced#[0] == 0 and enable != 0 and tags.result[0].valid != 0 and fault == 0
   const finishedSC = done & U1(sc)
-  const lock = monitor<C>(
-    clock, reset, block=key0, lr=U1(done != 0 and success and mem.command == cmd.lr),
-    sc=finishedSC, invalidate=0,
-    probe=drop.valid, drop=drop.key, victim=tags.victim.key, evict=tags.victim.valid,
+  const lock       = monitor<C>(
+    clock,
+    reset,
+    block=key0,
+    lr=U1(done != 0 and success and mem.command == cmd.lr),
+    sc=finishedSC,
+    invalidate=0,
+    probe=drop.valid,
+    drop=drop.key,
+    victim=tags.victim.key,
+    evict=tags.victim.valid,
   )
   reserved = lock.active
   locked   = lock.locked
   blocked  = lock.blocked
-  const owns = lock.hit != 0
-  const prior   = responses[0].data
+  const owns  = lock.hit != 0
+  const prior = responses[0].data
   commit = (bad=fault, data=if sc { U1(!owns) } else { prior }, ready=done)
   const changed = lsu.modify(mem, prior)
   const modify  = success and mem.store != 0 and (!sc or owns) and changed.allow
@@ -311,7 +320,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   replacing = tags.victim
   const fetched:line.Block = (bits=incoming.bits, corrupt=fill.corrupt, key=fill.key, valid=grant)
   mergedWrite = (bits=incoming.bits, corrupt=fill.corrupt, key=fill.key, valid=grant & install.valid)
-  put = if reservedPort != 0 { fetched } else { write }
+  put         = if reservedPort != 0 { fetched } else { write }
   const ack:line.Query  = (key=fill.key, valid=grant)
   const hint:line.Query = (key=want.key, valid=want.valid & tags.accepted#[p] & (read[0].valid ^ 1) & (tags.result[p].valid ^ 1))
   // MissTrack samples the address one edge before S2. Only a real
@@ -346,7 +355,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   handled      = mq.handled#[1..+C.loads]
   // A simultaneous grant already removed this MSHR. Recheck the tag
   // after installation instead of allocating an orphan store.
-  commitMiss = mq.handled#[0] & U1(!released)
+  commitMiss   = mq.handled#[0] & U1(!released)
   commitReplay = requests[0].valid & (mq.handled#[0] ^ 1) & U1(!released)
   hints        = mq.hints
   request      = mq.issue

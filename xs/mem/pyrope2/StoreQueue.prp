@@ -33,6 +33,7 @@ pub mod StoreQueue<C=cfg.standard>(
   headData:U64@[],
   resolved:[C.storePipes]order.Address<C>@[],
   tailIndex:Unsigned(bits=std.clog2(C.storeQueue))@[],
+  missingData:Unsigned(bits=C.storeQueue)@[],
   unresolved:Unsigned(bits=C.storeQueue)@[],
   space:U1@[],
   addrRequest:[C.storePipes]u.Operand<C>@[],
@@ -54,11 +55,12 @@ pub mod StoreQueue<C=cfg.standard>(
   reg tail:Unsigned(bits=b):[reset_pin=reset]     = 0
   reg used:Unsigned(bits=b + 1):[reset_pin=reset] = 0
   reg force:U1:[reset_pin=reset]                  = 0
-  forceWrite = force
-  force      = ctrl.forceWrite<N=n>(used, prior=force)
-  space      = U1(used + C.renameWidth <= n)
-  tailIndex  = tail
-  unresolved = live & (known ^ ((1 << n) - 1))
+  forceWrite  = force
+  force       = ctrl.forceWrite<N=n>(used, prior=force)
+  space       = U1(used + C.renameWidth <= n)
+  tailIndex   = tail
+  missingData = live & (filled ^ ((1 << n) - 1))
+  unresolved  = live & (known ^ ((1 << n) - 1))
   // NewStoreUnit forwards the address before the S3 writeback. The ROB
   // also waits for the rollback selector tree (RAWTotalDelayCycles).
   cassert(C.rollbackGroupSize >= 2)
@@ -189,7 +191,7 @@ pub mod StoreQueue<C=cfg.standard>(
       const st    = addr[i]
       const older = live#[i] != 0 and order.distance<C>(head, slot=queue[i].slot) < distance
       unknown#[i] = U1(older and known#[i] == 0)
-      if older and known#[i] != 0 and st.word == ld.word and (st.mask & ld.mask) != 0 {
+      if older and known#[i] != 0 and order.lanes<C>(st, ld) != 0 {
         // Wrapped entries are younger. Within each region the largest index wins.
         if found == 0 or i < first or youngest >= first {
           youngest = i
@@ -198,34 +200,52 @@ pub mod StoreQueue<C=cfg.standard>(
         found    = 1
       }
     }
-    const lanes = if found != 0 { addr[youngest].mask & ld.mask } else { 0 }
-    const bytes = (data[youngest] << (pos[youngest] << 3))#[0..+64]
+    const lanes   = if found != 0 { order.lanes<C>(st=addr[youngest], ld) } else { 0 }
+    const shifted = (data[youngest] << (pos[youngest] << 3))#[0..+128]
+    const bytes   = if addr[youngest].word == ld.word { shifted#[0..+64] } else { shifted#[64..+64] }
+    mut firstByte:U3 = 0
+    mut lastByte:U3  = 0
+    for lane in 0..<8 {
+      if ld.mask#[7 - lane] != 0 {
+        firstByte = 7 - lane
+      }
+      if ld.mask#[lane] != 0 {
+        lastByte = lane
+      }
+    }
+    const base = ld.word#[0] << 3
+    const safe = order.safe(
+      first=base | firstByte,
+      last=base | lastByte,
+      multiple,
+      pos=(addr[youngest].word#[0] << 3) | pos[youngest],
+      size=queue[youngest].x#[12..+2],
+    )
     mut nuke:U1  = 0
     mut fresh:U1 = 0
     for k in 0..<p {
       const st    = resolved[k]
       const other = st.entry
       if st.valid != 0 and unknown#[st.idx] != 0 {
-        nuke             |= U1(other.word == ld.word and (other.mask & ld.mask) != 0)
+        nuke             |= U1(order.lanes<C>(st=other, ld) != 0)
         unknown#[st.idx] = 0
       }
       fresh |= U1(arriving#[k] != 0 and destination[k] == youngest)
     }
-    reg select:order.Forward<C>   = nil
-    reg producer:Unsigned(bits=b) = nil
+    reg select:order.Forward<C> = nil
     forward[j] = select
     for k in 0..<p {
-      if arriving#[k] != 0 and destination[k] == producer {
+      if arriving#[k] != 0 and destination[k] == select.producer {
         forward[j].fresh = 1
       }
     }
-    producer = youngest
-    select   = (
+    select = (
+      producer=youngest,
       data=bytes,
       mask=lanes,
       blocked=found & (filled#[youngest] ^ 1),
       unknown=unknown,
-      multiple=multiple & U1(lanes != ld.mask),
+      multiple=safe ^ 1,
       nuke=nuke,
       fresh=fresh,
     )

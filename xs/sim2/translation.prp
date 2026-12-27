@@ -215,8 +215,9 @@ pub mod probe(
   a:U64,
   b:U64,
   block:U1,
+  guest:U1,
 ) -> (addr:U64@[], fault:U12@[], hit:U1@[], miss:U2@[], pa:U64@[], pb:U64@[], read:U1@[]) {
-  const d = tlb<C=cfg.small, speculative=true>(
+  const d = tlb<C=cfg.standard, speculative=true>(
     clock,
     reset,
     flush,
@@ -228,10 +229,10 @@ pub mod probe(
     data=0,
     bad=0,
     ready=0,
-    probesIn=(valid=valid, va=a | (b << 64)),
+    probesIn=(tail=0, valid=valid, va=a | (b << 64)),
     memory=(data=pte, bad=0, ready=ready),
     satp=0x8000000000080008,
-    hgatp=0,
+    hgatp=if guest != 0 { 0x8000000000080004 } else { 0 },
     mode=1,
     guestMxr=0,
     mxr=0,
@@ -250,13 +251,14 @@ pub mod probe(
   addr  = d.speculativeRequest.addr
   pa    = d.translated.physical#[0..+64]
   pb    = d.translated.physical#[64..+64]
-  miss  = d.translated.miss
-  fault = d.translated.cause
+  miss  = d.translated.miss#[0..+2]
+  fault = d.translated.cause#[0..+12]
   hit   = d.hit
 }
 
 test probe.refill {
   mut d = probe
+  d.guest  = 0
   d.reset  = true
   d.flush  = 0
   d.squash = 0
@@ -309,4 +311,79 @@ test probe.refill {
   d.ready = 0
   step
   assert(d.miss == 0 and d.fault == 13 and d.hit == 0)
+}
+
+test probe.concurrent {
+  mut d = probe
+  d.reset  = true
+  d.flush  = 0
+  d.squash = 0
+  d.a      = 0x40006300
+  d.b      = 0x80000380
+  d.block  = 0
+  d.valid  = 0
+  d.ready  = 0
+  d.pte    = 0x2000004b
+  d.guest  = 0
+  step
+  d.reset = false
+  d.valid = 3
+  step
+  // Withdraw both probes. Both walks must continue independently.
+  d.valid = 0
+  step
+  assert(d.read == 1 and d.addr == 0x80008008)
+  d.ready = 1
+  step
+  assert(d.read == 1 and d.addr == 0x80008010)
+  d.pte = 0x3000004b
+  step
+  d.ready = 0
+  d.valid = 3
+  step
+  assert(d.miss == 0 and d.fault == 0)
+  assert(d.pa == 0x80006300 and d.pb == 0xc0000380)
+}
+
+test probe.nested {
+  mut d = probe
+  d.reset  = true
+  d.flush  = 0
+  d.squash = 0
+  d.a      = 0x40006300
+  d.b      = 0x40006308
+  d.block  = 0
+  d.valid  = 0
+  d.ready  = 0
+  d.pte    = 0
+  d.guest  = 1
+  step
+  d.reset = false
+  d.valid = 3
+  step
+  step
+  assert(d.read == 1 and d.addr == 0x80004010)
+  d.ready = 1
+  d.pte   = 0x200000df
+  step
+  assert(d.addr == 0x80008008)
+  d.pte = 0x200000cf
+  step
+  assert(d.addr == 0x80004010)
+  d.pte = 0x200000df
+  step
+  d.ready = 0
+  step
+  assert(d.miss == 0 and d.fault == 0 and d.pa == 0x80006300 and d.pb == 0x80006308)
+  d.flush = 1
+  step
+  d.flush = 0
+  step
+  step
+  d.ready = 1
+  d.pte   = 0
+  step
+  d.ready = 0
+  step
+  assert(d.fault == 1365 and d.miss == 0 and d.hit == 0, "G-stage fault wakes both waiters")
 }

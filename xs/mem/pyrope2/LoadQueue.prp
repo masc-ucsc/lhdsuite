@@ -11,6 +11,7 @@ const replay   = import("LoadQueueReplay.LoadQueueReplay")
 const predict  = import("StoreSet.StoreSet")
 
 type Entry<C> = (
+  limit:Unsigned(bits=std.clog2(C.storeQueue) + 1),
   slot:u.Index<C>,
   base:u.Tag<C>,
   dst:u.Tag<C>,
@@ -35,7 +36,7 @@ pub mod LoadQueue<C=cfg.standard>(
   arch:[C.retireWidth]u.Retire<C>,
   sharedBeat:U1,
   probeLoads:U1=0,
-  translation:dtlb.Reply<C>=(busy=0, cause=0, miss=0, physical=0),
+  translation:dtlb.Reply<C>=(busy=0, cause=0, miss=0, physical=0, va=0),
   storeDone:U1=0,
   barrierDone:U1,
   fpEnabled:U1=0,
@@ -64,6 +65,7 @@ pub mod LoadQueue<C=cfg.standard>(
   retry:U1,
   train:order.Train<C>,
   unresolved:Unsigned(bits=C.storeQueue),
+  missingData:Unsigned(bits=C.storeQueue),
   storeTail:Unsigned(bits=std.clog2(C.storeQueue)),
   room:Unsigned(bits=C.loads),
   values:[C.loads]U64,
@@ -94,6 +96,19 @@ pub mod LoadQueue<C=cfg.standard>(
   comptime const p = C.loads
   comptime const d = C.dCycles
   cassert(n >= C.renameWidth and n >= p and n >= 2 and C.decodeWidth == C.renameWidth)
+  // C_SMF waits for the SQ dequeue pointer to reach the load's
+  // allocation boundary, including older stores in the same dispatch.
+  // The extra bit distinguishes a full ring from an empty one. C_FF
+  // waits only for the selected store's data.
+  comptime const s = std.clog2(C.storeQueue)
+  reg allocated:Unsigned(bits=s + 1):[reset_pin=reset] = 0
+  reg dequeued:Unsigned(bits=s + 1):[reset_pin=reset]  = 0
+  reg multi:Unsigned(bits=n):[reset_pin=reset]         = 0
+  reg missing:Unsigned(bits=n):[reset_pin=reset]       = 0
+  reg producer:[n]Unsigned(bits=s)                     = nil
+  mut drain                      = multi
+  mut waitData                   = missing
+  mut storeWait:Unsigned(bits=n) = 0
   reg queue:[n]Entry<C>                           = nil
   reg ready:Unsigned(bits=n):[reset_pin=reset]    = 0
   reg waiting:Unsigned(bits=n):[reset_pin=reset]  = 0
@@ -150,6 +165,9 @@ pub mod LoadQueue<C=cfg.standard>(
       frontier    = rank
       oldestIndex = i
     }
+    drain#[i]     &= U1(op.limit != dequeued)
+    waitData#[i]  &= missingData#[producer[i]]
+    storeWait#[i] = drain#[i] | waitData#[i]
     const dependent = waiting#[i] != 0 and unresolved#[op.store] != 0
     waitingNext#[i] = U1(dependent)
     if op.vector == current {
@@ -157,6 +175,7 @@ pub mod LoadQueue<C=cfg.standard>(
     }
     if canceled#[i] == 0
       and !dependent
+      and storeWait#[i] == 0
       and ready#[i] != 0
       and waitingPage#[i] == 0
       and parked#[i] == 0
@@ -181,7 +200,7 @@ pub mod LoadQueue<C=cfg.standard>(
   forwarded   = 0
   blocked     = 0
   issued      = 0
-  probes      = (va=0, valid=0)
+  probes      = (tail=0, va=0, valid=0)
   tlbRetry    = 0
   earlyInt    = (slots=0, tags=0, valid=0)
   for j in 0..<p {
@@ -191,12 +210,20 @@ pub mod LoadQueue<C=cfg.standard>(
     // Register the winning queue index alongside the RF address.
     // Keep a blocked request selectable until its bank grants it.
     const candidate = queue[pick[j]%n]
-    const request   = best[j] < C.opSlots
-    tags[j] = (slot=candidate.slot, tag=candidate.base, valid=U1(request))
+    // Reserve the following address cycle for the high word. The
+    // tail uses the same LQ index and needs no second RF read.
+    reg tailPending:U1:[reset_pin=reset]              = 0
+    reg tailVa:U64                                    = nil
+    reg tailBytes:U3                                  = nil
+    reg splitHeads:Unsigned(bits=d):[reset_pin=reset] = 0
+    reg tails:Unsigned(bits=d):[reset_pin=reset]      = 0
+    reg masks:[d]U8                                   = nil
+    reg goodHead:U1:[reset_pin=reset]                 = 0
+    const trailing = tailPending
     reg selected:Unsigned(bits=b)     = nil
     reg accepted:U1:[reset_pin=reset] = 0
     const liveBase = accepted != 0 and u.squash<C>(cut, slot=queue[selected%n].slot).kill == 0
-    const start    = liveBase and revoke#[j] == 0
+    const start    = (liveBase and revoke#[j] == 0) or (trailing != 0 and u.squash<C>(cut, slot=queue[selected%n].slot).kill == 0)
     if liveBase and revoke#[j] != 0 {
       // The base never arrived. Retry from the RF, without creating
       // a cache request or consuming a replay queue entry.
@@ -204,23 +231,35 @@ pub mod LoadQueue<C=cfg.standard>(
     }
     const currentIndex = selected
     const incoming     = queue[currentIndex%n]
+    const virtual      = if trailing != 0 { tailVa } else { (values[j] + incoming.x#sext[20..+12])#[0..+64] }
+    const endByte      = virtual#[0..+3] + (1 << incoming.x#[12..+2])
+    const headBeat     = C.hardwareLoadMisalign and trailing == 0 and endByte > 8
+    const byteMask     = if trailing != 0 { ((1 << tailBytes) - 1)#[0..+8] } else { order.bytes(address=virtual, size=incoming.x#[12..+2])#[0..+8] }
+    const aligned      = (virtual & ((1 << incoming.x#[12..+2]) - 1)) == 0
+    const translate    = probeLoads & U1(start and (aligned or C.hardwareLoadMisalign))
+    const pause        = translate != 0 and incoming.vector != current
+    const launch       = start and !pause
+    const inject       = launch and headBeat
+    tailPending = U1(inject and flush == 0)
+    tailVa      = (((virtual >> 3) + 1)#[0..+61] << 3)#[0..+64]
+    tailBytes   = endByte#[0..+3]
+    const request = best[j] < C.opSlots and !inject
+    tags[j] = (slot=candidate.slot, tag=candidate.base, valid=U1(request))
     if request and grant#[j] != 0 {
       granted#[pick[j]] = 1
       next#[pick[j]]    = 0
     }
-    selected = pick[j]
+    if !inject {
+      selected = pick[j]
+    }
     accepted = U1(request and grant#[j] != 0 and flush == 0)
-    const virtual   = (values[j] + incoming.x#sext[20..+12])#[0..+64]
-    const aligned   = (virtual & ((1 << incoming.x#[12..+2]) - 1)) == 0
-    const translate = probeLoads & U1(start and aligned)
-    const pause     = translate != 0 and incoming.vector != current
-    const launch    = start and !pause
-    issued |= U1(launch)
+    issued   |= U1(launch)
     if pause {
       next#[currentIndex]   = 1
       parked#[currentIndex] = 1
       tlbRetry              |= translation.miss#[j]
     }
+    probes.tail#[j]       = trailing
     probes.valid#[j]      = translate
     probes.va#[64*j..+64] = virtual
     const launchAddress = if translate != 0 { translation.physical#[64*j..+64] } else { virtual }
@@ -235,32 +274,35 @@ pub mod LoadQueue<C=cfg.standard>(
     const lookupOp = if d == 1 { incoming } else { queue[stageIdx[s1]%n] }
     const announce = if d == 1 { U1(launch) } else { valid#[s1] & (u.squash<C>(cut, slot=lookupOp.slot).kill ^ 1) }
     const checked  = if d == 1 { miss == 0 and failure == 0 } else { lookupMiss#[s1] == 0 and faults[s1] == 0 }
-    sample[j]                               = (
+    sample[j] = (
       valid=announce & U1(checked),
       address=early,
       size=lookupOp.x#[12..+2],
       age=order.distance<C>(head, slot=lookupOp.slot),
       covered=0,
     )
-    earlyFp#[j]                             = announce & U1(lookupOp.x#[0..+7] == 7)
-    earlyInt.valid#[j]                      = announce & U1(lookupOp.x#[0..+7] == 3)
+    // Only the last beat can promise a register result.
+    const promise = announce & (if d == 1 { U1(!headBeat) } else { splitHeads#[s1] ^ 1 })
+    earlyFp#[j]                             = promise & U1(lookupOp.x#[0..+7] == 7)
+    earlyInt.valid#[j]                      = promise & U1(lookupOp.x#[0..+7] == 3)
     earlyInt.tags#[j*C.tagBits..+C.tagBits] = lookupOp.dst
     earlyInt.slots#[j*C.opBits..+C.opBits]  = lookupOp.slot
-    lookup[j]                               = (slot=lookupOp.slot, word=early#[3..+61], mask=order.bytes(address=early, size=lookupOp.x#[12..+2]))
-    const active               = valid#[d - 1] != 0 and u.squash<C>(cut, slot=queue[stageIdx[d - 1]%n].slot).kill == 0
-    const retryMap             = lookupMiss#[d - 1]
-    const fault                = faults[d - 1]
-    const index                = stageIdx[d - 1]
-    const addr                 = address[d - 1]
-    const op                   = queue[index%n]
-    const size                 = op.x#[12..+2]
-    const fp                   = op.x#[0..+7] == 7
-    const invalid              = fp and (fpEnabled == 0 or (8 << size) > C.fLen or (8 << size) < C.minFLen)
-    const misaligned           = (addr & ((1 << size) - 1)) != 0
-    const entry:order.Match<C> = (slot=op.slot, word=addr#[3..+61], mask=order.bytes(address=addr, size=size))
+    lookup[j]                               = (mask=if d == 1 { byteMask } else { masks[s1] }, slot=lookupOp.slot, word=early#[3..+61])
+    const active = valid#[d - 1] != 0 and (tails#[d - 1] == 0 or goodHead != 0) and u.squash<C>(cut, slot=queue[stageIdx[d - 1]%n].slot).kill == 0
+    const retryMap = lookupMiss#[d - 1]
+    const fault = faults[d - 1]
+    const index = stageIdx[d - 1]
+    const addr = address[d - 1]
+    const op = queue[index%n]
+    const size = op.x#[12..+2]
+    const fp = op.x#[0..+7] == 7
+    const invalid = fp and (fpEnabled == 0 or (8 << size) > C.fLen or (8 << size) < C.minFLen)
+    const misaligned = !C.hardwareLoadMisalign and (addr & ((1 << size) - 1)) != 0
+    const entry:order.Match<C> = (mask=masks[d - 1], slot=op.slot, word=addr#[3..+61])
+    const unused = ((masks[d - 1] >> addr#[0..+3]) ^ 255)#[0..+8]
     reads[j] = (
       // A matching SQ address without its data cannot cover a cache miss.
-      covered=if forward[j].blocked == 0 { (forward[j].mask >> addr#[0..+3])#[0..+8] } else { 0 },
+      covered=unused | (if forward[j].blocked == 0 { (forward[j].mask >> addr#[0..+3])#[0..+8] } else { 0 }),
       age=order.distance<C>(head, slot=op.slot),
       valid=U1(active and !misaligned and !invalid and retryMap == 0 and fault == 0),
       address=addr,
@@ -284,7 +326,7 @@ pub mod LoadQueue<C=cfg.standard>(
     for k in 0..<C.storePipes {
       const st = resolved[k]
       if st.valid != 0 and f.unknown#[st.idx] != 0 {
-        nuke |= U1(st.entry.word == entry.word and (st.entry.mask & entry.mask) != 0)
+        nuke |= U1(order.lanes<C>(st=st.entry, ld=entry) != 0)
       }
     }
     const waitingStore = U1(deps and op.strict != 0)
@@ -308,8 +350,8 @@ pub mod LoadQueue<C=cfg.standard>(
       nukeFirst=0,
       fresh=f.fresh,
     )
-    // Each scalar pipe has its own retry lane. Split and late ECC
-    // responses exist only at the NewLoadUnit RTL boundary.
+    // Retry the original operation on either beat's failure. A
+    // rejected head invalidates its in-flight tail on the next edge.
     const route  = choose(
       valid=U1(active),
       killed=flush,
@@ -333,19 +375,27 @@ pub mod LoadQueue<C=cfg.standard>(
     const finish = active and (invalid or misaligned or fault != 0 or (retryMap == 0 and route.required == 0))
     const bad    = invalid or misaligned or fault != 0 or reply[j].bad != 0
     const track  = finish and !bad and deps
-    query#[j]    = U1(active and retryMap == 0 and !bad and !hazard and reply[j].ready != 0)
-    finished#[j] = U1(finish)
-    if finish {
+    query#[j] = U1(active and retryMap == 0 and !bad and !hazard and reply[j].ready != 0)
+    const complete = finish and (splitHeads#[d - 1] == 0 or bad)
+    goodHead     = U1(finish and !bad and splitHeads#[d - 1] != 0 and flush == 0)
+    finished#[j] = U1(complete)
+    if complete {
       pending#[index] = 0
     }
     watch[j]    = (valid=U1(track), entry=entry, pending=remaining)
     speculative |= U1(track)
     forwarded   |= U1(finish and !bad and f.mask != 0)
     blocked     |= U1(active and hold)
-    const shift  = addr#[0..+3] << 3
-    const prior  = (reply[j].data << shift)#[0..+64]
-    const data   = line.overlay(prior, value=f.data, lanes=f.mask)
-    const result = scalar.extend(f=op.x#[12..+3], readData=(data >> shift)#[0..+64])
+    const shift = addr#[0..+3] << 3
+    const prior = (reply[j].data << shift)#[0..+64]
+    const data  = line.overlay(prior, value=f.data, lanes=f.mask)
+    reg low:U64 = nil
+    reg bits:U7 = nil
+    const word   = (data >> shift)#[0..+64]
+    const joined = if tails#[d - 1] != 0 { low | (word << bits)#[0..+64] } else { word }
+    low  = word
+    bits = (64 - shift)#[0..+7]
+    const result = scalar.extend(f=op.x#[12..+3], readData=joined)
     // LoadPipe returns the cache data at S2. NewLoadUnit drives the
     // register file and ROB at S3. Suppress the response on recovery.
     reg resultS3:u.Result<C>         = nil
@@ -356,7 +406,7 @@ pub mod LoadQueue<C=cfg.standard>(
     floating      = U1(fp)
     wb[j]         = resultS3
     wb[j].valid   = live
-    validS3       = U1(finish and flush == 0)
+    validS3       = U1(complete and flush == 0)
     resultS3      = (
       cause=if invalid { 2 } elif misaligned { 4 } elif fault != 0 { fault } else { 5 },
       dst=op.dst,
@@ -370,7 +420,7 @@ pub mod LoadQueue<C=cfg.standard>(
       } else {
         original[d - 1]
       },
-      valid=U1(finish),
+      valid=U1(complete),
       value=if fp and size == 1 { 0xffffffffffff0000 | result#[0..+16] } elif fp and size == 2 { 0xffffffff00000000 | result#[0..+32] } else { result },
     )
     idx#[j*b..+b] = index
@@ -383,21 +433,30 @@ pub mod LoadQueue<C=cfg.standard>(
       if op.vector != current and !together {
         parked#[index] = 1
       }
+      if retryMap == 0 {
+        drain#[index]    = why#[1]
+        waitData#[index] = why#[4] & (f.fresh ^ 1)
+        producer[index]  = f.producer
+      }
       replaying#[j] = retryMap ^ 1
       noEntry#[j]   = why#[9]
       missed#[j]    = why#[5] | why#[6]
       fast#[j]      = route.direct
     }
+    tails      = ((tails << 1) | trailing)#[0..+d]
+    splitHeads = ((splitHeads << 1) | U1(inject))#[0..+d]
     lookupMiss = ((lookupMiss << 1) | miss)#[0..+d]
     valid      = if flush != 0 { 0 } else { ((valid << 1) | U1(launch))#[0..<d] }
     for i in 0..<d {
       comptime const k = d - 1 - i
       if k == 0 {
+        masks[k]    = byteMask
         stageIdx[k] = currentIndex
-        original[k] = virtual
+        original[k] = if translate != 0 { translation.va#[64*j..+64] } else { virtual }
         faults[k]   = failure
         address[k]  = launchAddress
       } else {
+        masks[k]    = masks[k - 1]
         stageIdx[k] = stageIdx[k - 1]
         original[k] = original[k - 1]
         faults[k]   = faults[k - 1]
@@ -406,6 +465,7 @@ pub mod LoadQueue<C=cfg.standard>(
     }
   }
   const replayQ = replay<C>(
+    storeWait,
     stalled=granted ^ ((1 << n) - 1),
     canceled,
     clock,
@@ -436,6 +496,7 @@ pub mod LoadQueue<C=cfg.standard>(
       wrap count -= 1
     }
   }
+  mut stores    = allocated
   mut preceding = vectors
   mut ordered   = barriers
   mut end       = tail
@@ -447,12 +508,15 @@ pub mod LoadQueue<C=cfg.standard>(
           barrier=ordered,
           base=op.a,
           dst=op.dst,
+          limit=stores,
           slot=op.slot,
           store=pred.prediction[i].store,
           strict=pred.prediction[i].strict,
           vector=preceding,
           x=op.inst.x,
         )
+        drain#[end]       = 0
+        waitData#[end]    = 0
         parked#[end]      = 0
         pending#[end]     = 1
         next#[end]        = 1
@@ -461,6 +525,7 @@ pub mod LoadQueue<C=cfg.standard>(
         wrap count += 1
       } elif op.unit == u.ordered {
         if op.inst.x#[0..+7] == 0x23 or u.fpStore(x=op.inst.x) {
+          wrap stores    += 1
           wrap preceding += probeLoads
         } elif !overlap<C>(x=op.inst.x) {
           wrap ordered += 1
@@ -470,6 +535,10 @@ pub mod LoadQueue<C=cfg.standard>(
       }
     }
   }
+  allocated  = if flush != 0 { 0 } else { stores }
+  dequeued   = if flush != 0 { 0 } else { (dequeued + storeDone)#[0..+(s + 1)] }
+  multi      = if flush != 0 { 0 } else { drain }
+  missing    = if flush != 0 { 0 } else { waitData }
   park       = if flush != 0 { 0 } else { parked }
   walkWait   = if flush != 0 { 0 } else { waitingPage }
   unfinished = if flush != 0 { 0 } else { pending }

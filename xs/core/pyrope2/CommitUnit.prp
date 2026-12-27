@@ -41,7 +41,8 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   memData:U128,
   faultByte:U4,
   walkReply:line.Reply=(bad=0, data=0, ready=0),
-  probes:dtlb.Probe<C>=(va=0, valid=0),
+  previewRow:U5=0,
+  probes:dtlb.Probe<C>=(tail=0, va=0, valid=0),
   squash:U1=0,
   memFault:U1,
   memReady:U1,
@@ -60,12 +61,15 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   fragment:line.Fragment@[],
   frm:U3@[],
   handler:U64@[],
+  indexReady:U1@[],
   interrupt:U64@[],
   kind:U9@[],
   loadWalk:dtlb.Request@[],
   mapped:U1@[],
   mem:lsu.Request@[],
   next:U64@[],
+  previewMask:U16@[],
+  previewOffset:U64@[],
   probeLoads:U1@[],
   rd:U5@[],
   request:U1@[],
@@ -186,6 +190,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     clock,
     reset,
     active=U1(vecEnable),
+    previewRow,
     scalar=scalarFP,
     vxrm=state.vc#[1..+2],
     fpEnabled,
@@ -211,6 +216,9 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   }
   finalBeat     = vec.finalBeat
   fragment      = vec.fragment
+  previewMask   = vec.previewMask
+  previewOffset = vec.previewOffset
+  indexReady    = U1(!vecEnable)
   vectorEnabled = U1(C.hasVPU and state.status#[9..+2] != 0)
   setupLength   = vec.setupLength
   setupKind     = vec.setupKind
@@ -308,14 +316,14 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   const translated = first#[60..+4] != 0 or second#[60..+4] != 0
   // Use the commit path for protected accesses and translated vector
   // elements. Page table reads do not acknowledge a vector transfer.
-  const vecMem      = vec.request != 0 and !retryFetch
-  const rawAddr     = if vecMem { vec.address } else { transfer.address }
-  const pm          = state.mseccfg#[32..+2]
+  const vecMem   = vec.request != 0 and !retryFetch
+  const rawAddr  = if vecMem { vec.address } else { transfer.address }
+  const pm       = state.mseccfg#[32..+2]
     | (state.menvcfg#[32..+2] << 2)
     | (state.henvcfg#[32..+2] << 4)
     | (state.hstatus#[48..+2] << 6)
     | (state.senvcfg#[32..+2] << 8)
-  const prepared    = prep.prepare<P=C.paBits>(
+  const prepared = prep.prepare<P=C.paBits>(
     address=rawAddr,
     va=rawAddr#[0..+50],
     pm,
@@ -332,13 +340,18 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     vsatp=state.vsatp#[60..+4],
     hgatp=state.hgatp#[60..+4],
   )
-  const address     = prepared.effective
-  const command     = if vecMem { vec.store } else { transfer.store }
-  const width       = if vecMem { vec.size } else { transfer.size }
-  const assisted    = if command == 0 { C.hardwareLoadMisalign } else { C.hardwareStoreMisalign }
-  const split       = assisted and (if vecMem { (address & ((1 << width) - 1)) != 0 } else { scalarMem and misaligned and op != 0x2f and !hyp })
-  const unaligned   = misaligned and !split
-  const watchAccess = if op == 0x2f and command != 0 and x#[27..+5] != 3 { 3 } elif command != 0 { 2 } else { 1 }
+  const address  = prepared.effective
+  const command  = if vecMem { vec.store } else { transfer.store }
+  const width    = if vecMem { vec.size } else { transfer.size }
+  const assisted = if command == 0 { C.hardwareLoadMisalign } else { C.hardwareStoreMisalign }
+  // The committed buffer can retain a second physical line while the
+  // SQ retires. Protected stores still check both translations first.
+  const bufferedStore = buffered and mapped == 0 and !vop and (op == 0x23 or (fpMem and d.store)) and C.hardwareStoreMisalign
+  const split         = assisted
+    and !bufferedStore
+    and (if vecMem { (address & ((1 << width) - 1)) != 0 } else { scalarMem and misaligned and op != 0x2f and !hyp })
+  const unaligned     = misaligned and !split and !bufferedStore
+  const watchAccess   = if op == 0x2f and command != 0 and x#[27..+5] != 3 { 3 } elif command != 0 { 2 } else { 1 }
   // With a data trigger armed, mapped forces vector accesses to run
   // one element at a time. No byte beyond the faulting element commits.
   const mask    = (((1 << (1 << width)) - 1) << address#[0..+4])#[0..+16]
@@ -374,14 +387,36 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     )
   const splitFault = fault != 0 and current#[0..+12] == 4094 and raw#[0..+2] == 3
   const faultPC    = if splitFault { (current + 2)#[0..+64] } else { current }
-  // Probe only when a speculative scalar load has the same effective
-  // privilege and unmasked address as the checked translation. Guest
-  // faults, debug triggers and masked pointers still require the head.
-  const virtualLoad = if override { state.status#[39] != 0 and privilege != 3 } else { state.guest != 0 }
-  probeLoads = U1(!single and C.specTlb and mapped != 0 and !virtualLoad and pm == 0 and bank.watch == 0)
+  // Mask before lookup, so tagged aliases share one translation.
+  // Scalar data triggers compare the initial effective address only.
+  probeLoads = U1(!single and C.specTlb and mapped != 0)
+  mut checked                      = probes
+  mut stops:Unsigned(bits=C.loads) = 0
+  if !single and C.specTlb {
+    for j in 0..<C.loads {
+      const rawVa = probes.va#[64*j..+64]
+      const load  = prep.prepare<P=C.paBits>(
+        address=rawVa,
+        va=rawVa#[0..+50],
+        pm,
+        valid=probes.valid#[j],
+        mode=state.mode,
+        dmode=privilege,
+        virt=U1(guest),
+        mxr=state.status#[19],
+        vmxr=state.vsstatus#[19],
+        satp=state.satp#[60..+4],
+        vsatp=state.vsatp#[60..+4],
+        hgatp=state.hgatp#[60..+4],
+      )
+      checked.va#[64*j..+64] = load.effective
+      stops#[j]              = probes.valid#[j] & (probes.tail#[j] ^ 1) & dbg.matches<C>(entries=bank.entries, address=load.effective, access=1)
+      checked.valid#[j]      &= stops#[j] ^ 1
+    }
+  }
   comptime const useTlb = !single and C.specTlb
   const pt = walk<C=C, speculative=useTlb>(
-    probesIn=probes,
+    probesIn=checked,
     allow=probeLoads & U1(!hyp and !retryFetch),
     memory=walkReply,
     squash,
@@ -420,7 +455,12 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     ready=memReady,
     bad=memFault,
   )
-  translation   = pt.translated
+  translation = pt.translated
+  for j in 0..<C.loads {
+    if stops#[j] != 0 and !hyp and !retryFetch {
+      translation.cause#[6*j..+6] = 3
+    }
+  }
   loadWalk      = pt.speculativeRequest
   walkActive    = pt.request
   walkLevel     = pt.pteLevel
@@ -437,7 +477,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   // after the walker and trigger checks. Keep PTEs and split beats direct.
   direct  = U1(
     split or retryFetch or pt.request != 0 or (
-        vecMem and mapped != 0 and vec.store == 0
+        vecMem and mapped != 0 and vec.store == 0 and !useTlb
       ) or (!vop and ((fpMem and (single or d.load)) or hyp or translated or op == 3))
   )
   request = pt.request | parts.issue | U1(!split and valid and pt.done != 0 and !denied)
@@ -527,7 +567,11 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     } else {
       0
     },
-    gva=U1((guest and (scalarMem or vecMem) and (badMem or unaligned)) or (retryFetch and state.guest != 0)),
+    gva=U1(
+      (
+        guest and (scalarMem or vecMem) and (badMem or unaligned or (!single and exception != 0 and (code == 5 or code == 13)))
+      ) or (retryFetch and state.guest != 0)
+    ),
     dirty=U1(dirty),
   )
   next = if taken { mach.handler(prior=state, cause) }

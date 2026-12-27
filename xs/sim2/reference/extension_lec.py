@@ -233,8 +233,8 @@ def load_cancel(name, rtl):
         src = (rtl / "LoadUnitS3.sv").read_text()
         ref = re.search(r"wire\s+_cancel_T\s*=[^;]+;", src)[0]
         ref += "\n" + re.search(r"assign io_cancel\s*=[^;]+;", src)[0].replace("io_cancel", "result")
-        fields = dict(io_pipeIn_valid=1, io_pipeIn_bits_unalignHead=1, io_unalignTailValid=1,
-                      io_pipeIn_bits_accessType_instrType=2, shouldWakeup=1)
+        fields = {"io_pipeIn_valid": 1, "io_pipeIn_bits_unalignHead": 1, "io_unalignTailValid": 1,
+                      "io_pipeIn_bits_accessType_instrType": 2, "shouldWakeup": 1}
         body = """  result=wake.reject(valid=io_pipeIn_valid,head=io_pipeIn_bits_unalignHead,
     tail=io_unalignTailValid,scalar=io_pipeIn_bits_accessType_instrType#[0],wake=shouldWakeup)"""
     elif name == "BusyTableCancel":
@@ -269,7 +269,24 @@ def load_cancel(name, rtl):
 CASES.update({k: load_cancel for k in ("LoadUnitS3Cancel", "BusyTableCancel", "FmaCancel0", "FmaCancel1")})
 
 
+def store_forward(name, rtl):
+    """ForwardModule byte-range comparison with independent S2 inputs."""
+    import re
+
+    src = (rtl / "ForwardModule.sv").read_text()
+    ref = re.search(r"wire\s+s2SafeForward\s*=[^;]+;", src)[0]
+    fields = {"s2MultiMatch": 1, "s2SelectDataEntry_vaddr": 4, "s2SelectDataEntry_size": 3, "s2LoadStart": 4, "s2LoadEnd": 5}
+    body = """  result=order.safe(first=s2LoadStart,last=s2LoadEnd,multiple=s2MultiMatch,
+    pos=s2SelectDataEntry_vaddr,size=s2SelectDataEntry_size)"""
+    return fields, 1, 0, ref + "\nassign result=s2SafeForward;", body
+
+
+CASES["StoreForwardSafe"] = store_forward
+
+
 def run(args, name):
+    if CASES[name] is store_forward:
+        return mmu_lec.run(args, name, CASES, {"order": "mem/pyrope2/Order"}, cut=True)
     if CASES[name] is load_cancel:
         return mmu_lec.run(args, name, CASES, {"wake": "backend/pyrope2/LoadWake"}, cut=True)
     if CASES[name] is store_merge:

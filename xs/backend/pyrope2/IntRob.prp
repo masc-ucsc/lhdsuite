@@ -113,14 +113,21 @@ pub mod IntRob<C=cfg.standard>(
   // Look through independent work and stores to the oldest vector load.
   // Only a VSET at the head can forward its result. A second VSET,
   // CSR, fence or another load of vector state must resolve first.
-  mut permit = C.hasVPU and C.loadSpeculation
+  mut vectorReady = true
+  mut permit      = C.hasVPU and C.loadSpeculation
   ahead = (op=window[0], valid=0)
   for i in 0..<r {
     const candidate = window[i]
     const x         = candidate.inst.x
     const op        = x#[0..+7]
-    if permit and i > 0 and i < used and op == 7 and u.vectorMemory(x) and candidate.inst.fault == 0 {
+    // An older vector producer can change v0 or the index group.
+    // Keep base-only loads eligible while it executes.
+    const sourceReady = vectorReady or (x#[25] != 0 and x#[26] == 0)
+    if permit and sourceReady and i > 0 and i < used and op == 7 and u.vectorMemory(x) and candidate.inst.fault == 0 {
       ahead = (op=candidate, valid=1)
+    }
+    if op == 0x57 and x#[12..+3] != 7 {
+      vectorReady = false
     }
     const vectorOp = op == 0x57 and (x#[12..+3] != 7 or (i == 0 and candidate.inst.fault == 0))
     if candidate.unit == u.ordered and op != 0x23 and !(op == 0x27 and u.vectorMemory(x)) and !vectorOp {
@@ -133,11 +140,10 @@ pub mod IntRob<C=cfg.standard>(
   reg issued:U1:[reset_pin=reset] = 0
   reg saved:u.Result<C>           = nil
   const first = window[0]
-  // The load pipe detects a misaligned address. Reissue at the head
-  // through the ordered port so both pages can be checked before use.
-  const split   = C.hardwareLoadMisalign and first.unit == u.load and completed#[start] != 0 and statusWindow[0].trap != 0 and statusWindow[0].cause
-      == 4
-  const special = used != 0 and (first.unit == u.ordered or split)
+  // Recover the exact nested walk GPA for htval/mtval2 on a guest
+  // page fault. Successful accesses never traverse the ordered port.
+  const recheck = first.unit == u.load and completed#[start] != 0 and statusWindow[0].trap != 0 and statusWindow[0].cause == 21
+  const special = used != 0 and (first.unit == u.ordered or recheck)
   // Select before consulting the store response. Poison, exception and
   // redirect boundaries must never expose a younger store to the buffer.
   // Compute eligibility before evaluating the serial port. A compressed
@@ -231,7 +237,7 @@ pub mod IntRob<C=cfg.standard>(
   for i in 0..<r {
     const slot      = (start + i)%n
     const entry     = window[i]
-    const slow      = entry.unit == u.ordered or (i == 0 and split)
+    const slow      = entry.unit == u.ordered or (i == 0 and recheck)
     const prior     = i == 0 and issued != 0
     const status    = if prior { saved } elif slow { serial } else { statusWindow[i] }
     const ready     = if slow { prior or (active and slot == select.slot and serial.valid != 0) } else { completed#[slot] != 0 }

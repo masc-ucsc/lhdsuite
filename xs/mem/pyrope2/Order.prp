@@ -1,9 +1,18 @@
 const u = import("../../backend/pyrope2/IntUop")
 pub type Train<C>      = (valid:U1, ld:u.Index<C>, st:u.Index<C>)
 pub type Prediction<C> = (wait:U1, strict:U1, store:Unsigned(bits=std.clog2(C.storeQueue)))
-pub type Match<C>      = (slot:u.Index<C>, word:U61, mask:U8)
+pub type Match<C>      = (slot:u.Index<C>, word:U61, mask:U16)
 pub type Address<C>    = (valid:U1, entry:Match<C>, idx:Unsigned(bits=std.clog2(C.storeQueue)))
-pub type Forward<C>    = (unknown:Unsigned(bits=C.storeQueue), data:U64, mask:U8, blocked:U1, multiple:U1, nuke:U1, fresh:U1)
+pub type Forward<C>    = (
+  producer:Unsigned(bits=std.clog2(C.storeQueue)),
+  unknown:Unsigned(bits=C.storeQueue),
+  data:U64,
+  mask:U8,
+  blocked:U1,
+  multiple:U1,
+  nuke:U1,
+  fresh:U1,
+)
 pub type Tag<C>        = (base:u.Tag<C>, data:u.Tag<C>)
 pub type Data          = (base:U64, data:U64)
 pub type Watch<C>      = (valid:U1, entry:Match<C>, pending:Unsigned(bits=C.storeQueue))
@@ -29,8 +38,19 @@ pub type Events        = (
 pub comb distance<C>(head:u.Index<C>, slot:u.Index<C>) -> (age:u.Index<C>) {
   age = (if slot >= head { slot - head } else { slot + C.opSlots - head })#[0..<C.opBits]
 }
-pub comb bytes(address:U64, size:U2) -> (mask:U8) {
-  mask = (((1 << (1 << size)) - 1) << address#[0..+3])#[0..+8]
+pub comb bytes(address:U64, size:U2) -> (mask:U16) {
+  mask = (((1 << (1 << size)) - 1) << address#[0..+3])#[0..+16]
+}
+// A store may cover two words. Each load probe selects one of them.
+pub comb lanes<C>(ld:Match<C>, st:Match<C>) -> (mask:U8) {
+  const second = (st.word + 1)#[0..+61] == ld.word
+  mask = (if st.word == ld.word { st.mask#[0..+8] } elif second { st.mask#[8..+8] } else { 0 }) & ld.mask#[0..+8]
+}
+// ForwardModule.S2 compares inclusive byte endpoints in a 16-byte
+// segment. Multiple hits are safe only when the youngest covers all.
+pub comb safe(first:U4, last:U5, multiple:U1, pos:U4, size:U3) -> (ok:U1) {
+  const endByte = pos + (if size >= 4 { 15 } else { ((1 << size) - 1)#[0..+4] })
+  ok = U1(multiple == 0 or (pos <= first and endByte >= last))
 }
 pub comb folded<C>(pc:U64) -> (hash:Unsigned(bits=std.clog2(C.waitTableSize))) {
   comptime const w = std.clog2(C.waitTableSize)

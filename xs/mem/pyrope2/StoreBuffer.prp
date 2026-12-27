@@ -98,7 +98,14 @@ pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
   }
   id     = first
   victim = first
-  const key = mem.address#[6..+58]
+  // Retire the entire scalar store once. A second line owns the
+  // next write port until admitted, including across a redirect.
+  reg pending:U1:[reset_pin=reset] = 0
+  reg high:line.Key                = nil
+  reg suffix:U64                   = nil
+  reg keep:U8                      = nil
+  const extra = pending != 0
+  const key   = if extra { high } else { mem.address#[6..+58] }
   // Sbuffer selects replacement on pressure, a coherence timeout or a
   // serializing operation. A selected request stays live across retries.
   comptime const ageBits = std.clog2(C.storeTimeout + 1)
@@ -123,7 +130,7 @@ pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
     full=U1(used == n),
     flush=drainAll,
     empty=U1(live == 0),
-    complete=U1(live == 0 and valid == 0),
+    complete=U1(live == 0 and valid == 0 and !extra),
     internal=0,
     cmo=0,
     sqEmpty=1,
@@ -156,7 +163,7 @@ pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
     refill,
   )
   install = miss.install
-  empty   = U1(live == 0 and miss.busy == 0)
+  empty   = U1(live == 0 and miss.busy == 0 and !extra)
   drain   = (address=keys[first] << 6, command=cmd.store, compare=0, data=0, size=3, store=1)
   update  = (bits=data[first], mask=line.enables<N=64>(lanes=masks[first]), valid=U1(send))
   mut pos                       = tail
@@ -192,6 +199,10 @@ pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
         }
       }
     }
+    if extra and word == (high << 3) {
+      bits  = line.overlay(prior=bits, value=suffix, lanes=keep)
+      lanes |= keep
+    }
     reg saved:U64                     = nil
     reg coverage:U8:[reset_pin=reset] = 0
     const read  = reads[j]
@@ -209,19 +220,28 @@ pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
     const previousWord = line.overlay(prior=miss.words[j], value=prior, lanes=drainingMask)
     saved = line.overlay(prior=previousWord, value=bits, lanes)
   }
-  const bad  = fault != 0 or (mem.address - C.resetVector)#[0..+64] >= words*8
-  const room = hit or live#[tail] == 0
-  const take = valid != 0 and run != 0 and enable != 0 and (room or bad)
-  accept   = (bad=U1(bad), ready=U1(take), data=0)
+  const count   = 1 << mem.size
+  const crosses = fragment.valid == 0 and mem.address#[0..+6] + count > 64
+  const bad     = !extra and (fault != 0 or (mem.address - C.resetVector)#[0..+64] + (if fragment.valid != 0 { 1 } else { count }) > words*8)
+  const room    = hit or live#[tail] == 0
+  const take    = (extra or valid != 0) and run != 0 and enable != 0 and (room or bad)
+  accept   = (bad=U1(bad), ready=U1(take and !extra), data=0)
   merged   = U1(take and !bad and hit)
   allocate = U1(take and !bad and !hit) << pos
   if take and !bad {
     const shift   = mem.address#[0..+6] << 3
     const enabled = if fragment.valid != 0 { fragment.mask } else { ((1 << (1 << mem.size)) - 1)#[0..+8] }
     const value   = if fragment.valid != 0 { fragment.bits } else { mem.data }
-    const mask    = (enabled << mem.address#[0..+6])#[0..+64]
-    const bits    = (value << shift)#[0..+512]
-    const old     = if hit { data[pos] } else { 0 }
+    const mask    = if extra { keep } else { (enabled << mem.address#[0..+6])#[0..+64] }
+    const bits    = if extra { suffix } else { (value << shift)#[0..+512] }
+    pending = U1(!extra and crosses)
+    if !extra and crosses {
+      const bytes = (64 - mem.address#[0..+6])#[0..+7]
+      high   = (key + 1)#[0..+58]
+      suffix = mem.data >> (bytes << 3)
+      keep   = (enabled >> bytes)#[0..+8]
+    }
+    const old = if hit { data[pos] } else { 0 }
     age[pos]   = 0
     keys[pos]  = key
     data[pos]  = line.overlay<N=64>(prior=old, value=bits, lanes=mask)

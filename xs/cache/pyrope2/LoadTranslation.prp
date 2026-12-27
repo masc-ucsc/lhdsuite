@@ -4,16 +4,25 @@ const prot = import("Protection")
 const prep = import("TlbRequest")
 const line = import("Line")
 
-pub type Probe<C> = (valid:Unsigned(bits=C.loads), va:Unsigned(bits=C.loads*64))
-pub type Reply<C> = (physical:Unsigned(bits=C.loads*64), miss:Unsigned(bits=C.loads), cause:Unsigned(bits=C.loads*6), busy:U1)
+pub type Probe<C> = (tail:Unsigned(bits=C.loads), valid:Unsigned(bits=C.loads), va:Unsigned(bits=C.loads*64))
+pub type Reply<C> = (
+  va:Unsigned(bits=C.loads*64),
+  physical:Unsigned(bits=C.loads*64),
+  miss:Unsigned(bits=C.loads),
+  cause:Unsigned(bits=C.loads*6),
+  busy:U1,
+)
 pub type Request  = (active:U1, level:U2, addr:U64)
 
 // Access permission is part of the shared load TLB key. Check PMP on
 // the reconstructed address even on a superpage hit. In-flight misses
-// share a walker. Each waiting load rechecks its VPN after refill.
+// reuse PTE reads. Each waiting load rechecks its VPN after refill.
 pub mod Walker<C=cfg.standard>(
   cancel:U1,
   clock:Clock,
+  guestMxr:U1,
+  guestPbmte:U1,
+  hgatp:U64,
   hit:Unsigned(bits=C.loads),
   lookup:Probe<C>,
   memory:line.Reply,
@@ -27,44 +36,80 @@ pub mod Walker<C=cfg.standard>(
   table:prot.Table,
   valid:U1,
 ) -> (extent:U3@[], ppn:U52@[], refill:U1@[], request:Request@[], response:Reply<C>@[], vpn:U52@[]) {
-  reg pending:U1:[reset_pin=reset] = 0
-  reg address:U64                  = nil
-  reg failed:U1:[reset_pin=reset]  = 0
-  reg faultPage:U52                = nil
-  reg fault:U6                     = nil
-  const active = pending & valid
-  const pt     = walk<C>(
-    clock,
-    reset,
-    active,
-    cancel,
-    addr=address,
-    cmd=0,
-    consume=1,
-    satp,
-    hgatp=0,
-    mode,
-    sum,
-    mxr,
-    guestMxr=0,
-    hlvx=0,
-    pbmte,
-    protected=1,
-    tablePmp=table,
-    data=memory.data,
-    ready=memory.ready,
-    bad=memory.bad,
-  )
-  request  = (active=pt.request & active, level=pt.pteLevel, addr=pt.pte)
-  vpn      = address#[12..+52]
-  ppn      = pt.physical#[12..+52]
-  extent   = pt.span
-  refill   = active & (cancel ^ 1) & pt.done & U1(pt.cause == 0)
-  response = (busy=active, cause=0, miss=0, physical=0)
-  const bare = satp#[60..+4] == 0
-  mut start:U1     = 0
-  mut selected:U64 = 0
-  for j in 0..<C.loads {
+  // One outstanding miss per load lane. Coalesce identical VPNs at
+  // allocation and broadcast each accepted PTE to every matching walk.
+  // The TLB has one write port. Hold simultaneous leaves until selected.
+  comptime const n = C.loads
+  reg pending:Unsigned(bits=n):[reset_pin=reset] = 0
+  reg address:[n]U64                             = nil
+  reg failed:Unsigned(bits=n):[reset_pin=reset]  = 0
+  reg faultPage:[n]U52                           = nil
+  reg fault:[n]U6                                = nil
+  const guest = hgatp#[60..+4] != 0
+  const bare  = satp#[60..+4] == 0 and !guest
+  const clear = cancel != 0 or valid == 0
+  mut next          = pending
+  mut errors        = failed
+  mut fetch:Request = (active=0, addr=0, level=0)
+  mut completed:U1  = 0
+  wire shared:Request          = nil
+  wire accept:Unsigned(bits=n) = nil
+  mut taken:Unsigned(bits=n) = 0
+  refill = 0
+  vpn    = 0
+  ppn    = 0
+  extent = 0
+  for i in 0..<n {
+    const active = pending#[i] & valid
+    const pt     = walk<C>(
+      clock,
+      reset,
+      active,
+      cancel,
+      addr=address[i],
+      cmd=0,
+      consume=refill ^ 1,
+      satp,
+      hgatp,
+      mode,
+      sum,
+      mxr,
+      guestMxr,
+      hlvx=0,
+      pbmte,
+      guestPbmte,
+      protected=1,
+      tablePmp=table,
+      data=memory.data,
+      ready=accept#[i],
+      bad=memory.bad,
+    )
+    taken#[i] = memory.ready & shared.active & pt.request & U1(pt.pte == shared.addr)
+    if active != 0 and pt.request != 0 and fetch.active == 0 {
+      fetch = (active=1, addr=pt.pte, level=pt.pteLevel)
+    }
+    if !clear and active != 0 and pt.done != 0 and (pt.cause != 0 or refill == 0) {
+      next#[i]  = 0
+      completed = 1
+      if pt.cause != 0 {
+        errors#[i]   = 1
+        faultPage[i] = address[i]#[12..+52]
+        fault[i]     = pt.cause
+      } else {
+        vpn    = address[i]#[12..+52]
+        ppn    = pt.physical#[12..+52]
+        extent = pt.span
+        refill = 1
+      }
+    }
+  }
+  shared   = fetch
+  accept   = taken
+  request  = fetch
+  response = (busy=U1(pending != 0 and completed == 0 and !clear), cause=0, miss=0, physical=0, va=lookup.va)
+  mut occupied = pending
+  mut tags     = address
+  for j in 0..<n {
     const va       = lookup.va#[j*64..+64]
     const physical = if bare { va } else { (pages#[j*52..+52] << 12) | va#[0..+12] }
     const pre      = prep.prepare<P=C.paBits>(
@@ -72,39 +117,34 @@ pub mod Walker<C=cfg.standard>(
       va=va#[0..+50],
       mode,
       dmode=mode,
-      virt=0,
+      virt=U1(guest),
       valid=lookup.valid#[j],
       satp=satp#[60..+4],
-      vsatp=0,
-      hgatp=0,
+      vsatp=satp#[60..+4],
+      hgatp=hgatp#[60..+4],
     )
-    const denied   = prot.deny(table, address=physical, mode, cmd=0)
-    const known    = bare or hit#[j] != 0
-    const error    = failed != 0 and faultPage == va#[12..+52]
-    const reason   = if pre.af != 0 { 5 } elif pre.pf != 0 { 13 } elif known { if denied != 0 { 5 } else { 0 } } elif error { fault } else { 0 }
-    const missing  = lookup.valid#[j] != 0 and (valid == 0 or cancel != 0 or (!known and reason == 0))
+    mut error:U6  = 0
+    mut duplicate = false
+    for i in 0..<n {
+      if errors#[i] != 0 and faultPage[i] == va#[12..+52] {
+        error = fault[i]
+      }
+      duplicate = duplicate or (occupied#[i] != 0 and tags[i]#[12..+52] == va#[12..+52])
+    }
+    const denied  = prot.deny(table, address=physical, mode, cmd=0)
+    const known   = bare or hit#[j] != 0
+    const reason  = if pre.af != 0 { 5 } elif pre.pf != 0 { 13 } elif pre.gpf != 0 { 21 } elif known { if denied != 0 { 5 } else { 0 } } else { error }
+    const missing = lookup.valid#[j] != 0 and (clear or (!known and reason == 0))
     response.physical#[j*64..+64] = physical
     response.miss#[j]             = U1(missing)
     response.cause#[j*6..+6]      = if missing { 0 } else { reason }
-    if missing and start == 0 {
-      start    = 1
-      selected = va
+    if missing and !duplicate and occupied#[j] == 0 {
+      next#[j]     = 1
+      tags[j]      = va
+      occupied#[j] = 1
     }
   }
-  if cancel != 0 or valid == 0 {
-    pending = 0
-    failed  = 0
-  } elif pending != 0 {
-    if pt.done != 0 {
-      pending = 0
-      if pt.cause != 0 {
-        faultPage = vpn
-        fault     = pt.cause
-        failed    = 1
-      }
-    }
-  } elif start != 0 {
-    address = selected
-    pending = 1
-  }
+  address = tags
+  pending = if clear { 0 } else { next }
+  failed  = if clear { 0 } else { errors }
 }

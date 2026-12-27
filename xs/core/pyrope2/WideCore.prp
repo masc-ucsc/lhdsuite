@@ -215,8 +215,10 @@ pub mod WideCore<C=cfg.standard>(
   const op = back.ordered.op
   wire change:U1 = nil
   const issue = serialIssue<C>(clock, reset, valid=back.ordered.valid, x=op.inst.x, slot=op.slot, change)
-  const unit  = commitUnit<C=C, single=false>(
-    probes=back.probes,
+  wire probes:dtlb.Probe<C> = nil
+  const unit = commitUnit<C=C, single=false>(
+    probes,
+    previewRow=back.ahead.op.inst.x#[20..+5],
     walkReply,
     squash=back.flush,
     clock,
@@ -341,8 +343,12 @@ pub mod WideCore<C=cfg.standard>(
   pc       = back.headPC
   const setup   = back.ordered.valid != 0 and op.inst.x#[0..+7] == 0x57 and op.inst.x#[12..+3] == 7
   const forward = issue.forwarding != 0 and vt.isVSet(inst=op.inst.x) != 0 and unit.setupKind#[8] == 0
-  ahead         = vec.preview<C>(
+  const preview = vec.preview<C>(
+    mapped,
     candidate=back.ahead,
+    mask=unit.previewMask,
+    offset=unit.previewOffset,
+    indexReady=unit.indexReady,
     base=back.vectorBase,
     length=if setup { unit.setupLength } else { unit.vl },
     kind=if setup {
@@ -351,8 +357,35 @@ pub mod WideCore<C=cfg.standard>(
       unit.kind
     },
     start=if setup { 0 } else { unit.vstart },
-    enabled=unit.vectorEnabled & U1(mapped == 0 and (!setup or forward)),
+    enabled=unit.vectorEnabled & U1(!setup or forward),
   )
+  // Borrow an idle scalar lookup for the vector base. A miss only
+  // starts a walk. No data or exception is consumed before the matching
+  // physical address and slot are checked again at the ROB head.
+  mut requests:dtlb.Probe<C> = back.probes
+  ahead = preview
+  reg physical:vec.Preview<C>           = nil
+  reg previewValid:U1:[reset_pin=reset] = 0
+  mut translated = preview
+  translated.valid = 0
+  if mapped != 0 {
+    ahead       = physical
+    ahead.valid = previewValid
+    mut waiting = preview.valid & probeLoads
+    for j in 0..<C.loads {
+      if waiting != 0 and back.probes.valid#[j] == 0 {
+        requests.valid#[j]      = 1
+        requests.tail#[j]       = 0
+        requests.va#[64*j..+64] = preview.address
+        translated.valid        = U1(translation.miss#[j] == 0 and translation.cause#[6*j..+6] == 0)
+        translated.address      = translation.physical#[64*j..+64]
+        waiting                 = 0
+      }
+    }
+  }
+  physical      = translated
+  previewValid  = translated.valid & (back.flush ^ 1)
+  probes        = requests
   sample        = back.sample
   owner         = op.slot
   reads         = back.reads

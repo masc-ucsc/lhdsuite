@@ -3,7 +3,7 @@ const cfg  = import("../../common/pyrope2/XSConfig")
 const line = import("../../cache/pyrope2/Line")
 const vt   = import("../../backend/pyrope2/VTypeGen")
 
-pub type Preview<C> = (valid:U1, slot:u.Index<C>, address:U64, mask:U16, size:U2)
+pub type Preview<C> = (packed:U1, valid:U1, slot:u.Index<C>, address:U64, mask:U16, size:U2)
 
 // NF encodes either a segment's field count minus one or the size of a
 // whole-register group. Indexed ops encode the offset width and use SEW
@@ -84,19 +84,34 @@ pub comb pack<C=cfg.standard>(
   fragment = (bits=bits, mask=lanes, valid=U1(valid != 0 and aligned and lanes#[0] != 0))
 }
 
-// Only unmasked, unit-stride first beats can issue with just a scalar
-// base and the current vector configuration. Other forms use the head.
+// The first non-indexed element has zero displacement,
+// including strided and segmented loads. Only plain unit stride can
+// preview several elements before permission and fault checks.
 pub comb preview<C>(
   base:U64,
   candidate:u.Issue<C>,
   enabled:U1,
+  indexReady:U1,
   kind:U9,
   length:Unsigned(bits=C.vlBits),
+  mapped:U1,
+  mask:U16,
+  offset:U64,
   start:Unsigned(bits=C.vlBits),
 ) -> (load:Preview<C>) {
-  const x     = candidate.op.inst.x
-  const op    = decode<C>(field=0, length, lmul=kind#sext[0..+3], sew=kind#[3..+2], x)
-  const legal = op.legal and op.unit and op.last == 0 and !op.faultFirst and x#[25] != 0 and start == 0 and (kind#[8] == 0 or op.whole)
-  const beat  = pack<C>(addr=base, data=0, index=0, limit=op.limit, mask=0, size=op.size, valid=U1(legal), vm=1)
-  load = (address=base, mask=beat.fragment.mask, size=op.size, slot=candidate.op.slot, valid=candidate.valid & enabled & beat.fragment.valid)
+  const x            = candidate.op.inst.x
+  const op           = decode<C>(field=0, length, lmul=kind#sext[0..+3], sew=kind#[3..+2], x)
+  const legal        = op.legal and (!op.indexed or indexReady != 0) and start == 0 and (kind#[8] == 0 or op.whole)
+  const displacement = if op.indexed { offset & ((1 << (8 << op.leftSize)) - 1)#[0..+64] } else { 0 }
+  const addr         = (base + displacement)#[0..+64]
+  const beat         = pack<C>(addr, data=0, index=0, limit=op.limit, mask, size=op.size, valid=U1(legal), vm=x#[25])
+  const packed       = op.unit and op.last == 0 and !op.faultFirst and mapped == 0
+  load = (
+    packed=U1(packed),
+    address=addr,
+    mask=if packed { beat.fragment.mask } else { ((1 << (1 << op.size)) - 1)#[0..+16] },
+    size=op.size,
+    slot=candidate.op.slot,
+    valid=candidate.valid & enabled & beat.fragment.valid,
+  )
 }

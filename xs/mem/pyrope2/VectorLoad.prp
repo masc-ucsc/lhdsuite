@@ -49,16 +49,15 @@ pub mod VectorLoad<C=cfg.standard>(
   reg live:U1:[reset_pin=reset]                                     = 0
   reg waiting:U1:[reset_pin=reset]                                  = 0
   reg pending:vec.Preview<C>                                        = nil
-  reg wide:U1                                                       = nil
   reg stale:U1:[reset_pin=reset]                                    = 0
   reg selection:U2:[reset_pin=reset]                                = 0
   const idle                = age == 0 and live == 0 and waiting == 0 and selection == 0
   const enable              = valid != 0 or ahead.valid != 0
   const mask                = if fragment.valid != 0 { fragment.mask } else { ((1 << (1 << mem.size)) - 1)#[0..+16] }
-  const head:vec.Preview<C> = (valid=valid, slot=owner, address=mem.address, size=mem.size, mask=mask)
+  const head:vec.Preview<C> = (packed=fragment.valid, valid=valid, slot=owner, address=mem.address, size=mem.size, mask=mask)
   const next                = if valid != 0 { head } else { ahead }
   const beat                = if idle { next } else { pending }
-  const packed              = if idle { valid == 0 or fragment.valid != 0 } else { wide != 0 }
+  const packed              = beat.packed != 0
   const matches             = owner == beat.slot and mem.address == beat.address and mask == beat.mask and mem.size == beat.size and (fragment.valid != 0)
       == packed
   const wrong               = valid != 0 and !matches
@@ -78,12 +77,14 @@ pub mod VectorLoad<C=cfg.standard>(
   // at S1. Its matching bytes cannot be forwarded until the retry.
   // Keep the mask relative to the line so the two ports can share it.
   reg compared:U64:[reset_pin=reset] = 0
-  const launching = idle and enable and flush == 0
-  const sameLine  = beat.address#[6..+58] == mem.address#[6..+58]
-  const written   = (mask << mem.address#[0..+6])#[0..+64]
-  const touched   = (beat.mask << beat.address#[0..+6])#[0..+64]
+  const launching    = idle and enable and flush == 0
+  const sameLine     = beat.address#[6..+58] == mem.address#[6..+58]
+  const following    = beat.address#[6..+58] == (mem.address#[6..+58] + 1)#[0..+58]
+  const bytesWritten = (mask << mem.address#[0..+6])#[0..+80]
+  const written      = if sameLine { bytesWritten#[0..+64] } elif following { bytesWritten#[64..+16] } else { 0 }
+  const touched      = (beat.mask << beat.address#[0..+6])#[0..+64]
   if launching {
-    compared = if store != 0 and sameLine { written & touched } else { 0 }
+    compared = if store != 0 { written & touched } else { 0 }
   }
   exclude    = 0
   sampleRead = scalarLookup
@@ -127,7 +128,7 @@ pub mod VectorLoad<C=cfg.standard>(
   // The S1 snapshot excludes writes on the sampling edge. A late
   // overlapping store or coherence release invalidates the saved bytes.
   const nuke = sample and C.dCycles > 1 and compared != 0
-  mut invalidate = nuke or (store != 0 and sameLine and (written & touched) != 0)
+  mut invalidate = nuke or (store != 0 and (written & touched) != 0)
   for i in 0..<2 {
     invalidate = invalidate or (release[i].valid != 0 and release[i].key == key)
   }
@@ -170,7 +171,6 @@ pub mod VectorLoad<C=cfg.standard>(
   } elif idle {
     if enable {
       pending = next
-      wide    = U1(packed)
       age     = 1
     }
   } elif live != 0 {
