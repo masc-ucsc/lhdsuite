@@ -30,6 +30,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   serial:U1,
   upcoming:line.Query,
   update:line.Update,
+  install:line.Update=line.noUpdate,
 ) -> (
   bankRetry:Unsigned(bits=C.loads)@[],
   commit:line.Reply@[],
@@ -38,6 +39,8 @@ pub mod DCache<C=cfg.standard, words=512>(
   conflict:U1@[],
   grant:U1@[],
   handled:Unsigned(bits=C.loads)@[],
+  commitMiss:U1@[],
+  commitReplay:U1@[],
   hints:Unsigned(bits=C.channels)@[],
   merged:U1@[],
   miss:U1@[],
@@ -64,7 +67,13 @@ pub mod DCache<C=cfg.standard, words=512>(
   // AtomicsUnit holds subsequent LRs through the registered backoff.
   wire blocked:U1 = nil
   const admitted = serial & U1(mem.command != cmd.lr or blocked == 0)
-  const attempt = admitted & U1(!parked)
+  // A merged refill uses the shared L2 store port on the following edge.
+  reg mergedWrite:line.Block:[reset_pin=reset] = line.empty
+  const attempt = admitted & U1(!parked and mergedWrite.valid == 0)
+  mut incoming = fill
+  if install.valid != 0 {
+    incoming.bits = fill.bits ^ ((fill.bits ^ install.bits) & install.mask)
+  }
   mut port:[p]line.Read = nil
   port[0] = (address=mem.address, age=0, covered=0, size=mem.size, valid=attempt)
   for i in 0..<C.loads {
@@ -201,7 +210,7 @@ pub mod DCache<C=cfg.standard, words=512>(
     reloading=reservedPort,
     refillWay=0,
     occupied=0,
-    dirty=reservedPort ^ 1,
+    dirty=(reservedPort ^ 1) | install.valid,
     drop=snoop,
   )
   // Forward an accepted refill to a returning S2 load. A same-cycle
@@ -213,7 +222,7 @@ pub mod DCache<C=cfg.standard, words=512>(
     mut hit = tags.result[i]
     if i > 0 {
       if read[i].valid != 0 and installed != 0 and read[i].key == fill.key and hit.valid == 0 {
-        hit = fill
+        hit = incoming
       }
     }
     // An installing refill owns the shared data ports. A load can
@@ -253,7 +262,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   const old     = tags.result[0].bits
   const direct  = (old ^ ((old ^ (changed.value << shift)) & (mask << shift)))#[0..+512]
   const bits    = if update.valid != 0 { old ^ ((old ^ update.bits) & update.mask) } else { direct }
-  write = (corrupt=0, valid=U1(modify), key=mem.address#[6..+58], bits=bits)
+  write = if mergedWrite.valid != 0 { mergedWrite } else { (corrupt=0, valid=U1(modify), key=mem.address#[6..+58], bits=bits) }
   // The refill pipeline enqueues the victim after the returning beat.
   // Keep the incoming transfer blocked through the enqueue register too.
   reg replacing:line.Block:[reset_pin=reset] = (bits=0, corrupt=0, key=0, valid=0)
@@ -300,7 +309,8 @@ pub mod DCache<C=cfg.standard, words=512>(
   dirty     = ((dirty << 1) | tags.modified)#[0..+2]
   victim    = replacing
   replacing = tags.victim
-  const fetched:line.Block = (bits=fill.bits, corrupt=fill.corrupt, key=fill.key, valid=grant)
+  const fetched:line.Block = (bits=incoming.bits, corrupt=fill.corrupt, key=fill.key, valid=grant)
+  mergedWrite = (bits=incoming.bits, corrupt=fill.corrupt, key=fill.key, valid=grant & install.valid)
   put = if reservedPort != 0 { fetched } else { write }
   const ack:line.Query  = (key=fill.key, valid=grant)
   const hint:line.Query = (key=want.key, valid=want.valid & tags.accepted#[p] & (read[0].valid ^ 1) & (tags.result[p].valid ^ 1))
@@ -334,6 +344,10 @@ pub mod DCache<C=cfg.standard, words=512>(
   waiting      = (key=key0, valid=U1(serial != 0 and !released and (parked or mq.handled#[0] != 0)))
   acceptedHint = tags.accepted#[p] & (tags.result[p].valid | mq.duplicateHint | mq.prefetched)
   handled      = mq.handled#[1..+C.loads]
+  // A simultaneous grant already removed this MSHR. Recheck the tag
+  // after installation instead of allocating an orphan store.
+  commitMiss = mq.handled#[0] & U1(!released)
+  commitReplay = requests[0].valid & (mq.handled#[0] ^ 1) & U1(!released)
   hints        = mq.hints
   request      = mq.issue
   miss         = mq.allocated & (mq.prefetched ^ 1)

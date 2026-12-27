@@ -1,3 +1,4 @@
+const stores  = import("StoreMiss.StoreMiss")
 const track   = import("StoreFlight.StoreFlight")
 const control = import("StoreDrain")
 const cfg     = import("../../common/pyrope2/XSConfig")
@@ -11,6 +12,8 @@ const cmd     = import("../../cache/pyrope2/MemoryOp")
 pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
   clock:Clock,
   done:U1,
+  transfer:U1=0,
+  refill:line.Query=line.idle,
   completed:Unsigned(bits=std.clog2(C.storeBuffer))=0,
   grant:U1=1,
   replay:U1=0,
@@ -40,6 +43,7 @@ pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
   request:[C.loads]line.Read@[],
   result:[C.loads]line.Reply@[],
   update:line.Update@[],
+  install:line.Update@[],
 ) {
   comptime const n = C.storeBuffer
   comptime const b = std.clog2(n)
@@ -141,9 +145,20 @@ pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
     scan = (first + 1)%n
   }
   const drainingLines = q.flight | (U1(send) << first)
-  empty  = U1(live == 0)
-  drain  = (address=keys[first] << 6, command=cmd.store, compare=0, data=0, size=3, store=1)
-  update = (bits=data[first], mask=line.enables<N=64>(lanes=masks[first]), valid=U1(send))
+  const miss          = stores<N=C.misses, P=C.loads>(
+    clock,
+    reset,
+    accept=transfer,
+    key=keys[first],
+    data=data[first],
+    mask=masks[first],
+    lookup,
+    refill,
+  )
+  install = miss.install
+  empty   = U1(live == 0 and miss.busy == 0)
+  drain   = (address=keys[first] << 6, command=cmd.store, compare=0, data=0, size=3, store=1)
+  update  = (bits=data[first], mask=line.enables<N=64>(lanes=masks[first]), valid=U1(send))
   mut pos                       = tail
   mut hit                       = false
   mut previous:Unsigned(bits=n) = 0
@@ -190,8 +205,9 @@ pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
     result[j]          = (bad=reply[j].bad, data=line.overlay(prior=reply[j].data, value, lanes=mask), ready=reply[j].ready)
     // Invalidate a racing S1 store address match before the S2 merge.
     // Scalar lanes retain the SQ result from their own forwarding path.
-    coverage = (lanes | drainingMask) & (255 ^ exclude[j])
-    saved    = line.overlay(prior, value=bits, lanes)
+    coverage = (lanes | drainingMask | miss.lanes[j]) & (255 ^ exclude[j])
+    const previousWord = line.overlay(prior=miss.words[j], value=prior, lanes=drainingMask)
+    saved = line.overlay(prior=previousWord, value=bits, lanes)
   }
   const bad  = fault != 0 or (mem.address - C.resetVector)#[0..+64] >= words*8
   const room = hit or live#[tail] == 0

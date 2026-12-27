@@ -1,0 +1,61 @@
+const line = import("../../cache/pyrope2/Line")
+
+// MissQueue accepts an Sbuffer line at S2. Keep one masked value per
+// outstanding block until the final grant. Later stores replace only
+// their enabled bytes. Loads see the same bytes before and after install.
+pub mod StoreMiss<N=16, P=3>(
+  accept:U1,
+  clock:Clock,
+  data:U512,
+  key:line.Key,
+  lookup:[P]U61,
+  mask:U64,
+  refill:line.Query,
+  reset:Reset,
+) -> (busy:U1@[], install:line.Update@[], lanes:[P]U8@[], words:[P]U64@[]) {
+  comptime const b = std.clog2(N)
+  reg live:Unsigned(bits=N):[reset_pin=reset] = 0
+  reg keys:[N]line.Key                        = nil
+  reg masks:[N]U64                            = nil
+  reg blocks:[N]U512                          = nil
+  reg writing:U1:[reset_pin=reset]            = 0
+  busy = U1(live != 0) | writing
+  mut free:Unsigned(bits=b)   = 0
+  mut joined:Unsigned(bits=b) = 0
+  mut found                   = false
+  mut next                    = live
+  install = line.noUpdate
+  lanes   = 0
+  words   = 0
+  for i in 0..<N {
+    if live#[i] == 0 {
+      free = i
+    } else {
+      if keys[i] == key {
+        joined = i
+        found  = true
+      }
+      if keys[i] == refill.key {
+        install  = (bits=blocks[i], mask=line.enables<N=64>(lanes=masks[i]), valid=1)
+        next#[i] = refill.valid ^ 1
+      }
+      for j in 0..<P {
+        if lookup[j]#[3..+58] == keys[i] {
+          const offset = lookup[j]#[0..+3] << 3
+          lanes[j] = (masks[i] >> offset)#[0..+8]
+          words[j] = (blocks[i] >> (offset << 3))#[0..+64]
+        }
+      }
+    }
+  }
+  writing = refill.valid & install.valid
+  if accept != 0 and !(refill.valid != 0 and key == refill.key) {
+    const slot = if found { joined } else { free }
+    assert(found or live#[free] == 0)
+    next#[slot]  = 1
+    keys[slot]   = key
+    masks[slot]  = if found { masks[slot] | mask } else { mask }
+    blocks[slot] = if found { line.overlay<64>(prior=blocks[slot], value=data, lanes=mask) } else { data }
+  }
+  live = next
+}

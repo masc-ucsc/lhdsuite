@@ -83,7 +83,12 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   wire wake:[C.l2Banks + 1]line.Query                  = nil
   wire sharedBeat:U1                                   = nil
   wire drained:U1                                      = nil
-  reg done:U1:[reset_pin=reset] = 0
+  reg done:U1:[reset_pin=reset]       = 0
+  reg retryStore:U1:[reset_pin=reset] = 0
+  wire transfer:U1                                       = nil
+  wire storeFill:line.Query                              = nil
+  wire drainSlot:Unsigned(bits=std.clog2(C.storeBuffer)) = nil
+  const responseValid = done | retryStore
   wire fromCache:[C.loads]line.Reply = nil
   wire pfReady:U1                    = nil
   reg cancel:U1:[reset_pin=reset] = 0
@@ -139,7 +144,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     result=merged,
   )
   const drainAll = drains(clock, reset, ordered=cpu.drainAll, direct=cpu.direct, granted=cpu.directGrant, probe).flush
-  const sb       = buffer<C=C, words=words>(
+  const sb       = buffer<C=C, tagged=true, words=words>(
     clock,
     reset,
     run,
@@ -151,6 +156,12 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     mem=cpu.mem,
     fragment=cpu.fragment,
     done,
+    transfer,
+    refill=storeFill,
+    grant=responseValid,
+    completed=drainSlot,
+    replay=retryStore,
+    rejected=drainSlot,
     lookup=vlane.lookup,
     exclude=vlane.exclude,
     reads=vlane.reads,
@@ -214,9 +225,10 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     word,
     enable=dataEnable,
     injectFault=injectFault#[0] & sb.empty & (loadVector ^ 1),
-    serial=if sb.empty != 0 { (direct & (cpu.walkActive ^ 1)) | shared.miss } else { sb.draining & (done ^ 1) },
+    serial=if sb.empty != 0 { (direct & (cpu.walkActive ^ 1)) | shared.miss } else { sb.draining & (responseValid ^ 1) },
     mem=req,
     update=sb.update,
+    install=sb.install,
     pc=page.physical,
     // A translated request cannot preview a different physical page.
     preview=if !bounded { cpu.requestPC } else { page.physical },
@@ -278,8 +290,14 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   vectorRetry    = vlane.retry
   vectorConflict = vlane.conflict
   vectorRead     = loadVector & vlane.ready
-  // Match the drain acknowledgement to the pending line before reuse.
-  done          = cache.commit.ready & sb.draining & (done ^ 1)
+  // MainPipe acknowledges an accepted store miss like a hit. Data
+  // and masks move to the outstanding miss before releasing the slot.
+  drainSlot = sb.victim
+  storeFill = (key=cache.events.dLine, valid=cache.events.dFill)
+  const sending = sb.draining & (responseValid ^ 1)
+  transfer      = cache.commitMiss & sending
+  retryStore    = cache.commitReplay & sending
+  done          = (cache.commit.ready & sending) | transfer
   probeReady    = cache.probeReady
   probeDone     = cache.probeDone
   snoop         = cache.snoop
