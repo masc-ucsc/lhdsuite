@@ -52,6 +52,12 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pipeline.correlate(events, [(4, BASE), (9, BASE)])
 
+    def test_repeated_decode(self):
+        probes = [('D', t, 0, BASE, 0) for t in (9, 11, 12, 14, 18)]
+        rows = [[9, 10, 11, 13], [14, 15, 16, 19]]
+        history = pipeline.decode_history(probes, [(13, BASE), (19, BASE)], rows)
+        self.assertEqual(list(history), [(hex(BASE), '1 2', '0 2 3 5', '0 5')])
+
     def test_fused_and_missing_lane(self):
         log = ('PIPE 1 D 0 80000000 0 0\nPIPE 2 R 0 80000000 7 0\n'
                'PIPE 4 E 0 80000000 7 0\nPIPE 7 C 0 80000000 7 1\n')

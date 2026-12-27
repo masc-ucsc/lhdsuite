@@ -56,8 +56,7 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
     issue[p]    = line.idle
     priority[p] = N + 4
   }
-  wire add:U1               = nil
-  wire idx:Unsigned(bits=n) = nil
+  wire inserted:Unsigned(bits=N) = nil
   for i in 0..<N {
     reg wait:Unsigned(bits=t):[reset_pin=reset] = 0
     const key   = keys[i]
@@ -104,7 +103,7 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
         }
       }
     }
-    if add != 0 and idx == i {
+    if inserted#[i] != 0 {
       wait = delay - 1
     } elif wait != 0 {
       wrap wait -= 1
@@ -124,50 +123,69 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
       offered#[filling%N] = 0
     }
   }
-  mut early          = false
-  mut keyIn:line.Key = 0
-  mut found          = false
-  mut mergedAny      = false
+  // MissQueue.scala queryMQ. Distinct demand leaders allocate in
+  // parallel. A same-line follower inherits its leader's acceptance.
+  // Instruction requests still share a single allocation port.
+  mut available:Unsigned(bits=N) = ~valid
+  mut adds:Unsigned(bits=N)      = 0
+  mut found                      = false
+  mut mergedAny                  = false
+  handled = 0
   for j in 0..<P {
-    if miss[j].valid != 0 {
+    const req = miss[j]
+    mut follower = false
+    for k in 0..<j {
+      if miss[k].valid != 0 and miss[k].key == req.key {
+        follower    = true
+        handled#[j] = req.valid & handled#[k]
+      }
+    }
+    if req.valid != 0 and !follower {
       if duplicates#[j] != 0 {
-        mergedAny = true
-      } elif !found {
-        early = bypass#[j] != 0
-        keyIn = miss[j].key
+        mergedAny   = true
+        handled#[j] = blocked#[j] ^ 1
+      } else {
+        const rank = available & (-available)
+        if available != 0 and invalidateAll == 0 and (!separate or (!found and used < extra + (N - pf))) {
+          mut dst = free
+          for i in 0..<N {
+            if !separate and rank#[i] != 0 {
+              dst = i
+            }
+          }
+          keys[dst]         = req.key
+          speculative#[dst] = 0
+          adds#[dst]        = 1
+          available#[dst]   = 0
+          handled#[j]       = 1
+          // Only the winning line can bypass into this channel. Other
+          // accepted leaders wait for the regular fabric arbiter.
+          for k in 0..<ports {
+            if bypass#[j] != 0 and req.key%ports == k and issue[k].valid == 0 {
+              issue[k]  = req
+              hints#[k] = 0
+            }
+          }
+        }
         found = true
       }
     }
+    mergedAny = mergedAny or (follower and handled#[j] != 0)
   }
-  const demand = found and (!separate or used < extra + (N - pf))
-  const pre    = (!separate or cancel == 0) and !found and hint.valid != 0 and duplicates#[P] == 0 and extra < pf and used + 1 < N
-  idx = free
-  add = U1(invalidateAll == 0 and used < N and (demand or pre))
-  // The confirmed speculative acquire may use the same cycle as
-  // allocation. The reserved slot retries normally under backpressure.
-  for j in 0..<ports {
-    if early and demand and add != 0 and keyIn%ports == j and issue[j].valid == 0 {
-      issue[j]  = (key=keyIn, valid=1)
-      hints#[j] = 0
-    }
+  const pre = invalidateAll == 0 and (!separate or cancel == 0) and !found and hint.valid != 0 and duplicates#[P] == 0 and extra < pf and used + 1 < N
+  if pre {
+    keys[free]         = hint.key
+    adds#[free]        = 1
+    speculative#[free] = 1
   }
-  if add != 0 {
-    keys[free]         = if pre { hint.key } else { keyIn }
-    next#[free]        = 1
-    speculative#[free] = U1(pre)
-  }
-  // Per-client acceptance includes same-edge merges. A different
-  // line losing allocation arbitration has no MSHR to wake it.
-  for j in 0..<P {
-    const joins = add != 0 and !pre and keyIn == miss[j].key
-    handled#[j] = miss[j].valid & (blocked#[j] ^ 1) & (duplicates#[j] | U1(joins))
-  }
+  inserted = adds
+  next     |= adds
   if used != 0 {
     rotate = (rotate + 1)%N
   }
   valid         = next
   pending       = used#[0..<std.clog2(N + 1)]
-  allocated     = add
+  allocated     = U1(adds != 0)
   merged        = U1(mergedAny)
   duplicateHint = duplicates#[P] & (blocked#[P] ^ 1)
   prefetched    = U1(pre)

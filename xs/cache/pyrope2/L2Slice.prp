@@ -1,4 +1,4 @@
-const select = import("MSHRSelector.MSHRSelector")
+const select      = import("MSHRSelector.MSHRSelector")
 const storage     = import("LlcDirectory.LlcDirectory")
 const arb         = import("L2Request")
 const source      = import("SourceB")
@@ -92,12 +92,12 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
   // Retain its payload and source, but permit the D-cache read to enter.
   reg posted:Unsigned(bits=m):[reset_pin=reset]   = 0
   reg released:Unsigned(bits=m):[reset_pin=reset] = 0
-  mut next                      = busy
-  mut available                 = ready
-  mut duplicate                 = false
+  mut next      = busy
+  mut available = ready
+  mut duplicate = false
   const idleSlots = busy ^ ((1 << m) - 1)
   const slot      = select<C>(idle=idleSlots)
-  mut free:Unsigned(bits=b) = 0
+  mut free:Unsigned(bits=b)     = 0
   mut outer:Unsigned(bits=b)    = 0
   mut pending                   = false
   mut selected:Unsigned(bits=b) = 0
@@ -252,15 +252,38 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
   hit = resolved.valid
   // A directory hit on a demand or prefetch precedes the data beat.
   // This is a scheduling hint only. The load still checks the data tag.
-  // On an L2 hit, the hint leaves with the data array response.
-  // On a successful MSHR refill, the payload is already buffered at
-  // S3. Competing requests can still wake from the actual grant.
-  const responseSlot = index[stages - 1]%m
-  const returning    = valid#[stages - 1] & dest[responseSlot]#[0] & (stale#[responseSlot] ^ 1)
-  const refilling    = fill & dest[f3%m]#[0]
-  wake   = (key=if refilling != 0 { refill } else { keys[responseSlot] }, valid=returning | refilling)
-  miss   = query[0].valid & (hit ^ 1)
-  missed = miss
+  // CustomL1Hint queues a directory hit before the data response.
+  // Each slice holds a hint by MSHR until its two-beat port is free.
+  // A refill wins a collision. Stale and released MSHRs lose their hint.
+  const responseSlot = index[stages - 2]%m
+  reg hintsDue:Unsigned(bits=m):[reset_pin=reset]                        = 0
+  reg occupiedHint:Unsigned(bits=std.clog2(beats + 1)):[reset_pin=reset] = 0
+  mut due = hintsDue & busy & ~stale
+  if valid#[stages - 2] != 0 and stale#[responseSlot] == 0 and dest[responseSlot]#[0] != 0 {
+    due#[responseSlot] = 1
+  }
+  const refilling = fill & dest[f3%m]#[0]
+  if refilling != 0 {
+    due#[f3%m] = 1
+  }
+  mut notify:Unsigned(bits=b) = f3
+  if refilling == 0 {
+    for i in 0..<m {
+      if due#[i] != 0 {
+        notify = i
+      }
+    }
+  }
+  wake = (key=keys[notify%m], valid=U1(due != 0 and occupiedHint == 0))
+  if wake.valid != 0 {
+    due#[notify%m] = 0
+    occupiedHint   = beats - 1
+  } elif occupiedHint != 0 {
+    wrap occupiedHint -= 1
+  }
+  hintsDue = due
+  miss     = query[0].valid & (hit ^ 1)
+  missed   = miss
   const hostRow = (host/C.l2Banks)%n
   const prior   = ram[hostRow]
   mut view = if resident.valid != 0 { resident.bits } else { prior }

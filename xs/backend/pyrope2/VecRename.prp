@@ -64,6 +64,10 @@ pub mod VecRename<C=cfg.standard>(
   setupAge:U2@[],
   space:U1@[],
   stall:U1@[],
+  storeParts:U4@[],
+  storeReady:U8@[],
+  storeSlot:u.Index<C>@[],
+  storeTags:[8]Tag<C>@[],
   tag:Tag<C>@[],
 ) {
   comptime const n = C.vecEntries
@@ -268,9 +272,31 @@ pub mod VecRename<C=cfg.standard>(
   // Other configurations still need the ordered ALU result or a trap.
   const setupRow    = (head + renamed)%n
   const instruction = inst[setupRow]
-  const requested   = instruction#[20..+8]
-  const limit       = vt.maximum<C>(kind=requested).vlmax
-  const speculate   = renamed != 0
+  // The oldest unrenamed VSE reads the speculative map, before any
+  // younger writer can recycle a source. VSTA remains ordered.
+  const vs    = instruction#[7..+5]
+  const width = instruction#[12..+3]
+  const plain = renamed < used
+    and start == 0
+    and partial == 0
+    and (instruction & 0xfff0007f) == 0x02000027
+    and (ahead != 0 or full != 0)
+    and (format & 0x124) == 0
+    and (vs & low) == 0
+    and (width == 0 or width >= 5)
+    and width#[0..+2] == format#[3..+2]
+    and u.squash<C>(cut, slot=slots[setupRow]).kill == 0
+  storeSlot  = slots[setupRow]
+  storeParts = if plain { (1 << shift)#[0..+4] } else { 0 }
+  storeReady = 0
+  for i in 0..<8 {
+    const src = rat[(vs + i)%32]
+    storeTags[i]   = src
+    storeReady#[i] = U1(i < storeParts and busy#[src%C.vfPregs] == 0)
+  }
+  const requested = instruction#[20..+8]
+  const limit     = vt.maximum<C>(kind=requested).vlmax
+  const speculate = renamed != 0
     and renamed < used
     and start == 0
     and partial == 0

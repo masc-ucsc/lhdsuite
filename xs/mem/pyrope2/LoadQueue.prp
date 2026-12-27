@@ -141,7 +141,9 @@ pub mod LoadQueue<C=cfg.standard>(
   mut parked = park
   reg walkWait:Unsigned(bits=n):[reset_pin=reset] = 0
   mut waitingPage = if translation.busy != 0 { walkWait } else { 0 }
-  wire defer:Unsigned(bits=n) = nil
+  wire priority:Unsigned(bits=n) = nil
+  wire bypass:Unsigned(bits=p)   = nil
+  wire defer:Unsigned(bits=n)    = nil
   // Include in-flight loads in the writeback frontier until S2 succeeds.
   reg unfinished:Unsigned(bits=n):[reset_pin=reset] = 0
   mut oldestIndex:Unsigned(bits=b)         = 0
@@ -152,6 +154,7 @@ pub mod LoadQueue<C=cfg.standard>(
   mut waitingNext                          = waiting
   mut canceled:Unsigned(bits=n)            = 0
   mut best:[p]Unsigned(bits=C.opBits + 1)  = nil
+  mut replayPort:Unsigned(bits=p)          = 0
   mut pick:[p]Unsigned(bits=b)             = 0
   for j in 0..<p {
     best[j] = C.opSlots
@@ -187,9 +190,10 @@ pub mod LoadQueue<C=cfg.standard>(
       and defer#[i] == 0
       and busy#[op.base] == 0
       and op.barrier == served
-      and rank < best[j] {
-      best[j] = rank
-      pick[j] = i
+      and (priority#[i] > replayPort#[j] or (priority#[i] == replayPort#[j] and rank < best[j])) {
+      replayPort#[j] = priority#[i]
+      best[j]        = rank
+      pick[j]        = i
     }
   }
   oldest = frontier
@@ -234,16 +238,23 @@ pub mod LoadQueue<C=cfg.standard>(
     const trailing = tailPending
     reg selected:Unsigned(bits=b)     = nil
     reg accepted:U1:[reset_pin=reset] = 0
-    const liveBase = accepted != 0 and u.squash<C>(cut, slot=queue[selected%n].slot).kill == 0
-    const start    = (liveBase and revoke#[j] == 0) or (trailing != 0 and u.squash<C>(cut, slot=queue[selected%n].slot).kill == 0)
-    if liveBase and revoke#[j] != 0 {
-      // The base never arrived. Retry from the RF, without creating
+    // NewLoadUnit S3 sends an accepted fast replay straight to S0.
+    // The unaligned tail owns S0 first.
+    // Save the original VA so a retry cannot observe a recycled RF tag.
+    reg rapid:U1:[reset_pin=reset]  = 0
+    reg retryIndex:Unsigned(bits=b) = nil
+    reg retryVa:U64                 = nil
+    const immediate = rapid != 0 and u.squash<C>(cut, slot=queue[retryIndex%n].slot).kill == 0
+    const liveBase  = accepted != 0 and u.squash<C>(cut, slot=queue[selected%n].slot).kill == 0
+    const start     = immediate or (liveBase and revoke#[j] == 0) or (trailing != 0 and u.squash<C>(cut, slot=queue[selected%n].slot).kill == 0)
+    if liveBase and (immediate or revoke#[j] != 0) {
+      // The RF result was revoked or lost arbitration. Retry without creating
       // a cache request or consuming a replay queue entry.
       next#[selected] = 1
     }
-    const currentIndex = selected
+    const currentIndex = if immediate { retryIndex } else { selected }
     const incoming     = queue[currentIndex%n]
-    const virtual      = if trailing != 0 { tailVa } else { (values[j] + incoming.x#sext[20..+12])#[0..+64] }
+    const virtual      = if trailing != 0 { tailVa } elif immediate { retryVa } else { (values[j] + incoming.x#sext[20..+12])#[0..+64] }
     const endByte      = virtual#[0..+3] + (1 << incoming.x#[12..+2])
     const headBeat     = C.hardwareLoadMisalign and trailing == 0 and endByte > 8
     const byteMask     = if trailing != 0 { ((1 << tailBytes) - 1)#[0..+8] } else { order.bytes(address=virtual, size=incoming.x#[12..+2])#[0..+8] }
@@ -442,8 +453,11 @@ pub mod LoadQueue<C=cfg.standard>(
       value=if fp and size == 1 { 0xffffffffffff0000 | result#[0..+16] } elif fp and size == 2 { 0xffffffff00000000 | result#[0..+32] } else { result },
     )
     idx#[j*b..+b] = index
+    rapid         = bypass#[j]
+    retryIndex    = index
+    retryVa       = original[d - 1]
     if active and lead == 0 and !finish {
-      next#[index] = 1
+      next#[index] = bypass#[j] ^ 1
       if why#[3] != 0 {
         waitingPage#[index] = translation.busy
         tlbRetry            = 1
@@ -458,8 +472,8 @@ pub mod LoadQueue<C=cfg.standard>(
       }
       replaying#[j] = why#[3] ^ 1
       noEntry#[j]   = why#[9]
-      missed#[j]    = why#[5] | why#[6]
-      fast#[j]      = route.direct
+      missed#[j]    = why#[6]
+      fast#[j]      = route.direct & U1(!inject and tails#[d - 1] == 0 and op.vector == current)
     }
     savedCauses   = cause.causes
     savedAddr     = addr
@@ -508,8 +522,10 @@ pub mod LoadQueue<C=cfg.standard>(
     firstPending=oldestIndex,
     rarFull,
   )
-  defer = replayQ.defer
-  again = U1(replaying != 0)
+  priority = replayQ.priority
+  bypass   = replayQ.bypass
+  defer    = replayQ.defer
+  again    = U1(replaying != 0)
   mut count = used
   mut begin = first
   for i in 0..<C.retireWidth {

@@ -13,11 +13,15 @@ pub mod storeTransfer(
   size:U2,
   vector:U1=0,
   pair:U1=0,
+  sectors:U4=0,
+  fault:U1=0,
+  stall:U1=0,
   query:U64=0x80000400,
   tail:U64=0,
 ) -> (
   accepted:U1@[],
   bad:U1@[],
+  bulk:U1@[],
   bytes:U16@[],
   empty:U1@[],
   front:U64@[],
@@ -34,25 +38,31 @@ pub mod storeTransfer(
   mut lookup:[2]U61 = nil
   lookup[0] = query#[3..+61]
   lookup[1] = 0
+  mut values:U1024 = 0
+  for i in 0..<8 {
+    values#[128*i..+128] = (value + i)#[0..+64] | ((value + 16 + i) << 64)
+  }
   const t = transfer<C=cfg.small>(
     clock,
     reset,
     flush,
     ready=accept,
     lookup,
-    enable=1,
+    enable=stall ^ 1,
+    group=(bits=values, count=sectors),
     valid=push,
     mem=(address=address, data=value, command=1, compare=0, size=size, store=1),
     fragment=(bits=value, mask=5, valid=vector),
     second=(bits=0x7766, mask=3, valid=pair),
     tailLine=(key=tail#[6..+58], valid=U1(tail != 0)),
-    fault=0,
+    fault,
     scalar=vector ^ 1,
   )
   reg wrote:U1      = nil
   reg count:U2      = nil
   reg oldest:U64    = nil
   reg following:U64 = nil
+  bulk      = t.groupReady
   accepted  = wrote
   sent      = count
   front     = oldest
@@ -190,6 +200,70 @@ test storeTransfer.wraparound {
       if clock == 2064 {
         assert(d.empty != 0 and pushed == popped and popped > 256)
       }
+    }
+  }
+}
+
+// A retired LMUL8 group owns its remaining sectors through a
+// redirect. Forward both words of the last sector before it drains.
+test storeTransfer.retiredGroup {
+  mut d       = storeTransfer
+  mut sent:U4 = 0
+  tick 34 {
+    d.reset   = clock == 0
+    d.vector  = U1(clock == 1)
+    d.sectors = if clock == 1 { 8 } else { 0 }
+    d.address = 0x80000400
+    d.size    = 3
+    d.value   = if clock == 1 { 40 } else { 99 }
+    d.query   = if clock == 2 { 0x80000478 } else { 0x80000470 }
+    d.stall   = U1(clock >= 2 and clock < 6)
+    d.flush   = U1(clock == 3)
+    d.accept  = U1(clock >= 8 and clock%4 != 2)
+    d.push    = U1(clock == 1 or clock == 6)
+    step
+    if clock == 1 {
+      assert(d.accepted == 1)
+    }
+    if clock == 6 {
+      assert(d.accepted == 0)
+    }
+    if clock >= 1 and clock <= 8 {
+      assert(d.mask == 255 and d.sample == (if clock == 2 { 63 } else { 47 }))
+    }
+    if d.sent != 0 {
+      assert(d.front == 40 + sent)
+      if d.sent == 2 {
+        assert(d.next == 41 + sent)
+      }
+      sent = (sent + d.sent)#[0..+4]
+    }
+    assert(d.released == 0)
+    if clock == 33 {
+      assert(d.empty == 1 and sent == 8)
+    }
+  }
+}
+test storeTransfer.rejectGroup {
+  mut d = storeTransfer
+  tick 6 {
+    d.reset   = clock == 0
+    d.vector  = 1
+    d.sectors = 8
+    d.address = if clock < 3 { 0x80000400 } else { 0x80000fc0 }
+    d.size    = 3
+    d.value   = 40
+    d.fault   = U1(clock < 3)
+    d.push    = U1(clock == 1 or clock == 3)
+    d.flush   = 0
+    d.accept  = 1
+    step
+    assert(d.bulk == 0)
+    if clock <= 2 {
+      assert(d.empty != 0 and d.accepted == 0)
+    }
+    if clock >= 3 {
+      assert(d.mask == 0)
     }
   }
 }

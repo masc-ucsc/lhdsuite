@@ -14,6 +14,7 @@ pub mod StoreTransfer<C=cfg.standard, words=512>(
   fault:U1,
   flush:U1,
   fragment:line.Fragment,
+  group:line.StoreGroup=line.noGroup,
   lookup:[C.loads]U61,
   mem:lsu.Request,
   ready:U1,
@@ -27,6 +28,7 @@ pub mod StoreTransfer<C=cfg.standard, words=512>(
   address:U64@[],
   bypass:[C.loads]U64@[],
   empty:U1@[],
+  groupReady:U1@[],
   lanes:[C.loads]U8@[],
   primary:line.Fragment@[],
   released:U2@[],
@@ -42,18 +44,30 @@ pub mod StoreTransfer<C=cfg.standard, words=512>(
   reg first:Unsigned(bits=b):[reset_pin=reset] = 0
   reg write:Unsigned(bits=b):[reset_pin=reset] = 0
   reg credit:U2:[reset_pin=reset]              = 0
-  const offset    = mem.address#[0..+4]
+  // A committed VSE may outlive its ROB slot. Hold its remaining
+  // pairs across redirects and backpressure, ahead of younger stores.
+  reg pending:U3:[reset_pin=reset] = 0
+  reg base:U60                     = nil
+  reg rest:U768                    = nil
+  const draining = pending != 0
+  const range    = (mem.address - C.resetVector)#[0..+64] + (group.count << 4) <= words*8
+  groupReady = U1(
+    !draining and valid != 0 and scalar == 0 and fault == 0 and range and mem.address#[0..+5] == 0 and (group.count == 4 or group.count == 8)
+  )
+  const bulk      = groupReady != 0 or draining
+  const source    = if draining { rest#[0..+256] } else { group.bits#[0..+256] }
+  const offset    = if draining { 0 } else { mem.address#[0..+4] }
   const length    = 1 << mem.size
   const packed    = fragment.valid != 0
   const value     = if packed { fragment.bits } else { mem.data }
   const mask      = if packed { fragment.mask } else { ((1 << length) - 1)#[0..+16] }
   const data      = (value << (offset << 3))#[0..+256]
   const bytes     = (mask << offset)#[0..+32]
-  const key       = mem.address#[4..+60]
+  const key       = if draining { base } else { mem.address#[4..+60] }
   const crossing  = bytes#[16..+16] != 0
   const following = if key#[0..+2] == 3 and tailLine.valid != 0 { tailLine.key << 2 } else { (key + 1)#[0..+60] }
-  const next      = if second.valid != 0 and !packed { key } else { following }
-  const pair      = crossing or second.valid != 0
+  const next      = if !bulk and second.valid != 0 and !packed { key } else { following }
+  const pair      = bulk or crossing or second.valid != 0
   const low       = if packed { 1 } elif crossing { 16 - offset } else { length }
   const invalid   = (mem.address - C.resetVector)#[0..+64] + low > words*8 or (
       crossing and ((following << 4) - C.resetVector)#[0..+64] + (length - low) > words*8
@@ -78,9 +92,9 @@ pub mod StoreTransfer<C=cfg.standard, words=512>(
   )
   // Reserve both lanes before acknowledging the ROB. Its second lane
   // depends on that acknowledgement and cannot participate in ready.
-  accept = (bad=bad, data=0, ready=valid & enable & U1(bad != 0 or window.retained <= n - 2))
-  take   = accept.ready & (bad ^ 1)
-  empty  = U1(window.retained == 0)
+  accept = (bad=bad, data=0, ready=U1(!draining) & valid & enable & U1(bad != 0 or window.retained <= n - 2))
+  take   = if draining { enable & U1(window.retained <= n - 2) } else { accept.ready & (bad ^ 1) }
+  empty  = U1(!draining and window.retained == 0)
   const index = (first + window.released)%n
   const other = (index + 1)%n
   const a     = rows[index]
@@ -101,30 +115,46 @@ pub mod StoreTransfer<C=cfg.standard, words=512>(
     mut coverage:U8  = 0
     mut overwrite:U8 = 0
     for i in 0..<n {
-      const row     = rows[i]
-      const hit     = (i + n - first)%n < window.retained and row.key == word#[1..+60]
-      const enabled = if hit { (row.mask >> (word#[0] << 3))#[0..+8] } else { 0 }
-      const payload = (row.bits >> (word#[0] << 6))#[0..+64]
+      const row      = rows[i]
+      const hit      = (i + n - first)%n < window.retained and row.key == word#[1..+60]
+      const enabled  = if hit { (row.mask >> (word#[0] << 3))#[0..+8] } else { 0 }
+      const wordData = (row.bits >> (word#[0] << 6))#[0..+64]
       if i < first {
-        younger   = line.overlay(prior=younger, value=payload, lanes=enabled)
+        younger   = line.overlay(prior=younger, value=wordData, lanes=enabled)
         overwrite |= enabled
       } else {
-        older    = line.overlay(prior=older, value=payload, lanes=enabled)
+        older    = line.overlay(prior=older, value=wordData, lanes=enabled)
         coverage |= enabled
       }
     }
     bypass[j] = line.overlay(prior=older, value=younger, lanes=overwrite)
     lanes[j]  = coverage | overwrite
+    const delta = (word - (base << 1))#[0..+61]
+    if delta < (pending << 1) {
+      bypass[j] = (rest >> (delta#[0..+4] << 6))#[0..+64]
+      lanes[j]  = 255
+    }
   }
   first = index
   mut owners = owns
   if take != 0 {
     const successor = (write + 1)%n
-    rows[write]    = (key=key, bits=data#[0..+128], mask=bytes#[0..+16])
-    owners#[write] = scalar & U1(!crossing)
-    if pair {
-      rows[successor]    = (bits=if crossing { data#[128..+128] } else { second.bits }, key=next, mask=if crossing { bytes#[16..+16] } else { second.mask })
-      owners#[successor] = scalar
+    if bulk {
+      rows[write]        = (key=key, bits=source#[0..+128], mask=65535)
+      rows[successor]    = (key=(key + 1)#[0..+60], bits=source#[128..+128], mask=65535)
+      owners#[write]     = 0
+      owners#[successor] = 0
+      rest               = if draining { rest >> 256 } else { group.bits#[256..+768] }
+      pending            = if draining { (pending - 2)#[0..+3] } else { (group.count - 2)#[0..+3] }
+      base               = (key + 2)#[0..+60]
+    } else {
+      rows[write]    = (key=key, bits=data#[0..+128], mask=bytes#[0..+16])
+      owners#[write] = scalar & U1(!crossing)
+      if pair {
+        rows[successor]    = (bits=if crossing { data#[128..+128] } else { second.bits }, key=next, mask=if crossing { bytes#[16..+16] }
+            else { second.mask })
+        owners#[successor] = scalar
+      }
     }
     write = (write + 1 + U1(pair))%n
   }

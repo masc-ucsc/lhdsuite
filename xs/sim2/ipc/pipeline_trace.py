@@ -64,6 +64,28 @@ def correlate(events, commits):
     return rows[::-1]
 
 
+def decode_history(events, commits, rows):
+    """Show repeated decode handshakes up to the last matched decode per PC.
+
+    A loop can retire the same PC many times. Keep all of its matched
+    decodes and exclude speculative iterations past the last match.
+    """
+    matched = defaultdict(list)
+    for index, ((_, pc), row) in enumerate(zip(commits, rows), 1):
+        if row[0] is not None:
+            matched[pc].append((index, row[0]))
+    attempts = defaultdict(list)
+    origin = rows[0][0]
+    for stage, t, _, pc, _ in events:
+        if stage == 'D' and pc in matched and origin <= t <= matched[pc][-1][1]:
+            attempts[pc].append(t - origin)
+    for pc, accepted in matched.items():
+        if len(attempts[pc]) > len(accepted):
+            yield (hex(pc), ' '.join(str(i) for i, _ in accepted),
+                   ' '.join(map(str, attempts[pc])),
+                   ' '.join(str(t - origin) for _, t in accepted))
+
+
 def longest_recovery(events, last):
     """Measure completed speculative holds through the last retirement."""
     start = None
@@ -97,10 +119,18 @@ def analyze(work, reference, log, name):
     commits, events, _ = pyrope(log, name)
     with (work / f'{name}.csv').open() as f:
         golden = [(int(r['xs_cycle']), int(r['pc'], 16)) for r in csv.DictReader(f)]
-    rtl = correlate(stock((reference / f'{name}.log').read_text(), image), golden)
-    prp = correlate(port(log, name, commits), commits)
+    rtl_events = list(stock((reference / f'{name}.log').read_text(), image))
+    prp_events = list(port(log, name, commits))
+    rtl = correlate(rtl_events, golden)
+    prp = correlate(prp_events, commits)
     if None in rtl[0] + prp[0]:
         raise ValueError('missing stage at first retirement')
+    with (work / f'{name}.attempts.csv').open('w') as out:
+        writer = csv.writer(out, lineterminator='\n')
+        writer.writerow(['core', 'pc', 'instructions', 'decode_cycles', 'matched_cycles'])
+        for design, probes, retired, rows in [('xs', rtl_events, golden, rtl), ('port', prp_events, commits, prp)]:
+            for history in decode_history(probes, retired, rows):
+                writer.writerow([design, *history])
     first = ['-'] * 4
     complete = 0
     with (work / f'{name}.pipeline.csv').open('w') as out:

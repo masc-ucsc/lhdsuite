@@ -36,6 +36,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   flush:U1=0,
   fpEnabled:U1=0,
   frm:U3=0,
+  groupReady:U1=0,
   mapped:U1=0,
   memData:U128,
   memFault:U1,
@@ -71,6 +72,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   size:U2@[],
   space:U1@[],
   store:U1@[],
+  storeGroup:line.StoreGroup@[],
   value:U64@[],
   vl:Unsigned(bits=C.vlBits)@[],
   vstart:Unsigned(bits=C.vlBits)@[],
@@ -102,6 +104,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   space      = 1
   mut install:U1  = 0
   mut nextType:U9 = 0
+  mut collected   = line.noGroup
   if rename {
     const q = vr.VecRename<C>(
       clock,
@@ -118,6 +121,42 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       fpAllowed=U1(fpEnabled != 0 and frm <= 4 and kind#[3..+2] != 0),
       start=U1(index != 0),
     )
+    // The two VSTD pipes may collect nonconsecutive registers. Only
+    // registered data can be published, never an unconfirmed wakeup.
+    if C.vlen <= 1024 and C.storePipes >= 2 {
+      comptime const sectors = C.vlen/128
+      reg snapshot:U1024               = nil
+      reg slot:u.Index<C>              = nil
+      reg present:U8:[reset_pin=reset] = 0
+      const seen  = if slot == q.storeSlot { present } else { 0 }
+      const total = q.storeParts*sectors
+      const mask  = if total == 4 or total == 8 { ((1 << total) - 1)#[0..+8] } else { 0 }
+      if mask != 0 and seen == mask and owner == slot and index == 0 {
+        collected = (bits=snapshot, count=total#[0..+4])
+      }
+      mut pending:U8 = 0
+      for i in 0..<8 {
+        pending#[i] = mask#[i] & q.storeReady#[i/sectors] & (seen#[i] ^ 1)
+      }
+      mut valid = seen
+      for j in 0..<2 {
+        const bit:U8 = pending & (-pending)
+        mut part:U3 = 0
+        for i in 0..<8 {
+          if bit#[i] != 0 {
+            part = i
+          }
+        }
+        if bit != 0 {
+          const dataPart = regs[q.storeTags[part/sectors]%phys]
+          snapshot#[128*part..+128] = dataPart#[128*(part%sectors)..+128]
+        }
+        valid   |= bit
+        pending &= ~bit
+      }
+      slot    = q.storeSlot
+      present = if flush != 0 or mask == 0 or (retire != 0 and owner == q.storeSlot) { 0 } else { valid }
+    }
     install    = q.installed
     nextType   = q.newType
     setupAge   = q.setupAge
@@ -519,8 +558,12 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     valid=U1(paired),
   )
   secondStore = more.fragment
+  // Only full pairs in bare memory can retire as one group. Keep the
+  // per-element restart path for translation, faults and short vectors.
+  storeGroup = if paired and address#[4] == 0 and collected.count > 2 and length == vt.maximum<C>(kind=kind#[0..+8]).vlmax { collected } else { line.noGroup }
   const following = if parallel { group.next } elif more.fragment.valid != 0 { more.next } elif fragment.valid != 0 { chunk.next } else { index + 1 }
-  const last      = advance and (handled != 0 or shorten or set or single or following >= limit or (parallel and !body))
+  const last      = advance
+    and ((groupReady != 0 and storeGroup.count != 0) or handled != 0 or shorten or set or single or following >= limit or (parallel and !body))
   data   = previous & alu.mask(size=elementSize)
   write  = U1(set or toInt or count)
   value  = if moveF and !vf { first | (alu.mask(size=sew) ^ 0xffffffffffffffff) }

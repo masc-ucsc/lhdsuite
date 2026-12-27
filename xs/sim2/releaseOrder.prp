@@ -101,7 +101,18 @@ test retryOrder.wakeup {
 
 // Both loads miss. A hint can release only the matching physical line.
 // The other load remains blocked until the actual refill on its own line.
-pub mod replayLine(clock:Clock, reset:Reset, hint:U1, fill:U1, send:U2, finished:U2, accept:U2, flush:U1, second:U1) -> (defer:U8@[]) {
+pub mod replayLine(
+  clock:Clock,
+  reset:Reset,
+  hint:U1,
+  fill:U1,
+  send:U2,
+  finished:U2,
+  accept:U2,
+  flush:U1,
+  second:U1,
+  direct:U2=0,
+) -> (defer:U8@[], fast:U2@[], offered:U8@[]) {
   mut wake:[2]line.Query = nil
   wake[0] = (key=10, valid=hint)
   wake[1] = (key=11, valid=fill)
@@ -114,7 +125,8 @@ pub mod replayLine(clock:Clock, reset:Reset, hint:U1, fill:U1, send:U2, finished
     wake,
     keys,
     again=send,
-    miss=send,
+    direct,
+    miss=send & ~direct,
     lastBeat=second,
     handled=accept,
     finished,
@@ -124,7 +136,31 @@ pub mod replayLine(clock:Clock, reset:Reset, hint:U1, fill:U1, send:U2, finished
     rejected=0,
     index=43,
   )
-  defer = q.defer
+  reg taken:U2 = nil
+  fast    = taken
+  taken   = q.bypass
+  offered = q.priority
+  defer   = q.defer
+}
+test replayLine.directRetry {
+  mut d = replayLine
+  tick 12 {
+    d.reset    = clock == 0
+    d.second   = 0
+    d.hint     = 0
+    d.fill     = 0
+    d.accept   = 0
+    d.direct   = 3
+    d.finished = 0
+    d.send     = if clock == 1 or clock == 4 or clock == 7 or clock == 8 { 3 } else { 0 }
+    d.flush    = U1(clock == 7)
+    step
+    if clock != 0 {
+      assert(d.fast == (if clock == 1 or clock == 8 { 3 } else { 0 }))
+      assert(d.defer == (if clock == 4 { 40 } else { 0 }))
+      assert(d.offered == (if clock == 5 { 40 } else { 0 }))
+    }
+  }
 }
 test replayLine.matchingKey {
   mut d = replayLine

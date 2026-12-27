@@ -398,3 +398,51 @@ test vectorMixed.precise {
     }
   }
 }
+
+// Rename an LMUL2 move to v8 and v9, change to LMUL4 and read a
+// store before the move commits. v10 and v11 retain their old tags.
+pub mod storeSources(clock:Clock, reset:Reset, phase:U4, cancel:U1, x:U32) -> (ready:U8@[], tags:U24@[]) {
+  comptime const c = cfg.small
+  const q = vr.VecRename<C=c>(
+    clock,
+    reset,
+    kind=0x19,
+    start=0,
+    full=1,
+    nonempty=1,
+    owner=0,
+    retire=0,
+    cut=(head=0, slot=1, valid=cancel),
+    flush=U1(phase == 10),
+    vectors=(
+      slots=if phase == 1 { 1 << c.opBits } else { 2 },
+      valid=if phase == 1 { 3 } elif phase == 2 { 1 } else { 0 },
+      xs=if phase == 1 { (0xc1a47057 << 32) | 0x5e01b457 } else { x },
+    ),
+  )
+  ready = q.storeReady
+  for i in 0..<4 {
+    tags#[i*6..+6] = q.storeTags[i]
+  }
+}
+test storeSources.speculation {
+  mut d       = storeSources
+  mut partial = false
+  tick 48 {
+    d.reset  = clock%16 == 0
+    d.phase  = clock%16
+    d.cancel = U1(clock == 8)
+    d.x      = if clock < 16 { 0x02047427 } elif clock < 32 { 0x00047427 } else { 0x020474a7 }
+    step
+    if clock == 8 or clock >= 10 {
+      assert(d.ready == 0)
+    } elif d.ready != 0 {
+      assert(d.tags#[0..+6] == 32 and d.tags#[6..+6] == 33)
+      assert(d.tags#[12..+6] == 10 and d.tags#[18..+6] == 11)
+      partial = partial or d.ready == 13
+    }
+    if clock == 7 {
+      assert(d.ready == 15 and partial)
+    }
+  }
+}

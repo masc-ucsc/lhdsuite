@@ -7,7 +7,7 @@ pub mod missSchedule(clock:Clock, reset:Reset, send:U2, early:U2, grant:U1) -> (
   mut miss:[2]line.Query = nil
   miss[0] = (key=10, valid=send#[0])
   miss[1] = (key=11, valid=send#[1])
-  const m = file<N=2, P=2, delay=2, ports=1>(clock, reset, miss, hint=line.idle, grant=(key=10, valid=grant), bypass=early)
+  const m = file<N=2, P=2, delay=2, ports=1>(clock, reset, miss, hint=line.idle, grant=(key=11, valid=grant), bypass=early)
   reg key:line.Key = nil
   reg handled:U2   = nil
   issued   = key
@@ -25,13 +25,13 @@ test missSchedule.conflict {
     d.grant = U1(clock == 3)
     step
     if clock == 1 {
-      // Only client zero won allocation. Client one's bypass cannot
-      // accelerate an unrelated demand.
-      assert(d.accepted == 1 and d.issued == 0)
+      // Distinct MSHRs share one link. Only the second client has
+      // a confirmed speculative acquire.
+      assert(d.accepted == 3 and d.issued == 11)
     } elif clock == 3 {
-      assert(d.accepted == 3 and d.issued == 10)
-    } elif clock == 5 {
-      assert(d.accepted == 0 and d.issued == 11)
+      assert(d.accepted == 3 and d.issued == 11)
+    } elif clock >= 4 {
+      assert(d.accepted == 0 and d.issued == 10)
     } elif clock != 0 {
       assert(d.issued == 0 and d.accepted == 0)
     }
@@ -50,6 +50,42 @@ test missSchedule.bypass {
       assert(d.issued == 11)
     } elif clock == 2 {
       assert(d.issued == 0)
+    }
+  }
+}
+
+// Four clients contend for two MSHRs. The second client follows
+// the first. A full queue may still merge but cannot accept key 3.
+pub mod missLeaders(clock:Clock, reset:Reset, send:U4, fill:U1) -> (accepted:U4@[], channels:U2@[], pending:U2@[]) {
+  mut miss:[4]line.Query = nil
+  for i in 0..<4 {
+    miss[i] = (key=if i == 0 { 1 } else { i }, valid=send#[i])
+  }
+  const q = file<N=2, P=4, delay=2, ports=2>(clock, reset, miss, hint=line.idle, grant=(key=1, valid=fill), bypass=send)
+  reg taken:U4 = nil
+  reg links:U2 = nil
+  accepted = taken
+  channels = links
+  taken    = q.handled
+  links    = (q.issue[1].valid << 1) | q.issue[0].valid
+  pending  = q.pending
+}
+test missLeaders.full {
+  mut d = missLeaders
+  tick 6 {
+    d.reset = clock == 0
+    d.send  = if clock == 1 or clock == 2 { 15 } elif clock == 4 { 8 } else { 0 }
+    d.fill  = U1(clock == 3)
+    step
+    if clock == 1 or clock == 2 {
+      assert(d.accepted == 7 and d.pending == 2)
+      assert(d.channels == (if clock == 1 { 3 } else { 0 }))
+    }
+    if clock == 3 {
+      assert(d.pending == 1)
+    }
+    if clock == 4 {
+      assert(d.accepted == 8 and d.pending == 2)
     }
   }
 }
