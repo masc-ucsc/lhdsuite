@@ -52,7 +52,13 @@ const rat    = import("../backend/pyrope2/RenameTable")
 // Six destinations straddle the ROB wrap. Retire slot 21 on the first
 // redirect. Slot 22 is an alias. An older violation can interrupt the
 // walk and replace its boundary before the first replay group arrives.
-pub mod rollback(clock:Clock, reset:Reset, cycle:U5, older:U1) -> (committing:U2@[], pair:U10@[], physical:U2@[], valid:U2@[], walking:U1@[]) {
+pub mod rollback(
+  clock:Clock,
+  reset:Reset,
+  cycle:U5,
+  older:U1,
+  full:U1=0,
+) -> (committing:U2@[], pair:U10@[], physical:U2@[], valid:U2@[], walking:U1@[]) {
   const C = cfg.small
   mut arch:[C.retireWidth]u.Retire<C>  = nil
   mut spec:[2]rat.Write<32,C.tagBits>  = nil
@@ -60,25 +66,25 @@ pub mod rollback(clock:Clock, reset:Reset, cycle:U5, older:U1) -> (committing:U2
   for i in 0..<C.retireWidth {
     const early = cycle == 4 and i == 0
     const late  = cycle == 11 and (i < 2 or (older == 0 and i < 4))
-    arch[i] = (dst=0, pc=0, rd=1, valid=U1(early or late), value=0, x=0)
+    arch[i] = (dst=0, pc=0, rd=1, valid=if full != 0 { U1(cycle == 17 and i < 2) } else { U1(early or late) }, value=0, x=0)
   }
   for i in 0..<2 {
     const active = (cycle >= 1 and cycle <= 3) or (cycle == 10 and i == 0)
-    spec[i]  = (addr=(2*cycle + i)#[0..+5], data=1, enable=U1(active))
+    spec[i]  = (addr=(2*cycle + i)#[0..+5], data=1, enable=if full != 0 { U1(cycle > 0 and cycle <= 12) } else { U1(active) })
     empty[i] = (addr=0, data=0, enable=0)
   }
   const again  = older != 0 and cycle == 7
-  const rewind = U1(cycle == 4 or again)
+  const rewind = if full != 0 { U1(cycle == 13) } else { U1(cycle == 4 or again) }
   const q      = buffer<C>(
     clock,
     reset,
     arch,
     add=spec,
     aliases=if cycle == 1 { 2 } else { 0 },
-    tail=if cycle == 10 { if older != 0 { 23 } else { 1 } } else { (19 + 2*cycle)%24 },
+    tail=if full == 0 and cycle == 10 { if older != 0 { 23 } else { 1 } } else { (19 + 2*cycle)%24 },
     flush=rewind,
     walk=empty,
-    rollback=(head=if again { 22 } else { 21 }, slot=if again { 23 } else { 1 }, valid=rewind),
+    rollback=(head=if again { 22 } else { 21 }, slot=if full != 0 { 20 } elif again { 23 } else { 1 }, valid=rewind),
     control=(deq=0, enq=0, flush=0, select=0, useSaved=0),
   )
   reg seen:U17 = nil
@@ -117,6 +123,30 @@ test rollback.exclusive {
     }
     if clock == 13 {
       assert(d.committing == 3 and d.pair == 645)
+    }
+  }
+}
+
+// Equal physical head and tail indices can also mean a full lap.
+// Retirement credit received during replay waits for the walk to finish.
+test rollback.fullLap {
+  mut d = rollback
+  d.full  = 1
+  d.older = 0
+  tick 29 {
+    d.reset = clock == 0
+    d.cycle = clock
+    step
+    if clock > 0 {
+      assert(d.walking == U1(clock >= 15 and clock <= 26))
+    }
+    if clock >= 15 and clock <= 26 {
+      assert(d.valid == (if clock == 26 { 1 } else { 3 }))
+      assert(d.pair#[0..+5] == 2*(clock - 14))
+      assert(d.committing == 0)
+    }
+    if clock == 27 {
+      assert(d.valid == 3 and d.committing == 1 and d.pair == 98)
     }
   }
 }

@@ -36,8 +36,8 @@ pub mod Edge(clock:Clock, reset:Reset, run:U1, load:U1, slot:U9, word:U64, fetch
 }'''
 
 
-def emit(images, no_stalls):
-    print(MONITOR)
+def emit(images, no_stalls, words=512):
+    print(MONITOR.replace("slot:U9", f"slot:U{words.bit_length()-1}").replace("system(clock", f"system<words={words}>(clock"))
     for path in images:
         name = path.stem
         print(f'''
@@ -54,7 +54,7 @@ test Edge.{name} {{
   step
   d.reset=false
   d.load=1
-  tick 512 {{
+  tick {words} {{
     d.slot=clock
     step
   }}''')

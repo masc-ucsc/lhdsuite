@@ -9,6 +9,7 @@ echo "Edge traces in $work" >&2
 tool=${LHD:-lhd}
 bench="$work/xs/sim2/Edge.prp"
 python3 -B sim2/ipc/prepare.py "$work" counter
+python3 -B sim2/rtl.py --wide --wide-top "$@" >"$work/xs/core/pyrope2/WideSystem.prp"
 python3 -B sim2/rtl.py --wide --trace --pyrope "$@" >"$bench"
 python3 -B sim2/rtl.py --wide --trace "$@" >"$work/Bench.sv"
 "$tool" sim "$bench" --workdir "$work/native" --set sim.vcd=false \

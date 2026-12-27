@@ -88,6 +88,10 @@ def probe(header):
     # redirect. Log the physical ROB index so a repeated PC is unambiguous.
     raw = PREFIX + 'inner_lsq__DOT__loadQueue__DOT__loadQueueRAW__DOT__'
     for lane in range(2):
+        hint = f'inner_l2_hint_2_{lane}_'
+        lines.append(f'if ({pin(hint+"valid", PREFIX)}) fprintf(stderr, "L2HINT %u {lane} %u %u\\n", '
+                     f'tick, unsigned({pin(hint+"bits_sourceId", PREFIX)}), '
+                     f'unsigned({pin(hint+"bits_isKeyword", PREFIX)}));')
         stage = PREFIX + f'inner_StoreUnit_{lane}__DOT__s1__DOT__'
         fields = [pin('pipeOutBits_' + name, stage) for name in
                   ('uop_robIdx_value', 'uop_sqIdx_value', 'paddr', 'mask')]

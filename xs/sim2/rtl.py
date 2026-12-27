@@ -12,6 +12,7 @@ parser.add_argument('--trace', action='store_true', help='include one TRACE row 
 parser.add_argument('--program', action='append', help='limit the testbench to one or more named images')
 parser.add_argument('--no-stalls', action='store_true', help='keep external instruction and data enables high')
 parser.add_argument('--pyrope', action='store_true', help='emit the WideSystem edge monitor for lhd sim')
+parser.add_argument('--wide-top', action='store_true', help='emit the WideSystem source with the host SRAM sized for the selected programs')
 args = parser.parse_args()
 images = [*sorted(ROOT.glob('*.hex')), *(source(name) for name in (*FORWARD, *BRANCH, *REGULAR))]
 images = [path for path in images if path.stem != 'machineBase']
@@ -24,11 +25,26 @@ if args.program:
         if name not in available:
             parser.error(f'unknown image {name}')
     images = [available[name] for name in args.program]
+# The conflict chain touches 0x80014400. Match the 128 KiB IPC
+# monitor in both simulators instead of faulting at the 4 KiB limit.
+large = any(p.stem in ('hot', 'conflict') for p in images)
+words = 16384 if large else 512
+if large and not args.wide:
+    parser.error("hot and conflict require --wide and the matching --wide-top")
+if args.wide_top:
+    if not args.wide or args.pyrope:
+        parser.error("--wide-top requires --wide and emits the DUT alone")
+    top = (ROOT.parent / "core/pyrope2/WideSystem.prp").read_text()
+    key = "pub mod WideSystem<C=cfg.standard, words=512>"
+    if top.count(key) != 1:
+        raise ValueError("Unexpected WideSystem parameter declaration")
+    print(top.replace(key, key.replace("512", str(words))), end="")
+    raise SystemExit
 if args.pyrope:
     import edge_trace
     if not (args.wide and args.trace):
         parser.error("--pyrope requires --wide --trace")
-    edge_trace.emit(images, args.no_stalls)
+    edge_trace.emit(images, args.no_stalls, words)
     raise SystemExit
 enables = 'fetchEnable=1; dataEnable=1;' if args.no_stalls else 'fetchEnable=(i%4)!=0; dataEnable=(i%8)>=3;'
 module = 'WideSystem' if args.wide else 'XSSystem'
@@ -50,7 +66,7 @@ if args.trace:
 print('''module Bench;
   reg clock=0, reset=1, run=0, load=0, fetchEnable=0, dataEnable=0;
   reg FAULTWIDTH injectFault=0;
-  reg [8:0] slot=0;
+  reg [HOST_MSB:0] slot=0;
   reg [63:0] word=0;
   wire [63:0] pc, cause, tval, readback;
   wire [7:0] vstart;
@@ -89,6 +105,7 @@ TRACE
     end
   endtask
   initial begin'''.replace('MODULE', module)
+    .replace('HOST_MSB', str(words.bit_length() - 2))
     .replace('FAULTWIDTH', '[15:0]' if args.wide else '')
     .replace('FAULTMASK', "(16'h0100 >> (4*vstart))" if args.wide else "(vstart==2)").replace('PROBE', ".probe(1'b0),.probeKey(58'b0)," if args.wide else '').replace('PRESENT', present).replace('TRACE', trace).replace('ENABLES', enables))
 for path in images:
@@ -96,7 +113,7 @@ for path in images:
     print(f'    $display("Starting {name}");')
     print('    reset=1; step; reset=0; load=1; word=0;')
     # Speculative fetch may read past the image. Clear the entire SRAM per boot.
-    print('    for (i=0;i<512;i=i+1) begin slot=i; step; end')
+    print(f'    for (i=0;i<{words};i=i+1) begin slot=i; step; end')
     data = bytes.fromhex(path.read_text())
     if name == 'partial':
         print('    slot=136; word=0; step; slot=137; step;')

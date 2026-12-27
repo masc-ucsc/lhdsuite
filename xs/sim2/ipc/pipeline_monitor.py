@@ -55,7 +55,7 @@ def inserter(root):
 
 def instrument(directory, reference=None, predictor=False, rom=None):
     root = Path(directory) / 'xs'
-    bundle = 'trace:U2874@[], '
+    bundle = 'trace:U2881@[], '
 
     edit = inserter(root)
     backend = 'backend/pyrope2/IntBackend'
@@ -80,7 +80,7 @@ def instrument(directory, reference=None, predictor=False, rom=None):
       | (route.direct << 123) | (serviced#[j] << 124) | (lead << 125) | (route.fromHead << 126)
 """)
     edit(backend, '  fire       = issue', '''  cassert(C.renameWidth == 8 and C.decodeWidth == 8 and C.opSlots == 1280)
-  mut lanes:U2874 = ring.head << 1944
+  mut lanes:U2881 = ring.head << 1944
   for j in 0..<8 {
     if take#[j] != 0 and rat.accept != 0 {
       lanes |= ((batch[j].pc << 1) | 1) << (81*j)
@@ -101,6 +101,7 @@ def instrument(directory, reference=None, predictor=False, rom=None):
   if queues.divRetry != 0 or alu1.valid != 0 {
     lanes#[2856..+13] = 1 | (queues.divRetry << 1) | (alu1.op.slot << 2)
   }
+  lanes#[2869..+12] = ring.truncate | (cut.slot << 1)
   lanes#[2830..+23] = raw.train.valid | (raw.train.ld << 1) | (raw.train.st << 12)
   for j in 0..<3 {
     lanes#[2853+j] = watch[j].valid
@@ -122,7 +123,7 @@ def instrument(directory, reference=None, predictor=False, rom=None):
          '    | (transfers.address << 5) | (transfers.primary.mask << 69) | (transfers.secondary.valid << 85)\n'
          '    | (transfers.sector << 86) | (transfers.secondary.mask << 88)\n'
          '  trace = cpu.trace | (moved << 2526)\n')
-    edit(monitor, '  reg n:U7', '''  reg sampled:U2874 = nil
+    edit(monitor, '  reg n:U7', '''  reg sampled:U2881 = nil
   trace = sampled
   sampled = core.trace
 ''')
@@ -181,6 +182,10 @@ def instrument(directory, reference=None, predictor=False, rom=None):
         const tagQ = d.trace#[2858..+11]
         const retryQ = d.trace#[2857]
         puts("OG NAME {clock} {tagQ} {retryQ}")
+      }
+      if d.trace#[2869] != 0 {
+        const boundary = d.trace#[2870..+11]
+        puts("TRIM NAME {clock} {boundary}")
       }
       if d.trace#[2830] != 0 {
         const ldTag = d.trace#[2831..+11]

@@ -1,0 +1,73 @@
+const cfg    = import("../common/pyrope2/XSConfig")
+const u      = import("../backend/pyrope2/IntUop")
+const rename = import("../backend/pyrope2/IntRename.IntRename")
+
+// Compare the corrected path against a second RAT that only ever
+// saw the surviving prefix. Recycle slot zero, vary alias density,
+// and let an older redirect interrupt a partially walked prefix.
+pub mod renameReplay(clock:Clock, reset:Reset, cycle:U5, limit:U4, moves:U2, nested:U1) -> (accepted:U1@[], matchTags:U1@[]) {
+  const C        = cfg.small
+  const restart  = cycle >= 11 and cycle <= 24
+  const boundary = if nested != 0 and cycle < 14 { 15 } else { limit }
+  const cut      = (17 + boundary)%C.opSlots
+  const tail     = if cycle >= 11 { cut } else { (13 + cycle*2)%C.opSlots }
+  mut arch:[C.retireWidth]u.Retire<C> = nil
+  for i in 0..<C.retireWidth {
+    arch[i] = (dst=0, pc=0, rd=0, valid=0, value=0, x=0)
+  }
+  mut batch:[2]u.Inst = nil
+  mut survived:U2     = 0
+  for i in 0..<2 {
+    const number = (2*cycle + i - 2)#[0..+5]
+    const move   = moves#[i] != 0 and cycle%3 != 1
+    const addi   = if i == 0 { 0x10093 } else { 0x8113 }
+    const probe  = if i == 0 { 0x2081b3 } else { 0x118233 }
+    const x      = if cycle >= 24 { probe } elif number == limit or (nested != 0 and number == 15) { 0x13083 } else { addi | (U1(!move) << 20) }
+    batch[i]     = (x=x, pc=0, rvc=0, offset=0, ftq=0, fault=0, predTaken=0, predicted=0)
+    survived#[i] = U1(number < limit)
+  }
+  const fill      = cycle >= 1 and cycle <= 8
+  const reference = rename<C>(clock, reset, arch, tail, inst=batch, flush=0, space=1, valid=if fill { survived } elif cycle == 24 { 3 } else { 0 })
+  const spec      = rename<C>(
+    clock,
+    reset,
+    arch,
+    tail,
+    inst=batch,
+    flush=0,
+    space=1,
+    head=17,
+    valid=if fill or cycle == 24 { 3 } else { 0 },
+    early=(head=17, slot=cut, valid=U1(restart)),
+    replaying=U1(restart),
+    restarted=U1(cycle >= 15),
+    truncate=U1(cycle == 24),
+  )
+  mut same = reference.available == spec.available
+  for i in 0..<2 {
+    const a = reference.ops[i]
+    const b = spec.ops[i]
+    same = same and a.a == b.a and a.b == b.b and a.dst == b.dst
+  }
+  reg seen:U2 = nil
+  matchTags = seen#[0]
+  accepted  = seen#[1]
+  seen      = U1(same) | (U1(reference.fire == 3 and spec.fire == 3) << 1)
+}
+
+test renameReplay.survivors {
+  mut d = renameReplay
+  tick 3584 {
+    const t      = clock%28
+    const sample = clock/28
+    d.reset  = t == 0
+    d.cycle  = t
+    d.limit  = sample%16
+    d.moves  = (sample/16)%4
+    d.nested = sample/64
+    step
+    if t == 25 {
+      assert(d.accepted == 1 and d.matchTags == 1)
+    }
+  }
+}

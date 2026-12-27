@@ -19,6 +19,13 @@ def timeline(work, name):
         if cycle >= xs:
             miss, nuke, replay = bits[-3:]
             yield cycle - xs, "xs", "S2", address, lane, miss, nuke, replay
+    # The MemBlock register feeds the LRQ. Its source ID addresses an
+    # MSHR, so do not infer a physical address from it.
+    for line in log.splitlines():
+        if line.startswith("L2HINT "):
+            _, cycle, channel, _, _ = line.split()
+            if int(cycle) >= xs:
+                yield int(cycle) - xs, "xs", "l2Hint", "", channel, "", "", ""
     # Pyrope reports concurrent signals, without a lane or an LQ tag.
     # A single row can cover several ports. Never assign it to a specific
     # instruction without checking a serial dependency chain.
