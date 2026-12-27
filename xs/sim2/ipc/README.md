@@ -2,6 +2,51 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Store transfers and mixed LMUL dispatch, December 26
+
+The [span table](transfer-summary.csv) compares hardware `ee7a6c8a`
+with the same 18 stock images as the previous checkpoint. The expanded
+PC sequences and guest signatures agree through the first breakpoint.
+[Prefix timing](transfer-prefix.csv) covers at most 128 instructions
+from each image. Cycle zero in the stage traces means first decode.
+Spans count first through last retirement, inclusive.
+
+* [warm](transfer-warm.execute.csv) now spans 106 cycles on XiangShan
+  and 105 on Pyrope, previously 80 on Pyrope. The fence dispatches
+  at 73 and 71, retires at 86 on both and the first following store
+  dispatches at 98 on both. That store retires three cycles earlier
+  on Pyrope. The scalar load can now compete for cache ports alongside
+  an older vector read. See the [load attempts](transfer-warm.sq.csv)
+  and [physical transfers](transfer-warm.transfers.csv).
+* [vgroup](transfer-vgroup.execute.csv) spans 81 and 84 cycles,
+  previously 81 and 87. Instructions 6–12 agree on rename and dispatch.
+  All 38 [VFEX events](transfer-vgroup.vfex.csv) agree on cycle per PC,
+  including the LMUL4 and LMUL2 consumers after recovery. At cycle 85
+  stock uses banks 1 and 2 and Pyrope uses banks 0 and 1. The second
+  move retires at 69 and 66. The final vector store retires at 89 and 92.
+* [replay128](transfer-replay128.execute.csv) spans 299 and 274 cycles,
+  previously 299 and 276. Both cores access 0x8000057c and 0x80000580
+  at cycles 36 and 37. The [SQ trace](transfer-replay128.sq.csv) leaves
+  the split head cause blank and shows the selected cause at the tail.
+  The replay of 0x80000410 still takes 19 cycles between retirements 16
+  and 17. The much larger gap at instruction 103 remains unresolved.
+  The [handoff trace](transfer-replay128.transfers.csv) records the
+  physical store sectors and scalar credits.
+* Both cores retire the first 128 instructions of `counter` and
+  `dependent` on matching cycles. Only 33 of the first 128 retirements
+  align in `copy`. The cache conflict kernel still differs by 88 cycles.
+
+Run `pipeline_monitor.py` on the prepared test tree before simulation.
+Then run `sq_trace.py WORK NAME ...` after `pipeline_trace.py`. The
+`.transfers.csv` rows record enqueue into the committed queue, the
+offer and acceptance at the buffer, and credits returned to the current
+scalar SQ. Each output mask is relative to its 16-byte sector.
+Vector stores and data surviving a redirect can drain without returning
+a scalar credit. The port SQ mask excludes bytes supplied through the
+committed queue bypass. Its pointer counts scalar releases since the
+most recent flush. Stock pointers and vector traffic use different
+accounting, so compare the associated accesses as well as the counts.
+
 ## LMUL overlap and partial forwarding, December 26
 
 Hardware `f9c4ebbf` uses LiveHD `ae120c54f`. All 18 images in the

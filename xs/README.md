@@ -6,6 +6,47 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Store transfers, fences and mixed vector groups, December 26
+
+Hardware `ee7a6c8a` uses LiveHD `ae120c54f`. The
+[cycle traces](sim2/ipc/README.md) include 18 stock programs.
+
+* [Fence](backend/pyrope2/Fence.prp) holds the store drain request
+  until the committed queue and buffer are empty. Dispatch waits for
+  older instructions and blocks younger work through recovery. FENCE.I
+  invalidates instruction tags and saved way hits. It also discards
+  late fills from pre-fence requests.
+* [StoreTransfer](mem/pyrope2/StoreTransfer.prp) captures scalar and
+  vector sectors before buffer admission. Two sectors on the same line
+  can transfer together. A rejected transfer holds both payloads.
+  Forwarding selects the youngest owner per byte across ring wrap and
+  redirects preserve committed data. The scalar queue receives credits
+  after acceptance. Different lines still share a single buffer write
+  path. Stock precommit and speculative vector store timing remain open.
+* [LoadQueue](mem/pyrope2/LoadQueue.prp) issues the second word even
+  when the first needs replay. The joined request selects the head
+  cause and corresponding cache line or store dependency on a head
+  retry. A head exception can still terminate the access immediately.
+  Older vector loads compete for ports without introducing a store
+  dependency.
+* [VecRename](backend/pyrope2/VecRename.prp) retains the configuration
+  of each physical result and releases the exact number of destination
+  tags for each retiring group. Legal full-length integer LMUL settings
+  from VSETIVLI with rd=x0 can overlap older groups. Other settings use
+  the ordered path. Scalar rename accounts for expanded destinations
+  and VFEX0 capacity. The ROB still allocates one architectural slot
+  per group.
+
+All 263 boot tests, four privileged comparisons, 178 block tests and
+44 trace-analysis tests passed. The [37 component checks](sim2/reference/transfer-lec.csv)
+produced 20 full proofs, 15 bounded proofs and two inconclusive timeouts.
+The 12-cycle Fence check compares ready, done, drain and invalidation
+signals against generated RTL with arbitrary input requests and buffer
+stalls. It assumes writeback is always ready. The integrated queues
+and full core remain unproven.
+LiveHD and Verilator agreed on 58,875 sampled edges and 312 retired
+instructions across seven images of the Pyrope design.
+
 ## Overlapping vector groups and store queue replay, December 26
 
 Hardware `f9c4ebbf` uses LiveHD `ae120c54f`.

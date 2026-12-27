@@ -35,14 +35,14 @@ def stock(text, origin):
 
 
 def port(log, name, origin):
-    for match in re.finditer(rf"puts:LSU {re.escape(name)} ((?:\d+ ){{10}}\d+)", log):
-        tick, lane, addr, need, sq, _, selected, limit, deq, _, handled = map(int, match[1].split())
+    for match in re.finditer(rf"puts:LSU {re.escape(name)} ((?:\d+ ){{10}}\d+(?: [01] [01])?)", log):
+        tick, lane, addr, need, sq, _, selected, limit, deq, _, handled, *split = map(int, match[1].split())
         if tick < origin:
             continue
         # Rebase the word masks onto the same 16-byte segment as RTL.
         shift = addr & 8
         yield ("port", tick - origin, "", "", deq, lane, hex(addr),
-               hex(need << shift), hex(sq << shift), hex(selected), handled, limit)
+               hex(need << shift), hex(sq << shift), "" if split and split[0] else hex(selected), handled, limit)
     # The port monitor emits every nonzero pointer. A gap means reset
     # or wrap to zero, even when the next nonzero value is unchanged.
     previous = None
@@ -58,9 +58,23 @@ def port(log, name, origin):
             yield ("port", int(tick) - origin, "", "", deq, *([""] * 7))
 
 
+def transfers(log, name, origin):
+    """Keep idle payloads out of the trace. The second sector shares the line tag."""
+    for match in re.finditer(rf"puts:TRANSFER {re.escape(name)} ((?:\d+ ){{9}}\d+)", log):
+        tick, push, send, ready, credit, address, lanes, pair, sector, more = map(int, match[1].split())
+        if tick >= origin:
+            yield (tick - origin, push, send, ready, credit, hex(address) if send else "",
+                   hex(lanes) if send else "", hex((address & ~63) | (sector << 4)) if send and pair else "",
+                   hex(more) if send and pair else "")
+
+
 def analyze(work, name, log):
     with (work / f"{name}.pipeline.csv").open() as file:
         row = next(csv.DictReader(file))
+    with (work / f"{name}.transfers.csv").open("w") as file:
+        out = csv.writer(file, lineterminator="\n")
+        out.writerow(("cycle", "enqueue", "send", "accept", "credits", "address", "mask", "second", "second_mask"))
+        out.writerows(transfers(log, name, int(row["port_decode_tick"])))
     text = (work / f"{name}.log").read_text()
     with (work / f"{name}.sq.csv").open("w") as file:
         out = csv.writer(file, lineterminator="\n")

@@ -26,3 +26,24 @@ puts:LSU mixed 7 2 2147484680 255 12 66 2 6 3 0 1
         load, *ptrs = sq_trace.port(text, "mixed", 4)
         self.assertEqual([(r[1], r[4]) for r in ptrs], [(0, "3"), (2, 0), (3, "3")])
         self.assertEqual(load[6:10], ("0x80000408", "0xff00", "0xc00", "0x2"))
+
+    def test_split_owner(self):
+        text = """puts:LSU load 6 1 2147485052 240 0 64 64 37 2 0 1 1 0
+puts:LSU load 7 1 2147485056 15 0 0 64 37 2 0 1 0 1
+"""
+        first, last = sq_trace.port(text, "load", 5)
+        self.assertEqual(first[9], "")
+        self.assertEqual(last[9:11], ("0x40", 1))
+
+    def test_transfer_payload(self):
+        text = """puts:TRANSFER warm 4 1 0 0 0 999 1 1 0 1
+puts:TRANSFER warm 8 0 1 0 0 2147484704 255 1 1 3
+puts:TRANSFER warm 9 0 1 1 0 2147484704 255 1 1 3
+puts:TRANSFER warm 10 0 0 0 2 999 1 1 0 1
+"""
+        held, sent, credit = sq_trace.transfers(text, "warm", 5)
+        self.assertEqual(held[1:4], (0, 1, 0))
+        self.assertEqual(sent[1:4], (0, 1, 1))
+        self.assertEqual(sent[5:], ("0x80000420", "0xff", "0x80000410", "0x3"))
+        self.assertEqual(held[5:], sent[5:])
+        self.assertEqual(credit, (5, 0, 0, 0, 2, "", "", "", ""))

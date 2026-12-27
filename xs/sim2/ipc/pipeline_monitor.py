@@ -55,7 +55,7 @@ def inserter(root):
 
 def instrument(directory, reference=None, predictor=False, rom=None):
     root = Path(directory) / 'xs'
-    bundle = 'trace:U2526@[], '
+    bundle = 'trace:U2630@[], '
 
     edit = inserter(root)
     backend = 'backend/pyrope2/IntBackend'
@@ -77,10 +77,10 @@ def instrument(directory, reference=None, predictor=False, rom=None):
     edit(load, '  mut drain ', '  attempts#[384..+8] = dequeued\n')
     edit(load, '    const hazard =', """    attempts#[128*j..+128] = U1(active) | (addr << 1) | (entry.mask#[0..+8] << 65)
       | (f.mask << 73) | (cause.causes << 81) | (why << 94) | (op.limit << 107) | (dequeued << 115)
-      | (route.direct << 123) | (handled#[j] << 124)
+      | (route.direct << 123) | (serviced#[j] << 124) | (lead << 125) | (route.fromHead << 126)
 """)
     edit(backend, '  fire       = issue', '''  cassert(C.renameWidth == 8 and C.decodeWidth == 8 and C.opSlots == 1280)
-  mut lanes:U2526 = ring.head << 1944
+  mut lanes:U2630 = ring.head << 1944
   for j in 0..<8 {
     if take#[j] != 0 and rat.accept != 0 {
       lanes |= ((batch[j].pc << 1) | 1) << (81*j)
@@ -104,8 +104,12 @@ def instrument(directory, reference=None, predictor=False, rom=None):
     edit(vector, '      const t = lane.tags', '      vfex#[12*i..+12] = (lane.slot << 1) | lane.valid\n')
     edit(unit, '  readySlots = if vectorEnabled', '  vfex = vec.vfex\n')
     edit(core, '  sample     = back.sample', '  trace = back.trace | (unit.vfex << 2086)\n')
-    edit(system, '  stages      = cpu.stages', '  trace = cpu.trace\n')
-    edit(monitor, '  reg n:U7', '''  reg sampled:U2526 = nil
+    edit(system, '  stages      = cpu.stages', '  const arrived = transfers.accept.ready & (transfers.accept.bad ^ 1)\n'
+         '  const moved:U104 = arrived | (transfers.send << 1) | (readyStore << 2) | (released << 3)\n'
+         '    | (transfers.address << 5) | (transfers.primary.mask << 69) | (transfers.secondary.valid << 85)\n'
+         '    | (transfers.sector << 86) | (transfers.secondary.mask << 88)\n'
+         '  trace = cpu.trace | (moved << 2526)\n')
+    edit(monitor, '  reg n:U7', '''  reg sampled:U2630 = nil
   trace = sampled
   sampled = core.trace
 ''')
@@ -150,6 +154,19 @@ def instrument(directory, reference=None, predictor=False, rom=None):
           puts("VFEX NAME {clock} {j} {slotV}")
         }
       }
+      const moved = d.trace#[2526..+104]
+      if moved#[0..+5] != 0 {
+        const inputStore = moved#[0]
+        const sent = moved#[1]
+        const accepted = moved#[2]
+        const credit = moved#[3..+2]
+        const primary = moved#[5..+64]
+        const lanes = moved#[69..+16]
+        const paired = moved#[85]
+        const sector = moved#[86..+2]
+        const more = moved#[88..+16]
+        puts("TRANSFER NAME {clock} {inputStore} {sent} {accepted} {credit} {primary} {lanes} {paired} {sector} {more}")
+      }
       const sqPtr = d.trace#[2518..+8]
       if sqPtr != 0 { puts("SQPTR NAME {clock} {sqPtr}") }
       for j in 0..<3 {
@@ -164,7 +181,9 @@ def instrument(directory, reference=None, predictor=False, rom=None):
           const drained = attempt#[115..+8]
           const direct = attempt#[123]
           const mshr = attempt#[124]
-          puts("LSU NAME {clock} {j} {address} {need} {sq} {causes} {selected} {limit} {drained} {direct} {mshr}")
+          const lead = attempt#[125]
+          const joined = attempt#[126]
+          puts("LSU NAME {clock} {j} {address} {need} {sq} {causes} {selected} {limit} {drained} {direct} {mshr} {lead} {joined}")
         }
       }
       if d.count != 0 {
