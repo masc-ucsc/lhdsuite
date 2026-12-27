@@ -13,29 +13,20 @@ pub mod IntExecute<C=cfg.standard, withMul=true, withDiv=false>(
   op:u.Op<C>,
   reset:Reset,
   valid:U1,
-) -> (block:U1@[], reserve:U1@[], wb:u.Result<C>@[]) {
+) -> (block:U1@[], divBusy:U1@[], reserve:U1@[], wb:u.Result<C>@[]) {
   reg pending:U1:[reset_pin=reset] = 0
   reg delayed:u.Result<C>          = nil
-  const x      = op.inst.x
-  const pc     = op.inst.pc
-  const rvc    = op.inst.rvc
-  const calc   = scalar<C=C, withMul=withMul>(a, b, x, pc, rvc)
-  const multi  = withMul and valid != 0 and op.unit == u.multiply
-  const longOp = withDiv and valid != 0 and calc.divide != 0
-  mut data = calc.value
-  mut hold = false
-  if withDiv and C.hasDiv {
-    const unit = div(clock, reset, a, b, fn=x#[12..+2], word=x#[3], active=U1(longOp), kill=flush)
-    hold = longOp and unit.done == 0
-    if longOp {
-      data = unit.value
-    }
-  }
+  const x                  = op.inst.x
+  const pc                 = op.inst.pc
+  const rvc                = op.inst.rvc
+  const calc               = scalar<C=C, withMul=withMul>(a, b, x, pc, rvc)
+  const multi              = withMul and valid != 0 and op.unit == u.multiply
+  const longOp             = withDiv and valid != 0 and calc.divide != 0
   const result:u.Result<C> = (
-    valid=U1(valid != 0 and !hold),
+    valid=valid,
     slot=op.slot,
     dst=op.dst,
-    value=data,
+    value=calc.value,
     next=calc.next,
     taken=calc.taken,
     redirect=U1(calc.next != op.inst.predicted or calc.taken != op.inst.predTaken),
@@ -43,14 +34,37 @@ pub mod IntExecute<C=cfg.standard, withMul=true, withDiv=false>(
     cause=if calc.legal == 0 { 2 } else { 0 },
     tval=if calc.legal == 0 { x } else { calc.next },
   )
-  block   = U1(hold)
+  divBusy = 0
+  block   = 0
   reserve = U1(multi)
   wb      = result
-  if multi or flush != 0 {
+  if multi or longOp or flush != 0 {
     wb.valid = 0
   }
   if pending != 0 and flush == 0 {
     wb = delayed
+  }
+  if withDiv and C.hasDiv {
+    // DivUnit captures both the operation and its control on in.fire.
+    // SRT stays busy through s_finish. Allow other ALU requests until
+    // the divider reserves the shared write port with outValidAhead3Cycle.
+    reg saved:u.Result<C>          = nil
+    reg word:U1                    = nil
+    reg fn:U2                      = nil
+    reg ahead:U2:[reset_pin=reset] = 0
+    const unit = div(clock, reset, a, b, fn=if longOp { x#[12..+2] } else { fn }, word=if longOp { x#[3] } else { word }, active=U1(longOp), kill=flush)
+    divBusy = U1(longOp or unit.ready == 0)
+    block   = ahead#[1] | (if withMul { ahead#[0] } else { 0 })
+    ahead   = if flush != 0 { 0 } else { (ahead#[0] << 1) | unit.ahead }
+    if unit.done != 0 and flush == 0 {
+      wb       = saved
+      wb.value = unit.value
+    }
+    if longOp {
+      word  = x#[3]
+      fn    = x#[12..+2]
+      saved = result
+    }
   }
   pending = U1(multi and flush == 0)
   if multi {

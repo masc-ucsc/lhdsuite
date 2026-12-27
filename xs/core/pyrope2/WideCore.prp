@@ -104,11 +104,15 @@ pub mod WideCore<C=cfg.standard>(
   wire progress:u.Cursor<C>                  = nil
   wire resolve:btb.Update<C>                 = nil
   wire repair:u.Cursor<C>                    = nil
+  wire replay:U1                             = nil
+  wire emptyPrefix:U1                        = nil
   wire steer:U1                              = nil
   wire earlyPC:U64                           = nil
   wire decodeTags:Unsigned(bits=w*C.ftqBits) = nil
   const front = pipeFetch<C>(
     decodeTags,
+    replay,
+    emptyPrefix,
     repair,
     preview=0,
     provisional=earlyPC,
@@ -300,14 +304,23 @@ pub mod WideCore<C=cfg.standard>(
   // Train on a retiring misprediction. The position names the last parcel
   // relative to a half-block boundary, including 32-bit straddlers.
   resolutions = back.resolutions
-  const branch                 = if steer != 0 { back.branch } else { back.correction }
-  const endPC                  = (branch.pc + 2*U1(branch.rvc == 0))#[0..+64]
-  const start                  = (endPC - 2*branch.offset)#[0..+64]
-  const where                  = (start%C.halfwords)/2 + branch.offset
-  const kind                   = pd.decode<C>(inst=branch.x, rvc=0, valid=1)
+  const branch = if steer != 0 { back.branch } else { back.correction }
+  const endPC  = (branch.pc + 2*U1(branch.rvc == 0))#[0..+64]
+  const start  = (endPC - 2*branch.offset)#[0..+64]
+  const where  = (start%C.halfwords)/2 + branch.offset
+  const kind   = pd.decode<C>(inst=branch.x, rvc=0, valid=1)
+  // Replaying a load truncates the packet just before its first
+  // parcel. An empty prefix reuses the current FTQ entry. The load
+  // itself must never train the predictor.
+  replay = steer & back.early.replay
+  const parcels = 1 + U1(branch.rvc == 0)
+  emptyPrefix = U1(replay != 0 and branch.offset < parcels)
+  const prior                  = (branch.offset - parcels)#[0..+8]
   const resolved:btb.Update<C> = (
     valid=U1(
-      (back.flush != 0 or steer != 0) and back.trap == 0 and (steer != 0 or back.progress.valid != 0) and kind.kind != 0 and where < C.halfwords
+      (
+        back.flush != 0 or steer != 0
+      ) and back.trap == 0 and (steer != 0 or back.progress.valid != 0) and replay == 0 and kind.kind != 0 and where < C.halfwords
     ),
     start=start,
     target=if steer != 0 {
@@ -319,17 +332,22 @@ pub mod WideCore<C=cfg.standard>(
     attr=(kind.ras << 2) | kind.kind,
     taken=if steer != 0 { back.taken } else { back.progress.taken },
   )
-  reg held:btb.Update<C>           = nil
-  reg cursor:u.Cursor<C>           = nil
-  reg delayed:U1:[reset_pin=reset] = 0
-  reg repaired:u.Index<C>          = nil
-  const confirmed  = U1(
-    speculative != 0 and back.flush != 0 and resolved.valid != 0 and repaired == (back.head + back.retired + C.opSlots - 1)%C.opSlots
-  )
+  reg held:btb.Update<C>             = nil
+  reg cursor:u.Cursor<C>             = nil
+  reg delayed:U1:[reset_pin=reset]   = 0
+  reg repaired:u.Index<C>            = nil
+  reg reloading:U1:[reset_pin=reset] = 0
+  const caught     = if reloading != 0 {
+    back.memory.replay != 0 and back.trap == 0 and repaired == back.head
+  } else {
+    resolved.valid != 0 and repaired == (back.head + back.retired + C.opSlots - 1)%C.opSlots
+  }
+  const confirmed  = U1(speculative != 0 and back.flush != 0 and caught)
   const waitBranch = resolved.valid & back.delay & (confirmed ^ 1) & (steer ^ 1)
-  repair = (offset=branch.offset, tag=branch.ftq#[0..<C.ftqBits], taken=back.taken, valid=steer)
+  repair = (offset=if replay != 0 { prior } else { branch.offset }, tag=branch.ftq#[0..<C.ftqBits], taken=back.taken, valid=steer)
   if steer != 0 {
-    repaired = back.early.slot
+    reloading = replay
+    repaired  = back.early.slot
   }
   resolve     = if delayed != 0 { held } else { resolved }
   progress    = if delayed != 0 { cursor } elif waitBranch != 0 { (offset=0, tag=0, taken=0, valid=0) } else { back.progress }

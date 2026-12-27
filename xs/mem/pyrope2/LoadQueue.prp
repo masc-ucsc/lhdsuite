@@ -141,6 +141,9 @@ pub mod LoadQueue<C=cfg.standard>(
   mut parked = park
   reg walkWait:Unsigned(bits=n):[reset_pin=reset] = 0
   mut waitingPage = if translation.busy != 0 { walkWait } else { 0 }
+  // LoadQueueReplay.s1 selects the original VA along with the uop.
+  // Reissuing never consumes an integer RF port or re-reads a stale tag.
+  reg replayVa:[n]U64 = nil
   wire priority:Unsigned(bits=n) = nil
   wire bypass:Unsigned(bits=p)   = nil
   wire defer:Unsigned(bits=n)    = nil
@@ -173,8 +176,7 @@ pub mod LoadQueue<C=cfg.standard>(
     const remaining = (op.limit - dequeued)#[0..+(s + 1)]
     drain#[i]    &= U1(remaining != 0 and remaining <= C.storeQueue)
     waitData#[i] &= missingData#[producer[i]]
-    // The registered SQ pointer drives S0. The RF grant between
-    // replay selection and reissue supplies the request register.
+    // The registered SQ pointer drives S0.
     storeWait#[i] = drain#[i] | waitData#[i]
     const dependent = waiting#[i] != 0 and unresolved#[op.store] != 0
     waitingNext#[i] = U1(dependent)
@@ -188,7 +190,7 @@ pub mod LoadQueue<C=cfg.standard>(
       and waitingPage#[i] == 0
       and parked#[i] == 0
       and defer#[i] == 0
-      and busy#[op.base] == 0
+      and (priority#[i] != 0 or busy#[op.base] == 0)
       and op.barrier == served
       and (priority#[i] > replayPort#[j] or (priority#[i] == replayPort#[j] and rank < best[j])) {
       replayPort#[j] = priority#[i]
@@ -246,15 +248,19 @@ pub mod LoadQueue<C=cfg.standard>(
     reg retryVa:U64                 = nil
     const immediate = rapid != 0 and u.squash<C>(cut, slot=queue[retryIndex%n].slot).kill == 0
     const liveBase  = accepted != 0 and u.squash<C>(cut, slot=queue[selected%n].slot).kill == 0
-    const start     = immediate or (liveBase and revoke#[j] == 0) or (trailing != 0 and u.squash<C>(cut, slot=queue[selected%n].slot).kill == 0)
-    if liveBase and (immediate or revoke#[j] != 0) {
+    const queued    = replayPort#[j] != 0 and trailing == 0 and !immediate
+    const start     = queued or immediate or (liveBase and revoke#[j] == 0) or (trailing != 0 and u.squash<C>(cut, slot=queue[selected%n].slot).kill == 0)
+    if liveBase and (queued or immediate or revoke#[j] != 0) {
       // The RF result was revoked or lost arbitration. Retry without creating
       // a cache request or consuming a replay queue entry.
       next#[selected] = 1
     }
-    const currentIndex = if immediate { retryIndex } else { selected }
+    const currentIndex = if queued { pick[j] } elif immediate { retryIndex } else { selected }
     const incoming     = queue[currentIndex%n]
-    const virtual      = if trailing != 0 { tailVa } elif immediate { retryVa } else { (values[j] + incoming.x#sext[20..+12])#[0..+64] }
+    const virtual      = if trailing != 0 { tailVa }
+      elif immediate { retryVa }
+      elif queued { replayVa[pick[j]%n] }
+      else { (values[j] + incoming.x#sext[20..+12])#[0..+64] }
     const endByte      = virtual#[0..+3] + (1 << incoming.x#[12..+2])
     const headBeat     = C.hardwareLoadMisalign and trailing == 0 and endByte > 8
     const byteMask     = if trailing != 0 { ((1 << tailBytes) - 1)#[0..+8] } else { order.bytes(address=virtual, size=incoming.x#[12..+2])#[0..+8] }
@@ -266,15 +272,20 @@ pub mod LoadQueue<C=cfg.standard>(
     tailPending = U1(inject and flush == 0)
     tailVa      = (((virtual >> 3) + 1)#[0..+61] << 3)#[0..+64]
     tailBytes   = endByte#[0..+3]
-    const request = best[j] < C.opSlots and !inject
+    if launch and trailing == 0 and !immediate and !queued {
+      replayVa[currentIndex%n] = virtual
+    }
+    if queued {
+      granted#[pick[j]] = 1
+      next#[pick[j]]    = 0
+    }
+    const request = best[j] < C.opSlots and replayPort#[j] == 0 and !inject
     tags[j] = (slot=candidate.slot, tag=candidate.base, valid=U1(request))
     if request and grant#[j] != 0 {
       granted#[pick[j]] = 1
       next#[pick[j]]    = 0
     }
-    if !inject {
-      selected = pick[j]
-    }
+    selected = if inject { currentIndex } else { pick[j] }
     accepted = U1(request and grant#[j] != 0 and flush == 0)
     issued   |= U1(launch)
     if pause {
@@ -453,11 +464,14 @@ pub mod LoadQueue<C=cfg.standard>(
       value=if fp and size == 1 { 0xffffffffffff0000 | result#[0..+16] } elif fp and size == 2 { 0xffffffff00000000 | result#[0..+32] } else { result },
     )
     idx#[j*b..+b] = index
-    rapid         = bypass#[j]
-    retryIndex    = index
-    retryVa       = original[d - 1]
+    // Resolve S0 contention after the replay bank selects its offer.
+    // A split reserves the next beat, so keep a displaced fast retry
+    // selectable in the load queue instead of losing its request.
+    rapid      = bypass#[j] & U1(!inject)
+    retryIndex = index
+    retryVa    = original[d - 1]
     if active and lead == 0 and !finish {
-      next#[index] = bypass#[j] ^ 1
+      next#[index] = U1(inject or bypass#[j] == 0)
       if why#[3] != 0 {
         waitingPage#[index] = translation.busy
         tlbRetry            = 1
@@ -473,7 +487,7 @@ pub mod LoadQueue<C=cfg.standard>(
       replaying#[j] = why#[3] ^ 1
       noEntry#[j]   = why#[9]
       missed#[j]    = why#[6]
-      fast#[j]      = route.direct & U1(!inject and tails#[d - 1] == 0 and op.vector == current)
+      fast#[j]      = route.direct & U1(tails#[d - 1] == 0 and op.vector == current)
     }
     savedCauses   = cause.causes
     savedAddr     = addr

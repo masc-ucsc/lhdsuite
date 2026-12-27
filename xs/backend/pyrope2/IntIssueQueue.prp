@@ -9,6 +9,7 @@ pub mod IntIssueQueue<C=cfg.standard, N=18>(
   busy:Unsigned(bits=C.intPregs),
   clock:Clock,
   cut:u.Cut<C>=(head=0, slot=0, valid=0),
+  divBusy:U1=0,
   enq:[2]u.Issue<C>,
   flush:U1,
   grant:U2,
@@ -16,13 +17,23 @@ pub mod IntIssueQueue<C=cfg.standard, N=18>(
   reset:Reset,
   revoke:U2=0,
   tentative:U2=0,
-) -> (issue:[2]u.Issue<C>@[], capacity:U2@[], controls:Unsigned(bits=std.clog2(N + 1))@[], occupancy:Unsigned(bits=std.clog2(N + 1))@[]) {
+) -> (
+  rejected:U1@[],
+  issue:[2]u.Issue<C>@[],
+  capacity:U2@[],
+  controls:Unsigned(bits=std.clog2(N + 1))@[],
+  occupancy:Unsigned(bits=std.clog2(N + 1))@[],
+) {
   reg entries:[N]u.Op<C>                       = nil
   reg valid:Unsigned(bits=N):[reset_pin=reset] = 0
   // Reserve a tentative winner through the load response. On cancel
   // keep its age and operands. Other entries may compete in the meantime.
   reg held:Unsigned(bits=2*N):[reset_pin=reset] = 0
-  const selected = held#[0..+N] | held#[N..+N]
+  // A non-pipelined divider can reject the selected uop at OG1.
+  // It remains issued through issueTimer 0 and 1, then competes
+  // again at its original age. Other divides may try in between.
+  reg waiting:Unsigned(bits=2*N):[reset_pin=reset] = 0
+  const selected = held#[0..+N] | held#[N..+N] | waiting#[0..+N] | waiting#[N..+N]
   mut used:Unsigned(bits=std.clog2(N + 1))     = 0
   mut branches:Unsigned(bits=std.clog2(N + 1)) = 0
   mut exec:Unsigned(bits=N)                    = 0
@@ -79,6 +90,12 @@ pub mod IntIssueQueue<C=cfg.standard, N=18>(
       entries[target] = enq[p].op
     }
   }
+  const retry = issue[0].valid != 0 and issue[0].op.unit == u.divide and divBusy != 0
+  rejected = U1(retry)
+  if retry {
+    issue[0].valid = 0
+  }
+  waiting = if flush != 0 { 0 } else { (waiting#[0..+N] << N) | (if retry { picked.oldest[0] } else { 0 }) }
   mut pop:Unsigned(bits=N) = 0
   for p in 0..<2 {
     const send = issue[p].valid & grant#[p]

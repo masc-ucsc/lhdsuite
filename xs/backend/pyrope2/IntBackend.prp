@@ -195,7 +195,7 @@ pub mod IntBackend<C=cfg.standard>(
   pairSlot    = sq.secondSlot
   pairReady   = allowPair & sq.second.valid & (mapped ^ 1)
   secondStore = (bits=sq.second.bits, mask=sq.second.mask, valid=ring.pairedStore)
-  const raw = track<C>(clock, reset, flush=ring.flush, watch, resolved=sq.resolved)
+  const raw = track<C>(clock, reset, head=ring.head, cut, flush=ring.flush, watch, resolved=sq.resolved)
   wire oldest:Unsigned(bits=C.opBits + 1) = nil
   wire query:Unsigned(bits=C.loads)       = nil
   const rar = rarQ<C>(clock, reset, flush=ring.flush, head=ring.head, oldest, loads=matches, query, release)
@@ -328,16 +328,23 @@ pub mod IntBackend<C=cfg.standard>(
     }
   }
   wb = delivered
-  const recovery = redirectGen.RedirectGenerator<C>(clock, reset, head=ring.head, wb=complete, clear=ring.flush)
+  const recovery = redirectGen.RedirectGenerator<C>(clock, reset, head=ring.head, wb=complete, rollback=raw.train, clear=ring.flush)
   taken     = recovery.frontend.taken
   vectorCut = recovery.cut
   cut       = recovery.cut
   early     = recovery.frontend
-  probe     = recovery.frontend.slot
-  recover   = recovery.frontend.valid
+  if recovery.frontend.replay != 0 {
+    early.target = ring.branch.pc
+  }
+  probe   = recovery.frontend.slot
+  recover = recovery.frontend.valid
   // If a branch retires immediately after writeback, its redirect still
   // has to cross the second register on the way to the FTQ.
-  delay = U1(recovery.exu.valid != 0 and ring.count != 0 and (ring.head + ring.count)%C.opSlots == (recovery.exu.slot + 1)%C.opSlots)
+  delay = U1(
+    recovery.exu.valid != 0 and recovery.exu.replay == 0 and ring.count != 0 and (
+        ring.head + ring.count
+      )%C.opSlots == (recovery.exu.slot + 1)%C.opSlots
+  )
   const queues = scheduler<C>(
     clock,
     reset,
@@ -349,6 +356,7 @@ pub mod IntBackend<C=cfg.standard>(
     revoke=dp.revoke,
     granted=dp.granted,
     block=dp.block,
+    divBusy=dp.divBusy,
     reserve=dp.reserve,
     flush=ring.flush,
   )

@@ -1,4 +1,5 @@
 const cfg   = import("../../common/pyrope2/XSConfig")
+const u     = import("../../backend/pyrope2/IntUop")
 const order = import("Order")
 
 // Keep only loads that executed past an older unresolved store. Clear the
@@ -6,7 +7,9 @@ const order = import("Order")
 // Retire older work, then restart at the oldest poisoned ROB slot.
 pub mod LoadQueueRAW<C=cfg.standard>(
   clock:Clock,
+  cut:u.Cut<C>=(head=0, slot=0, valid=0),
   flush:U1,
+  head:u.Index<C>=0,
   reset:Reset,
   resolved:[C.storePipes]order.Address<C>,
   watch:[C.loads]order.Watch<C>,
@@ -31,25 +34,24 @@ pub mod LoadQueueRAW<C=cfg.standard>(
   mut next                         = live
   mut found:Unsigned(bits=C.loads) = 0
   poison = failed
-  mut bad = failed
-  train = (ld=0, st=0, valid=0)
-  mut conflict:U1 = 0
+  mut bad                       = failed
+  mut matches:[n]order.Train<C> = nil
+  mut conflict:U1               = 0
   for i in 0..<n {
     // All CAM cells compare in parallel, each with its own write enable.
     reg entry:order.Match<C>                     = nil
     reg dependencies:Unsigned(bits=C.storeQueue) = nil
     comptime const lane = i%C.loads
     const slot = entry.slot
-    mut violated:U1 = 0
+    mut candidate:order.Train<C> = (ld=slot, st=0, valid=0)
     if live#[i] != 0 {
       const ld      = entry
       const pending = dependencies
       for j in 0..<C.storePipes {
         const st = resolved[j]
-        if st.valid != 0 and pending#[st.idx] != 0 and order.lanes<C>(st=st.entry, ld) != 0 {
-          violated = 1
-          train    = (valid=1, ld=ld.slot, st=st.entry.slot)
-          conflict = 1
+        if st.valid != 0 and pending#[st.idx] != 0 and order.violation<C>(st=st.entry, ld).hit and u.squash<C>(cut, slot).kill == 0 {
+          candidate = (valid=1, ld=ld.slot, st=st.entry.slot)
+          conflict  = 1
         }
       }
       const remaining = pending & (seen ^ ((1 << C.storeQueue) - 1))
@@ -63,11 +65,48 @@ pub mod LoadQueueRAW<C=cfg.standard>(
         next#[i]     = 1
       }
     }
-    // Decode once per entry even if multiple ports match.
-    bad |= if violated != 0 { (1 << slot)#[0..<C.opSlots] } else { 0 }
+    // Register the S1 match before the CAM row can be recycled.
+    // Immediate poison protects commit during the rollback selection.
+    reg captured:order.Train<C>:[reset_pin=reset] = 0
+    matches[i] = captured
+    captured   = candidate
+    if flush != 0 {
+      captured.valid = 0
+    }
+    bad |= if candidate.valid != 0 { (1 << slot)#[0..<C.opSlots] } else { 0 }
   }
-  live      = if flush != 0 { 0 } else { next }
-  failed    = if flush != 0 { 0 } else { bad }
-  space     = found
-  violation = conflict
+  // Each group contributes its oldest load to the next registered level.
+  comptime const bits   = std.clog2(C.rollbackGroupSize)
+  comptime const levels = (std.clog2(n) + bits - 1)/bits
+  for level in 0..<levels {
+    comptime const stride = 1 << (level*bits)
+    comptime const width  = (n + stride - 1)/stride
+    for i in 0..<((width + C.rollbackGroupSize - 1)/C.rollbackGroupSize) {
+      mut best:order.Train<C>             = (ld=0, st=0, valid=0)
+      mut age:Unsigned(bits=C.opBits + 1) = C.opSlots
+      for j in 0..<C.rollbackGroupSize {
+        comptime const index = i*C.rollbackGroupSize + j
+        if index < width {
+          const pair = matches[index%width]
+          const rank = order.distance<C>(head, slot=pair.ld)
+          if pair.valid != 0 and rank < age {
+            best = pair
+            age  = rank
+          }
+        }
+      }
+      reg winner:order.Train<C>:[reset_pin=reset] = 0
+      matches[i] = winner
+      winner     = best
+      if flush != 0 {
+        winner.valid = 0
+      }
+    }
+  }
+  train       = matches[0]
+  train.valid = matches[0].valid & (u.squash<C>(cut, slot=matches[0].ld).kill ^ 1)
+  live        = if flush != 0 { 0 } else { next }
+  failed      = if flush != 0 { 0 } else { bad }
+  space       = found
+  violation   = conflict
 }

@@ -34,6 +34,7 @@ pub mod WideFtq<C=cfg.standard>(
   at3:Ptr<C>,
   clock:Clock,
   decodeTags:Unsigned(bits=C.decodeWidth*C.ftqBits)=0,
+  emptyPrefix:U1=0,
   flush:U1,
   hold:U1,
   ifuFire:U1=0,
@@ -51,6 +52,7 @@ pub mod WideFtq<C=cfg.standard>(
   reset:Reset,
   resolutions:[C.branches]rq.Resolve<C>,
   resolve:micro.Update<C>,
+  rollback:U1=0,
   start:U64,
 ) -> (
   bundle:Bundle<C>@[],
@@ -113,7 +115,10 @@ pub mod WideFtq<C=cfg.standard>(
     repair=report#[1] & repairMeta.miss & (flush ^ 1),
     tail,
     redirect=flush,
-    cut=if repair.valid != 0 { repair.tag } elif progress.valid != 0 { progress.tag } else { committed },
+    cut=if emptyPrefix != 0 { (repair.tag - 1)#[0..<C.ftqBits] }
+      elif repair.valid != 0 { repair.tag }
+      elif progress.valid != 0 { progress.tag }
+      else { committed },
     hold,
   )
   report  = if flush != 0 { 0 } else { ((report << 1) | ifuFire)#[0..+2] }
@@ -177,33 +182,39 @@ pub mod WideFtq<C=cfg.standard>(
   // Rewind prediction and fetch at resolution. Commit may be retiring
   // an older packet on this edge and must not release the branch yet.
   const correcting = repair.valid != 0
-  const restart    = if correcting { (repair.tag + 1)#[0..<C.ftqBits] } elif keep { after } else { cursor }
+  // A memory redirect carries no branch resolution. A packet with
+  // no surviving parcels reuses the tag, including its RAS snapshot.
+  const replay  = correcting and rollback != 0
+  const empty   = replay and emptyPrefix != 0
+  const restart = if empty { repair.tag } elif correcting { (repair.tag + 1)#[0..<C.ftqBits] } elif keep { after } else { cursor }
   if correcting {
     mut packetMeta = entries[repair.tag%n]
-    const prefix = ((1 << (resolve.position + 1)) - 1)#[0..<C.halfwords]
-    packetMeta.conditional &= prefix
-    packetMeta.branch      = resolve
-    packetMeta.endOffset   = repair.offset#[0..<k]
-    packetMeta.miss        = 1
-    restore                = b.advance<C>(
-      history=packetMeta.history,
-      start=resolve.start,
-      position=resolve.position,
-      target=resolve.target,
-      taken=resolve.taken,
-    )
-    restoreSc              = b.advanceSc<C>(
+    const pos    = if replay { ((resolve.start%C.halfwords)/2 + repair.offset)#[0..<k] } else { resolve.position }
+    const prefix = if empty { 0 } else { ((1 << (pos + 1)) - 1)#[0..<C.halfwords] }
+    packetMeta.conditional     &= prefix
+    packetMeta.branch          = resolve
+    packetMeta.branch.position = pos
+    packetMeta.endOffset       = repair.offset#[0..<k]
+    packetMeta.miss            = 1
+    restore                    = b.advance<C>(history=packetMeta.history, start=resolve.start, position=pos, target=resolve.target, taken=resolve.taken)
+    restoreSc                  = b.advanceSc<C>(
       state=packetMeta.banks.sc,
       conditional=packetMeta.conditional,
       start=resolve.start,
       target=resolve.target,
-      position=resolve.position,
+      position=pos,
       taken=resolve.taken,
       kind=resolve.attr#[0..+2],
     )
-    entries[repair.tag%n]  = packetMeta
+    if empty {
+      restore   = packetMeta.history
+      restoreSc = packetMeta.banks.sc
+    } else {
+      entries[repair.tag%n] = packetMeta
+    }
   }
-  const finished = (retired and complete) or (flush != 0 and keep and !correcting)
+  const drainedPrefix = replay and !empty and cursor == repair.tag and keep and repair.offset == end
+  const finished      = drainedPrefix or (retired and complete) or (flush != 0 and keep and !correcting)
   wire paired:U1  = nil
   wire consume:U1 = nil
   const pointers = ctrl<C>(
@@ -283,6 +294,10 @@ pub mod WideFtq<C=cfg.standard>(
     partial   = U1(!complete)
   }
   if correcting {
+    if drainedPrefix {
+      committed = restart
+      partial   = 0
+    }
     tail = restart
   } elif flush != 0 {
     committed = restart

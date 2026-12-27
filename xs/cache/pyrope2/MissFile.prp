@@ -8,6 +8,7 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
   bypass:Unsigned(bits=P)=0,
   cancel:U1=0,
   clock:Clock,
+  dAccepted:Unsigned(bits=ports)=0,
   grant:line.Query,
   hint:line.Query,
   invalidateAll:U1=0,
@@ -51,10 +52,12 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
   mut next                                 = valid
   mut free:Unsigned(bits=n)                = 0
   mut priority:[ports]Unsigned(bits=n + 2) = nil
+  mut source:[ports]Unsigned(bits=n)       = nil
   hints = 0
   for p in 0..<ports {
     issue[p]    = line.idle
-    priority[p] = N + 4
+    source[p]   = 0
+    priority[p] = 2*N + 3
   }
   wire inserted:Unsigned(bits=N) = nil
   for i in 0..<N {
@@ -91,12 +94,13 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
       // Retry a stalled acquire before polling issued entries. The
       // linked slice can revoke a prior acceptance on a snoop, so
       // retain those entries at lowest priority until the actual fill.
-      const rank = if !separate { age } elif issued#[i] != 0 { age + 4 } elif offered#[i] != 0 { speculative#[i] } else { 2 + speculative#[i] }
+      const rank = if !separate { age + N*issued#[i] } elif issued#[i] != 0 { age + 4 } elif offered#[i] != 0 { speculative#[i] } else { 2 + speculative#[i] }
       for p in 0..<ports {
         if (!kill or offered#[i] != 0) and wait == 0 and key%ports == p and rank < priority[p] {
           if separate and p == 0 {
             candidate = i
           }
+          source[p]   = i
           hints#[p]   = speculative#[i]
           priority[p] = rank
           issue[p]    = (key=key, valid=1)
@@ -161,7 +165,8 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
           // Only the winning line can bypass into this channel. Other
           // accepted leaders wait for the regular fabric arbiter.
           for k in 0..<ports {
-            if bypass#[j] != 0 and req.key%ports == k and issue[k].valid == 0 {
+            if bypass#[j] != 0 and req.key%ports == k and (issue[k].valid == 0 or (!separate and priority[k] >= N)) {
+              source[k] = dst
               issue[k]  = req
               hints#[k] = 0
             }
@@ -177,6 +182,20 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
     keys[free]         = hint.key
     adds#[free]        = 1
     speculative#[free] = 1
+  }
+  // A fire consumes this MSHR's acquire, including an S1 bypass.
+  // Re-poll accepted lines only on idle channels for snoop recovery.
+  if !separate {
+    mut sent = issued
+    for k in 0..<ports {
+      if issue[k].valid != 0 and dAccepted#[k] != 0 {
+        sent#[source[k]] = 1
+      }
+    }
+    if grant.valid != 0 and valid#[filling] != 0 and keys[filling] == grant.key {
+      sent#[filling] = 0
+    }
+    issued = sent & (next | adds)
   }
   inserted = adds
   next     |= adds

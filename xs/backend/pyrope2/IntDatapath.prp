@@ -38,6 +38,7 @@ pub mod IntDatapath<C=cfg.standard>(
   compare:U64@[],
   dataCancel:Unsigned(bits=C.storePipes)@[],
   dataGrant:Unsigned(bits=C.storePipes)@[],
+  divBusy:U1@[],
   failed:Unsigned(bits=C.loads)@[],
   fpGrant:U1@[],
   fpRead:u.Result<C>@[],
@@ -118,11 +119,7 @@ pub mod IntDatapath<C=cfg.standard>(
     const ex                      = issue[i%C.alus]
     const br                      = issue[C.alus + j%C.branches]
     const regular:u.Operand<C>    = (slot=ex.op.slot, tag=if even { ex.op.a } else { ex.op.b }, valid=ex.valid)
-    const serialRead:u.Operand<C> = (
-      slot=ordered.op.slot,
-      tag=if even { ordered.op.a } elif first { ordered.op.compare } else { ordered.op.b },
-      valid=1,
-    )
+    const serialRead:u.Operand<C> = (slot=ordered.op.slot, tag=if even { ordered.op.a } elif first { ordered.op.compare } else { ordered.op.b }, valid=1)
     const branchRead:u.Operand<C> = (slot=br.op.slot, tag=if second { br.op.b } else { br.op.a }, valid=br.valid)
     req[source] = if i == 0 and special { serialRead } elif p == 2*(C.alus - 1) and preview { vector } elif i < C.alus { regular } else { none }
     req[side]   = if even and j < C.storePipes { if second { storeAddr[j%C.storePipes] } else { storeData[j%C.storePipes] } }
@@ -246,28 +243,8 @@ pub mod IntDatapath<C=cfg.standard>(
     reg valid:U1:[reset_pin=reset] = 0
     const op   = pipeOps[i]
     const take = issue[i].valid & allow#[i]
-    const ra   = spec.Source<C>(
-      clock,
-      reset,
-      flush,
-      notice=predicted.select,
-      failed=predicted.failed,
-      loads,
-      tag=issue[i].op.a,
-      take,
-      prior=left[i],
-    )
-    const rb   = spec.Source<C>(
-      clock,
-      reset,
-      flush,
-      notice=predicted.select,
-      failed=predicted.failed,
-      loads,
-      tag=issue[i].op.b,
-      take,
-      prior=right[i],
-    )
+    const ra   = spec.Source<C>(clock, reset, flush, notice=predicted.select, failed=predicted.failed, loads, tag=issue[i].op.a, take, prior=left[i])
+    const rb   = spec.Source<C>(clock, reset, flush, notice=predicted.select, failed=predicted.failed, loads, tag=issue[i].op.b, take, prior=right[i])
     tentative#[i] = ra.tentative | rb.tentative
     revoke#[i]    = ra.kill | rb.kill
     const a = ra.value
@@ -284,13 +261,16 @@ pub mod IntDatapath<C=cfg.standard>(
     )
     if flush != 0 {
       valid = 0
-    } elif ex.block == 0 {
+    } else {
       valid       = issue[i].valid & allow#[i]
       capture#[i] = issue[i].valid & allow#[i]
     }
     if i < C.alus {
       block#[i]   = ex.block | U1(i == 0 and special)
       reserve#[i] = ex.reserve
+    }
+    if divider {
+      divBusy = ex.divBusy
     }
     wb[i] = ex.wb
     if i < C.alus {
@@ -326,18 +306,7 @@ pub mod IntDatapath<C=cfg.standard>(
       pipeOps[i] = issue[i].op
     }
   }
-  fpRead  = (
-    cause=0,
-    dst=0,
-    next=0,
-    redirect=0,
-    slot=source.slot,
-    taken=0,
-    trap=0,
-    tval=0,
-    valid=sent & (revoke#[xPort] ^ 1),
-    value=forwarded[xPort],
-  )
+  fpRead  = (cause=0, dst=0, next=0, redirect=0, slot=source.slot, taken=0, trap=0, tval=0, valid=sent & (revoke#[xPort] ^ 1), value=forwarded[xPort])
   sent    = capture#[xPort] & U1(issue[xPort].op.unit == u.i2f)
   pending = waiting | predicted.pending
   for i in 0..<C.loads {
