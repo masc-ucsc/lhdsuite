@@ -143,7 +143,11 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     covered,
     result=merged,
   )
-  const drainAll = drains(clock, reset, ordered=cpu.drainAll, direct=cpu.direct, granted=cpu.directGrant, probe).flush
+  // A page-cache hit needs no D-cache port. A miss must drain older
+  // writes before the walker can consume a physical PTE response.
+  wire walkMiss:U1 = nil
+  const holdPort = cpu.direct & ((cpu.walkActive ^ 1) | walkMiss)
+  const drainAll = drains(clock, reset, ordered=cpu.drainAll, direct=holdPort, granted=cpu.directGrant, probe).flush
   const sb       = buffer<C=C, tagged=true, words=words>(
     clock,
     reset,
@@ -195,7 +199,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   const service   = sb.empty & page.request & (cpu.request ^ 1)
   // Only one physical request may own a commit response. If both
   // walkers need the same PTE, broadcast the data response to both.
-  const walking    = sb.empty & (cpu.walkActive | service)
+  const walking    = cpu.walkActive | service
   const pteAddress = if service != 0 { page.pte } else { cpu.mem.address }
   const level      = if service != 0 { page.pteLevel } else { cpu.walkLevel }
   wire memoryPte:line.Reply = nil
@@ -242,7 +246,8 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     probeEnable=sb.empty,
     probe=(key=probeKey, valid=probe),
   )
-  memoryPte = cache.commit
+  walkMiss  = shared.miss
+  memoryPte = (bad=cache.commit.bad, data=cache.commit.data, ready=cache.commit.ready & sb.empty)
   const joined = page.request & U1(page.pte == pteAddress)
   ptReply = (bad=shared.reply.bad, data=shared.reply.data, ready=shared.reply.ready & joined)
   // A confirmed early redirect has already restarted the I-cache.
