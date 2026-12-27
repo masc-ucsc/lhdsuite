@@ -6,9 +6,37 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Rollback dispatch and L2 hit timing, December 27
+
+[Program traces](sim2/ipc/README.md) for hardware `b2e75cd9` cover
+1,658 retirements. The first two RAW requests occur at cycles 96 and
+112 on both cores. Pyrope can now dispatch the corrected path while
+older loads and stores finish. Replay128 spans 297 cycles against 299
+in stock XiangShan. The cores still disagree on individual requests
+and retirement groups.
+
+* [RenameBuffer](backend/pyrope2/RenameBuffer.prp) drains committed
+  mappings and walks the surviving destinations up to the violating
+  load. The RAT replays aliases without spending free registers. An
+  older redirect can supersede the walk.
+* [IntRob](backend/pyrope2/IntRob.prp) and
+  [RobEntries](backend/pyrope2/RobEntries.prp) release the suffix at
+  a physical entry or half-entry boundary. The load restores the
+  allocation counters it sampled at dispatch. The SQ preserves
+  committed stores and older speculative stores with resolved addresses.
+  Early release currently requires store sets, a stable cut, a surviving
+  prefix within the retire window, at most one older integer load and
+  no outstanding non-memory execution. Other paths retain precise
+  retirement recovery, including FP and vector work in the prefix.
+* [L2Slice](cache/pyrope2/L2Slice.prp) registers directory-hit hints
+  while refills retain their earlier path. After a second fast-retry
+  rejection, [LoadQueueReplay](mem/pyrope2/LoadQueueReplay.prp) waits
+  for S3 before selecting another request. Conflict spans 1,027
+  cycles against 1,018 in stock.
+
 ## Memory-order recovery, December 27
 
-The [new trace comparison](sim2/ipc/README.md) covers hardware
+The [trace comparison](sim2/ipc/README.md) covers hardware
 `451a1bb3`. XiangShan and Pyrope execute the first 14 Replay128
 divisions at identical PCs and cycles. Both first request load rollback
 at cycles 96 and 112. Fetch recovery and subsequent retries still diverge.

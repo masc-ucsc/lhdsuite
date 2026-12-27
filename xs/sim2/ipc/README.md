@@ -2,6 +2,100 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Rollback dispatch and L2 hit timing, December 27
+
+The [18-image run](replaydispatch-summary.csv) uses hardware `b2e75cd9`
+and the same binaries as the preceding checkpoint. Across 1,658
+retirements, the sum of absolute program span errors fell from 157
+to 84 cycles. In the [1,018-instruction prefixes](replaydispatch-prefix.csv)
+387 execution times and 488 retirement times match exactly, previously
+385 and 458. Unpaired execution events remain separate in the CSV.
+
+### Overlapping violations
+
+[Replay128](replaydispatch-replay128.execute.csv) spans 299 cycles on
+XiangShan and 297 on Pyrope, previously 310 on Pyrope. Cycle zero is
+the first accepted decode. The [order trace](replaydispatch-replay128.order.csv)
+records requests before arbitration finishes. The two initial rollback
+requests agree. The first corrected path [decodes](replaydispatch-replay128.attempts.csv)
+at 107 on both cores, before the older violation supersedes it.
+
+| Event | Stock | Previous Pyrope | Current Pyrope |
+|---|---:|---:|---:|
+| RAW request for 0x800001e4 | 96 | 96 | 96 |
+| First corrected decode of 0x800001e4 | 107 | 142 | 107 |
+| RAW request for 0x800000b4 | 112 | 112 | 112 |
+| Corrected decode of 0x800000b4 | 123 | 133 | 122 |
+| Dispatch of 0x800000b4 | 125 | 135 | 124 |
+| Retirement of 0x800000b4 | 135 | 142 | 131 |
+
+TRIM marks the Pyrope suffix release at 121. The older load from
+0x8000045c succeeds at 126 and retires at 129. The [corrected load
+from 0x80000498](replaydispatch-replay128.sq.csv) sees full SQ coverage
+at 128, three cycles earlier than on stock. The first retirement
+difference precedes either recovery at instruction 7, cycles 61 and 62.
+
+The next requests have different PCs. Stock accepts the load at
+0x80000174 from 0x80000540 at 137 with no SQ bytes. Two overlapping
+stores report STA_OUT at 139 and 140, followed by RAW requests at
+141 and 142. Pyrope sees SQ byte mask 0x8 and cause 0x2 at 141 and
+retries locally. The request for 0x80000100 occurs at 146 on stock
+and 145 on Pyrope. This points to load and store issue order. The
+two probes sample store addresses one register apart.
+
+Use `python3 order_trace.py STOCK_LOG MONITOR_LOG replay128 --image replay128.bin`
+to recover PCs from scalar RV64 binaries. A physical stock ROB row can
+contain several PCs. The trace assigns a PC only when one integer
+load or store of the requested kind appears in the latest enqueue
+group. The optional image starts at the reset vector.
+
+
+### Cache conflict and retries
+
+[Conflict](replaydispatch-conflict.execute.csv) spans 1,018 and 1,027
+cycles, previously 955 on Pyrope. The [S2 trace](replaydispatch-conflict.sq.csv)
+and [MemBlock hints](replaydispatch-conflict.memory.csv) isolate the
+first repeated access to 0x8000a400. Relative to its first attempt at
+308 and 304 respectively, both cores retry at +3, accept the miss
+at +8, report the hint at +12 and succeed at +16. Cold misses and
+later arbitration still differ. [Hot](replaydispatch-hot.sq.csv)
+remains at 299 and 281 cycles. [SpecChain](replaydispatch-specChain.sq.csv)
+moves from 100 to 96 versus 87 in stock.
+
+### Checks
+
+* All 194 block tests in 73 harnesses, 263 program tests in nine
+  profiles, four VM tests and 49 trace unit tests passed.
+  [renameReplay](../renameReplay.prp) compares physical tags and
+  free-register count with a second RAT given just the surviving
+  prefix across 128 combinations. [restoreTiming](../restoreTiming.prp)
+  exercises a full lap and commits during recovery.
+* LiveHD and Verilator agreed on all 34,931 sampled cycles and 708 retired
+  instructions of replay128, specChain, conflict and hot with stalls. The original 4 KiB edge harness faulted at 0x80005400
+  on both simulators. `check_edges.sh` now selects the IPC monitor's
+  128 KiB memory for hot and conflict and clears it before each boot.
+  Run `LHD_SIM_LNAST_CHUNK=120 ../check_edges.sh --program replay128 --program specChain --program conflict --program hot`
+  with `LIVEHD` pointing at the tool checkout.
+* Of 40 component comparisons, 12 have unbounded proofs and 21 have bounded proofs.
+  Seven reached a time or work limit without a proof or counterexample. The [component checks](replaydispatch-lec.csv) cover
+  compressed ROB destination counts, rename control, RAW overlap,
+  replay and load stages. The integrated rollback path has simulation
+  coverage. Whole-core equivalence remains open.
+
+
+The [transaction fuzzer](../reference/transaction_fuzz.py) drove the
+same reduced Chisel RTL and emitted Pyrope wrappers as the rab and
+slots checks. Each pair agreed on all outputs for 65,536 seeded cycles
+with zero initial state, periodic resets and arbitrary inputs, including
+invalid queue traffic. These checks exercise the eight-entry rename
+control with snapshots and six-entry replay free list. They exclude the
+integrated streaming walk. After generating both cases in the same
+LEC sweep, run the following from `xs`.
+
+```sh
+python3 -B sim2/reference/transaction_fuzz.py "$SWEEP" --livehd "$LIVEHD"
+```
+
 ## Memory-order recovery and divider retries, December 27
 
 [All 18 binaries](rawrecovery-summary.csv) match the preceding run
