@@ -6,6 +6,56 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Speculative memory execution, December 26
+
+Hardware `8d4741d6` uses LiveHD `1834603db`. The compiler preserves
+the source argument name when a register read follows a conditional
+write. The [timing report](sim2/ipc/README.md) includes the differences
+against pinned XiangShan at individual instructions.
+
+* [LoadQueue](mem/pyrope2/LoadQueue.prp) reserves the next address cycle
+  when a load spans two words. It checks each translation and store
+  overlap separately, joins before sign extension and announces only
+  the last beat. A failed first beat discards its tail. Either beat can
+  force a replay. Store data waits name the SQ producer. Multiple partial
+  forwards wait for dequeue past the load's older stores.
+* [StoreBuffer](mem/pyrope2/StoreBuffer.prp) holds a committed second
+  line across backpressure and redirects. Its pending bytes participate
+  in forwarding. The late store checks include both words.
+* [LoadTranslation](cache/pyrope2/LoadTranslation.prp) has one walk
+  context per scalar load lane. It merges duplicate VPNs, broadcasts
+  matching PTE responses and arbitrates a single TLB refill. Masked
+  pointers and data triggers are checked before the lookup. A guest
+  page fault is rechecked at the ROB head for the faulting GPA.
+* [Vector preview](mem/pyrope2/VectorAccess.prp) can use an idle VS2
+  port for indices, v0 for active bytes and an idle scalar TLB port.
+  A pending vector producer blocks register-dependent preview.
+  A mapped preview covers one element. The matching physical address,
+  slot and mask are checked at the head before any result is consumed.
+
+The final regression passed 155 module tests and 248 program runs
+across nine configurations. Native LiveHD and Verilator agreed on
+33,645 edges for vload, vstore, vector and unaligned. Before the masked
+and indexed preview changes, the same comparison agreed on 50,330
+edges for specChain, replay, unaligned, floating, fpports and copy.
+These are simulator comparisons of the Pyrope design.
+
+[Formal evidence](sim2/reference/split-load-lec.csv) covers 38 checks
+during this interval. The new ForwardModule comparison uses the actual
+S2 byte endpoints from the generated RTL and the same predicate as
+StoreQueue. The sweep includes interface substitutions and individual
+expressions. There were 28 full proofs, six bounded proofs and four
+timeouts without a counterexample. The connected DCache and NewLoadUnit
+hit the wall deadline. LoadQueueReplay and the reduced FP queue exhausted
+their work budgets.
+
+Open differences include the retirement boundary for branch repair,
+vector register renaming and independent issue, protected split stores
+and replay timing. A vector preview still covers only the first beat
+at zero vstart. The scalar load datapath uses eight-byte words where
+the reference detects splits at a 16-byte boundary. These differences
+preclude treating the two cores as interchangeable.
+
 ## Speculative load execution, December 26
 
 Hardware `d5ee6450` adds [load wakeup](backend/pyrope2/LoadWake.prp)
@@ -39,12 +89,6 @@ timeouts. NewLoadUnit reached the 600-second wall deadline. The load
 replay substitution and reduced FP queue exhausted their work budgets.
 The hierarchy checks retain surrounding Chisel logic. They do not prove
 the full issue queues or core equivalent.
-
-The remaining differences include guest and masked address translation,
-debug triggers and split accesses on the ordered path, a single outstanding
-speculative walk, and vector issue without XiangShan's physical vector
-register network. Repeated speculative attempts and recovery timing
-still differ from the reference.
 
 ## Core integration and verification, December 26
 

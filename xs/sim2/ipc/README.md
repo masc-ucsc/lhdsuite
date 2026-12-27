@@ -2,6 +2,35 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Split access and translation timing, December 26
+
+Hardware `8d4741d6` uses the same seven images and archived stock traces
+as the [preceding runs](wakeup.csv). The [new comparison](split-wakeup.csv)
+toggles `specWake` with speculative translation enabled in both runs.
+[Relative timing](split-prefix.csv) compares the first 128 retirements
+or all 51 in specChain. The counter and dependent kernels agree on all
+128 relative retirement times. In replay128, only seven agree.
+
+* [Retirement and cache events](split-replay128.csv) show the first
+  different gap at instruction 7, 46 cycles in stock and 48 in Pyrope.
+  Instruction 27 at `0x80000068` waits 25 cycles in stock and nine
+  in Pyrope. Instruction 76 is a store crossing a line. Its gap is now
+  zero in both cores.
+* [Execution](split-replay128.execute.csv) first differs at instruction
+  9, 60 cycles from first decode in stock and 61 in Pyrope. The
+  [attempt log](split-replay128.wakeup.csv) records a revoked execution
+  at 8251 followed by execution at 8301 and retirement at 8303. Five
+  of twelve tracked attempts were canceled.
+* The [pages trace](split-pages.csv) spans 124 events, including traps.
+  The gap at vector load 86 is 51 cycles in stock and 27 in Pyrope.
+  Scalar load 97 crosses a page and takes 27 cycles against zero in
+  stock. The net drift is three cycles, with 57 unequal gaps.
+
+Use the commands below with this hardware revision to regenerate the
+wake comparison. The stock traces come from the pinned emulator.
+Native LiveHD and Verilator checking the same Pyrope hardware is a
+separate simulator consistency test.
+
 ## Load cancellation and replay, December 26
 
 [Wakeup comparisons](wakeup.csv) use the same guest image and stock
