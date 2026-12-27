@@ -267,3 +267,68 @@ test storeTransfer.rejectGroup {
     }
   }
 }
+
+// A full commit row, including a partial overwrite and a line change.
+// Two credit returns per cycle are sufficient even if the drain stalls.
+pub mod groupedStores(
+  clock:Clock,
+  reset:Reset,
+  push:U1,
+  ready:U1,
+  flush:U1,
+) -> (count:U2@[], empty:U1@[], offer:U2@[], sample:U64@[], target:U64@[]) {
+  const C = cfg.standard
+  mut lookup:[C.loads]U61 = 0
+  lookup[0] = 0x80000400 >> 3
+  mut rows:Unsigned(bits=204*C.commitWidth) = 0
+  for i in 0..<7 {
+    const address = if i == 0 { 0x80000400 } else { 0x80000400 + 16*(i + 1) }
+    const mask    = if i == 0 { 3 } else { 255 }
+    rows#[i*204..+204] = ((0x7788 + i) << 76) | (mask << 60) | (address >> 4)
+  }
+  const t = transfer<C>(
+    clock,
+    reset,
+    flush,
+    lookup,
+    ready,
+    scalar=1,
+    enable=1,
+    valid=push,
+    fault=0,
+    mem=(address=0x80000400, command=1, compare=0, data=0x11223344, size=2, store=1),
+    fragment=line.noFragment,
+    second=line.noFragment,
+    tailLine=line.idle,
+    companions=(count=7, rows=rows),
+  )
+  sample = t.bypass[0]
+  offer  = t.send + t.secondary.valid
+  empty  = t.empty
+  count  = t.released
+  target = t.address
+}
+
+test groupedStores.drain {
+  mut d = groupedStores
+  tick 40 {
+    const t = clock%20
+    d.reset = t == 0
+    d.push  = U1(t == 1)
+    d.ready = U1(t >= 12)
+    d.flush = U1(clock == 26)
+    step
+    if t >= 1 and t <= 11 {
+      assert(d.sample == 0x11227788)
+    }
+    if t >= 9 and t <= 11 {
+      assert(d.offer == 2 and d.target == 0x80000400)
+    }
+    if t >= 12 and t <= 15 {
+      assert(d.count == if clock < 20 { 2 } else { 0 })
+    }
+    if t >= 16 {
+      assert(d.empty != 0)
+    }
+  }
+}

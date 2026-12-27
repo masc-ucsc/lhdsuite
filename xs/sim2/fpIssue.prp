@@ -12,6 +12,7 @@ pub mod fpIssue(
   flush:U1,
   grant:U1,
   index:U5,
+  trim:U1=0,
 ) -> (held:U1@[], result:U64@[], slot:U11@[], space:U1@[], valid:U5@[]) {
   const C           = cfg.standard
   const inst:u.Inst = (pc=0, rvc=0, x=x, fault=0, offset=0, ftq=0, predTaken=0, predicted=0)
@@ -42,6 +43,9 @@ pub mod fpIssue(
     ops,
     fire,
     arch,
+    truncate=trim,
+    cut=(head=0, slot=1, valid=trim),
+    survivors=0x22109053,
     head=0,
     flush,
     serial=idle,
@@ -270,5 +274,32 @@ test fpRetry.cancel {
     step
     step
     assert(d.write == 1 and d.value == 0x4000000000000000 and d.count == 0)
+  }
+}
+
+// An older FSGNJN.D writes negative zero to f0. A younger FADD.D
+// overwrites the same RAT entry. Replay the intervening load before
+// either result returns, then consume f0 through FMV.X.D.
+test fpIssue.replayWaw {
+  mut d = fpIssue
+  tick 16 {
+    d.reset = clock == 0
+    d.flush = 0
+    d.grant = 1
+    d.trim  = U1(clock == 3)
+    d.fire  = U1(clock == 1 or clock == 2 or clock == 4)
+    d.index = if clock == 1 { 0 } elif clock == 2 { 2 } else { 3 }
+    d.x     = if clock == 1 { 0x22109053 } elif clock == 2 { 0x02208053 } else { 0xe20000d3 }
+    d.y     = 0
+    step
+    if clock == 5 {
+      assert(d.slot == 0 and d.result == 0x8000000000000000 and d.valid != 0)
+    }
+    if d.valid != 0 and clock > 5 {
+      assert(d.slot == 3 and d.result == 0x8000000000000000)
+    }
+    if clock == 10 {
+      assert(d.valid != 0)
+    }
   }
 }

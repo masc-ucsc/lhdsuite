@@ -276,7 +276,16 @@ test vectorPair.batch {
 
 // An LMUL2 move feeds both registers of the following add. The low
 // add must bypass while the high move is still occupying VFEX0.
-pub mod vectorOverlap(clock:Clock, reset:Reset, send:U1, batch:U2, flush:U1) -> (high:U6@[], low:U6@[], overlap:U1@[], ready:U2@[], result:U6@[]) {
+pub mod vectorOverlap(
+  clock:Clock,
+  reset:Reset,
+  send:U1,
+  batch:U2,
+  flush:U1,
+  trim:U1=0,
+  retry:U1=0,
+  mixed:U1=0,
+) -> (high:U6@[], low:U6@[], overlap:U1@[], ready:U2@[], result:U6@[]) {
   comptime const c = cfg.small
   const q = vr.VecRename<C=c>(
     clock,
@@ -287,7 +296,13 @@ pub mod vectorOverlap(clock:Clock, reset:Reset, send:U1, batch:U2, flush:U1) -> 
     retire=0,
     flush,
     batch,
-    vectors=(slots=1 << c.opBits, valid=if send != 0 { 3 } else { 0 }, xs=(0x02840557 << 32) | 0x5e01b457),
+    truncate=trim,
+    cut=(head=0, slot=if trim != 0 { 1 } else { 0 }, valid=trim),
+    vectors=(
+      slots=if retry != 0 { 2 } else { (if mixed != 0 { 2 } else { 1 }) << c.opBits },
+      valid=if send != 0 { 3 } elif retry != 0 { 1 } else { 0 },
+      xs=if retry != 0 { 0x02840557 } else { (0x02840557 << 32) | 0x5e01b457 },
+    ),
   )
   low    = q.arch[8]
   high   = q.arch[9]
@@ -443,6 +458,27 @@ test storeSources.speculation {
     }
     if clock == 7 {
       assert(d.ready == 15 and partial)
+    }
+  }
+}
+
+test vectorOverlap.trim {
+  mut d = vectorOverlap
+  tick 14 {
+    d.reset = clock == 0
+    d.send  = U1(clock == 1)
+    d.mixed = 1
+    d.trim  = U1(clock == 3)
+    d.retry = U1(clock == 5)
+    d.flush = 0
+    d.batch = U1(clock == 6 or clock == 11)
+    step
+    if clock == 5 {
+      assert(d.ready == 1)
+    }
+    if clock >= 6 {
+      assert(d.low == 32 and d.high == 33)
+      assert(d.result == if clock >= 11 { 34 } else { 10 })
     }
   }
 }

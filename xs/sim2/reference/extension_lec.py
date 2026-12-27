@@ -423,7 +423,28 @@ CASES["MissDemand4x2"] = miss_demands
 
 
 
+def lui_pair(name, rtl):
+    """Opcode.scala lui32add[w] with an arbitrary IMM_LUI32 payload."""
+    pins = {"io_src_0": "64'd0", "io_src_1": "{{32{imm[31]}},imm}",
+            "io_func": "word ? 12'h013 : 12'h023", "io_result": "result"}
+    body = """  const inst:u.Inst = (pc=0,rvc=0,x=imm,fault=0,offset=0,ftq=0,predTaken=0,predicted=4)
+  const op:u.Op<cfg.small> = (inst=inst,unit=if word!=0 {u.luiWord} else {u.luiAdd},rd=1,dst=1,slot=0,a=0,b=0,compare=0)
+  const alu=ex.IntExecute<C=cfg.small,withMul=false,withDiv=false>(clock,reset,op,valid=1,a=0,b=0,flush=0)
+  result=alu.wb.value"""
+    return {"imm": 32, "word": 1}, 64, 3, pins, body
+
+
+CASES["LuiPair"] = lui_pair
+
+
 def run(args, name):
+    if CASES[name] is lui_pair:
+        import re
+
+        modules = re.findall(r"^  ([A-Z]\w+) \w+ \(", (args.rtl / "AluDataModule.sv").read_text(), re.M)
+        return mmu_lec.run(args, name, CASES, {"ex": "backend/pyrope2/IntExecute", "u": "backend/pyrope2/IntUop",
+                                                "cfg": "common/pyrope2/XSConfig"}, "AluDataModule",
+                           dependencies=sorted(set(modules)))
     if CASES[name] is miss_demands:
         return mmu_lec.run(args, name, CASES, {"file": "cache/pyrope2/MissFile.MissFile", "line": "cache/pyrope2/Line"}, cut=True)
     if CASES[name] is fence:

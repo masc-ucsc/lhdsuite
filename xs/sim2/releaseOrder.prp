@@ -1,3 +1,4 @@
+const u          = import("../backend/pyrope2/IntUop")
 const allocation = import("../mem/pyrope2/ReplaySlots.Allocate")
 const raw        = import("../mem/pyrope2/LoadQueueRAW.LoadQueueRAW")
 const replay     = import("../mem/pyrope2/LoadQueueReplay.LoadQueueReplay")
@@ -518,5 +519,58 @@ test rawLast.partialGroup {
     d.flush = U1(t == 0 or clock == 13)
     step
     assert(d.retry == U1(clock == 6))
+  }
+}
+
+// Three watched loads span the ROB wrap. A replay at slot 1 must
+// remove 1 and 2, preserving the older unresolved checks at 23 and 0.
+pub mod trimOrder(clock:Clock, reset:Reset, phase:U4, cutAt:U5) -> (rarBad:U24@[], rawBad:U24@[], trained:U1@[]) {
+  const C            = cfg.small
+  const cut:u.Cut<C> = (head=21, slot=cutAt, valid=U1(phase == 3))
+  mut watch:[C.loads]order.Watch<C>       = nil
+  mut addr:[C.storePipes]order.Address<C> = nil
+  mut loads:[C.loads]order.Match<C>       = nil
+  mut drops:[2]line.Query                 = nil
+  for i in 0..<C.loads {
+    const slot = if phase == 1 { (23 + i)%24 } elif phase == 2 { 1 + i } else { 22 }
+    loads[i] = (word=8, mask=1, slot=slot)
+    watch[i] = (entry=loads[i], pending=1, valid=U1(phase == 1 or phase == 2))
+  }
+  for i in 0..<C.storePipes {
+    addr[i] = (entry=(mask=1, slot=21, word=8), idx=0, valid=U1(i == 0 and phase == 5))
+  }
+  drops[0] = (key=1, valid=U1(phase == 2))
+  drops[1] = line.idle
+  const a = raw<C>(clock, reset, cut, truncate=cut.valid, flush=0, head=21, watch, resolved=addr)
+  const b = rar<C>(
+    clock,
+    reset,
+    cut,
+    truncate=cut.valid,
+    flush=0,
+    head=21,
+    loads,
+    oldest=1,
+    release=drops,
+    query=if phase == 1 or phase == 2 { 3 } elif phase == 5 { 1 } else { 0 },
+  )
+  rawBad  = a.poison
+  rarBad  = b.poison
+  trained = a.train.valid & U1(a.train.ld == 23)
+}
+
+test trimOrder.wrapped {
+  mut d = trimOrder
+  tick 36 {
+    const phase = clock%12
+    d.reset = phase == 0
+    d.phase = phase
+    d.cutAt = clock/12
+    step
+    assert(d.trained == U1(phase == 6))
+    if phase >= 5 {
+      const expected = 0x800000 | ((1 << (clock/12)) - 1)
+      assert(d.rawBad == expected and d.rarBad == expected)
+    }
   }
 }
