@@ -1,3 +1,4 @@
+const bypass     = import("IntForward.Bypass")
 const rc         = import("RegCache")
 const spec       = import("LoadWake")
 const scoreboard = import("BusyTable")
@@ -62,7 +63,7 @@ pub mod IntDatapath<C=cfg.standard>(
   vectorValue:U64@[],
   wb:[C.exus]u.Result<C>@[],
 ) {
-  const predicted = spec.Tracker<C>(clock, reset, flush, early=earlyInt, results=loads)
+  const predicted = spec.Tracker<C>(clock, reset, flush, cut, early=earlyInt, results=loads)
   failed = predicted.failed
   mut bases:[C.loads]U64              = 0
   mut stores:[C.storePipes]order.Data = nil
@@ -112,8 +113,9 @@ pub mod IntDatapath<C=cfg.standard>(
   comptime const rcReads = C.regCacheReads
   wire lookup:[rcReads]u.Operand<C>         = nil
   wire invalidate:Unsigned(bits=C.intPregs) = nil
-  const clear = flush | truncate
-  const ints  = rc.Bank<C, N=C.intRegCacheSize, W=C.alus, R=rcReads>(
+  const clear  = flush | truncate
+  const direct = bypass<C>(clock, reset, flush, request=lookup, enable, tags=address, data)
+  const ints   = rc.Bank<C, N=C.intRegCacheSize, W=C.alus, R=rcReads>(
     clock,
     reset,
     clear,
@@ -123,7 +125,7 @@ pub mod IntDatapath<C=cfg.standard>(
     tags=address#[0..<C.alus*C.tagBits],
     data=data#[0..<64*C.alus],
   )
-  const mem   = rc.Bank<C, N=C.memRegCacheSize, W=C.loads, R=rcReads>(
+  const mem    = rc.Bank<C, N=C.memRegCacheSize, W=C.loads, R=rcReads>(
     clock,
     reset,
     clear,
@@ -178,10 +180,12 @@ pub mod IntDatapath<C=cfg.standard>(
       if present {
         comptime const idx = (if k == source { p } elif k == side { other } else { ldPort })%rcReads
         queries[idx] = req[k]
-        cached#[k]   = ints.hit#[idx] | mem.hit#[idx]
-        reg useMem:U1:[reset_pin=reset] = 0
-        value[k] = if useMem != 0 { mem.values[idx] } else { ints.values[idx] }
-        useMem   = mem.hit#[idx]
+        cached#[k]   = direct.hit#[idx] | ints.hit#[idx] | mem.hit#[idx]
+        reg useMem:U1:[reset_pin=reset]     = 0
+        reg useForward:U1:[reset_pin=reset] = 0
+        value[k]   = if useForward != 0 { direct.values[idx] } elif useMem != 0 { mem.values[idx] } else { ints.values[idx] }
+        useMem     = mem.hit#[idx]
+        useForward = direct.hit#[idx]
         if cached#[k] != 0 {
           req[k].valid = 0
         }

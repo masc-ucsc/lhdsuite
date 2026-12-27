@@ -1,0 +1,38 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const u   = import("IntUop")
+
+// Forward from the current execution/writeback buses into next cycle's
+// operands. One registered value per writer serves all consumers. Capture
+// the matching producer while the request still owns its physical tag.
+pub mod Bypass<C=cfg.standard>(
+  clock:Clock,
+  data:Unsigned(bits=C.wbPorts*64),
+  enable:Unsigned(bits=C.wbPorts),
+  flush:U1,
+  request:[C.regCacheReads]u.Operand<C>,
+  reset:Reset,
+  tags:Unsigned(bits=C.wbPorts*C.tagBits),
+) -> (hit:Unsigned(bits=C.regCacheReads)@[], values:[C.regCacheReads]U64@[]) {
+  reg saved:[C.wbPorts]U64 = nil
+  for i in 0..<C.regCacheReads {
+    const src = request[i]
+    reg select:Unsigned(bits=C.wbPorts):[reset_pin=reset] = 0
+    mut next:Unsigned(bits=C.wbPorts) = 0
+    mut value:U64                     = 0
+    for j in 0..<C.wbPorts {
+      const tag = tags#[j*C.tagBits..+C.tagBits]
+      next#[j] = enable#[j] & src.valid & U1(flush == 0 and src.tag != 0 and src.tag == tag)
+      if select#[j] != 0 {
+        value = saved[j]
+      }
+    }
+    values[i] = value
+    hit#[i]   = U1(next != 0)
+    select    = next
+  }
+  for j in 0..<C.wbPorts {
+    if enable#[j] != 0 {
+      saved[j] = data#[64*j..+64]
+    }
+  }
+}

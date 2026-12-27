@@ -1,0 +1,148 @@
+const cfg  = import("../common/pyrope2/XSConfig")
+const ic   = import("../cache/pyrope2/ICache.ICache")
+const line = import("../cache/pyrope2/Line")
+
+pub mod bankedFetch(
+  clock:Clock,
+  reset:Reset,
+  cancel:U1,
+  fence:U1,
+  snoop:U1,
+  offset:U12,
+  stall:U1,
+  changed:U1=0,
+) -> (bits:U32@[], bytes:U7@[], count:U8@[], ready:U1@[]) {
+  const C = cfg.standard
+  comptime const base = C.resetVector >> 6
+  mut predicted:[2]line.Query = nil
+  predicted[0] = line.idle
+  predicted[1] = line.idle
+  reg result:line.Block:[reset_pin=reset] = 0
+  reg sent:U8:[reset_pin=reset]           = 0
+  const accept = U1(result.valid == 0 and stall == 0)
+  const q      = ic<C=C, integrated=true>(
+    clock,
+    reset,
+    run=1,
+    pc=C.resetVector + offset,
+    drop=(key=base + 2, valid=snoop),
+    fill=result,
+    iAccepted=accept,
+    predicted,
+    cancel,
+    fenceI=fence,
+  )
+  if q.request.valid != 0 and accept != 0 {
+    const key = q.request.key
+    result = (
+      key=key,
+      valid=1,
+      corrupt=0,
+      bits=if key == base + 1 { (0x1234 << 496) | 0xfeed } elif key == base + 2 { if changed != 0 { 0x90ab } else { 0x5678 } } else { 0xbabe },
+    )
+    wrap sent += 1
+  } elif q.grant != 0 {
+    result.valid = 0
+  }
+  count = sent
+  bits  = q.packet#[0..+32]
+  ready = q.ready
+  bytes = q.available
+}
+test bankedFetch.odd {
+  mut d       = bankedFetch
+  mut seen:U8 = 0
+  tick 65 {
+    d.reset  = clock == 0
+    d.offset = 126
+    d.cancel = 0
+    d.fence  = 0
+    d.snoop  = 0
+    d.stall  = U1(clock < 11)
+    step
+    if d.ready != 0 {
+      assert(d.bits == 0x56781234 and d.bytes == 34)
+      wrap seen += 1
+    }
+  }
+  assert(d.count == 2 and seen > 3)
+}
+
+test bankedFetch.snoopAndFence {
+  mut d       = bankedFetch
+  mut seen:U3 = 0
+  tick 122 {
+    d.reset  = clock == 0
+    d.offset = 126
+    d.cancel = U1(clock == 4)
+    d.fence  = U1(clock == 79)
+    d.snoop  = U1(clock == 39)
+    d.stall  = U1(clock < 7 or (clock >= 39 and clock < 45))
+    step
+    if d.ready != 0 {
+      assert(d.bits == 0x56781234 and d.bytes == 34)
+      if clock < 39 {
+        seen#[0] = 1
+      } elif clock < 79 {
+        seen#[1] = 1
+      } else {
+        seen#[2] = 1
+      }
+    }
+    if clock == 38 {
+      assert(d.count == 2)
+    }
+    if clock == 78 {
+      assert(d.count == 3)
+    }
+  }
+  assert(d.count == 5 and seen == 7)
+}
+
+test bankedFetch.redirect {
+  mut d       = bankedFetch
+  mut seen:U2 = 0
+  tick 100 {
+    d.reset  = clock == 0
+    d.offset = if clock < 9 { 126 } elif clock < 53 { 0 } else { 64 }
+    d.cancel = U1(clock == 9 or clock == 53)
+    d.fence  = 0
+    d.snoop  = 0
+    d.stall  = U1(clock <= 11)
+    step
+    if d.ready != 0 {
+      if clock < 53 {
+        assert(d.bits == 0xbabe)
+        seen#[0] = 1
+      } else {
+        assert(d.bits == 0xfeed)
+        seen#[1] = 1
+      }
+    }
+  }
+  assert(seen == 3)
+}
+
+// Move the store through tag lookup, acquire, both grant beats, refill
+// and steady-state hit. A pre-store snapshot must never become a hit.
+test bankedFetch.snoopRace {
+  mut d = bankedFetch
+  tick 1024 {
+    const t     = clock%64
+    const store = 1 + clock/64
+    d.reset   = t == 0
+    d.offset  = 128
+    d.cancel  = 0
+    d.fence   = 0
+    d.stall   = 0
+    d.changed = U1(t >= store)
+    d.snoop   = U1(t == store)
+    step
+    if t > store and d.ready != 0 {
+      assert(d.bits == 0x90ab and d.bytes == 64)
+    }
+    if t == 63 {
+      assert(d.ready != 0)
+    }
+  }
+}

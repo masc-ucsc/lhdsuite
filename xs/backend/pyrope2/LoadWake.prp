@@ -26,6 +26,7 @@ pub comb matchTag<C>(notice:Notice<C>, tag:u.Tag<C>) -> (ports:Unsigned(bits=C.l
 
 pub mod Tracker<C=cfg.standard>(
   clock:Clock,
+  cut:u.Cut<C>=(head=0, slot=0, valid=0),
   early:Notice<C>,
   flush:U1,
   reset:Reset,
@@ -50,14 +51,22 @@ pub mod Tracker<C=cfg.standard>(
     const tag  = expect.tags#[i*C.tagBits..+C.tagBits]
     const slot = expect.slots#[i*C.opBits..+C.opBits]
     const r    = results[i]
-    next.valid#[i] = U1(C.specWake and early.valid#[i] != 0 and dst != 0 and flush == 0)
+    // Check every age independently. A younger replay must not cancel
+    // the older lane or leave a stale wakeup on a recycled physical tag.
+    const revoke = u.squash<C>(cut, slot=pick.slots#[i*C.opBits..+C.opBits]).kill
+    next.valid#[i]   = U1(C.specWake and early.valid#[i] != 0 and dst != 0 and flush == 0)
+      & (u.squash<C>(cut, slot=early.slots#[i*C.opBits..+C.opBits]).kill ^ 1)
+    select.valid#[i] = pick.valid#[i] & (revoke ^ 1) & (flush ^ 1)
+    if pick.valid#[i] != 0 and revoke != 0 {
+      restore#[pick.tags#[i*C.tagBits..+C.tagBits]] = 1
+    }
     if next.valid#[i] != 0 {
       announce#[dst] = 1
     }
-    if pick.valid#[i] != 0 {
+    if select.valid#[i] != 0 {
       pending#[pick.tags#[i*C.tagBits..+C.tagBits]] = 1
     }
-    const hit = U1(r.valid != 0 and r.trap == 0 and r.slot == slot and r.dst == tag and flush == 0)
+    const hit = U1(r.valid != 0 and r.trap == 0 and r.slot == slot and r.dst == tag and flush == 0 and u.squash<C>(cut, slot).kill == 0)
     if expect.valid#[i] != 0 {
       pending#[tag] = 1
       if reject(head=0, scalar=1, tail=0, valid=expect.valid#[i], wake=hit) != 0 {
@@ -66,7 +75,7 @@ pub mod Tracker<C=cfg.standard>(
       }
     }
   }
-  expect = if flush != 0 { (slots=0, tags=0, valid=0) } else { pick }
+  expect = if flush != 0 { (slots=0, tags=0, valid=0) } else { select }
   pick   = next
 }
 
@@ -108,6 +117,7 @@ pub type Fp<C> = (
 
 pub mod FpTracker<C=cfg.standard>(
   clock:Clock,
+  cut:u.Cut<C>=(head=0, slot=0, valid=0),
   flush:U1,
   issued:Unsigned(bits=C.loads),
   loads:[C.loads]u.Result<C>,
@@ -123,23 +133,28 @@ pub mod FpTracker<C=cfg.standard>(
   reg expected:Unsigned(bits=C.loads*C.fpBits)       = nil
   reg priorSlots:Unsigned(bits=C.loads*C.opBits)     = nil
   reg wanted:Unsigned(bits=C.loads*C.opBits)         = nil
-  const announce = if C.specWake and flush == 0 { issued } else { 0 }
+  mut announce:Unsigned(bits=C.loads) = if C.specWake and flush == 0 { issued } else { 0 }
+  mut allowed:Unsigned(bits=C.loads)  = if flush != 0 { 0 } else { prior }
+  for j in 0..<C.loads {
+    announce#[j] &= u.squash<C>(cut, slot=slots#[j*C.opBits..+C.opBits]).kill ^ 1
+    allowed#[j]  &= u.squash<C>(cut, slot=priorSlots#[j*C.opBits..+C.opBits]).kill ^ 1
+  }
   ready    = 0
   late     = 0
-  forecast = (failed=0, m2=prior, m4=announce, tags2=priorTags, tags4=tags)
+  forecast = (failed=0, m2=allowed, m4=announce, tags2=priorTags, tags4=tags)
   for j in 0..<C.loads {
     const r    = loads[j]
     const full = r.slot == wanted#[j*C.opBits..+C.opBits] and returned#[j*C.fpBits..+C.fpBits] == expected#[j*C.fpBits..+C.fpBits]
-    const hit  = U1(valid#[j] != 0 and r.valid != 0 and r.trap == 0 and full and flush == 0)
+    const hit  = U1(valid#[j] != 0 and r.valid != 0 and r.trap == 0 and full and flush == 0 and u.squash<C>(cut, slot=r.slot).kill == 0)
     forecast.failed#[j] = reject(head=0, scalar=1, tail=0, valid=check#[j], wake=hit)
     if announce#[j] != 0 {
       late#[tags#[j*C.fpBits..+C.fpBits]] = 1
     }
-    if prior#[j] != 0 {
+    if allowed#[j] != 0 {
       ready#[priorTags#[j*C.fpBits..+C.fpBits]] = 1
     }
   }
-  check      = if flush != 0 { 0 } else { prior }
+  check      = if flush != 0 { 0 } else { allowed }
   expected   = priorTags
   wanted     = priorSlots
   prior      = announce

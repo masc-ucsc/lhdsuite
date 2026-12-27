@@ -1,0 +1,552 @@
+const cfg     = import("../../common/pyrope2/XSConfig")
+const line    = import("Line")
+const tags    = import("ICacheMetaArray")
+const data    = import("ICacheDataArray")
+const pf      = import("ICachePrefetchPipe")
+const main    = import("ICacheMainPipe")
+const unit    = import("ICacheMissUnit")
+const replace = import("ICacheReplacer.ICacheReplacer")
+
+// SRAMs behind the two bank controllers. Valid bits reset separately.
+// Steal one read on invalidation, then compare the registered physical tag.
+mod Meta<C>(
+  clock:Clock,
+  drop:line.Query,
+  fence:U1,
+  fill:pf.Refill<C>,
+  parity:U1,
+  read:U1,
+  reset:Reset,
+  second:U1,
+  sets:[2]tags.Set<C>,
+  write:U1,
+) -> (entries:[2]tags.Tags<C>@[]) {
+  comptime const width = C.paBits - 12 + 33
+  comptime const depth = C.iSets/2
+  comptime const s     = std.clog2(C.iSets)
+  comptime const count = C.iWays/2
+  const code = ((fill.block >> 6) << 33) | (fill.mapping << 1) | parity
+  reg invalid:line.Query:[reset_pin=reset] = (key=0, valid=0)
+  wire rows:Unsigned(bits=2*(s - 1)) = nil
+  wire dst:tags.Row<C>               = nil
+  wire enables:U2                    = nil
+  wire update:U2                     = nil
+  mut contents:[2]tags.Tags<C> = 0
+  for bank in 0..<2 {
+    reg index:tags.Row<C> = nil
+    const address = index
+    const snoop   = invalid.valid != 0 and invalid.key#[0] == bank
+    for half in 0..<2 {
+      reg memory:[depth]Unsigned(bits=count*width):[ports="1r1w", wensize=count] = nil
+      const row = memory[address]
+      for k in 0..<count {
+        comptime const way = half*count + k
+        const old = row#[k*width..+width]
+        reg valid:Unsigned(bits=depth):[reset_pin=reset] = 0
+        mut next = valid
+        contents[bank]#[way*(width + 1)..+(width + 1)] = (valid#[address] << width) | old
+        if snoop and old >> 33 == invalid.key >> 6 {
+          next#[address] = 0
+        }
+        if update#[bank] != 0 and fill.ways#[way] != 0 {
+          next#[dst]                    = 1
+          memory[dst]#[k*width..+width] = code
+        }
+        valid = if fence != 0 { 0 } else { next }
+      }
+    }
+    if enables#[bank] != 0 {
+      index = rows#[bank*(s - 1)..+(s - 1)]
+    }
+  }
+  invalid = drop
+  mut requests = sets
+  if drop.valid != 0 {
+    requests[0] = drop.key#[0..<s]
+  }
+  const port = tags.ICacheMetaArray<C>(
+    clock,
+    dest=fill.index,
+    entries=contents,
+    read=read | drop.valid,
+    readReady=3,
+    second=second & (drop.valid ^ 1),
+    sets=requests,
+    write,
+    writeReady=3,
+  )
+  rows    = (port.index[1] << (s - 1)) | port.index[0]
+  dst     = port.row
+  enables = port.enable
+  update  = port.update
+  entries = port.response
+}
+
+mod Data<C>(
+  banks:[4]data.Banks<C>,
+  bits:U512,
+  clock:Clock,
+  fill:pf.Refill<C>,
+  parity:data.Banks<C>,
+  read:U1,
+  second:U1,
+  sets:[4]tags.Set<C>,
+  ways:[4]data.Way<C>,
+  write:U1,
+) -> (codes:[2]data.Banks<C>@[], lines:[2]U512@[]) {
+  comptime const width = 512/C.iBanks
+  comptime const size  = width + C.iDataPadding + U1(C.iDataParity)
+  comptime const count = C.iWays*C.iBanks
+  comptime const s     = std.clog2(C.iSets)
+  wire indices:Unsigned(bits=count*s) = nil
+  wire enable:Unsigned(bits=count)    = nil
+  mut contents:[count]data.Word<C> = 0
+  for i in 0..<count {
+    comptime const bank = i/C.iWays
+    comptime const way  = i%C.iWays
+    reg memory:[C.iSets]Unsigned(bits=size) = nil
+    reg address:tags.Set<C>                 = nil
+    const q = memory[address]
+    contents[i] = q#[0..+(width + U1(C.iDataParity))]
+    if enable#[i] != 0 {
+      address = indices#[i*s..+s]
+    }
+    if write != 0 and fill.ways#[way] != 0 {
+      memory[fill.index] = (parity#[bank] << width) | bits#[bank*width..+width]
+    }
+  }
+  const port = data.ICacheDataArray<C>(
+    banks,
+    clock,
+    entries=contents,
+    read,
+    readReady=(1 << C.iBanks) - 1,
+    second,
+    sets,
+    ways,
+    writeReady=(1 << C.iBanks) - 1,
+  )
+  mut addresses:Unsigned(bits=count*s) = 0
+  mut active:Unsigned(bits=count)      = 0
+  for i in 0..<count {
+    addresses#[i*s..+s] = port.index[i]
+    active#[i]          = port.enable#[i/C.iWays] & port.mask[i/C.iWays]#[i%C.iWays]
+  }
+  indices = addresses
+  enable  = active
+  lines   = 0
+  codes   = 0
+  for j in 0..<2 {
+    for k in 0..<C.iBanks {
+      const word = port.response[j*C.iBanks + k]
+      lines[j]#[k*width..+width] = word#[0..<width]
+      codes[j]#[k]               = word#[width]
+    }
+  }
+}
+
+// Acquire sources survive slice arbitration and out-of-order line returns.
+// A killed L2 snapshot has no grant. Replay its source after invalidation.
+// Never send two sources for the same key to the address-only L2 bridge.
+mod Link<C>(
+  accepted:U1,
+  acquire:U1,
+  clock:Clock,
+  drop:line.Query,
+  fill:line.Block,
+  key:line.Key,
+  reset:Reset,
+  source:unit.Id<C>,
+) -> (beat:unit.Grant<C>@[], consume:U1@[], discard:U1@[], hint:U1@[], ready:U1@[], request:line.Query@[]) {
+  comptime const n     = C.iMisses + C.iPrefetch
+  comptime const beats = 64/C.beatBytes
+  comptime const width = C.beatBytes*8
+  reg occupied:Unsigned(bits=n):[reset_pin=reset]                 = 0
+  reg issued:Unsigned(bits=n):[reset_pin=reset]                   = 0
+  reg keys:[n]line.Key                                            = nil
+  reg stages:[3]Unsigned(bits=n):[reset_pin=reset]                = 0
+  reg count:Unsigned(bits=std.clog2(beats + 1)):[reset_pin=reset] = 0
+  reg saved:line.Block                                            = nil
+  reg owner:unit.Id<C>                                            = nil
+  const returning = count != 0
+  const last      = count == beats - 1
+  const available = occupied & stages[2] & ~issued
+  mut send:unit.Id<C>         = 0
+  mut recv:unit.Id<C>         = 0
+  mut matched                 = false
+  mut duplicate               = false
+  mut replay:Unsigned(bits=n) = 0
+  for j in 0..<n {
+    comptime const i = n - 1 - j
+    if available#[i] != 0 {
+      send = i
+    }
+    if occupied#[i] != 0 {
+      duplicate = duplicate or keys[i] == key
+      if keys[i] == fill.key and issued#[i] != 0 {
+        matched = true
+        recv    = i
+      }
+      if drop.valid != 0 and drop.key == keys[i] {
+        replay#[i] = 1
+      }
+    }
+  }
+  ready = U1(!duplicate)
+  const start = acquire & ready
+  const add   = if start != 0 { (1 << source)#[0..<n] } else { 0 }
+  request = (key=keys[send%n], valid=U1(available != 0 and replay#[send] == 0))
+  hint    = U1(send >= C.iMisses)
+  const take = request.valid & accepted
+  consume = U1(!returning and matched and fill.valid != 0)
+  const stream = if returning { saved } else { fill }
+  const id     = if returning { owner } else { recv }
+  // Before the first beat, discard a revoked snapshot and replay its
+  // source. Once streaming, drain exactly one packet through MissUnit
+  // and suppress its refill. Never launch a second copy of that packet.
+  const revoked = U1(drop.valid != 0 and drop.key == stream.key)
+  const fire    = U1(returning) | (consume & (revoked ^ 1))
+  reg killed:U1:[reset_pin=reset] = 0
+  reg lost:U1:[reset_pin=reset]   = 0
+  const invalid = killed | revoked
+  discard = lost
+  lost    = fire & U1(last) & invalid
+  killed  = fire & U1(!last) & invalid
+  if returning {
+    replay#[id] = 0
+  }
+  beat = (corrupt=stream.corrupt | invalid, data=stream.bits#[count*width..+width], denied=0, opcode=5, source=id, valid=fire)
+  const release:Unsigned(bits=n) = if last and fire != 0 { (1 << id)#[0..<n] } else { 0 }
+  if consume != 0 {
+    saved = fill
+    owner = recv
+  }
+  if fire != 0 {
+    count = if last { 0 } else { (count + 1)#[0..+std.clog2(beats + 1)] }
+  }
+  if start != 0 {
+    keys[source%n] = key
+  }
+  issued    = (issued | (take << send)#[0..<n]) & ~replay & ~release
+  occupied  = (occupied | add) & ~release
+  stages[2] = (stages[2] | stages[1]) & ~release
+  stages[1] = stages[0]
+  stages[0] = add
+}
+pub mod BankedFetch<C=cfg.standard, words=512>(
+  cancel:U1=0,
+  clock:Clock,
+  drop:line.Query,
+  fenceI:U1=0,
+  fetchValid:U1=1,
+  fill:line.Block,
+  iAccepted:U1=1,
+  lookahead:U1=0,
+  pageBounded:U1=0,
+  pc:U64,
+  predicted:[2]line.Query,
+  preview:U64=0,
+  reset:Reset,
+  run:U1,
+) -> (
+  fetchWays:Unsigned(bits=2*std.clog2(C.iWays))@[],
+  packet:Unsigned(bits=16*C.halfwords)@[],
+  available:Unsigned(bits=std.clog2(2*C.halfwords + 1))@[],
+  ready:U1@[],
+  pfReady:U1@[],
+  hints:Unsigned(bits=1)@[],
+  request:line.Query@[],
+  grant:U1@[],
+  miss:U1@[],
+  prefetch:U1@[],
+) {
+  comptime const s         = std.clog2(C.iSets)
+  comptime const w         = std.clog2(C.iWays)
+  comptime const base      = C.resetVector >> 6
+  comptime const limit     = base + words/8
+  comptime const width     = 2*C.halfwords
+  comptime const bankBytes = 64/C.iBanks
+  wire acquire:U1     = nil
+  wire src:unit.Id<C> = nil
+  wire key:line.Key   = nil
+  const link = Link<C>(accepted=iAccepted, acquire, clock, drop, fill, key, reset, source=src)
+  request = link.request
+  grant   = link.consume
+  hints   = link.hint
+  wire fetch:unit.Request<C> = nil
+  wire hint:unit.Request<C>  = nil
+  wire demandMiss:U1         = nil
+  wire hintMiss:U1           = nil
+  wire victim:unit.Way<C>    = nil
+  const flush = cancel | fenceI | drop.valid | (run ^ 1)
+  const m     = unit.ICacheMissUnit<C>(
+    clock,
+    reset,
+    flush,
+    fence=fenceI,
+    fetch,
+    fetchValid=demandMiss,
+    prefetch=hint,
+    prefetchValid=hintMiss,
+    grant=link.beat,
+    ready=link.ready,
+    sleep=0,
+    victim,
+  )
+  acquire  = m.acquire
+  src      = m.source
+  key      = m.address >> 6
+  miss     = demandMiss & m.fetchReady
+  prefetch = hintMiss & m.prefetchReady
+  const refill:pf.Refill<C> = (
+    block=m.refill.block,
+    corrupt=m.corrupt,
+    index=m.refill.index,
+    mapping=m.maybe,
+    valid=m.response & (link.discard ^ 1),
+    ways=m.ways,
+  )
+
+  // Look up one line pair for a demand, or use a spare metadata cycle
+  // for an FTQ hint. The input page was translated in WideSystem.
+  reg prior:U64                        = nil
+  reg speculative:U1:[reset_pin=reset] = 0
+  reg busy:U1:[reset_pin=reset]        = 0
+  reg outstanding:U64                  = nil
+  const demand   = run & fetchValid
+  const present  = pc >= C.resetVector and pc < limit*64
+  const stale    = busy != 0 and outstanding != pc
+  const occupied = busy != 0 and !stale
+  const target   = if lookahead != 0 and (occupied or cancel != 0) { preview } else { pc }
+  const ahead    = target != pc and target >= C.resetVector and target < limit*64
+  // The last lookup of each alternating bank can issue again without
+  // re-reading metadata. Data always comes from the registered SRAMs.
+  reg known:U2:[reset_pin=reset] = 0
+  reg savedKey:[2]line.Key       = nil
+  reg savedWays:[2]pf.Meta<C>    = nil
+  const requestKey = target#[6..+58]
+  const crossLine  = target#[5] != 0 and target#[5..+7] != 127 and requestKey + 1 < limit
+  mut fast                     = true
+  mut remembered:[2]pf.Meta<C> = nil
+  for i in 0..<2 {
+    const bank    = requestKey#[0] ^ i
+    const matches = known#[bank] != 0 and savedKey[bank] == requestKey + i
+    remembered[i] = savedWays[bank]
+    if (i == 0 or crossLine) and !matches {
+      fast = false
+    }
+  }
+  const filling   = m.write != 0 and (m.refill.index == requestKey#[0..<s] or (crossLine and m.refill.index == (requestKey + 1)#[0..<s]))
+  const warm      = fast and !filling and target >= C.resetVector and target < limit*64
+  const steer     = (!occupied or ahead) and !warm
+  const issue     = U1(steer and present and demand != 0)
+  const candidate = predicted[0].key
+  const enable    = U1(C.prefetch and C.iPrefetch > 0)
+  const predict   = predicted[0].valid & enable & U1(candidate >= base and candidate < limit)
+  const physical  = if issue != 0 { target } else { candidate << 6 }
+  const next      = ((physical >> 6) + 1)#[0..+58]
+  const crosses   = U1(
+    issue != 0 and (physical#[0..+6] + width) - physical%C.halfwords > 64 and next < limit and (pageBounded == 0 or physical#[6..+6] != 63)
+  )
+  mut probes:[2]pf.Fetch<C> = nil
+  probes[0] = (
+    cross=crosses,
+    first=physical#[6..+s],
+    nextLine=(next << 5)#[0..+C.vaBits],
+    pc=physical#[1..+C.vaBits],
+    ptr=0,
+    second=next#[0..<s],
+    soft=0,
+  )
+  probes[1] = probes[0]
+  wire indices:Unsigned(bits=2*s) = nil
+  wire lookup:U1                  = nil
+  wire pair:U1                    = nil
+  mut rows:[2]tags.Set<C> = nil
+  for j in 0..<2 {
+    rows[j] = indices#[j*s..+s]
+  }
+  const meta  = Meta<C>(clock, reset, drop, fence=fenceI, fill=refill, parity=m.metaCode, read=lookup, second=pair, sets=rows, write=m.write)
+  const offer = (issue | predict) & run
+  const ways  = pf.ICachePrefetchPipe<C>(
+    clock,
+    reset,
+    flush,
+    req=probes,
+    valid=offer,
+    mode=0,
+    enable=speculative,
+    metaReady=1,
+    entries=meta.entries,
+    missReady=m.prefetchReady,
+    wayReady=1,
+    refill,
+    pa=prior#[0..<C.paBits],
+    af=0,
+    backendFault=0,
+    gp=0,
+    gpf=0,
+    mmio=0,
+    nonLeaf=0,
+    pbmt=0,
+    pf=0,
+    retry=0,
+    denied=0,
+    cut2=0,
+    cut3=0,
+    override2=0,
+    override3=0,
+  )
+  lookup   = ways.read
+  pair     = ways.both
+  indices  = (ways.second << s) | ways.first
+  hint     = ways.line
+  hintMiss = ways.request & (flush ^ 1)
+  pfReady  = if enable == 0 { 1 } else { ways.ready & (issue ^ 1) }
+  const launch  = (run & U1(warm)) | (demand & ways.enqueue & (speculative ^ 1) & U1(prior == target))
+  const startPC = if warm { target } else { prior }
+  mut selected:[2]pf.Meta<C> = nil
+  for j in 0..<2 {
+    selected[j] = if warm { remembered[j] } else { ways.lookup[0].lines[j] }
+  }
+  // Split the contiguous fetch window at the next 32-byte boundary.
+  // Both blocks share one translation. A new page takes a new lookup.
+  const secondPC = ((startPC >> 5) + 1) << 5
+  const another  = U1(secondPC < limit*64 and secondPC >> 12 == startPC >> 12)
+  mut blocks:[2]main.Block<C> = nil
+  mut masks:[4]data.Banks<C>  = 0
+  mut sets:[4]tags.Set<C>     = 0
+  mut info:[4]pf.Meta<C>      = nil
+  for j in 0..<2 {
+    const at = if j == 0 { startPC } else { secondPC }
+    comptime const stop = 15
+    blocks[j] = (endPos=stop, fault=0, guest=0, nextLine=(((at >> 6) + 1) << 5)#[0..+C.vaBits], pc=at#[1..+C.vaBits], pte=0, ptr=0, taken=0)
+    const tail = at#[6] != startPC#[6]
+    sets[2*j]     = at#[6..+s]
+    sets[2*j + 1] = (sets[2*j] + 1)#[0..<s]
+    info[2*j]     = if tail { selected[1] } else { selected[0] }
+    info[2*j + 1] = selected[1]
+    for k in 0..<C.iBanks {
+      masks[2*j]#[k] = U1(k >= at#[0..+6]/bankBytes and k <= ((at#[5]*32 + stop*2 + 1)/bankBytes))
+    }
+  }
+  wire bits:Unsigned(bits=1024)         = nil
+  wire parity:Unsigned(bits=2*C.iBanks) = nil
+  mut lines:[2]U512          = 0
+  mut codes:[2]data.Banks<C> = 0
+  for j in 0..<2 {
+    lines[j] = bits#[512*j..+512]
+    codes[j] = parity#[C.iBanks*j..+C.iBanks]
+  }
+  wire stalled:U1 = nil
+  const kill     = fenceI | drop.valid | (run ^ 1) | (stalled & (U1(stale) | cancel))
+  const stageOut = main.ICacheMainPipe<C>(
+    clock,
+    reset,
+    flush=kill,
+    ftq=launch,
+    way=1,
+    ftqPair=another,
+    wayPair=another,
+    req=blocks,
+    meta=info,
+    tag=startPC#[12..<C.paBits],
+    sets,
+    indexes=sets,
+    banks=masks,
+    data=lines,
+    codes,
+    dataReady=1,
+    ifuReady=1,
+    refill,
+    fillData=m.data,
+    missReady=m.fetchReady,
+    backend=0,
+    busError=m.denied,
+    denied=0,
+    device=0,
+    ecc=1,
+    mmio=0,
+    pbmt=0,
+    satp=pageBounded,
+    override2=0,
+    override3=0,
+    cut2=0,
+    cut3=0,
+  )
+  stalled = stageOut.pending
+  const ram = Data<C>(
+    banks=stageOut.readBanks,
+    bits=m.data,
+    clock,
+    fill=refill,
+    parity=m.dataCode,
+    read=stageOut.read,
+    second=stageOut.dual,
+    sets=stageOut.readSets,
+    ways=stageOut.readWays,
+    write=m.write,
+  )
+  bits       = (ram.lines[1] << 512) | ram.lines[0]
+  parity     = (ram.codes[1] << C.iBanks) | ram.codes[0]
+  fetch      = stageOut.line
+  demandMiss = stageOut.request
+  mut touch:U4                    = 0
+  mut accessed:Unsigned(bits=4*s) = 0
+  mut owners:Unsigned(bits=4*w)   = 0
+  for j in 0..<4 {
+    touch#[j]          = stageOut.touch[j].valid
+    accessed#[j*s..+s] = stageOut.touch[j].index
+    owners#[j*w..+w]   = stageOut.touch[j].way
+  }
+  const replacement = replace<C>(clock, reset, allocate=m.selectWay, row=m.index, valid=touch, sets=accessed, ways=owners)
+  victim = replacement.victim
+  const first    = stageOut.info[0]
+  const other    = stageOut.info[1]
+  const lo       = first.data >> (first.pc#[0..+5]*16)
+  const hi       = other.data >> (other.pc#[0..+5]*16)
+  const bytes    = first.size*2
+  const total    = if stageOut.pair != 0 and other.fault == 0 { bytes + other.size*2 } else { bytes }
+  const amount   = if pc + total <= limit*64 { total } else { limit*64 - pc }
+  const combined = if stageOut.pair == 0 { lo } else { (lo & ((1 << (bytes*8)) - 1)) | (hi << (bytes*8)) }
+  packet    = combined#[0..+(8*width)]
+  available = if !present or first.fault != 0 { 0 } else { amount#[0..+std.clog2(width + 1)] }
+  fetchWays = (stageOut.touch[2].way << w) | stageOut.touch[0].way
+  ready     = demand & U1(!present or (stageOut.valid != 0 and occupied))
+  if kill != 0 {
+    busy = 0
+  } elif stageOut.read != 0 {
+    outstanding = startPC
+    busy        = 1
+  } elif stageOut.valid != 0 {
+    busy = 0
+  }
+  mut keep = known
+  for bank in 0..<2 {
+    const lane  = prior#[6] ^ bank
+    const entry = if lane == 0 { ways.lookup[0].lines[0] } else { ways.lookup[0].lines[1] }
+    // Keep the last demand per bank. Hints can fill unrelated sets
+    // while a loop reuses its metadata. Invalidate a displaced way.
+    if ways.enqueue != 0 and speculative == 0 and (lane == 0 or (prior#[5] != 0 and prior#[5..+7] != 127)) and entry.ways != 0 {
+      savedKey[bank]  = ((prior >> 6) + lane)#[0..+58]
+      savedWays[bank] = (mapping=entry.mapping, parity=entry.parity, ways=entry.ways)
+      keep#[bank]     = 1
+    }
+    if m.write != 0 and m.refill.index#[0] == bank {
+      const fetching = outstanding >> 6
+      const wanted   = m.refill.block == fetching or (outstanding#[5] != 0 and outstanding#[5..+7] != 127 and m.refill.block == fetching + 1)
+      if (busy != 0 and wanted) or m.refill.block == requestKey or (crossLine and m.refill.block == requestKey + 1) {
+        savedKey[bank]  = m.refill.block
+        savedWays[bank] = (mapping=m.maybe, parity=m.metaCode, ways=m.ways)
+        keep#[bank]     = 1
+      } elif m.refill.index == savedKey[bank]#[0..<s] and (savedWays[bank].ways & m.ways) != 0 {
+        keep#[bank] = 0
+      }
+    }
+  }
+  known = if fenceI != 0 or drop.valid != 0 or run == 0 { 0 } else { keep }
+  if ways.ready != 0 and offer != 0 {
+    prior       = physical
+    speculative = issue ^ 1
+  }
+}

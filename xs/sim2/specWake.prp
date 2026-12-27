@@ -16,18 +16,7 @@ pub mod specWake(
   fault:U2,
   stale:U2,
   request:U1,
-) -> (
-  actions:U2@[],
-  addr:U64@[],
-  base:U64@[],
-  busy:U2@[],
-  data:U64@[],
-  killed:U2@[],
-  memory:U3@[],
-  result:U64@[],
-  selected:U2@[],
-  waiting:U2@[],
-) {
+) -> (actions:U2@[], addr:U64@[], base:U64@[], busy:U2@[], data:U64@[], killed:U2@[], memory:U3@[], result:U64@[], selected:U2@[], waiting:U2@[]) {
   const C                = cfg.small
   const inst:u.Inst      = (fault=0, ftq=0, offset=0, pc=0, predTaken=0, predicted=4, rvc=0, x=0x002081b3)
   const op:u.Op<C>       = (inst=inst, unit=u.alu, a=1, b=2, dst=3, rd=3, compare=0, slot=3)
@@ -226,4 +215,97 @@ test specWake.flush {
   d.returns = 0
   step
   assert(d.selected == 0 and d.busy == 0 and d.waiting == 0)
+}
+
+const wake    = import("../backend/pyrope2/LoadWake")
+const forward = import("../backend/pyrope2/IntForward.Bypass")
+
+// The ROB wraps between the two loads. Cut only the younger lane.
+// Both rename domains must still carry the older prediction.
+pub mod recoverWake(
+  clock:Clock,
+  reset:Reset,
+  early:U2,
+  rollback:U1,
+  returned:U2,
+  flush:U1,
+) -> (a:U64@[], b:U64@[], failed:U2@[], floats:U2@[], fpFailed:U2@[], hit:U2@[], ints:U2@[], restore:U2@[]) {
+  comptime const C = cfg.small
+  const slots        = (1 << C.opBits) | (C.opSlots - 1)
+  const cut:u.Cut<C> = (head=C.opSlots - 2, slot=0, valid=rollback)
+  const tags         = (2 << C.tagBits) | 1
+  mut values:[C.loads]u.Result<C> = nil
+  for i in 0..<C.loads {
+    values[i] = (
+      cause=0,
+      dst=i + 1,
+      next=0,
+      redirect=0,
+      slot=slots#[i*C.opBits..+C.opBits],
+      taken=0,
+      trap=0,
+      tval=0,
+      valid=returned#[i],
+      value=100 + i,
+    )
+  }
+  const iWake = wake.Tracker<C>(clock, reset, cut, flush, early=(valid=early, slots=slots, tags=tags), results=values)
+  const fWake = wake.FpTracker<C>(
+    clock,
+    reset,
+    cut,
+    flush,
+    issued=early,
+    slots,
+    loads=values,
+    valid=returned,
+    tags=1 << C.fpBits,
+    returned=1 << C.fpBits,
+  )
+  ints   = iWake.select.valid
+  floats = fWake.forecast.m2
+  reg revoked:U2:[reset_pin=reset] = 0
+  restore  = revoked
+  revoked  = iWake.restore#[1..+2]
+  failed   = iWake.failed
+  fpFailed = fWake.forecast.failed
+  mut req:[C.regCacheReads]u.Operand<C> = nil
+  for j in 0..<C.regCacheReads {
+    req[j] = (slot=0, tag=if j == 0 { 2 } else { 1 }, valid=U1(j < 2))
+  }
+  const net = forward<C>(clock, reset, flush, enable=returned, tags, data=(101 << 64) | 100, request=req)
+  hit = net.hit#[0..+2]
+  a   = net.values[0]
+  b   = net.values[1]
+}
+test recoverWake.partial {
+  mut d = recoverWake
+  d.reset    = true
+  d.early    = 0
+  d.rollback = 0
+  d.returned = 0
+  d.flush    = 0
+  step
+  d.reset = false
+  d.early = 3
+  step
+  assert(d.ints == 3 and d.floats == 3)
+  d.early    = 0
+  d.rollback = 1
+  d.returned = 3
+  step
+  assert(d.failed == 0 and d.fpFailed == 0 and d.restore == 2)
+  assert(d.a == 101 and d.b == 100 and d.hit == 3)
+  d.rollback = 0
+  d.returned = 0
+  step
+  assert(d.hit == 0 and d.a == 0 and d.b == 0)
+  d.early    = 3
+  d.rollback = 1
+  step
+  assert(d.ints == 1 and d.floats == 1)
+  d.rollback = 0
+  d.early    = 0
+  step
+  assert(d.failed == 1 and d.fpFailed == 1)
 }

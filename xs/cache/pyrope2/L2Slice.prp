@@ -1,3 +1,4 @@
+const buffer      = import("GrantBuffer.GrantBuffer")
 const select      = import("MSHRSelector.MSHRSelector")
 const storage     = import("LlcDirectory.LlcDirectory")
 const arb         = import("L2Request")
@@ -60,20 +61,10 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
   comptime const beats  = 64/C.beatBytes
   comptime const stages = C.l2Cycles - 3
   cassert(n >= 2 and n == 1 << std.clog2(n) and C.l2Cycles >= 5 and m >= 2)
-  reg ram:[n]U512                              = nil
-  reg busy:Unsigned(bits=m):[reset_pin=reset]  = 0
-  reg ready:Unsigned(bits=m):[reset_pin=reset] = 0
-  reg keys:[m]line.Key                         = nil
-  // SourceB waits for a matching grant to leave this slice. Hold
-  // ownership from the ready response through the last client ack.
-  for i in 0..<m {
-    const local = keys[i]/C.l2Banks
-    grants[i] = (
-      valid=busy#[i] & ready#[i],
-      index=local%C.l2Sets,
-      tag=(local/C.l2Sets)#[0..+(C.paBits - C.offsetBits - std.clog2(C.l2Banks) - std.clog2(C.l2Sets))],
-    )
-  }
+  reg ram:[n]U512                                                = nil
+  reg busy:Unsigned(bits=m):[reset_pin=reset]                    = 0
+  reg ready:Unsigned(bits=m):[reset_pin=reset]                   = 0
+  reg keys:[m]line.Key                                           = nil
   reg hints:[m]U1                                                = nil
   reg dest:[m]U2                                                 = nil
   reg payload:[m]U512                                            = nil
@@ -384,38 +375,47 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
   mut head    = chosen
   mut present = sending
   mut ending  = last
-  wire pop:U1 = nil
-  mut accept = true
+  mut accept  = true
+  mut owner   = dest[chosen%m]
   if linked {
-    reg count:U2:[reset_pin=reset] = 0
-    reg front:U1:[reset_pin=reset] = 0
-    reg ids:[2]Unsigned(bits=b)    = nil
-    reg ends:U2                    = nil
-    head    = ids[front]
-    present = count != 0
-    ending  = ends#[front] != 0
-    accept  = count < 2
-    const push = sending and accept
-    if push {
-      const tail = front ^ count#[0]
-      ids[tail]   = chosen
-      ends#[tail] = U1(last)
+    const fabric = buffer<C>(
+      clock,
+      reset,
+      send=U1(sending),
+      first=U1(beat == 0),
+      last=U1(last),
+      clients=dest[chosen%m],
+      key=keys[chosen%m],
+      id=chosen,
+      ack,
+    )
+    head    = fabric.head
+    present = fabric.valid != 0
+    ending  = fabric.ending != 0
+    owner   = fabric.owners
+    accept  = fabric.accept != 0
+    grants  = fabric.grants
+  } else {
+    for i in 0..<m {
+      const local = keys[i]/C.l2Banks
+      grants[i] = (
+        valid=busy#[i] & ready#[i],
+        index=local%C.l2Sets,
+        tag=(local/C.l2Sets)#[0..+(C.paBits - C.offsetBits - std.clog2(C.l2Banks) - std.clog2(C.l2Sets))],
+      )
     }
-    count = (count + U1(push) - pop)#[0..+2]
-    front = front ^ pop
   }
-  const owner = dest[head%m]
-  const done  = present and ending and invalid#[head] == 0
+  const done = present and ending and invalid#[head] == 0
   finalBeat = U1(present and ending)
   offer     = U1(present and ending and stale#[head] == 0) & owner#[0]
   owners    = if linked { if present { owner } else { 0 } } elif done { owner } else { 0 }
   response  = (bits=payload[head%m], corrupt=poison[head%m], key=keys[head%m], valid=U1(done))
   const left = owner & (ack ^ 3)
-  pop = U1(present and (if linked { left == 0 } else { !ending or left == 0 or invalid#[head] != 0 }))
+  const pop  = U1(present and (if linked { left == 0 } else { !ending or left == 0 or invalid#[head] != 0 }))
   if present and ending {
     if pop != 0 {
       next#[head] = 0
-    } elif ack != 0 {
+    } elif !linked and ack != 0 {
       dest[head%m] = left
     }
   }

@@ -1,0 +1,71 @@
+const cfg    = import("../common/pyrope2/XSConfig")
+const grants = import("../cache/pyrope2/GrantBuffer.GrantBuffer")
+const source = import("../cache/pyrope2/SourceB")
+
+pub mod grantAck(
+  clock:Clock,
+  reset:Reset,
+  send:U1,
+  first:U1,
+  clients:U2,
+  ack:U2,
+  probe:U1,
+) -> (held:U2@[], issued:U1@[], last:U1@[], owners:U2@[], ready:U1@[], ret:U1@[], sink:U1@[]) {
+  comptime const C = cfg.params(l2Misses=2, l2Banks=2, l2Sets=8)
+  const q = grants<C>(clock, reset, send, first, last=first ^ 1, clients, key=22, id=1, ack)
+  const b = source.SourceB<C>(clock, reset, grant=q.grants, ready=1, valid=probe, req=(alias=0, index=3, opcode=6, param=2, tag=1))
+  ready  = q.accept
+  owners = q.owners
+  last   = q.ending
+  sink   = q.sink
+  ret    = q.eValid
+  issued = b.issue
+  held   = (q.grants[1].valid << 1) | q.grants[0].valid
+}
+test grantAck.overlap {
+  mut d = grantAck
+  d.reset   = true
+  d.send    = 0
+  d.clients = 3
+  d.ack     = 0
+  d.probe   = 0
+  d.first   = 1
+  step
+  d.reset = false
+  d.send  = 1
+  step
+  assert(d.held == 1 and d.owners == 3 and d.sink == 0)
+  d.probe = 1
+  d.first = 0
+  d.ack   = 1
+  step
+  assert(d.held == 1 and d.owners == 2 and d.last == 0 and d.ready == 0)
+  d.probe = 0
+  d.send  = 0
+  d.ack   = 2
+  step
+  assert(d.owners == 3 and d.last == 1 and d.issued == 0)
+  d.ack = 1
+  step
+  assert(d.ret == 1 and d.held == 1 and d.owners == 2 and d.issued == 0)
+  d.ack = 0
+  step
+  assert(d.held == 0 and d.ret == 0 and d.issued == 0)
+  step
+  assert(d.issued == 1 and d.owners == 2)
+  d.ack = 2
+  step
+  assert(d.owners == 0 and d.ret == 0)
+  // A Get alone never reserves a GrantAck sink.
+  d.clients = 2
+  d.send    = 1
+  d.first   = 1
+  step
+  assert(d.held == 0 and d.owners == 2)
+  d.first = 0
+  step
+  assert(d.held == 0 and d.last == 1)
+  d.send = 0
+  step
+  assert(d.owners == 0 and d.ret == 0)
+}

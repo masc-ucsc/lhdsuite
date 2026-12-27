@@ -1,0 +1,91 @@
+const cfg    = import("../../common/pyrope2/XSConfig")
+const line   = import("Line")
+const source = import("SourceB")
+pub type Id<C> = Unsigned(bits=std.clog2(C.l2Misses))
+
+// CoupledL2 grant/sink tracking and the two-beat fabric queue. Each
+// GrantData reserves an independent sink until E. Instruction Gets do
+// not allocate sinks. Save recipients per beat so either client can wait.
+pub mod GrantBuffer<C=cfg.standard>(
+  ack:U2,
+  clients:U2,
+  clock:Clock,
+  first:U1,
+  id:Id<C>,
+  key:line.Key,
+  last:U1,
+  reset:Reset,
+  send:U1,
+) -> (
+  accept:U1@[],
+  eSink:Id<C>@[],
+  eValid:U1@[],
+  ending:U1@[],
+  grants:[C.l2Misses]source.Grant<C>@[],
+  head:Id<C>@[],
+  owners:U2@[],
+  pop:U1@[],
+  sink:Id<C>@[],
+  valid:U1@[],
+) {
+  comptime const m    = C.l2Misses
+  comptime const bits = C.paBits - C.offsetBits - std.clog2(C.l2Banks) - std.clog2(C.l2Sets)
+  reg live:Unsigned(bits=m):[reset_pin=reset] = 0
+  reg blocks:[m]line.Key                      = nil
+  reg pending:U1:[reset_pin=reset]            = 0
+  reg returned:Id<C>                          = nil
+  reg current:Id<C>                           = nil
+  reg count:U2:[reset_pin=reset]              = 0
+  reg front:U1:[reset_pin=reset]              = 0
+  reg ids:[2]Id<C>                            = nil
+  reg sinks:[2]Id<C>                          = nil
+  reg dest:[2]U2                              = nil
+  reg ends:U2                                 = nil
+  reg seen:U2:[reset_pin=reset]               = 0
+  mut available:U1 = 0
+  mut index:Id<C>  = 0
+  for j in 0..<m {
+    comptime const i = m - 1 - j
+    const local = blocks[i]/C.l2Banks
+    grants[i] = (index=local%C.l2Sets, tag=(local/C.l2Sets)#[0..+bits], valid=live#[i])
+    if live#[i] == 0 {
+      available = 1
+      index     = i
+    }
+  }
+  valid  = U1(count != 0)
+  head   = ids[front]
+  ending = valid & ends#[front]
+  owners = if valid != 0 { dest[front] & ~seen } else { 0 }
+  pop    = valid & U1((owners & ~ack) == 0)
+  sink   = sinks[front]
+  eSink  = returned
+  eValid = pending
+  const need = first & clients#[0]
+  accept = U1(count < 2 and (need == 0 or available != 0))
+  const push = send & accept
+  mut next = live
+  if pending != 0 {
+    next#[returned] = 0
+  }
+  if push != 0 {
+    const tail = front ^ count#[0]
+    ids[tail]   = id
+    sinks[tail] = if first != 0 { index } else { current }
+    ends#[tail] = last
+    dest[tail]  = clients
+    if need != 0 {
+      current       = index
+      next#[index]  = 1
+      blocks[index] = key
+    }
+  }
+  live = next
+  // The D-cache acknowledges only the final accepted beat. A sibling
+  // Get can still be stalled while the GrantAck travels back.
+  pending  = ending & owners#[0] & ack#[0]
+  returned = sink
+  seen     = if pop != 0 { 0 } else { seen | (owners & ack) }
+  count    = (count + push - pop)#[0..+2]
+  front    = front ^ pop
+}

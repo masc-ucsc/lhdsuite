@@ -8,7 +8,7 @@ const slice  = import("L2Slice.L2Slice")
 // Interleave by physical line number. Requests in distinct slices can
 // proceed together. The two clients have separate grant buses and share
 // a single outer refill port. No grant can race its own invalidation.
-pub mod SharedL2<C=cfg.standard, words=512>(
+pub mod SharedL2<C=cfg.standard, words=512, banked=false>(
   clock:Clock,
   reset:Reset,
   run:U1,
@@ -69,13 +69,15 @@ pub mod SharedL2<C=cfg.standard, words=512>(
   mut i:line.Block            = line.empty
   mut d:line.Block            = line.empty
 
-  // MemBlock.ICacheBuffer has two return stages. MissUnit installs
-  // the assembled line one edge after lastFire. Keep these slots in
-  // the duplicate check until delivery or cancellation.
-  reg flight:[3]line.Block        = nil
-  reg active:U3:[reset_pin=reset] = 0
+  // MemBlock.ICacheBuffer has two D stages. The line interface sees
+  // the final beat. With two beats, the first has already traversed
+  // one stage. BankedFetch supplies the remaining beats and MissUnit
+  // registers the refill. The direct window needs the install edge too.
+  comptime const depth = if !banked { 3 } elif C.beatBytes == 64 { 2 } else { 1 }
+  reg flight:[depth]line.Block                      = nil
+  reg active:Unsigned(bits=depth):[reset_pin=reset] = 0
   mut returning = false
-  for j in 0..<3 {
+  for j in 0..<depth {
     returning = returning or (active#[j] != 0 and flight[j].key == fetch.key)
   }
   const host:line.Key = ((C.resetVector >> 6) + (slot >> 3))#[0..+58]
@@ -241,20 +243,21 @@ pub mod SharedL2<C=cfg.standard, words=512>(
   }
   ack = consumed
   mut kept = active
-  for j in 0..<3 {
+  for j in 0..<depth {
     const key = flight[j].key
     if (invalidate.valid != 0 and key == invalidate.key) or (store.valid != 0 and key == store.key) {
       kept#[j] = 0
     }
   }
-  iFill       = flight[2]
-  iFill.valid = kept#[2]
-  advance     = (kept#[2] ^ 1) | iGrant
+  iFill       = flight[depth - 1]
+  iFill.valid = kept#[depth - 1]
+  advance     = (kept#[depth - 1] ^ 1) | iGrant
   if advance != 0 {
-    flight[2] = flight[1]
-    flight[1] = flight[0]
+    for j in 1..<depth {
+      flight[depth - j] = flight[depth - j - 1]
+    }
     flight[0] = i
-    active    = ((kept << 1) | i.valid)#[0..+3]
+    active    = ((kept << 1) | i.valid)#[0..+depth]
   } else {
     active = kept
   }
