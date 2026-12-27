@@ -246,19 +246,19 @@ test replayLine.secondBeat {
 }
 
 // Both store ports conflict with the same two loads. The upper slot tests
-// the end of a non-power-of-two ROB. Store 1 wins training priority.
-pub mod storeOrder(clock:Clock, reset:Reset, flush:U1, take:U1, send:U1, mask:U16) -> (failed:U24@[], winner:U5@[]) {
+// the end of a non-power-of-two ROB. Store lane 1 wins the same-load tie.
+pub mod storeOrder(clock:Clock, reset:Reset, flush:U1, take:U1, send:U1, mask:U16) -> (failed:U24@[], load:U5@[], redirect:U1@[], winner:U5@[]) {
   mut watch:[2]order.Watch<cfg.small>      = nil
   mut resolved:[2]order.Address<cfg.small> = nil
   for i in 0..<2 {
-    watch[i]    = (entry=(mask=1 << i, slot=if i == 0 { 2 } else { 23 }, word=10), pending=3, valid=take)
-    resolved[i] = (entry=(slot=i, word=if mask > 255 { 9 } else { 10 }, mask=mask), idx=i, valid=send)
+    watch[i]    = (entry=(mask=2 >> i, slot=if i == 0 { 23 } else { 2 }, word=10), pending=3, valid=take)
+    resolved[i] = (entry=(slot=20 + i, word=if mask > 255 { 9 } else { 10 }, mask=mask), idx=i, valid=send)
   }
-  const checks = raw<C=cfg.small>(clock, reset, flush, watch, resolved)
-  failed = checks.poison
-  reg previous:U5 = 0
-  winner   = previous
-  previous = checks.train.st
+  const checks = raw<C=cfg.small>(clock, reset, flush, watch, resolved, head=20)
+  failed   = checks.poison
+  winner   = checks.train.st
+  load     = checks.train.ld
+  redirect = checks.train.valid
 }
 
 test storeOrder.overlap {
@@ -271,12 +271,13 @@ test storeOrder.overlap {
     d.send  = U1(cycle == 3)
     d.mask  = if clock < 5 { 3 } elif clock < 10 { 1 } elif clock < 15 { 0x180 } else { 4 }
     step
+    assert(d.redirect == U1(cycle == 4 and clock < 15))
     if cycle < 3 or clock >= 15 {
       assert(d.failed == 0)
     } elif clock < 5 {
       assert(d.failed == 0x800004)
-      if cycle == 3 {
-        assert(d.winner == 1)
+      if cycle == 4 {
+        assert(d.winner == 21 and d.load == 23)
       }
     } else {
       assert(d.failed == 4)
@@ -467,5 +468,55 @@ test sectorMatch.boundary {
     d.nextWord = clock#[3]
     step
     assert(d.hit == U1(if clock#[3] == 0 { clock%8 >= 4 } else { clock#[4] == 0 and clock%8 < 4 }))
+  }
+}
+
+// The rollback CAM stores bits 27:4 of the physical address plus
+// byte enables. A high alias may replay, never forward data.
+pub comb aliasOrder(high:U1, word:U1, mask:U8) -> (forwarded:U8, rollback:U1) {
+  const ld:order.Match<cfg.small> = (mask=1, slot=1, word=10)
+  const st:order.Match<cfg.small> = (slot=23, word=(high << 25) | 10 | word, mask=mask)
+  rollback  = U1(order.violation<C=cfg.small>(ld, st).hit)
+  forwarded = order.lanes<C=cfg.small>(ld, st).mask
+}
+
+test aliasOrder.partial {
+  mut d = aliasOrder
+  tick 8 {
+    d.high = clock#[0]
+    d.word = clock#[1]
+    d.mask = if clock < 4 { 1 } else { 2 }
+    step
+    assert(d.rollback == U1(clock == 0 or clock == 1))
+    assert(d.forwarded == U8(clock == 0))
+  }
+}
+
+// A three-way setting has a two-bit select. All four entries must
+// participate in its single level, including the final CAM row.
+pub mod rawLast(clock:Clock, reset:Reset, take:U1, send:U1, flush:U1) -> (retry:U1@[]) {
+  const C = (const loads=1, const opBits=5, const opSlots=24, const rawEntries=4, const rollbackGroupSize=3, const storePipes=1, const storeQueue=8)
+  reg offset:U2:[reset_pin=reset] = 0
+  mut watch:[1]order.Watch<C>      = nil
+  mut resolved:[1]order.Address<C> = nil
+  watch[0]    = (entry=(mask=1, slot=1 + offset, word=offset), pending=1, valid=take)
+  resolved[0] = (entry=(mask=1, slot=0, word=3), idx=0, valid=send)
+  if take != 0 {
+    wrap offset += 1
+  }
+  const q = raw<C>(clock, reset, watch, resolved, flush)
+  retry = q.train.valid & U1(q.train.ld == 4)
+}
+
+test rawLast.partialGroup {
+  mut d = rawLast
+  tick 14 {
+    d.reset = clock == 0
+    const t = clock%7
+    d.take  = U1(t > 0 and t < 5)
+    d.send  = U1(t == 5)
+    d.flush = U1(t == 0 or clock == 13)
+    step
+    assert(d.retry == U1(clock == 6))
   }
 }
