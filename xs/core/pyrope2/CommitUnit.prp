@@ -1,4 +1,5 @@
-const dbg = import("../../backend/pyrope2/Triggers")
+const dtlb        = import("../../cache/pyrope2/LoadTranslation")
+const dbg         = import("../../backend/pyrope2/Triggers")
 const prep        = import("../../cache/pyrope2/TlbRequest")
 const splitAccess = import("../../mem/pyrope2/SplitAccess.SplitAccess")
 const irq         = import("../../backend/pyrope2/Interrupts")
@@ -39,6 +40,9 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   fpFlags:U5=0,
   memData:U128,
   faultByte:U4,
+  walkReply:line.Reply=(bad=0, data=0, ready=0),
+  probes:dtlb.Probe<C>=(va=0, valid=0),
+  squash:U1=0,
   memFault:U1,
   memReady:U1,
   committed:Unsigned(bits=std.clog2(C.retireWidth + 1)),
@@ -46,14 +50,10 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   code:U64,
   badAddr:U64,
 ) -> (
-  triggers:[C.triggers]dbg.Entry@[],
   cause:U64@[],
   change:U1@[],
   commit:U1@[],
   context:itlb.Context@[],
-  walkActive:U1@[],
-  walkLevel:U2@[],
-  walkFlush:U1@[],
   direct:U1@[],
   finalBeat:U1@[],
   fpEnabled:U1@[],
@@ -62,20 +62,27 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   handler:U64@[],
   interrupt:U64@[],
   kind:U9@[],
+  loadWalk:dtlb.Request@[],
   mapped:U1@[],
   mem:lsu.Request@[],
   next:U64@[],
+  probeLoads:U1@[],
   rd:U5@[],
   request:U1@[],
   restart:U1@[],
   result:U64@[],
   setupKind:U9@[],
   setupLength:Unsigned(bits=C.vlBits)@[],
+  translation:dtlb.Reply<C>@[],
   trap:U1@[],
+  triggers:[C.triggers]dbg.Entry@[],
   tval:U64@[],
   vectorEnabled:U1@[],
   vl:Unsigned(bits=C.vlBits)@[],
   vstart:Unsigned(bits=C.vlBits)@[],
+  walkActive:U1@[],
+  walkFlush:U1@[],
+  walkLevel:U2@[],
 ) {
   reg state:mach.State:[reset_pin=reset] = mach.initial
   const vtime   = (ticks + state.delta)#[0..+64]
@@ -99,7 +106,13 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   const pending = (interrupts & 0x3a88)
     | (state.soft & (if state.menvcfg#[63] != 0 { 0x2646 } else { 0x2666 }))
     | (timer.stip << 5)
-    | (if C.hasH { timer.vstip << 6 } else { 0 })
+    | (
+      if C.hasH {
+        timer.vstip << 6
+      } else {
+        0
+      }
+    )
   interrupt = irq.Select(
     clock,
     reset,
@@ -161,12 +174,12 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   const privilege = if override { state.status#[11..+2] } else { state.mode }
   wire traceData:U64 = nil
   wire traceWrite:U1 = nil
-  const id = mach.alias(addr=x#[20..+12], state)
+  const id   = mach.alias(addr=x#[20..+12], state)
   const bank = dbg.Bank<C>(clock, reset, id, mode=state.mode, guest=state.guest, write=traceWrite, data=traceData)
   triggers = bank.entries
   // A watched load must reach address comparison before it can complete.
   mapped = U1(bank.watch != 0 or state.mseccfg#[32..+2] != 0 or privilege != 3 or override or state.pmp.cfg != 0 or state.guest != 0)
-  wire vectorStop:U1 = nil
+  wire vectorStop:U1  = nil
   wire vectorReady:U1 = nil
   wire vectorFault:U1 = nil
   const vec = vector<C=C, buffered=buffered>(
@@ -205,45 +218,45 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   kind          = vec.vtype
   vl            = vec.vl
   vstart        = vec.vstart
-  const csr                  = mach.access<C>(triggerData=bank.read, x, a, state, pending, ticks, kind=vec.vtype, start=vec.vstart, vl=vec.vl)
-  traceData  = csr.operand
-  const mret                 = x == 0x30200073
-  const sret                 = x == 0x10200073
-  const ret                  = mret or sret
-  const back                 = permit.returns(
+  const csr = mach.access<C>(triggerData=bank.read, x, a, state, pending, ticks, kind=vec.vtype, start=vec.vstart, vl=vec.vl)
+  traceData = csr.operand
+  const mret     = x == 0x30200073
+  const sret     = x == 0x10200073
+  const ret      = mret or sret
+  const back     = permit.returns(
     op=(U1(mret) << 1) | (U1(sret) << 2),
     state=(debug=0, guest=state.guest, mode=state.mode),
     tsr=state.status#[22],
     vtsr=state.hstatus#[22],
   )
-  const systemOp             = x & 0xfe007fff
-  const sfence               = systemOp == 0x12000073 or (C.hasSvinval and (systemOp == 0x16000073 or x == 0x18000073 or x == 0x18100073))
-  const hfence               = C.hasH
+  const systemOp = x & 0xfe007fff
+  const sfence   = systemOp == 0x12000073 or (C.hasSvinval and (systemOp == 0x16000073 or x == 0x18000073 or x == 0x18100073))
+  const hfence   = C.hasH
     and (systemOp == 0x62000073 or systemOp == 0x22000073 or (C.hasSvinval and (systemOp == 0x66000073 or systemOp == 0x26000073)))
-  const hs                   = state.mode == 1 and state.guest == 0
-  const fence                = (sfence or hfence) and state.mode != 0 and !(hs and state.status#[20] != 0 and (sfence or x#[30] != 0))
-  const hyper                = C.hasH and op == 0x73 and x#[12..+3] == 4 and x#[28..+4] == 6
-  const size                 = x#[26..+2]
-  const store                = x#[25]
-  const ext                  = x#[20..+5]
-  const hlvx                 = ext == 3 and store == 0
-  const encoding             = if store != 0 { dst == 0 } else { ext == 0 or (size != 3 and (ext == 1 or (hlvx and size != 0))) }
-  const hyp                  = hyper and encoding and (state.mode != 0 or state.hstatus#[9] != 0)
-  const waitOp               = x == 0x10500073
-  const wfi                  = waitOp and (state.mode == 3 or (state.mode == 1 and state.status#[21] == 0))
+  const hs       = state.mode == 1 and state.guest == 0
+  const fence    = (sfence or hfence) and state.mode != 0 and !(hs and state.status#[20] != 0 and (sfence or x#[30] != 0))
+  const hyper    = C.hasH and op == 0x73 and x#[12..+3] == 4 and x#[28..+4] == 6
+  const size     = x#[26..+2]
+  const store    = x#[25]
+  const ext      = x#[20..+5]
+  const hlvx     = ext == 3 and store == 0
+  const encoding = if store != 0 { dst == 0 } else { ext == 0 or (size != 3 and (ext == 1 or (hlvx and size != 0))) }
+  const hyp      = hyper and encoding and (state.mode != 0 or state.hstatus#[9] != 0)
+  const waitOp   = x == 0x10500073
+  const wfi      = waitOp and (state.mode == 3 or (state.mode == 1 and state.status#[21] == 0))
   // NewCSR applies TW and VTW only to the no-timeout encoding.
   const nto = C.hasA and C.hasZawrs and x == 0x00d00073
   const sto = C.hasA and C.hasZawrs and x == 0x01d00073
   const wrs = sto or (nto and (state.mode == 3 or state.status#[21] == 0))
   reg elapsed:Unsigned(bits=std.clog2(C.wrsTimeout + 1)):[reset_pin=reset] = 0
   const expired = elapsed + 1 >= C.wrsTimeout
-  const resume = reserved == 0 or (pending & state.mie) != 0 or (sto and expired)
+  const resume  = reserved == 0 or (pending & state.mie) != 0 or (sto and expired)
   if busy != 0 and sto and !resume {
     wrap elapsed += 1
   } else {
     elapsed = 0
   }
-  const virtual = (nto and state.guest != 0 and state.status#[21] == 0 and state.hstatus#[21] != 0)
+  const virtual              = (nto and state.guest != 0 and state.status#[21] == 0 and state.hstatus#[21] != 0)
     or (waitOp and state.guest != 0 and state.status#[21] == 0 and (state.mode == 0 or state.hstatus#[21] != 0))
     or (hyper and encoding and state.guest != 0)
     or csr.virtual != 0
@@ -281,7 +294,13 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     guestPbmte=state.menvcfg#[62],
     hgatp=if state.guest != 0 { state.hgatp } else { 0 },
     mode=state.mode,
-    pbmte=state.menvcfg#[62] & (if state.guest != 0 { state.henvcfg#[62] } else { 1 }),
+    pbmte=state.menvcfg#[62] & (
+        if state.guest != 0 {
+          state.henvcfg#[62]
+        } else {
+          1
+        }
+      ),
     pmp=state.pmp,
     satp=if state.guest != 0 { state.vsatp } elif state.mode != 3 { state.satp } else { 0 },
   )
@@ -289,14 +308,14 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   const translated = first#[60..+4] != 0 or second#[60..+4] != 0
   // Use the commit path for protected accesses and translated vector
   // elements. Page table reads do not acknowledge a vector transfer.
-  const vecMem    = vec.request != 0 and !retryFetch
-  const rawAddr   = if vecMem { vec.address } else { transfer.address }
-  const pm        = state.mseccfg#[32..+2]
+  const vecMem      = vec.request != 0 and !retryFetch
+  const rawAddr     = if vecMem { vec.address } else { transfer.address }
+  const pm          = state.mseccfg#[32..+2]
     | (state.menvcfg#[32..+2] << 2)
     | (state.henvcfg#[32..+2] << 4)
     | (state.hstatus#[48..+2] << 6)
     | (state.senvcfg#[32..+2] << 8)
-  const prepared  = prep.prepare<P=C.paBits>(
+  const prepared    = prep.prepare<P=C.paBits>(
     address=rawAddr,
     va=rawAddr#[0..+50],
     pm,
@@ -313,20 +332,20 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     vsatp=state.vsatp#[60..+4],
     hgatp=state.hgatp#[60..+4],
   )
-  const address   = prepared.effective
-  const command   = if vecMem { vec.store } else { transfer.store }
-  const width     = if vecMem { vec.size } else { transfer.size }
-  const assisted  = if command == 0 { C.hardwareLoadMisalign } else { C.hardwareStoreMisalign }
-  const split     = assisted and (if vecMem { (address & ((1 << width) - 1)) != 0 } else { scalarMem and misaligned and op != 0x2f and !hyp })
-  const unaligned = misaligned and !split
+  const address     = prepared.effective
+  const command     = if vecMem { vec.store } else { transfer.store }
+  const width       = if vecMem { vec.size } else { transfer.size }
+  const assisted    = if command == 0 { C.hardwareLoadMisalign } else { C.hardwareStoreMisalign }
+  const split       = assisted and (if vecMem { (address & ((1 << width) - 1)) != 0 } else { scalarMem and misaligned and op != 0x2f and !hyp })
+  const unaligned   = misaligned and !split
   const watchAccess = if op == 0x2f and command != 0 and x#[27..+5] != 3 { 3 } elif command != 0 { 2 } else { 1 }
   // With a data trigger armed, mapped forces vector accesses to run
   // one element at a time. No byte beyond the faulting element commits.
-  const mask = (((1 << (1 << width)) - 1) << address#[0..+4])#[0..+16]
-  const watched = good and (scalarMem or vecMem) and dbg.matches<C>(
-    entries=bank.entries, address, access=watchAccess, stride=U1(vecMem and x#[26..+2] == 0), mask,
-  ) != 0
-  const valid     = !watched and good and ((scalarMem and !unaligned) or vecMem) and !virtual
+  const mask    = (((1 << (1 << width)) - 1) << address#[0..+4])#[0..+16]
+  const watched = good
+    and (scalarMem or vecMem)
+    and dbg.matches<C>(entries=bank.entries, address, access=watchAccess, stride=U1(vecMem and x#[26..+2] == 0), mask) != 0
+  const valid   = !watched and good and ((scalarMem and !unaligned) or vecMem) and !virtual
   wire mappedAddress:U64 = nil
   wire completeMap:U1    = nil
   wire reason:U6         = nil
@@ -347,15 +366,36 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   returned = if split { parts.result } else { memData }
   const checking   = valid and (!split or parts.probe != 0)
   const invalidate = csr.write != 0
-    and (prot.changesRange(id, table=state.pmp) or id == 0x180 or id == 0x280 or id == 0x680 or id == 0x10a or id == 0x30a or id == 0x60a or id == 0x747)
+    and (
+      prot.changesRange(
+        id,
+        table=state.pmp,
+      ) or id == 0x180 or id == 0x280 or id == 0x680 or id == 0x10a or id == 0x30a or id == 0x60a or id == 0x747
+    )
   const splitFault = fault != 0 and current#[0..+12] == 4094 and raw#[0..+2] == 3
   const faultPC    = if splitFault { (current + 2)#[0..+64] } else { current }
-  const pt         = walk<C>(
+  // Probe only when a speculative scalar load has the same effective
+  // privilege and unmasked address as the checked translation. Guest
+  // faults, debug triggers and masked pointers still require the head.
+  const virtualLoad = if override { state.status#[39] != 0 and privilege != 3 } else { state.guest != 0 }
+  probeLoads = U1(!single and C.specTlb and mapped != 0 and !virtualLoad and pm == 0 and bank.watch == 0)
+  comptime const useTlb = !single and C.specTlb
+  const pt = walk<C=C, speculative=useTlb>(
+    probesIn=probes,
+    allow=probeLoads & U1(!hyp and !retryFetch),
+    memory=walkReply,
+    squash,
     clock,
     reset,
     active=U1(checking or retryFetch),
     consume=U1(split),
-    addr=if retryFetch { faultPC } elif split { parts.virtual } else { address },
+    addr=if retryFetch {
+      faultPC
+    } elif split {
+      parts.virtual
+    } else {
+      address
+    },
     pbmte=if retryFetch { context.pbmte } else { state.menvcfg#[62] & (if guest { state.henvcfg#[62] } else { 1 }) },
     guestPbmte=state.menvcfg#[62],
     table=state.pmp,
@@ -380,14 +420,16 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     ready=memReady,
     bad=memFault,
   )
-  walkActive = pt.request
-  walkLevel  = pt.pteLevel
-  walkFlush  = U1(good and (fence or invalidate))
+  translation   = pt.translated
+  loadWalk      = pt.speculativeRequest
+  walkActive    = pt.request
+  walkLevel     = pt.pteLevel
+  walkFlush     = U1(good and (fence or invalidate))
   mappedAddress = pt.physical
   completeMap   = pt.done
   reason        = pt.cause
   const denied = checking and pt.done != 0 and pt.cause != 0
-  vectorStop = U1(vecMem and watched)
+  vectorStop  = U1(vecMem and watched)
   vectorReady = U1(!watched and vecMem and (denied or (if split { parts.done != 0 } else { pt.done != 0 and memReady != 0 })))
   vectorFault = U1(denied or (vectorReady != 0 and memFault != 0))
   const translationFault = denied and (!vecMem or vec.done == 0)
@@ -411,7 +453,9 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   }
   const badMem   = translationFault or (request != 0 and memReady != 0 and memFault != 0 and pt.request == 0 and !(vop and vec.done != 0))
   const badInst  = !good or !okay or virtual
-  const taken    = busy != 0 and (!retryFetch or pt.done != 0) and (badInst or unaligned or badMem or calc.misaligned != 0 or ecall or breakpoint or watched)
+  const taken    = busy != 0
+    and (!retryFetch or pt.done != 0)
+    and (badInst or unaligned or badMem or calc.misaligned != 0 or ecall or breakpoint or watched)
   const complete = if wfi { (pending & state.mie) != 0 }
     elif wrs { resume }
     elif vop { vec.done != 0 }
@@ -420,10 +464,10 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     elif calc.divide != 0 { finished }
     else { true }
   const retire   = busy != 0 and !retryFetch and !taken and complete
-  commit = U1(retire)
+  commit     = U1(retire)
   traceWrite = csr.write & commit
-  trap   = U1(taken)
-  cause  = if retryFetch and pt.cause != 0 { pt.cause }
+  trap       = U1(taken)
+  cause      = if retryFetch and pt.cause != 0 { pt.cause }
     elif fault != 0 { 1 }
     elif watched { 3 }
     elif virtual { 22 }
@@ -434,7 +478,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     elif translationFault { pt.cause }
     elif mem.store != 0 { if unaligned { 6 } else { 7 } }
     else { if unaligned { 4 } else { 5 } }
-  tval   = if fault != 0 { faultPC }
+  tval       = if fault != 0 { faultPC }
     elif watched { address }
     elif badInst { if short { raw#[0..+16] } else { raw } }
     elif calc.misaligned != 0 { calc.next }
@@ -443,7 +487,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     elif split { parts.virtual }
     elif scalarMem { address }
     else { (address + faultByte)#[0..+64] }
-  result = if csr.legal != 0 { csr.value }
+  result     = if csr.legal != 0 { csr.value }
     elif floating { fpData }
     elif vop { vec.value }
     elif hyp { lsu.extend(f=(U1(ext != 0) << 2) | size, readData=returned#[0..+64]) }
@@ -454,9 +498,11 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
       != 0
   rd = if retire and writes { dst } else { 0 }
 
-  change     = mach.changeMode<C>(id, old=csr.value, data=csr.operand, write=csr.write)
+  change = mach.changeMode<C>(id, old=csr.value, data=csr.operand, write=csr.write)
   const triggerChange = retire and csr.write != 0 and (id == dbg.ctrl or id == dbg.target)
-  restart    = U1(triggerChange or (change != 0 and retire) or (split and retire and !vop) or ret or fence or invalidate or (op == 0x0f and x#[12..+3] == 1))
+  restart    = U1(
+    triggerChange or (change != 0 and retire) or (split and retire and !vop) or ret or fence or invalidate or (op == 0x0f and x#[12..+3] == 1)
+  )
   setStart   = U1(retire and csr.write != 0 and id == mach.vstart)
   startValue = csr.operand
   const dirty  = (vecEnable and vec.legal != 0) or (retire and csr.write != 0 and id >= 8 and id <= 15)

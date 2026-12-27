@@ -96,7 +96,9 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   // keeps outstanding cache requests and neither path resets the ITLB.
   reg repair:U1:[reset_pin=reset] = 0
   wire fetchWays:Unsigned(bits=2*std.clog2(C.iWays)) = nil
+  wire walkReply:line.Reply                          = nil
   const cpu        = core<C>(
+    walkReply,
     reserved,
     interrupts,
     ticks,
@@ -124,7 +126,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   wire merged:[C.loads]line.Reply      = nil
   wire covered:[C.loads]line.Read      = nil
   wire accepted:Unsigned(bits=C.loads) = nil
-  const vlane    = vload<C>(
+  const vlane = vload<C>(
     ahead=cpu.ahead,
     owner=cpu.owner,
     handled=accepted,
@@ -147,7 +149,14 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   // writes before the walker can consume a physical PTE response.
   wire walkMiss:U1 = nil
   const holdPort = cpu.direct & ((cpu.walkActive ^ 1) | walkMiss)
-  const drainAll = drains(clock, reset, ordered=cpu.drainAll, direct=holdPort, granted=cpu.directGrant, probe).flush
+  const drainAll = drains(
+    clock,
+    reset,
+    ordered=cpu.drainAll,
+    direct=holdPort | cpu.loadWalk.active,
+    granted=cpu.directGrant | cpu.loadWalk.active,
+    probe,
+  ).flush
   const sb       = buffer<C=C, tagged=true, words=words>(
     clock,
     reset,
@@ -199,9 +208,12 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   const service   = sb.empty & page.request & (cpu.request ^ 1)
   // Only one physical request may own a commit response. If both
   // walkers need the same PTE, broadcast the data response to both.
-  const walking    = cpu.walkActive | service
-  const pteAddress = if service != 0 { page.pte } else { cpu.mem.address }
-  const level      = if service != 0 { page.pteLevel } else { cpu.walkLevel }
+  // Grant the remaining page cache slot to an outstanding load miss.
+  // Broadcast only an accepted walk response for exactly the same PTE.
+  const speculative = sb.empty & cpu.loadWalk.active & (cpu.request ^ 1) & (service ^ 1)
+  const walking     = cpu.walkActive | service | speculative
+  const pteAddress  = if service != 0 { page.pte } elif speculative != 0 { cpu.loadWalk.addr } else { cpu.mem.address }
+  const level       = if service != 0 { page.pteLevel } elif speculative != 0 { cpu.loadWalk.level } else { cpu.walkLevel }
   wire memoryPte:line.Reply = nil
   const shared          = walks.PageCache<C>(
     clock,
@@ -211,7 +223,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     memory=memoryPte,
   )
   const req:lsu.Request = if sb.empty == 0 { sb.drain }
-    elif service != 0 { (address=page.pte, command=0, compare=0, data=0, size=3, store=0) }
+    elif service != 0 or speculative != 0 { (address=pteAddress, command=0, compare=0, data=0, size=3, store=0) }
     else { cpu.mem }
   const bounded         = page.enabled != 0 or cpu.context.pmp.cfg != 0 or cpu.context.mode != 3
   mut hints = cpu.hints
@@ -248,6 +260,8 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   )
   walkMiss  = shared.miss
   memoryPte = (bad=cache.commit.bad, data=cache.commit.data, ready=cache.commit.ready & sb.empty)
+  const sharedLoad = walking & cpu.loadWalk.active & U1(cpu.loadWalk.addr == pteAddress)
+  walkReply = (bad=shared.reply.bad, data=shared.reply.data, ready=shared.reply.ready & sharedLoad)
   const joined = page.request & U1(page.pte == pteAddress)
   ptReply = (bad=shared.reply.bad, data=shared.reply.data, ready=shared.reply.ready & joined)
   // A confirmed early redirect has already restarted the I-cache.
@@ -256,8 +270,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   pfReady   = cache.pfReady
   accepted  = cache.handled
   fetchWays = cache.fetchWays
-  const more   = bounded and !follow and remaining < 4*lanes and cpu.fetchValid != 0 and page.fault == 0 and cache.available
-      >= remaining
+  const more   = bounded and !follow and remaining < 4*lanes and cpu.fetchValid != 0 and page.fault == 0 and cache.available >= remaining
   const take   = page.hit & (page.fault | cache.ready)
   const count  = remaining#[0..<std.clog2(4*lanes)]
   const shift  = count*8

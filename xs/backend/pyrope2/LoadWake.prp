@@ -1,0 +1,148 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const u   = import("IntUop")
+
+// The S0 scalar issue travels with its lane to S1. The scheduler sees
+// that announcement at S2 and reads operands on the S3 response edge.
+// Keep the slot as well as the physical tag across replay and redirect.
+pub type Notice<C> = (valid:Unsigned(bits=C.loads), tags:Unsigned(bits=C.loads*C.tagBits), slots:Unsigned(bits=C.loads*C.opBits))
+
+// LoadShouldCancel. A bit per pipe and per age allows independent
+// consumers to survive another pipe's cancellation.
+pub comb cancel<P=3>(first:Unsigned(bits=P), ld1:Unsigned(bits=P), ld2:Unsigned(bits=P), second:Unsigned(bits=P)) -> (kill:U1) {
+  kill = U1(((first & ld1) | (second & ld2)) != 0)
+}
+
+// LoadUnitS3 drops a split head when its tail is present. For scalar
+// loads an absent response, a fault or a replay revokes the promise.
+pub comb reject(head:U1, scalar:U1, tail:U1, valid:U1, wake:U1) -> (kill:U1) {
+  kill = valid & ((head & tail) | (scalar & (wake ^ 1)))
+}
+
+pub comb matchTag<C>(notice:Notice<C>, tag:u.Tag<C>) -> (ports:Unsigned(bits=C.loads)) {
+  for i in 0..<C.loads {
+    ports#[i] = notice.valid#[i] & U1(tag == notice.tags#[i*C.tagBits..+C.tagBits])
+  }
+}
+
+pub mod Tracker<C=cfg.standard>(
+  clock:Clock,
+  early:Notice<C>,
+  flush:U1,
+  reset:Reset,
+  results:[C.loads]u.Result<C>,
+) -> (
+  announce:Unsigned(bits=C.intPregs)@[],
+  failed:Unsigned(bits=C.loads)@[],
+  pending:Unsigned(bits=C.intPregs)@[],
+  restore:Unsigned(bits=C.intPregs)@[],
+  select:Notice<C>@[],
+) {
+  reg pick:Notice<C>:[reset_pin=reset]   = 0
+  reg expect:Notice<C>:[reset_pin=reset] = 0
+  mut next = early
+  announce = 0
+  restore  = 0
+  pending  = 0
+  failed   = 0
+  select   = pick
+  for i in 0..<C.loads {
+    const dst  = early.tags#[i*C.tagBits..+C.tagBits]
+    const tag  = expect.tags#[i*C.tagBits..+C.tagBits]
+    const slot = expect.slots#[i*C.opBits..+C.opBits]
+    const r    = results[i]
+    next.valid#[i] = U1(C.specWake and early.valid#[i] != 0 and dst != 0 and flush == 0)
+    if next.valid#[i] != 0 {
+      announce#[dst] = 1
+    }
+    if pick.valid#[i] != 0 {
+      pending#[pick.tags#[i*C.tagBits..+C.tagBits]] = 1
+    }
+    const hit = U1(r.valid != 0 and r.trap == 0 and r.slot == slot and r.dst == tag and flush == 0)
+    if expect.valid#[i] != 0 {
+      pending#[tag] = 1
+      if reject(head=0, scalar=1, tail=0, valid=expect.valid#[i], wake=hit) != 0 {
+        failed#[i]    = 1
+        restore#[tag] = 1
+      }
+    }
+  }
+  expect = if flush != 0 { (slots=0, tags=0, valid=0) } else { pick }
+  pick   = next
+}
+
+// Remember only a granted read. A stalled requester is still in its
+// queue and will choose its data source again at the next selection.
+pub mod Source<C=cfg.standard>(
+  clock:Clock,
+  failed:Unsigned(bits=C.loads),
+  flush:U1,
+  loads:[C.loads]u.Result<C>,
+  notice:Notice<C>,
+  prior:U64,
+  reset:Reset,
+  tag:u.Tag<C>,
+  take:U1,
+) -> (kill:U1@[], tentative:U1@[], value:U64@[]) {
+  reg dep:Unsigned(bits=C.loads):[reset_pin=reset] = 0
+  const next = matchTag<C>(notice, tag)
+  value = prior
+  for i in 0..<C.loads {
+    if dep#[i] != 0 {
+      value = loads[i].value
+    }
+  }
+  tentative = U1(next != 0)
+  kill      = cancel<C.loads>(first=0, ld1=0, ld2=failed, second=dep)
+  dep       = if take != 0 and flush == 0 { next } else { 0 }
+}
+
+// FP tags live in a separate rename domain. All tags, including zero,
+// can name a producer. Carry both ages to the FMA issue lanes.
+pub type Fp<C> = (
+  m4:Unsigned(bits=C.loads),
+  m2:Unsigned(bits=C.loads),
+  failed:Unsigned(bits=C.loads),
+  tags4:Unsigned(bits=C.loads*C.fpBits),
+  tags2:Unsigned(bits=C.loads*C.fpBits),
+)
+
+pub mod FpTracker<C=cfg.standard>(
+  clock:Clock,
+  flush:U1,
+  issued:Unsigned(bits=C.loads),
+  loads:[C.loads]u.Result<C>,
+  reset:Reset,
+  returned:Unsigned(bits=C.loads*C.fpBits),
+  slots:Unsigned(bits=C.loads*C.opBits),
+  tags:Unsigned(bits=C.loads*C.fpBits),
+  valid:Unsigned(bits=C.loads),
+) -> (forecast:Fp<C>@[], late:Unsigned(bits=C.fpPregs)@[], ready:Unsigned(bits=C.fpPregs)@[]) {
+  reg prior:Unsigned(bits=C.loads):[reset_pin=reset] = 0
+  reg check:Unsigned(bits=C.loads):[reset_pin=reset] = 0
+  reg priorTags:Unsigned(bits=C.loads*C.fpBits)      = nil
+  reg expected:Unsigned(bits=C.loads*C.fpBits)       = nil
+  reg priorSlots:Unsigned(bits=C.loads*C.opBits)     = nil
+  reg wanted:Unsigned(bits=C.loads*C.opBits)         = nil
+  const announce = if C.specWake and flush == 0 { issued } else { 0 }
+  ready    = 0
+  late     = 0
+  forecast = (failed=0, m2=prior, m4=announce, tags2=priorTags, tags4=tags)
+  for j in 0..<C.loads {
+    const r    = loads[j]
+    const full = r.slot == wanted#[j*C.opBits..+C.opBits] and returned#[j*C.fpBits..+C.fpBits] == expected#[j*C.fpBits..+C.fpBits]
+    const hit  = U1(valid#[j] != 0 and r.valid != 0 and r.trap == 0 and full and flush == 0)
+    forecast.failed#[j] = reject(head=0, scalar=1, tail=0, valid=check#[j], wake=hit)
+    if announce#[j] != 0 {
+      late#[tags#[j*C.fpBits..+C.fpBits]] = 1
+    }
+    if prior#[j] != 0 {
+      ready#[priorTags#[j*C.fpBits..+C.fpBits]] = 1
+    }
+  }
+  check      = if flush != 0 { 0 } else { prior }
+  expected   = priorTags
+  wanted     = priorSlots
+  prior      = announce
+  priorTags  = tags
+  priorSlots = slots
+}

@@ -1,0 +1,110 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const walk = import("PageWalk.PageWalk")
+const prot = import("Protection")
+const prep = import("TlbRequest")
+const line = import("Line")
+
+pub type Probe<C> = (valid:Unsigned(bits=C.loads), va:Unsigned(bits=C.loads*64))
+pub type Reply<C> = (physical:Unsigned(bits=C.loads*64), miss:Unsigned(bits=C.loads), cause:Unsigned(bits=C.loads*6), busy:U1)
+pub type Request  = (active:U1, level:U2, addr:U64)
+
+// Access permission is part of the shared load TLB key. Check PMP on
+// the reconstructed address even on a superpage hit. In-flight misses
+// share a walker. Each waiting load rechecks its VPN after refill.
+pub mod Walker<C=cfg.standard>(
+  cancel:U1,
+  clock:Clock,
+  hit:Unsigned(bits=C.loads),
+  lookup:Probe<C>,
+  memory:line.Reply,
+  mode:U2,
+  mxr:U1,
+  pages:Unsigned(bits=C.loads*52),
+  pbmte:U1,
+  reset:Reset,
+  satp:U64,
+  sum:U1,
+  table:prot.Table,
+  valid:U1,
+) -> (extent:U3@[], ppn:U52@[], refill:U1@[], request:Request@[], response:Reply<C>@[], vpn:U52@[]) {
+  reg pending:U1:[reset_pin=reset] = 0
+  reg address:U64                  = nil
+  reg failed:U1:[reset_pin=reset]  = 0
+  reg faultPage:U52                = nil
+  reg fault:U6                     = nil
+  const active = pending & valid
+  const pt     = walk<C>(
+    clock,
+    reset,
+    active,
+    cancel,
+    addr=address,
+    cmd=0,
+    consume=1,
+    satp,
+    hgatp=0,
+    mode,
+    sum,
+    mxr,
+    guestMxr=0,
+    hlvx=0,
+    pbmte,
+    protected=1,
+    tablePmp=table,
+    data=memory.data,
+    ready=memory.ready,
+    bad=memory.bad,
+  )
+  request  = (active=pt.request & active, level=pt.pteLevel, addr=pt.pte)
+  vpn      = address#[12..+52]
+  ppn      = pt.physical#[12..+52]
+  extent   = pt.span
+  refill   = active & (cancel ^ 1) & pt.done & U1(pt.cause == 0)
+  response = (busy=active, cause=0, miss=0, physical=0)
+  const bare = satp#[60..+4] == 0
+  mut start:U1     = 0
+  mut selected:U64 = 0
+  for j in 0..<C.loads {
+    const va       = lookup.va#[j*64..+64]
+    const physical = if bare { va } else { (pages#[j*52..+52] << 12) | va#[0..+12] }
+    const pre      = prep.prepare<P=C.paBits>(
+      address=va,
+      va=va#[0..+50],
+      mode,
+      dmode=mode,
+      virt=0,
+      valid=lookup.valid#[j],
+      satp=satp#[60..+4],
+      vsatp=0,
+      hgatp=0,
+    )
+    const denied   = prot.deny(table, address=physical, mode, cmd=0)
+    const known    = bare or hit#[j] != 0
+    const error    = failed != 0 and faultPage == va#[12..+52]
+    const reason   = if pre.af != 0 { 5 } elif pre.pf != 0 { 13 } elif known { if denied != 0 { 5 } else { 0 } } elif error { fault } else { 0 }
+    const missing  = lookup.valid#[j] != 0 and (valid == 0 or cancel != 0 or (!known and reason == 0))
+    response.physical#[j*64..+64] = physical
+    response.miss#[j]             = U1(missing)
+    response.cause#[j*6..+6]      = if missing { 0 } else { reason }
+    if missing and start == 0 {
+      start    = 1
+      selected = va
+    }
+  }
+  if cancel != 0 or valid == 0 {
+    pending = 0
+    failed  = 0
+  } elif pending != 0 {
+    if pt.done != 0 {
+      pending = 0
+      if pt.cause != 0 {
+        faultPage = vpn
+        fault     = pt.cause
+        failed    = 1
+      }
+    }
+  } elif start != 0 {
+    address = selected
+    pending = 1
+  }
+}

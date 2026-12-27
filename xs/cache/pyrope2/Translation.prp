@@ -1,7 +1,9 @@
-const cfg  = import("../../common/pyrope2/XSConfig")
-const ptw  = import("PageWalk.PageWalk")
-const prep = import("TlbRequest")
-const prot = import("Protection")
+const probes = import("LoadTranslation")
+const line   = import("Line")
+const cfg    = import("../../common/pyrope2/XSConfig")
+const ptw    = import("PageWalk.PageWalk")
+const prep   = import("TlbRequest")
+const prot   = import("Protection")
 
 // Cache a checked leaf translation. Root tags include ASID and VMID.
 // Distinct access types and permission contexts cannot reuse the entry.
@@ -43,23 +45,42 @@ pub comb replace<N>(
   updated = state
 }
 
-pub mod Entries<N>(access:U1=1, clock:Clock, flush:U1, key:Key, page:U52, refill:U1, reset:Reset, span:U3) -> (hit:U1@[], ppn:U52@[]) {
+pub mod Entries<N, P=1>(
+  access:U1=1,
+  addresses:Unsigned(bits=P*64)=0,
+  clock:Clock,
+  flush:U1,
+  install:U1=0,
+  installVpn:U52=0,
+  key:Key,
+  page:U52,
+  read:Unsigned(bits=P)=0,
+  refill:U1,
+  reset:Reset,
+  span:U3,
+) -> (hit:U1@[], hits:Unsigned(bits=P)@[], pages:Unsigned(bits=P*52)@[], ppn:U52@[]) {
   cassert(N >= 2)
   reg tree:Unsigned(bits=N - 1):[reset_pin=reset] = 0
   reg touched:U1:[reset_pin=reset]                = 0
   reg prev:Unsigned(bits=std.clog2(N))            = nil
   const choice = replace<N>(tree, way=prev)
   mut foundWay:Unsigned(bits=std.clog2(N)) = 0
-  hit = 0
-  ppn = 0
+  hit   = 0
+  ppn   = 0
+  hits  = 0
+  pages = 0
+  mut newKey = key
+  if install != 0 {
+    newKey.vpn = installVpn
+  }
+  mut touch:Unsigned(bits=std.clog2(N)) = 0
   for i in 0..<N {
     reg present:U1:[reset_pin=reset] = 0
     reg tag:Key                      = nil
     reg value:U52                    = nil
     reg extent:U3                    = nil
-    const found = leaf(page=value, span=extent, tag=tag.vpn, vpn=key.vpn)
-    if present != 0
-      and found.matched != 0
+    const found      = leaf(page=value, span=extent, tag=tag.vpn, vpn=key.vpn)
+    const compatible = present != 0
       and tag.pbmte == key.pbmte
       and tag.guestPbmte == key.guestPbmte
       and tag.root == key.root
@@ -68,7 +89,16 @@ pub mod Entries<N>(access:U1=1, clock:Clock, flush:U1, key:Key, page:U52, refill
       and tag.sum == key.sum
       and tag.mxr == key.mxr
       and tag.guestMxr == key.guestMxr
-      and tag.hlvx == key.hlvx {
+      and tag.hlvx == key.hlvx
+    for j in 0..<P {
+      const probe = leaf(page=value, span=extent, tag=tag.vpn, vpn=addresses#[(64*j + 12)..+52])
+      if compatible and read#[j] != 0 and probe.matched != 0 {
+        hits#[j]          = 1
+        pages#[52*j..+52] = probe.ppn
+        touch             = i
+      }
+    }
+    if compatible and found.matched != 0 {
       foundWay = i
       hit      = 1
       ppn      = found.ppn
@@ -77,7 +107,7 @@ pub mod Entries<N>(access:U1=1, clock:Clock, flush:U1, key:Key, page:U52, refill
       present = 0
     } elif refill != 0 and choice.victim == i {
       present = 1
-      tag     = key
+      tag     = newKey
       extent  = span
       value   = page
     }
@@ -86,13 +116,14 @@ pub mod Entries<N>(access:U1=1, clock:Clock, flush:U1, key:Key, page:U52, refill
   if touched != 0 {
     tree = choice.updated
   }
-  touched = U1(flush == 0 and (refill != 0 or (access != 0 and hit != 0)))
-  prev    = if refill != 0 { choice.victim } else { foundWay }
+  touched = U1(flush == 0 and (refill != 0 or hits != 0 or (access != 0 and hit != 0)))
+  prev    = if refill != 0 { choice.victim } elif access != 0 and hit != 0 { foundWay } else { touch }
 }
 
-pub mod Translation<C=cfg.standard, fetch=false>(
+pub mod Translation<C=cfg.standard, fetch=false, speculative=false>(
   active:U1,
   addr:U64,
+  allow:U1=0,
   bad:U1,
   clock:Clock,
   cmd:U3,
@@ -103,15 +134,29 @@ pub mod Translation<C=cfg.standard, fetch=false>(
   guestPbmte:U1=0,
   hgatp:U64,
   hlvx:U1,
+  memory:line.Reply=(bad=0, data=0, ready=0),
   mode:U2,
   mxr:U1,
   pbmte:U1=0,
+  probesIn:probes.Probe<C>=(va=0, valid=0),
   ready:U1,
   reset:Reset,
   satp:U64,
+  squash:U1=0,
   sum:U1,
   table:prot.Table,
-) -> (cause:U6@[], done:U1@[], gpa:U64@[], hit:U1@[], physical:U64@[], pte:U64@[], pteLevel:U2@[], request:U1@[]) {
+) -> (
+  cause:U6@[],
+  done:U1@[],
+  gpa:U64@[],
+  hit:U1@[],
+  physical:U64@[],
+  pte:U64@[],
+  pteLevel:U2@[],
+  request:U1@[],
+  speculativeRequest:probes.Request@[],
+  translated:probes.Reply<C>@[],
+) {
   const virtual = hgatp#[60..+4] != 0
   const bare    = satp#[60..+4] == 0 and !virtual
   const pre     = prep.prepare<P=C.paBits>(
@@ -133,12 +178,65 @@ pub mod Translation<C=cfg.standard, fetch=false>(
   hit = 0
   const early  = pre.pf | pre.gpf | pre.af
   const lookup = active & U1(!bare and early == 0)
+  speculativeRequest = (active=0, addr=0, level=0)
+  translated         = (busy=0, cause=0, miss=0, physical=0)
   if fetch {
     const i = Entries<N=C.itlbWays>(access=lookup, clock, flush, key, page, refill, reset, span)
     hit    = i.hit
     cached = i.ppn
   } else {
-    const ld = Entries<N=C.ldtlbWays>(access=lookup & U1(cmd == 0), clock, flush, key, page, refill=refill & U1(cmd == 0), reset, span)
+    // Share the checked leaf array with the ordered load port.
+    // A simultaneous ordered refill wins. Outstanding probes recheck
+    // their VPN, so a displaced refill can be requested again.
+    wire extra:U1      = nil
+    wire extraPage:U52 = nil
+    wire extraVpn:U52  = nil
+    wire extraSpan:U3  = nil
+    const primary = refill & U1(cmd == 0)
+    const install = extra & (primary ^ 1)
+    const ld      = Entries<N=C.ldtlbWays, P=C.loads>(
+      access=lookup & U1(cmd == 0),
+      addresses=probesIn.va,
+      clock,
+      flush,
+      install,
+      installVpn=extraVpn,
+      key,
+      page=if install != 0 { extraPage } else { page },
+      read=if speculative and allow != 0 { probesIn.valid } else { 0 },
+      refill=primary | extra,
+      reset,
+      span=if install != 0 { extraSpan } else { span },
+    )
+    if speculative {
+      const lanes = probes.Walker<C>(
+        clock,
+        reset,
+        valid=allow,
+        cancel=flush | squash,
+        lookup=probesIn,
+        memory,
+        hit=ld.hits,
+        pages=ld.pages,
+        mode,
+        sum,
+        mxr,
+        pbmte,
+        table,
+        satp,
+      )
+      extra              = lanes.refill
+      extraPage          = lanes.ppn
+      extraVpn           = lanes.vpn
+      extraSpan          = lanes.extent
+      translated         = lanes.response
+      speculativeRequest = lanes.request
+    } else {
+      extra     = 0
+      extraPage = 0
+      extraVpn  = 0
+      extraSpan = 0
+    }
     const st = Entries<N=C.sttlbWays>(access=lookup & U1(cmd == 1), clock, flush, key, page, refill=refill & U1(cmd == 1), reset, span)
     hit    = if cmd == 2 { 0 } elif cmd == 1 { st.hit } else { ld.hit }
     cached = if cmd == 1 { st.ppn } else { ld.ppn }

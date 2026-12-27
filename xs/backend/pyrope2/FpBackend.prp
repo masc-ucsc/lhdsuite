@@ -1,3 +1,4 @@
+const wakeup   = import("LoadWake")
 const datapath = import("FpPorts")
 const cfg      = import("../../common/pyrope2/XSConfig")
 const u        = import("IntUop")
@@ -11,8 +12,11 @@ pub mod FpBackend<C=cfg.standard>(
   arch:[C.retireWidth]u.Retire<C>,
   clock:Clock,
   cut:u.Cut<C>=(head=0, slot=0, valid=0),
+  earlyFp:Unsigned(bits=C.loads)=0,
+  earlySlots:Unsigned(bits=C.loads*C.opBits)=0,
   enabled:U1,
   fire:Unsigned(bits=C.renameWidth),
+  floating:Unsigned(bits=C.storePipes)=0,
   flush:U1,
   frm:U3,
   fromInt:u.Result<C>,
@@ -29,8 +33,11 @@ pub mod FpBackend<C=cfg.standard>(
   accept:U1@[],
   dirty:U1@[],
   flags:U5@[],
+  predicted:U1@[],
+  revoked:U1@[],
   scalar:U64@[],
   store:[C.storePipes]U64@[],
+  storeCancel:Unsigned(bits=C.storePipes)@[],
   storeGrant:Unsigned(bits=C.storePipes)@[],
   toInt:u.Result<C>@[],
   wb:[C.fpLanes + 1]u.Result<C>@[],
@@ -132,6 +139,27 @@ pub mod FpBackend<C=cfg.standard>(
   if fromInt.valid != 0 {
     arrived#[sampleTag] = 1
   }
+  mut earlyTags:Unsigned(bits=C.loads*C.fpBits) = 0
+  mut returned:Unsigned(bits=C.loads*C.fpBits)  = 0
+  for j in 0..<C.loads {
+    const slot = earlySlots#[j*C.opBits..+C.opBits]
+    earlyTags#[j*C.fpBits..+C.fpBits] = allocated[slot%C.opSlots]
+    returned#[j*C.fpBits..+C.fpBits]  = allocated[loads[j].slot%C.opSlots]
+  }
+  const predict  = wakeup.FpTracker<C>(
+    clock,
+    reset,
+    flush,
+    slots=earlySlots,
+    tags=earlyTags,
+    issued=earlyFp,
+    returned,
+    valid=loadValid & (((1 << C.loads) - 1) ^ U1(load)),
+    loads,
+  )
+  const forecast = predict.forecast
+  predicted = 0
+  revoked   = 0
   mut third:Unsigned(bits=C.fpPregs) = 0
   for i in 0..<(K + 1) {
     mut pair:[2]lane.Packet<C> = nil
@@ -156,6 +184,7 @@ pub mod FpBackend<C=cfg.standard>(
       busy,
       late,
       sampled=arrived,
+      forecast,
       enq=pair,
       values=operands,
       accept=permit#[i],
@@ -163,6 +192,8 @@ pub mod FpBackend<C=cfg.standard>(
     if integer {
       consume = q.launched
     }
+    predicted  |= q.predicted
+    revoked    |= q.revoked
     reads[i]   = q.read
     returns[i] = q.result
     bypass[i]  = q.forward
@@ -204,14 +235,14 @@ pub mod FpBackend<C=cfg.standard>(
     }
   }
   permit = allow
-  // Translated loads serialize and borrow LDU0. All others use their
+  // Ordered loads serialize and borrow LDU0. All others use their
   // actual LoadPipe S3 write port and wake the FP issue blocks.
   mut ldValid:Unsigned(bits=C.loads)    = 0
   mut destinations:[C.loads]lane.Tag<C> = nil
   for i in 0..<C.loads {
     const tag = if i == 0 and load { ldTag } else { allocated[loads[i].slot%C.opSlots] }
     destinations[i] = tag
-    if (i == 0 and load) or (loadValid#[i] != 0 and loads[i].trap == 0) {
+    if (i == 0 and load) or (loadValid#[i] != 0 and loads[i].trap == 0 and forecast.failed#[i] == 0) {
       completed#[tag] = 1
       ldValid#[i]     = 1
     }
@@ -220,8 +251,8 @@ pub mod FpBackend<C=cfg.standard>(
     completed#[ldTag] = 1
   }
   const waiting = waiters & (completed ^ ((1 << C.fpPregs) - 1))
-  busy = waiting & (wake ^ ((1 << C.fpPregs) - 1))
-  late = waiting & ((wake | third) ^ ((1 << C.fpPregs) - 1))
+  busy = waiting & ((wake | predict.ready) ^ ((1 << C.fpPregs) - 1))
+  late = waiting & ((wake | third | predict.ready | predict.late) ^ ((1 << C.fpPregs) - 1))
 
   mut captured = held
   mut operand  = fromInt.value
@@ -285,15 +316,29 @@ pub mod FpBackend<C=cfg.standard>(
   for i in 0..<C.storePipes {
     reg address:lane.Tag<C> = nil
     const tag = allocated[stores[i].slot%C.opSlots]
-    storeGrant#[i] = U1(waiting#[tag] == 0)
+    reg dependency:Unsigned(bits=C.loads):[reset_pin=reset] = 0
+    mut attempt:Unsigned(bits=C.loads) = 0
+    for j in 0..<C.loads {
+      attempt#[j] = forecast.m2#[j] & stores[i].valid & floating#[i] & U1(tag == forecast.tags2#[j*T..+T])
+    }
+    storeGrant#[i]  = U1(waiting#[tag] == 0 or attempt != 0)
+    storeCancel#[i] = wakeup.cancel<C.loads>(first=0, second=dependency, ld1=0, ld2=forecast.failed)
+    predicted       |= U1(attempt != 0)
+    revoked         |= storeCancel#[i]
     mut word = file[address]
     for k in 0..<P {
       if bus.wen#[k] != 0 and bus.address#[k*T..+T] == address {
         word = bus.prior#[k*64..+64]
       }
     }
-    store[i] = word
-    address  = tag
+    for j in 0..<C.loads {
+      if dependency#[j] != 0 {
+        word = loads[j].value
+      }
+    }
+    store[i]   = word
+    dependency = if flush != 0 { 0 } else { attempt }
+    address    = tag
   }
   mut words:Unsigned(bits=192*(K + 1)) = nil
   for i in 0..<K {

@@ -1,5 +1,6 @@
 const dbg         = import("../../backend/pyrope2/Triggers")
 const rq          = import("../../frontend/pyrope2/ResolveQueue")
+const dtlb        = import("../../cache/pyrope2/LoadTranslation")
 const itlb        = import("../../cache/pyrope2/FetchTranslation")
 const vec         = import("../../mem/pyrope2/VectorAccess")
 const serialIssue = import("../../backend/pyrope2/SerialIssue.SerialIssue")
@@ -35,6 +36,7 @@ pub mod WideCore<C=cfg.standard>(
   faultByte:U4,
   reserved:U1=0,
   memReady:U1,
+  walkReply:line.Reply=(bad=0, data=0, ready=0),
   memFault:U1,
   reply:[C.loads]line.Reply,
   sharedBeat:U1,
@@ -48,6 +50,7 @@ pub mod WideCore<C=cfg.standard>(
   ifuRedirect:U1@[],
   fetchRedirect:U1@[],
   context:itlb.Context@[],
+  loadWalk:dtlb.Request@[],
   walkActive:U1@[],
   walkLevel:U2@[],
   walkFlush:U1@[],
@@ -177,9 +180,13 @@ pub mod WideCore<C=cfg.standard>(
   // A younger redirect can arrive while older work is still pending.
   // Fetch its target, but withhold decode until the ROB confirms recovery.
   reg speculative:U1:[reset_pin=reset] = 0
-  wire enabled:U1 = nil
-  wire frm:U3     = nil
+  wire enabled:U1                = nil
+  wire frm:U3                    = nil
+  wire probeLoads:U1             = nil
+  wire translation:dtlb.Reply<C> = nil
   const back = engine<C>(
+    probeLoads,
+    translation,
     enabled,
     frm,
     mapped,
@@ -209,6 +216,9 @@ pub mod WideCore<C=cfg.standard>(
   wire change:U1 = nil
   const issue = serialIssue<C>(clock, reset, valid=back.ordered.valid, x=op.inst.x, slot=op.slot, change)
   const unit  = commitUnit<C=C, single=false>(
+    probes=back.probes,
+    walkReply,
+    squash=back.flush,
     clock,
     reset,
     memData,
@@ -235,15 +245,18 @@ pub mod WideCore<C=cfg.standard>(
     code=back.cause,
     badAddr=back.tval,
   )
-  triggers   = unit.triggers
-  irq        = unit.interrupt
-  enabled    = unit.fpEnabled
-  frm        = unit.frm
-  mapped     = unit.mapped
-  walkActive = unit.walkActive
-  walkLevel  = unit.walkLevel
-  walkFlush  = unit.walkFlush
-  context    = unit.context
+  triggers    = unit.triggers
+  irq         = unit.interrupt
+  enabled     = unit.fpEnabled
+  frm         = unit.frm
+  mapped      = unit.mapped
+  probeLoads  = unit.probeLoads
+  translation = unit.translation
+  loadWalk    = unit.loadWalk
+  walkActive  = unit.walkActive
+  walkLevel   = unit.walkLevel
+  walkFlush   = unit.walkFlush
+  context     = unit.context
   // The ROB exposes its head even when the ordered bus is idle. A load
   // in that slot must not start a drain while it waits for the D-cache.
   directGrant = issue.grant
@@ -271,12 +284,14 @@ pub mod WideCore<C=cfg.standard>(
   const kind                   = pd.decode<C>(inst=branch.x, rvc=0, valid=1)
   const resolved:btb.Update<C> = (
     valid=U1(
-      (
-        back.flush != 0 or steer != 0
-      ) and back.trap == 0 and (steer != 0 or back.progress.valid != 0) and kind.kind != 0 and where < C.halfwords
+      (back.flush != 0 or steer != 0) and back.trap == 0 and (steer != 0 or back.progress.valid != 0) and kind.kind != 0 and where < C.halfwords
     ),
     start=start,
-    target=if steer != 0 { earlyPC } else { back.next },
+    target=if steer != 0 {
+      earlyPC
+    } else {
+      back.next
+    },
     position=where#[0..<std.clog2(C.halfwords)],
     attr=(kind.ras << 2) | kind.kind,
     taken=if steer != 0 { back.taken } else { back.progress.taken },
@@ -286,9 +301,7 @@ pub mod WideCore<C=cfg.standard>(
   reg delayed:U1:[reset_pin=reset] = 0
   reg repaired:u.Index<C>          = nil
   const confirmed  = U1(
-    speculative != 0 and back.flush != 0 and resolved.valid != 0 and repaired == (
-          back.head + back.retired + C.opSlots - 1
-        )%C.opSlots
+    speculative != 0 and back.flush != 0 and resolved.valid != 0 and repaired == (back.head + back.retired + C.opSlots - 1)%C.opSlots
   )
   const waitBranch = resolved.valid & back.delay & (confirmed ^ 1) & (steer ^ 1)
   repair = (offset=branch.offset, tag=branch.ftq#[0..<C.ftqBits], taken=back.taken, valid=steer)

@@ -1,3 +1,4 @@
+const spec   = import("LoadWake")
 const ports  = import("FpPorts")
 const cfg    = import("../../common/pyrope2/XSConfig")
 const u      = import("IntUop")
@@ -16,6 +17,7 @@ pub mod Queue<C=cfg.standard, integer=false>(
   block:U1,
   blockDiv:U1,
   busy:Unsigned(bits=C.fpPregs),
+  cancel:U2=0,
   clock:Clock,
   cut:u.Cut<C>=(head=0, slot=0, valid=0),
   enq:[2]Packet<C>,
@@ -44,11 +46,8 @@ pub mod Queue<C=cfg.standard, integer=false>(
     const q        = queue[i]
     const t        = timing.decode(inst=q.inst)
     const conflict = block != 0 or reserved#[t.delay + 4] != 0
-    const ready    = if integer {
-      sampled#[q.d] != 0
-    } else {
-      (t.fromX or busy#[q.a] == 0) and (!t.useB or busy#[q.b] == 0) and (!t.fused or late#[q.c] == 0)
-    }
+    const ready    = if integer { sampled#[q.d] != 0 }
+      else { (t.fromX or busy#[q.a] == 0) and (!t.useB or busy#[q.b] == 0) and (!t.fused or late#[q.c] == 0) }
     const age      = (q.slot + C.opSlots - head%C.opSlots)%C.opSlots
     const before   = (retired + 2*C.opSlots - q.ticket%(2*C.opSlots))%(2*C.opSlots) < C.opSlots
     if live#[i] != 0
@@ -76,9 +75,19 @@ pub mod Queue<C=cfg.standard, integer=false>(
       next#[index] = 0
     }
   } else {
-    next &= ~issued#[2*N..+N]
+    // Cancel the corresponding issue stage without losing the live
+    // queue row. A writeback stall freezes the other issue stages.
+    mut keep = issued
+    for j in 0..<2 {
+      if cancel#[j] != 0 {
+        keep#[j*N..+N] = 0
+      }
+    }
     const selectedMask:Unsigned(bits=N) = U1(issue) << index
-    issued = if flush != 0 { 0 } else { (issued#[0..+2*N] << N) | selectedMask }
+    if accept != 0 {
+      next &= ~keep#[2*N..+N]
+    }
+    issued = if flush != 0 { 0 } elif accept == 0 { keep } else { (keep#[0..+2*N] << N) | selectedMask }
   }
   mut held:Unsigned(bits=2*N) = 0
   for j in 0..<2 {
@@ -115,6 +124,7 @@ pub mod FpLane<C=cfg.standard, divider=false, integer=false, convert=false>(
   enabled:U1,
   enq:[2]Packet<C>,
   flush:U1,
+  forecast:spec.Fp<C>=(failed=0, m2=0, m4=0, tags2=0, tags4=0),
   frm:U3,
   head:u.Index<C>,
   late:Unsigned(bits=C.fpPregs),
@@ -124,6 +134,8 @@ pub mod FpLane<C=cfg.standard, divider=false, integer=false, convert=false>(
   values:[3]U64,
 ) -> (
   launched:U1@[],
+  predicted:U1@[],
+  revoked:U1@[],
   room:U2@[],
   used:Unsigned(bits=std.clog2(C.fpEntries + 1))@[],
   read:Job<C>@[],
@@ -140,8 +152,16 @@ pub mod FpLane<C=cfg.standard, divider=false, integer=false, convert=false>(
   reg pending:U3:[reset_pin=reset]   = 0
   reg remaining:U5:[reset_pin=reset] = 0
   reg slow:Completion<C>             = nil
-  const is1 = active#[0] & (u.squash<C>(cut, slot=s1.slot).kill ^ 1)
-  const is2 = active#[1] & (u.squash<C>(cut, slot=s2.slot).kill ^ 1)
+  // A load may supply any operand at M2. The fused addend can
+  // also issue at M4, one selection before its other operands.
+  reg first:Unsigned(bits=C.loads):[reset_pin=reset]  = 0
+  reg second:Unsigned(bits=C.loads):[reset_pin=reset] = 0
+  reg addend:Unsigned(bits=C.loads):[reset_pin=reset] = 0
+  const drop1 = spec.cancel<C.loads>(first=0, second=first, ld1=0, ld2=forecast.failed)
+  const drop2 = spec.cancel<C.loads>(first=0, second=second, ld1=0, ld2=forecast.failed)
+  revoked = drop1 | drop2
+  const is1 = active#[0] & (drop1 ^ 1) & (u.squash<C>(cut, slot=s1.slot).kill ^ 1)
+  const is2 = active#[1] & (drop2 ^ 1) & (u.squash<C>(cut, slot=s2.slot).kill ^ 1)
   mut valid = pending
   for j in 0..<3 {
     valid#[j] = pending#[j] & (u.squash<C>(cut, slot=stages[j].slot).kill ^ 1)
@@ -175,6 +195,8 @@ pub mod FpLane<C=cfg.standard, divider=false, integer=false, convert=false>(
     clock,
     reset,
     advance=accept,
+    abortDiv=drop1 & U1(one.slow),
+    undo=(((drop1 & U1(!one.slow)) << (one.delay + 3)) | (drop2 << (two.delay + 2)))#[0..+12],
     clear=flush,
     issue=book,
     slot,
@@ -187,6 +209,7 @@ pub mod FpLane<C=cfg.standard, divider=false, integer=false, convert=false>(
     block=table.block,
     blockDiv=table.blockDiv | U1(remaining != 0),
     busy,
+    cancel=drop1 | (drop2 << 1),
     clock,
     cut,
     enq,
@@ -201,6 +224,20 @@ pub mod FpLane<C=cfg.standard, divider=false, integer=false, convert=false>(
   const selected  = q.pick.op
   const issue     = q.pick.valid != 0
   const t         = timing.decode(inst=selected.inst)
+  mut use2:Unsigned(bits=C.loads) = 0
+  mut use4:Unsigned(bits=C.loads) = 0
+  for j in 0..<C.loads {
+    const tag2 = forecast.tags2#[j*C.fpBits..+C.fpBits]
+    const tag4 = forecast.tags4#[j*C.fpBits..+C.fpBits]
+    const hit  = selected.a == tag2 or (t.useB and selected.b == tag2) or (t.fused and selected.c == tag2)
+    use2#[j] = U1(!integer and issue and hit) & forecast.m2#[j]
+    use4#[j] = U1(!integer and issue and t.fused and selected.c == tag4) & forecast.m4#[j]
+  }
+  predicted = U1((use2 | use4) != 0)
+  // The load keeps moving even when the FP return port stalls.
+  first    = if flush != 0 { 0 } elif run { use2 } elif is1 != 0 { addend } else { 0 }
+  second   = if flush == 0 and run and is1 != 0 { addend } else { 0 }
+  addend   = if flush != 0 { 0 } else { use4 }
   book     = U1(issue and !t.slow)
   start    = U1(issue and t.slow)
   slot     = t.delay + 3
@@ -246,6 +283,8 @@ pub mod FpLane<C=cfg.standard, divider=false, integer=false, convert=false>(
     active    = 0
     pending   = 0
     remaining = 0
+  } elif !run {
+    active = (is2 << 1) | is1
   } elif run {
     active  = if integer { 0 } else { (is1 << 1) | U1(issue) }
     pending = mask

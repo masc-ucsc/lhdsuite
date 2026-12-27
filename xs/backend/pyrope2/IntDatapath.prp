@@ -1,10 +1,11 @@
+const spec       = import("LoadWake")
 const scoreboard = import("BusyTable")
-const pd      = import("../../frontend/pyrope2/PreDecode")
-const rq      = import("../../frontend/pyrope2/ResolveQueue")
-const order   = import("../../mem/pyrope2/Order")
-const cfg     = import("../../common/pyrope2/XSConfig")
-const u       = import("IntUop")
-const execute = import("IntExecute.IntExecute")
+const pd         = import("../../frontend/pyrope2/PreDecode")
+const rq         = import("../../frontend/pyrope2/ResolveQueue")
+const order      = import("../../mem/pyrope2/Order")
+const cfg        = import("../../common/pyrope2/XSConfig")
+const u          = import("IntUop")
+const execute    = import("IntExecute.IntExecute")
 
 const file = import("IntRegFile.IntRegFile")
 const port = import("IntRead.Port")
@@ -14,6 +15,7 @@ const port = import("IntRead.Port")
 // Writeback wins over allocation. Physical zero always reads as zero.
 pub mod IntDatapath<C=cfg.standard>(
   clock:Clock,
+  earlyInt:spec.Notice<C>=(slots=0, tags=0, valid=0),
   fire:Unsigned(bits=C.renameWidth),
   flush:U1,
   fpWrite:u.Result<C>=(cause=0, dst=0, next=0, redirect=0, slot=0, taken=0, trap=0, tval=0, valid=0, value=0),
@@ -29,14 +31,18 @@ pub mod IntDatapath<C=cfg.standard>(
   storeData:[C.storePipes]u.Operand<C>,
   vector:u.Operand<C>,
 ) -> (
+  addrCancel:Unsigned(bits=C.storePipes)@[],
   addrGrant:Unsigned(bits=C.storePipes)@[],
   block:Unsigned(bits=C.alus)@[],
   busy:Unsigned(bits=C.intPregs)@[],
   compare:U64@[],
+  dataCancel:Unsigned(bits=C.storePipes)@[],
   dataGrant:Unsigned(bits=C.storePipes)@[],
+  failed:Unsigned(bits=C.loads)@[],
   fpGrant:U1@[],
   fpRead:u.Result<C>@[],
   granted:Unsigned(bits=C.exus)@[],
+  loadCancel:Unsigned(bits=C.loads)@[],
   loadGrant:Unsigned(bits=C.loads)@[],
   loadValues:[C.loads]U64@[],
   orderedA:U64@[],
@@ -45,11 +51,17 @@ pub mod IntDatapath<C=cfg.standard>(
   pending:Unsigned(bits=C.intPregs)@[],
   reserve:Unsigned(bits=C.alus)@[],
   resolutions:[C.branches]rq.Resolve<C>@[],
+  revoke:Unsigned(bits=C.exus)@[],
   storeValues:[C.storePipes]order.Data@[],
+  tentative:Unsigned(bits=C.exus)@[],
   vectorReady:U1@[],
   vectorValue:U64@[],
   wb:[C.exus]u.Result<C>@[],
 ) {
+  const predicted = spec.Tracker<C>(clock, reset, flush, early=earlyInt, results=loads)
+  failed = predicted.failed
+  mut bases:[C.loads]U64              = 0
+  mut stores:[C.storePipes]order.Data = nil
   comptime const banks = C.intBanks
   wire address:Unsigned(bits=C.wbPorts*C.tagBits) = nil
   wire data:Unsigned(bits=C.wbPorts*64)           = nil
@@ -121,6 +133,13 @@ pub mod IntDatapath<C=cfg.standard>(
     } else {
       req[2] = none
     }
+    // A scheduled bypass needs no read port. A loser on the other
+    // operand retries both sources with the following cycle's routing.
+    for k in 0..<3 {
+      if spec.matchTag<C>(notice=predicted.select, tag=req[k].tag) != 0 {
+        req[k].valid = 0
+      }
+    }
     const a = port<C>(clock, reset, head, request=req, words=rf.words#[p*banks*64..+banks*64])
     rows#[p*banks*C.rowBits..+banks*C.rowBits] = a.read
     if i < C.alus {
@@ -139,16 +158,16 @@ pub mod IntDatapath<C=cfg.standard>(
       vectorOk    &= a.accepted#[source]
     }
     if ld {
-      loadValues[j%C.loads] = a.values[0]
+      bases[j%C.loads]      = a.values[0]
       loadGrant#[j%C.loads] = a.accepted#[0]
     }
     if even and j < C.storePipes {
       if second {
-        storeValues[j%C.storePipes].base = a.values[side]
-        addrGrant#[j%C.storePipes]       = a.accepted#[side]
+        stores[j%C.storePipes].base = a.values[side]
+        addrGrant#[j%C.storePipes]  = a.accepted#[side]
       } else {
-        storeValues[j%C.storePipes].data = a.values[side]
-        dataGrant#[j%C.storePipes]       = a.accepted#[side]
+        stores[j%C.storePipes].data = a.values[side]
+        dataGrant#[j%C.storePipes]  = a.accepted#[side]
       }
     }
     if !even and j < C.branches {
@@ -160,6 +179,50 @@ pub mod IntDatapath<C=cfg.standard>(
         left[k] = a.values[side]
       }
     }
+  }
+  // Address and data are separate issue paths. Retry only the read
+  // whose producer failed and preserve the other half of the store.
+  for j in 0..<C.loads {
+    const base = spec.Source<C>(
+      clock,
+      reset,
+      flush,
+      notice=predicted.select,
+      failed=predicted.failed,
+      loads,
+      tag=loadTags[j].tag,
+      take=loadTags[j].valid & loadGrant#[j],
+      prior=bases[j],
+    )
+    loadValues[j]  = base.value
+    loadCancel#[j] = base.kill
+  }
+  for j in 0..<C.storePipes {
+    const addr   = spec.Source<C>(
+      clock,
+      reset,
+      flush,
+      notice=predicted.select,
+      failed=predicted.failed,
+      loads,
+      tag=storeAddr[j].tag,
+      take=storeAddr[j].valid & addrGrant#[j],
+      prior=stores[j].base,
+    )
+    const dataIn = spec.Source<C>(
+      clock,
+      reset,
+      flush,
+      notice=predicted.select,
+      failed=predicted.failed,
+      loads,
+      tag=storeData[j].tag,
+      take=storeData[j].valid & dataGrant#[j],
+      prior=stores[j].data,
+    )
+    storeValues[j] = (base=addr.value, data=dataIn.value)
+    addrCancel#[j] = addr.kill
+    dataCancel#[j] = dataIn.kill
   }
   read     = rows
   orderedA = left[0]
@@ -175,17 +238,50 @@ pub mod IntDatapath<C=cfg.standard>(
   comptime const xPort = 2%C.alus
   const source = pipeOps[xPort]
   reg sent:U1:[reset_pin=reset] = 0
-  fpRead = (cause=0, dst=0, next=0, redirect=0, slot=source.slot, taken=0, trap=0, tval=0, valid=sent, value=left[xPort])
+  mut forwarded:[C.exus]U64         = 0
   mut capture:Unsigned(bits=C.exus) = 0
   for i in 0..<C.exus {
     comptime const multiply = i < C.alus and i + C.muls >= C.alus
     comptime const divider  = i == divPort
     reg valid:U1:[reset_pin=reset] = 0
-    const op    = pipeOps[i]
-    const a     = left[i]
-    const b     = right[i]
+    const op   = pipeOps[i]
+    const take = issue[i].valid & allow#[i]
+    const ra   = spec.Source<C>(
+      clock,
+      reset,
+      flush,
+      notice=predicted.select,
+      failed=predicted.failed,
+      loads,
+      tag=issue[i].op.a,
+      take,
+      prior=left[i],
+    )
+    const rb   = spec.Source<C>(
+      clock,
+      reset,
+      flush,
+      notice=predicted.select,
+      failed=predicted.failed,
+      loads,
+      tag=issue[i].op.b,
+      take,
+      prior=right[i],
+    )
+    tentative#[i] = ra.tentative | rb.tentative
+    revoke#[i]    = ra.kill | rb.kill
+    const a = ra.value
+    forwarded[i] = a
     const cross = op.unit == u.i2f
-    const ex    = execute<C=C, withDiv=divider, withMul=multiply>(clock, reset, flush, op=op, valid=valid & U1(!cross), a=a, b=b)
+    const ex    = execute<C=C, withDiv=divider, withMul=multiply>(
+      clock,
+      reset,
+      flush,
+      op=op,
+      valid=valid & U1(!cross) & (revoke#[i] ^ 1),
+      a=a,
+      b=rb.value,
+    )
     if flush != 0 {
       valid = 0
     } elif ex.block == 0 {
@@ -230,10 +326,23 @@ pub mod IntDatapath<C=cfg.standard>(
       pipeOps[i] = issue[i].op
     }
   }
+  fpRead  = (
+    cause=0,
+    dst=0,
+    next=0,
+    redirect=0,
+    slot=source.slot,
+    taken=0,
+    trap=0,
+    tval=0,
+    valid=sent & (revoke#[xPort] ^ 1),
+    value=forwarded[xPort],
+  )
   sent    = capture#[xPort] & U1(issue[xPort].op.unit == u.i2f)
-  pending = waiting
+  pending = waiting | predicted.pending
   for i in 0..<C.loads {
-    done[C.alus + i] = loads[i]
+    done[C.alus + i]       = loads[i]
+    done[C.alus + i].valid = loads[i].valid & (predicted.failed#[i] ^ 1)
   }
   if serial.valid != 0 and serial.dst != 0 and serial.trap == 0 {
     done[0] = serial
@@ -268,8 +377,14 @@ pub mod IntDatapath<C=cfg.standard>(
       allocated#[dst] = 1
     }
   }
-  const remaining = waiting & (wake ^ ((1 << C.intPregs) - 1))
-  busy    = remaining
-  const next = scoreboard.update<C>(allocate=allocated >> 1, cancel=0, current=waiting >> 1, wake=0, write=wake >> 1)
+  const remaining = (waiting | predicted.restore) & (wake ^ ((1 << C.intPregs) - 1))
+  busy = remaining
+  const next = scoreboard.update<C>(
+    allocate=allocated >> 1,
+    cancel=predicted.restore >> 1,
+    current=waiting >> 1,
+    wake=predicted.announce >> 1,
+    write=wake >> 1,
+  )
   waiting = if flush != 0 { 0 } else { next << 1 }
 }

@@ -1,3 +1,5 @@
+const dtlb        = import("../../cache/pyrope2/LoadTranslation")
+const spec        = import("LoadWake")
 const rq          = import("../../frontend/pyrope2/ResolveQueue")
 const floats      = import("FpBackend.FpBackend")
 const delayed     = import("RedirectWriteback.RedirectWriteback")
@@ -27,17 +29,20 @@ pub mod IntBackend<C=cfg.standard>(
   inst:[C.renameWidth]u.Inst,
   irq:U64=0,
   mapped:U1=0,
+  probeLoads:U1=0,
   release:[2]line.Query,
   reply:[C.loads]line.Reply,
   reset:Reset,
   serial:u.Result<C>,
   sharedBeat:U1,
+  translation:dtlb.Reply<C>=(busy=0, cause=0, miss=0, physical=0),
   valid:Unsigned(bits=C.renameWidth),
   wake:[C.l2Banks + 1]line.Query,
 ) -> (
   resolutions:[C.branches]rq.Resolve<C>@[],
   fpDirty:U1@[],
   fpFlags:U5@[],
+  probes:dtlb.Probe<C>@[],
   sample:[C.loads]line.Read@[],
   ahead:u.Issue<C>@[],
   vectorBase:U64@[],
@@ -81,6 +86,7 @@ pub mod IntBackend<C=cfg.standard>(
   wire ldTags:[C.loads]u.Operand<C>      = nil
   wire stAddr:[C.storePipes]u.Operand<C> = nil
   wire stData:[C.storePipes]u.Operand<C> = nil
+  wire earlyInt:spec.Notice<C>           = nil
   wire loadResults:[C.loads]u.Result<C>  = nil
   wire recover:U1                        = nil
   wire probe:u.Index<C>                  = nil
@@ -105,12 +111,18 @@ pub mod IntBackend<C=cfg.standard>(
     loadTags=ldTags,
     storeAddr=stAddr,
     storeData=stData,
+    earlyInt,
     loads=loadResults,
   )
   wire fpLoads:Unsigned(bits=C.loads)       = nil
   wire storeRead:[C.storePipes]u.Operand<C> = nil
   wire cut:u.Cut<C>                         = nil
+  wire fpData:Unsigned(bits=C.storePipes)   = nil
+  wire earlyFp:Unsigned(bits=C.loads)       = nil
   const flt = floats<C>(
+    earlyFp,
+    earlySlots=earlyInt.slots,
+    floating=fpData,
     cut,
     loads=loadResults,
     loadValid=fpLoads,
@@ -138,7 +150,6 @@ pub mod IntBackend<C=cfg.standard>(
   // FP CSR accesses need completed arithmetic, not a store buffer fence.
   const needsDrain = !st and !vec and !u.fpCsr(x=ring.ordered.op.inst.x)
   const canOrder   = drained != 0 or !needsDrain
-  wire fpData:Unsigned(bits=C.storePipes) = nil
   mut granted:Unsigned(bits=C.storePipes) = 0
   mut storeValues                         = dp.storeValues
   for i in 0..<C.storePipes {
@@ -156,6 +167,8 @@ pub mod IntBackend<C=cfg.standard>(
     ops,
     fire,
     busy=dp.busy,
+    addrCancel=dp.addrCancel,
+    dataCancel=dp.dataCancel | flt.storeCancel,
     addrGrant=dp.addrGrant,
     dataGrant=granted,
     values=storeValues,
@@ -172,6 +185,9 @@ pub mod IntBackend<C=cfg.standard>(
   reg decode:[C.decodeWidth]Unsigned(bits=std.clog2(C.waitTableSize)) = nil
   wire enable:Unsigned(bits=C.decodeWidth) = nil
   const lq = loads<C>(
+    probeLoads,
+    translation,
+    storeDone=U1(st and ring.ordered.valid != 0 and serial.valid != 0 and serial.trap == 0),
     cut,
     fpEnabled=enabled,
     sharedBeat,
@@ -185,6 +201,7 @@ pub mod IntBackend<C=cfg.standard>(
     ops,
     fire,
     busy=dp.busy,
+    revoke=dp.loadCancel,
     grant=dp.loadGrant,
     values=dp.loadValues,
     head=ring.head,
@@ -202,7 +219,7 @@ pub mod IntBackend<C=cfg.standard>(
     rarFull=rar.full,
     rarSpace=rar.space,
     resolving=raw.resolving,
-    barrierDone=U1(!st and ring.ordered.valid != 0 and ring.arch[0].valid != 0),
+    barrierDone=U1(!st and ring.ordered.op.unit == u.ordered and ring.ordered.valid != 0 and ring.arch[0].valid != 0),
   )
   ahead      = (op=ring.ahead.op, valid=ring.ahead.valid & dp.vectorReady & (dp.pending#[ring.ahead.op.a] ^ 1))
   vectorBase = dp.vectorValue
@@ -222,15 +239,31 @@ pub mod IntBackend<C=cfg.standard>(
   }
   stData      = intStores
   fpLoads     = lq.fpWrite
+  probes      = lq.probes
+  earlyFp     = lq.earlyFp
+  earlyInt    = lq.earlyInt
   loadResults = lq.wb
   reads       = lq.reads
-  memory      = (
+  mut tries:U1 = 0
+  for i in 0..<C.exus {
+    tries |= grant[i].valid & dp.granted#[i] & dp.tentative#[i]
+  }
+  memory = (
+    addrCancel=U1(dp.addrCancel != 0),
+    baseCancel=U1(dp.loadCancel != 0),
     blocked=lq.blocked,
+    canceled=U1(dp.revoke != 0),
+    dataCancel=U1(dp.dataCancel != 0),
     forwarded=lq.forwarded,
+    fpCanceled=flt.revoked,
+    fpPredicted=flt.predicted,
     issued=lq.issued,
+    predicted=tries,
+    rejected=U1(dp.failed != 0),
     replay=ring.retry,
     retry=lq.again,
     speculative=lq.speculative,
+    tlbRetry=lq.tlbRetry,
     violation=raw.violation | rar.violation,
   )
   mut complete:[C.completions]u.Result<C> = nil
@@ -291,6 +324,8 @@ pub mod IntBackend<C=cfg.standard>(
     ops,
     fire,
     busy=dp.busy,
+    tentative=dp.tentative,
+    revoke=dp.revoke,
     granted=dp.granted,
     block=dp.block,
     reserve=dp.reserve,
@@ -340,7 +375,7 @@ pub mod IntBackend<C=cfg.standard>(
     retired=ring.count,
     redirect=ring.flush & (ring.retry ^ 1) & (ring.trap ^ 1),
     valid=take,
-    mapped,
+    mapped=mapped & (probeLoads ^ 1),
     arch=ring.arch,
     tail=(ring.tail + count)%C.opSlots,
     flush=ring.flush,

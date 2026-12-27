@@ -14,16 +14,22 @@ pub mod IntIssueQueue<C=cfg.standard, N=18>(
   grant:U2,
   reserve:U1,
   reset:Reset,
+  revoke:U2=0,
+  tentative:U2=0,
 ) -> (issue:[2]u.Issue<C>@[], capacity:U2@[], controls:Unsigned(bits=std.clog2(N + 1))@[], occupancy:Unsigned(bits=std.clog2(N + 1))@[]) {
   reg entries:[N]u.Op<C>                       = nil
   reg valid:Unsigned(bits=N):[reset_pin=reset] = 0
+  // Reserve a tentative winner through the load response. On cancel
+  // keep its age and operands. Other entries may compete in the meantime.
+  reg held:Unsigned(bits=2*N):[reset_pin=reset] = 0
+  const selected = held#[0..+N] | held#[N..+N]
   mut used:Unsigned(bits=std.clog2(N + 1))     = 0
   mut branches:Unsigned(bits=std.clog2(N + 1)) = 0
   mut exec:Unsigned(bits=N)                    = 0
   mut br:Unsigned(bits=N)                      = 0
   for i in 0..<N {
     const e     = entries[i]
-    const ready = valid#[i] != 0 and u.squash<C>(cut, slot=e.slot).kill == 0 and busy#[e.a] == 0 and busy#[e.b] == 0
+    const ready = valid#[i] != 0 and selected#[i] == 0 and u.squash<C>(cut, slot=e.slot).kill == 0 and busy#[e.a] == 0 and busy#[e.b] == 0
     // BJU has no integer write port. Link-producing jumps use the
     // integer result path, retaining their control-flow metadata.
     const control = e.unit == u.branch and e.dst == 0
@@ -73,6 +79,16 @@ pub mod IntIssueQueue<C=cfg.standard, N=18>(
       entries[target] = enq[p].op
     }
   }
-  const pop = (if grant#[0] != 0 { picked.oldest[0] } else { 0 }) | (if grant#[1] != 0 and !link { picked.oldest[1] } else { 0 })
-  valid = if flush != 0 { 0 } else { (valid ^ pop) | place[0] | place[1] }
+  mut pop:Unsigned(bits=N) = 0
+  for p in 0..<2 {
+    const send = issue[p].valid & grant#[p]
+    if revoke#[p] == 0 {
+      pop |= held#[p*N..+N]
+    }
+    if send != 0 and tentative#[p] == 0 {
+      pop |= picked.oldest[p]
+    }
+    held#[p*N..+N] = if send != 0 and tentative#[p] != 0 { picked.oldest[p] } else { 0 }
+  }
+  valid = if flush != 0 { 0 } else { (valid & ~pop) | place[0] | place[1] }
 }
