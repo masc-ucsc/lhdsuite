@@ -326,7 +326,74 @@ def fence(name, rtl):
 CASES["Fence"] = fence
 
 
+def miss_demands(name, rtl):
+    """Compare four demand lanes with two entries and four possible line keys.
+
+    Extract the generated leader, allocation rank and ready equations.
+    Replace only the owner CAM and free count with a two-entry set model.
+    One alias, no cancellation, PF, AMO or speculative reservations. Every
+    existing owner permits load merging. Grants release on the next edge.
+    """
+    from connected_lec import wires
+
+    src = (rtl / "MissQueue.sv").read_text()
+    ref = """reg [3:0] live;
+    wire [4:0] _ps_stage_4_15_T = 5'd2 - live[0] - live[1] - live[2] - live[3];
+    wire _io_queryMQ_0_ready_T_1 = |_ps_stage_4_15_T;
+    wire mainpipeIsPrefetch = 0;
+    wire [3:0] _GEN_68 = 15;
+    """
+    for i in range(4):
+        ref += f"""
+    wire [1:0] key{i} = keys[{2*i+1}:{2*i}];
+    wire [47:0] io_queryMQ_{i}_req_bits_addr = {{40'b0,key{i},6'b0}};
+    wire io_queryMQ_{i}_req_valid = send[{i}];
+    wire notCancel_{i} = 1;
+    wire targetAcceptsLoad_{i} = 1;
+    wire can_merge_vec_{i} = live[key{i}];
+    wire can_allocate_vec_{i} = ~can_merge_vec_{i};
+    wire reserved_for_req_{i} = 0;
+"""
+        for j in range(i):
+            ref += wires(src, f"blockMatch_{i}_{j}") + "\n"
+            ref += f"wire sameCycleMerge_{i}_{j} = blockMatch_{i}_{j};\n"
+    ref += """wire _can_allocate_vec_0_T_50 = can_merge_vec_0;
+    wire demand_valid_0 = send[0];
+"""
+    ref += wires(src, """_leaderIdx_T_10 _leaderIdx_T_13 leader_1 _leaderIdx_T_18 _leaderIdx_T_19
+        leader_2 isLeader_2 isLeader_3 demandAllocCandidates_0 _GEN_61 _GEN_62 _GEN_63
+        alloc_order_2 _alloc_order_rank_T_9 _allocValid_1_T mergeValid_1 allocValid_1
+        _allocValid_2_T mergeValid_2 allocValid_2 _allocValid_3_T mergeValid_3 allocValid_3
+        leaderAccepted_0 leaderAccepted_1 leaderAccepted_2 io_queryMQ_0_ready_0
+        io_queryMQ_1_ready_0 _GEN_65 _GEN_66 io_queryMQ_2_ready_0 _GEN_67 io_queryMQ_3_ready_0""")
+    ref += """
+    assign result = {io_queryMQ_3_ready_0,io_queryMQ_2_ready_0,io_queryMQ_1_ready_0,io_queryMQ_0_ready_0};
+    always @(posedge clock) begin
+      if (reset) live <= 0;
+      else begin
+        if (result[0]) live[key0] <= 1;
+        if (result[1]) live[key1] <= 1;
+        if (result[2]) live[key2] <= 1;
+        if (result[3]) live[key3] <= 1;
+        if (fill && live[lineId]) live[lineId] <= 0;
+      end
+    end"""
+    body = """  mut miss:[4]line.Query = nil
+  for i in 0..<4 {
+    miss[i] = (key=keys#[2*i..+2], valid=send#[i])
+  }
+  const q = file<N=2,P=4,delay=2,ports=2>(clock,reset,miss,hint=line.idle,grant=(key=lineId,valid=fill))
+  result = q.handled"""
+    return {"keys": 8, "send": 4, "lineId": 2, "fill": 1}, 4, 4, ref, body
+
+
+CASES["MissDemand4x2"] = miss_demands
+
+
+
 def run(args, name):
+    if CASES[name] is miss_demands:
+        return mmu_lec.run(args, name, CASES, {"file": "cache/pyrope2/MissFile.MissFile", "line": "cache/pyrope2/Line"}, cut=True)
     if CASES[name] is fence:
         return mmu_lec.run(args, name, CASES, {"barrier": "backend/pyrope2/Fence"})
     if CASES[name] is store_sector:

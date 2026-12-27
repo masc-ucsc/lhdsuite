@@ -6,6 +6,56 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Speculative store data, cache conflicts and replay, December 27
+
+Hardware `0108f6af` uses LiveHD `ae120c54f`.
+[Cycle comparisons](sim2/ipc/README.md) cover 18 images against stock
+XiangShan. All signatures and expanded PC streams agree through the
+first breakpoint. Timing still differs.
+
+* [VecRename](backend/pyrope2/VecRename.prp) supplies physical source
+  tags and readiness for the oldest waiting unit-stride vector store.
+  [Vector](backend/pyrope2/Vector.prp) collects two independent 16-byte
+  sectors per cycle and kills speculative ownership on recovery.
+  [StoreTransfer](mem/pyrope2/StoreTransfer.prp) can retire a complete
+  group at the ROB head, drain two sectors at a time across redirects
+  and forward the remaining bytes to younger loads. This path requires
+  full, unmasked, naturally grouped stores of four or eight sectors,
+  matching EEW and SEW, two store pipes and a 32-byte aligned range
+  in unprotected bare memory. Address execution remains ordered.
+  Other cases retain the restartable path.
+* [DCache](cache/pyrope2/DCache.prp) keeps tag lookup active on data
+  bank contention. [MissFile](cache/pyrope2/MissFile.prp) allocates
+  distinct demand lines concurrently and merges same-cycle followers.
+  Acquires still arbitrate per channel. [L2Slice](cache/pyrope2/L2Slice.prp)
+  holds conflicting hints by MSHR and reserves the hint port for the
+  configured number of data beats. This does not reproduce all of the
+  stock hint queue or speculative reservation behavior.
+* [LoadQueue](mem/pyrope2/LoadQueue.prp) sends a fast retry straight
+  from S3 to S0 with its saved address, gives a split tail precedence
+  and reschedules displaced reads. Repeated rejections enter replay.
+  A queued replay wins over ordinary ready loads on its port.
+* [IntRob](backend/pyrope2/IntRob.prp) can publish ready vector results
+  and accept a following scalar store in one row. A known fetch or
+  writeback fault limits retirement to one physical entry and also
+  constrains store selection. Full stock precommit, vector grouping
+  and replay recovery timing remain open.
+
+LiveHD and Verilator agreed on 58,831 sampled edges and 312 retired
+instructions across seven images of the Pyrope core. The regression
+suite passed 263 boot tests across nine profiles, four privileged
+comparisons, 184 block tests and 45 trace-analysis tests.
+
+The [59 component checks](sim2/reference/issuereplay-lec.csv) returned 31 full proofs, 25 bounded proofs and
+3 inconclusive timeouts with no refutations. The inconclusive cases
+were `swap/LoadQueueReplay`, `reduced_lec/rar` and `connected_lec/replay`. The new four-cycle
+`MissDemand4x2` check compares four demand lanes with generated
+MissQueue leader, rank and acceptance equations. A two-entry set
+models ownership of four possible lines. The check assumes one
+alias, mergeable owners and no cancellations, prefetches, atomics
+or speculative reservations. Integrated queues and whole-core
+equivalence remain unproven.
+
 ## Store transfers, fences and mixed vector groups, December 26
 
 Hardware `ee7a6c8a` uses LiveHD `ae120c54f`. The

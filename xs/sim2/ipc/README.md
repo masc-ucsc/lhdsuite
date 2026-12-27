@@ -2,6 +2,55 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Speculative vector-store data, concurrent misses and replay, December 27
+
+The [18-image comparison](issuereplay-summary.csv) uses hardware
+`0108f6af` and the same stock traces as [the prior run](transfer-summary.csv).
+Every binary was checked byte for byte. Expanded retirement PCs and
+guest signatures agree through the first breakpoint. [Prefix timing](issuereplay-prefix.csv)
+counts exact matches over at most 128 instructions from each image.
+Cycle zero is first decode. Spans include both endpoint retirements.
+Across 1,658 retired instructions, the 18 prefixes cover 1,018.
+Exact retirement matches increased from 427 to 449. Exact observed
+execution matches changed from 392 to 391. Some operations have no
+paired execution probe. The sum of absolute span differences fell
+from 192 to 141 cycles, with 75 cycles of improvement on conflict alone.
+`port_dmiss` counts cycles with a demand allocation. Several lines
+can now allocate on one cycle.
+
+* [vgroup](issuereplay-vgroup.execute.csv) spans 81 cycles on both cores.
+  The final VSE retires at cycle 89 on both, previously 92 on Pyrope.
+  [Committed pairs](issuereplay-vgroup.transfers.csv) reach the store
+  buffer at cycles 97, 99, 100 and 101. Only 11 of 19 retirement cycles
+  match. Stock groups instructions 7–12 at 69. Pyrope retires 7 at 66
+  and 8–12 at 67.
+* [Conflict](issuereplay-conflict.execute.csv) spans 1,018 and 1,031 cycles,
+  previously 930 on Pyrope. Both cores report 40 accepted load misses on this
+  dependent chain. Pyrope also allocates for the final store.
+  For [line 0x8000a400](issuereplay-conflict.sq.csv),
+  attempts at cycles 308 and 311 lead to a miss at 316 and a hit at 324
+  on both cores. The physical lanes differ. The first observed stock
+  attempt has no recorded S3 cause.
+* [SpecChain](issuereplay-specChain.sq.csv) allocates all eight initial
+  misses in four cycles. Stock starts at 45 and Pyrope at 43. The first
+  two lines return together at 53 on stock. At 51 Pyrope serves one
+  and retries the other. The span remains 87 versus 102 cycles.
+* [Replay128](issuereplay-replay128.execute.csv) regressed from 274 to
+  252 cycles against 299 on stock. The first retirement difference is
+  instruction 7 at 61 and 63. [Load attempts](issuereplay-replay128.sq.csv)
+  show the initial split at 0x8000057c and 0x80000580 at 36 and 37
+  on both. [Repeated decodes](issuereplay-replay128.attempts.csv)
+  start at instruction 46. Stock decodes instruction 65 at 23, 126
+  and 157, then instruction 103 at 27, 130, 161, 198 and 216. Pyrope
+  decodes them once at 23 and 27. These repeated visits account for
+  the late stock dispatches. The redirect causes still need tracing.
+
+The new `.attempts.csv` records PCs with more decode handshakes than
+matched retirements through their last matched decode. Multiple loop
+iterations are counted independently. An unmatched handshake alone
+does not identify a memory-order violation. The [stage tracker](pipeline_trace.py)
+keeps the final matching path for the normal pipeline comparison.
+
 ## Store transfers and mixed LMUL dispatch, December 26
 
 The [span table](transfer-summary.csv) compares hardware `ee7a6c8a`
