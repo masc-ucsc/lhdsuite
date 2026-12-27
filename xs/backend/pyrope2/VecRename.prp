@@ -51,6 +51,7 @@ pub mod VecRename<C=cfg.standard>(
   reset:Reset,
   retire:U1,
   start:U1,
+  truncate:U1=0,
   vectors:Batch<C>,
 ) -> (
   arch:[32]Tag<C>@[],
@@ -116,6 +117,24 @@ pub mod VecRename<C=cfg.standard>(
     arch[i] = committed[i] ^ i
     rat[i]  = speculative[i] ^ i
   }
+  // The instruction ring and destination ring have different wraps.
+  // A VSET owns no parts, while an LMUL group can be partially renamed.
+  mut rows:Unsigned(bits=n)                = 0
+  mut kept:Unsigned(bits=std.clog2(n + 1)) = 0
+  mut hasSetup:U1                          = 0
+  mut restored                             = kind
+  for i in 0..<n {
+    const row = (head + i)%n
+    if i < used and u.squash<C>(cut, slot=slots[row]).kill == 0 {
+      rows#[row] = 1
+      kept       += 1
+      if i < renamed and widths[row] == 0 {
+        hasSetup = 1
+        restored = inst[row]#[20..+8]
+      }
+    }
+  }
+  const retain = if truncate != 0 { rows } else { ((1 << n) - 1)#[0..<n] }
   // Dispatch, issue selection and register read precede EX0. Forward
   // to dependents at EX1, then cross the writeback and ROB registers.
   // Age masks travel with the queue rows, never with a rotating head.
@@ -127,7 +146,7 @@ pub mod VecRename<C=cfg.standard>(
   for i in 0..<C.vecReadStages {
     reg recent:Unsigned(bits=n):[reset_pin=reset] = 0
     const prior = recent
-    recent   = if flush != 0 { 0 } else { entering }
+    recent   = if flush != 0 { 0 } else { entering & retain }
     reading  |= prior
     entering = prior
   }
@@ -137,13 +156,13 @@ pub mod VecRename<C=cfg.standard>(
   reg crossing:Unsigned(bits=n):[reset_pin=reset]   = 0
   const setupPending = reading | arithmetic
   const recentSetup  = crossing
-  crossing   = if flush != 0 { 0 } else { arithmetic }
-  arithmetic = if flush != 0 { 0 } else { entering }
+  crossing   = if flush != 0 { 0 } else { arithmetic & retain }
+  arithmetic = if flush != 0 { 0 } else { entering & retain }
   mut leaving = completed
   for i in 0..<C.vecWriteStages {
     reg stageMask:Unsigned(bits=n):[reset_pin=reset] = 0
     const prior = stageMask
-    stageMask = if flush != 0 { 0 } else { leaving }
+    stageMask = if flush != 0 { 0 } else { leaving & retain }
     writing   |= prior
     leaving   = prior
   }
@@ -296,7 +315,8 @@ pub mod VecRename<C=cfg.standard>(
   }
   const requested = instruction#[20..+8]
   const limit     = vt.maximum<C>(kind=requested).vlmax
-  const speculate = renamed != 0
+  const speculate = truncate == 0
+    and renamed != 0
     and renamed < used
     and start == 0
     and partial == 0
@@ -317,7 +337,8 @@ pub mod VecRename<C=cfg.standard>(
     const dst    = free[which] ^ (32 + which)
     const move   = x#[26..+6] == 23 and x#[25] != 0
     const bank   = if move { 0 } elif shift != 0 { rank[flexible%w]%w } else { (turn + 1)%w }
-    if added == i
+    if truncate == 0
+      and added == i
       and (shift == 0 or laneBase + i < C.renameWidth)
       and accepted[bank] < 2
       and accepted[bank] + retained[bank] < depth
@@ -354,7 +375,7 @@ pub mod VecRename<C=cfg.standard>(
   ahead = if flush != 0 or (serial != 0 and handled == 0) { 0 } else { ahead | U1(speculate) }
   // The first group after a VSET shares its rename packet. A long
   // run of VFEX0 moves can take several grants to finish that packet.
-  if flush != 0 {
+  if flush != 0 or truncate != 0 {
     laneBase = 0
   } elif serial != 0 and handled == 0 {
     laneBase = (origins[head%n] + 1)%C.renameWidth
@@ -392,18 +413,28 @@ pub mod VecRename<C=cfg.standard>(
       pushed         += 1
     }
   }
-  wakeDelay = if flush != 0 { 0 } else { delay }
-  queued    = if flush != 0 { 0 } else { queueAge }
+  wakeDelay = if flush != 0 or (truncate != 0 and kept == 0) { 0 } else { delay }
+  queued    = if flush != 0 or (truncate != 0 and kept == 0) { 0 } else { queueAge }
   inserted  = enqueued
   completed = executed
   // Return each predecessor tag in order, including any destination
   // overwritten again in this batch. A partial group stays speculative.
 
-  mut surviving = arch
+  mut surviving                   = arch
+  mut keptParts:Unsigned(bits=qb) = 0
+  if truncate != 0 {
+    rat    = arch
+    ahead  = hasSetup
+    latest = restored
+  }
   for i in 0..<q {
     const id    = (front + i)%q
     const vd    = (inst[parent[id]%n]#[7..+5] + parts[id])%32
     const which = (base + i)%m
+    if truncate != 0 and i < allocated and rows#[parent[id]%n] != 0 {
+      rat[vd]   = tags[id].dst
+      keptParts += 1
+    }
     if i < released {
       free[which]   = tags[id].prior ^ (32 + which)#[0..<C.vfBits]
       surviving[vd] = tags[id].dst
@@ -412,16 +443,16 @@ pub mod VecRename<C=cfg.standard>(
   base  = (base + released)%m
   front = if flush != 0 { 0 } else { (front + released)%q }
   const remaining = (allocated + added - released)#[0..<qb]
-  allocated = if flush != 0 { 0 } else { remaining }
+  allocated = if flush != 0 { 0 } elif truncate != 0 { keptParts } else { remaining }
   for i in 0..<32 {
     committed[i]   = surviving[i] ^ i
     speculative[i] = (if flush != 0 { surviving[i] } else { rat[i] }) ^ i
   }
   head = if flush != 0 { 0 } else { (head + pop)%n }
-  used = if flush != 0 { 0 } else { (used + pushed - pop)#[0..<std.clog2(n + 1)] }
+  used = if flush != 0 { 0 } elif truncate != 0 { kept } else { (used + pushed - pop)#[0..<std.clog2(n + 1)] }
   const newly = (partial + added) >> shift
-  partial = if flush != 0 { 0 } else { ((partial + added) & low)#[0..+3] }
-  renamed = if flush != 0 { 0 } else { (renamed + newly + U1(speculate) - publish)#[0..<std.clog2(n + 1)] }
+  partial = if flush != 0 or (truncate != 0 and kept <= renamed) { 0 } else { ((partial + added) & low)#[0..+3] }
+  renamed = if flush != 0 { 0 } elif truncate != 0 and kept < renamed { kept } else { (renamed + newly + U1(speculate) - publish)#[0..<std.clog2(n + 1)] }
   waiting = if flush != 0 { 0 } else { pending }
   busy    = if flush != 0 { 0 } else { blocked }
 }

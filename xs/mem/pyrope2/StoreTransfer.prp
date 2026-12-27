@@ -1,3 +1,4 @@
+const order   = import("Order")
 const cfg     = import("../../common/pyrope2/XSConfig")
 const line    = import("../../cache/pyrope2/Line")
 const lsu     = import("ScalarAccess")
@@ -10,6 +11,7 @@ type Sector = (key:U60, mask:U16, bits:U128)
 // with the last sector, paired stores return one credit each.
 pub mod StoreTransfer<C=cfg.standard, words=512>(
   clock:Clock,
+  companions:order.Batch<C>=(count=0, rows=0),
   enable:U1,
   fault:U1,
   flush:U1,
@@ -25,6 +27,7 @@ pub mod StoreTransfer<C=cfg.standard, words=512>(
   valid:U1,
 ) -> (
   accept:line.Reply@[],
+  capacity:Unsigned(bits=std.clog2(C.storeQueue + 1))@[],
   address:U64@[],
   bypass:[C.loads]U64@[],
   empty:U1@[],
@@ -78,6 +81,7 @@ pub mod StoreTransfer<C=cfg.standard, words=512>(
   for i in 0..<n {
     adjacent#[i] = U1(rows[i].key#[2..+58] == rows[(i + 1)%n].key#[2..+58])
   }
+  const extras = if scalar != 0 and !pair { companions.count } else { 0 }
   const window = release<N=n, W=C.commitWidth>(
     clock,
     reset,
@@ -86,15 +90,17 @@ pub mod StoreTransfer<C=cfg.standard, words=512>(
     split=0,
     adjacent,
     ready,
+    additional=if take != 0 { extras } else { 0 },
     retire=take,
     paired=take & U1(pair),
     tailBusy=0,
   )
   // Reserve both lanes before acknowledging the ROB. Its second lane
   // depends on that acknowledgement and cannot participate in ready.
-  accept = (bad=bad, data=0, ready=U1(!draining) & valid & enable & U1(bad != 0 or window.retained <= n - 2))
-  take   = if draining { enable & U1(window.retained <= n - 2) } else { accept.ready & (bad ^ 1) }
-  empty  = U1(!draining and window.retained == 0)
+  accept   = (bad=bad, data=0, ready=U1(!draining) & valid & enable & U1(bad != 0 or window.retained <= n - 2))
+  take     = if draining { enable & U1(window.retained <= n - 2) } else { accept.ready & (bad ^ 1) }
+  capacity = (n - window.retained)#[0..+std.clog2(n + 1)]
+  empty    = U1(!draining and window.retained == 0)
   const index = (first + window.released)%n
   const other = (index + 1)%n
   const a     = rows[index]
@@ -156,7 +162,14 @@ pub mod StoreTransfer<C=cfg.standard, words=512>(
         owners#[successor] = scalar
       }
     }
-    write = (write + 1 + U1(pair))%n
+    for j in 0..<(C.commitWidth - 1) {
+      if j < extras {
+        const which = (write + j + 1)%n
+        rows[which]    = order.unpack(row=companions.rows#[204*j..+204]).store
+        owners#[which] = 1
+      }
+    }
+    write = (write + 1 + U1(pair) + extras)%n
   }
   owns = if flush != 0 { 0 } else { owners }
 }

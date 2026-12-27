@@ -20,6 +20,7 @@ type Entry<C> = (slot:u.Index<C>, tag:U16)
 // an extra cycle. Bypass the current and previous full line on enqueue.
 pub mod LoadQueueRAR<C=cfg.standard>(
   clock:Clock,
+  cut:u.Cut<C>=(head=0, slot=0, valid=0),
   flush:U1,
   head:u.Index<C>,
   loads:[C.loads]order.Match<C>,
@@ -27,6 +28,7 @@ pub mod LoadQueueRAR<C=cfg.standard>(
   query:Unsigned(bits=C.loads),
   release:[2]line.Query,
   reset:Reset,
+  truncate:U1=0,
 ) -> (full:U1@[], nuke:Unsigned(bits=C.loads)@[], poison:Unsigned(bits=C.opSlots)@[], space:Unsigned(bits=C.loads)@[], violation:U1@[]) {
   comptime const n = C.rarEntries
   cassert(n >= 2*C.loads)
@@ -71,6 +73,7 @@ pub mod LoadQueueRAR<C=cfg.standard>(
   const free = alloc<N=n, W=C.loads>(clock, reset, live, request=need)
   space = free.ready
   mut occupied:Unsigned(bits=std.clog2(n + 1)) = 0
+  const retained = order.prefix<C>(cut).mask
   for i in 0..<n {
     // All CAM cells compare in parallel, each with its own write enable.
     reg entry:Entry<C> = nil
@@ -99,13 +102,16 @@ pub mod LoadQueueRAR<C=cfg.standard>(
         }
       }
     }
+    if truncate != 0 {
+      next#[i] &= retained#[entry.slot]
+    }
     // Decode once per entry even if multiple ports match.
     bad |= if violated != 0 { (1 << slot)#[0..<C.opSlots] } else { 0 }
   }
   // Reserve room for both halves of a split access before waking retries.
   full     = U1(occupied + 2*C.loads > n)
   live     = if flush != 0 { 0 } else { next }
-  failed   = if flush != 0 { 0 } else { bad }
+  failed   = if flush != 0 { 0 } elif truncate != 0 { bad & retained } else { bad }
   response = if flush != 0 { 0 } else { hit }
   pending  = if flush != 0 { 0 } else { mark }
   released = stale

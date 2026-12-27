@@ -108,10 +108,10 @@ pub mod IntScheduler<C=cfg.standard>(
   mut selected:[2*banks]Unsigned(bits=std.clog2(w + 1)) = 0
   mut left                                              = pending
   for j in 0..<w {
-    const unit = batch[j].unit
+    const unit = if batch[j].unit >= u.luiAdd { u.alu } else { batch[j].unit }
     // AUIPC uses the link unit on ALU0. Eliminated moves never
     // enter the per-function prefix counts (CtrlBlock.renameIn).
-    const link = unit == u.alu and batch[j].inst.x#[0..+7] == 0x17
+    const link = batch[j].unit == u.alu and batch[j].inst.x#[0..+7] == 0x17
     mut target:Unsigned(bits=std.clog2(banks + 1)) = banks
     for i in 0..<banks {
       const supports = (link and i == 0)
@@ -129,7 +129,9 @@ pub mod IntScheduler<C=cfg.standard>(
       branches   += U1(unit == u.branch)
       products   += U1(unit == u.multiply)
     }
-    if pending#[j] != 0 and target != banks {
+    if u.squash<C>(cut, slot=batch[j].slot).kill != 0 {
+      left#[j] = 0
+    } elif pending#[j] != 0 and target != banks {
       left#[j] = 0
       for i in 0..<banks {
         if target == i {
@@ -152,13 +154,19 @@ pub mod IntScheduler<C=cfg.standard>(
   accept = U1(left == 0)
   mut next:Unsigned(bits=w) = 0
   for j in 0..<w {
-    next#[j] = fire#[j] & U1(!u.move(inst=ops[j].inst)) & U1(ops[j].unit < u.ordered or ops[j].unit == u.i2f)
+    next#[j] = fire#[j] & U1(!u.move(inst=ops[j].inst)) & U1(ops[j].unit < u.ordered or ops[j].unit == u.i2f or ops[j].unit >= u.luiAdd)
   }
   if flush != 0 {
     pending = 0
   } elif left == 0 {
     pending = next
-    batch   = ops
+    mut payload:[w]u.Op<C> = ops
+    for j in 1..<w {
+      if ops[j].unit >= u.luiAdd {
+        payload[j].inst.x = (ops[j - 1].inst.x & 0xfffff000) | ops[j].inst.x#[20..+12]
+      }
+    }
+    batch = payload
   } else {
     pending = left
   }

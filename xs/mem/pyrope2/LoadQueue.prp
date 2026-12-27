@@ -1,3 +1,4 @@
+const dispatch = import("MemoryDispatch.MemoryDispatch")
 const dtlb     = import("../../cache/pyrope2/LoadTranslation")
 const spec     = import("../../backend/pyrope2/LoadWake")
 const choose   = import("ReplaySelect.ReplaySelect")
@@ -73,12 +74,12 @@ pub mod LoadQueue<C=cfg.standard>(
   values:[C.loads]U64,
 ) -> (
   again:U1@[],
+  anchored:U1@[],
   blocked:U1@[],
   earlyFp:Unsigned(bits=C.loads)@[],
   earlyInt:spec.Notice<C>@[],
   forwarded:U1@[],
   fpWrite:Unsigned(bits=C.loads)@[],
-  isolated:U1@[],
   issued:U1@[],
   loads:[C.loads]order.Match<C>@[],
   lookup:[C.loads]order.Match<C>@[],
@@ -133,13 +134,21 @@ pub mod LoadQueue<C=cfg.standard>(
   const vectorDone    = U1(orderedVector and retiring#[0..+7] == 0x27) & barrierDone
   retired = if flush != 0 { 0 } else { (retired + vectorDone + (storeDone & probeLoads))#[0..+(C.opBits + 1)] }
   space   = U1(used + C.renameWidth <= n)
-  const pred = predict<C>(clock, reset, decode, enable, fire, flush=flush | truncate, ops, pc, retry, train, tail=storeTail, resolved)
-  // With at most one preceding load there is no surviving
-  // load-load comparison to preserve.
-  const keep   = U1(queue[first%n].slot != cut.slot)
+  // Only occupied cells participate. ROB slots can recur in stale cells
+  // and the replay may cut across either circular pointer wrap.
+  mut keep:Unsigned(bits=b + 1) = 0
+  mut retained:Unsigned(bits=n) = 0
+  anchored = 0
+  for i in 0..<n {
+    const rank = (i + n - first)%n
+    if rank < used and queue[i].slot == cut.slot {
+      keep     = rank#[0..+b]
+      anchored = 1
+    }
+  }
   const target = (first + keep)%n
   const anchor = queue[target%n]
-  isolated = U1(used > keep and anchor.slot == cut.slot and anchor.x#[0..+7] == 3)
+  const pred   = predict<C>(clock, reset, decode, enable, fire, flush, truncate, limit=anchor.limit, ops, pc, retry, train, tail=storeTail, resolved)
   // TLB misses retain the virtual queue entry. Coalesce misses while
   // the walk is active, then recheck the shared TLB on every pipe.
   // An older mapped store still has a virtual SQ address. Let the
@@ -152,6 +161,7 @@ pub mod LoadQueue<C=cfg.standard>(
   // LoadQueueReplay.s1 selects the original VA along with the uop.
   // Reissuing never consumes an integer RF port or re-reads a stale tag.
   reg replayVa:[n]U64 = nil
+  wire offers:Unsigned(bits=p*n) = nil
   wire priority:Unsigned(bits=n) = nil
   wire bypass:Unsigned(bits=p)   = nil
   wire defer:Unsigned(bits=n)    = nil
@@ -170,11 +180,19 @@ pub mod LoadQueue<C=cfg.standard>(
   for j in 0..<p {
     best[j] = C.opSlots
   }
+  reg bank:[n]Unsigned(bits=std.clog2(p + 1)) = nil
+  const routing = dispatch<N=n, P=p>(clock, reset, flush, bank, waiting=ready & ~defer & ~priority)
   for i in 0..<n {
-    comptime const j = i%p
+    mut j = bank[i]%p
+    for port in 0..<p {
+      if offers#[port*n + i] != 0 {
+        j = port
+      }
+    }
     const op   = queue[i]
     const rank = order.distance<C>(head, slot=op.slot)
-    canceled#[i] = u.squash<C>(cut, slot=op.slot).kill
+    retained#[i] = U1((i + n - first)%n < keep)
+    canceled#[i] = u.squash<C>(cut, slot=op.slot).kill | U1(truncate != 0 and op.slot == cut.slot)
     if unfinished#[i] != 0 and canceled#[i] == 0 and rank < frontier {
       frontier    = rank
       oldestIndex = i
@@ -544,6 +562,7 @@ pub mod LoadQueue<C=cfg.standard>(
     firstPending=oldestIndex,
     rarFull,
   )
+  offers   = replayQ.ports
   priority = replayQ.priority
   bypass   = replayQ.bypass
   defer    = replayQ.defer
@@ -558,14 +577,17 @@ pub mod LoadQueue<C=cfg.standard>(
       wrap count -= 1
     }
   }
-  mut stores    = allocated
-  mut preceding = vectors
-  mut ordered   = barriers
-  mut end       = tail
+  mut stores                                              = allocated
+  mut preceding                                           = vectors
+  mut ordered                                             = barriers
+  mut end                                                 = tail
+  mut ordinal:Unsigned(bits=std.clog2(C.renameWidth + 1)) = 0
   for i in 0..<C.renameWidth {
     const op = ops[i]
     if fire#[i] != 0 {
       if op.unit == u.load {
+        bank[end%n]       = routing.route[ordinal%p]
+        ordinal           += 1
         queue[end%n]      = (
           barrier=ordered,
           base=op.a,
@@ -600,7 +622,6 @@ pub mod LoadQueue<C=cfg.standard>(
   // The replayed load captured all three allocation frontiers. Keep
   // the original physical index and pipeline of its predecessor.
   if truncate != 0 {
-    const retained = (keep << first)#[0..<n]
     pending     &= retained
     next        &= retained
     waitingNext &= retained

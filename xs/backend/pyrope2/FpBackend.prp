@@ -29,6 +29,8 @@ pub mod FpBackend<C=cfg.standard>(
   reset:Reset,
   serial:u.Result<C>,
   stores:[C.storePipes]u.Operand<C>,
+  survivors:Unsigned(bits=32*C.retireWidth)=0,
+  truncate:U1=0,
 ) -> (
   accept:U1@[],
   dirty:U1@[],
@@ -275,6 +277,27 @@ pub mod FpBackend<C=cfg.standard>(
     }
     captured |= first
   }
+  // Discard captured integer operands before their FP tags are recycled.
+  // Include the same-cycle writebacks in waiting, even on a trim edge.
+  mut kept:Unsigned(bits=C.fpBits)      = 0
+  mut retained:Unsigned(bits=C.fpPregs) = 0
+  if truncate != 0 {
+    spec = committed
+    for i in 0..<C.retireWidth {
+      const x    = survivors#[32*i..+32]
+      const code = x#[0..+7]
+      const fp   = code == 0x53 or (code & 0x73) == 0x43
+      if (fp and !timing.decode(inst=x).toX) or (code == 7 and !u.vectorMemory(x)) or u.fromVector(x) {
+        const tag = allocated[(head + i)%C.opSlots]
+        spec[x#[7..+5]] = tag
+        retained#[tag]  = 1
+        kept            = (kept + 1)#[0..+C.fpBits]
+      }
+    }
+    for i in 0..<S {
+      captured#[i] &= retained#[tags[i]]
+    }
+  }
   held = if flush != 0 { 0 } else { captured }
 
   // The registered writeback drives the physical file. FEX0 and I2F
@@ -396,7 +419,9 @@ pub mod FpBackend<C=cfg.standard>(
         best   = size
       }
     }
-    if pending#[j] != 0 and target <= K {
+    if u.squash<C>(cut, slot=batch[j].slot).kill != 0 {
+      left#[j] = 0
+    } elif pending#[j] != 0 and target <= K {
       left#[j] = 0
       for i in 0..<(K + 1) {
         if target == i {
@@ -452,10 +477,10 @@ pub mod FpBackend<C=cfg.standard>(
   }
   archNext   = restored
   specNext   = if flush != 0 { restored } else { snapshot }
-  take       = if flush != 0 { tail } else { (take + num)%N }
-  free       = if flush != 0 { N } else { (free + released - num)#[0..+C.fpBits] }
-  waiters    = if flush != 0 { 0 } else { newBusy }
-  issuedCSR  = if flush != 0 { 0 } else { ticket }
+  take       = if flush != 0 { tail } elif truncate != 0 { (tail + kept)%N } else { (take + num)%N }
+  free       = if flush != 0 { N } elif truncate != 0 { (N - kept)#[0..+C.fpBits] } else { (free + released - num)#[0..+C.fpBits] }
+  waiters    = if flush != 0 { 0 } elif truncate != 0 { waiting & retained } else { newBusy }
+  issuedCSR  = if flush != 0 { 0 } elif truncate != 0 { retired } else { ticket }
   retiredCSR = if flush != 0 { 0 } else { retired }
   if flush != 0 {
     pending = 0

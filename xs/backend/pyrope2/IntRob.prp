@@ -9,15 +9,13 @@ const u          = import("IntUop")
 // A compressed entry contains up to two slots. Each can describe a run
 // of simple operations. Keep the per-instruction payloads and completion
 // tags in a circular side array. Only entry tails consume ROB row space.
-// Retire a ready prefix of one ROB line. A single SQ transfer may
+// Retire a ready prefix of one ROB line. An SQ group may
 // occur anywhere in that prefix. Trap and CSR handling stay at the head.
 pub mod IntRob<C=cfg.standard>(
   clock:Clock,
   fire:Unsigned(bits=C.renameWidth),
   irq:U64=0,
   ops:[C.renameWidth]u.Op<C>,
-  pairReady:U1=0,
-  pairSlot:u.Index<C>=0,
   poison:Unsigned(bits=C.opSlots),
   probe:u.Index<C>=0,
   readySlots:vr.Ready<C>=0,
@@ -25,10 +23,12 @@ pub mod IntRob<C=cfg.standard>(
   reset:Reset,
   rollback:U1=0,
   serial:u.Result<C>,
+  slotsReady:Unsigned(bits=C.commitWidth)=0,
+  storeSlots:Unsigned(bits=C.opBits*C.commitWidth)=0,
   wb:[C.completions]u.Result<C>,
 ) -> (
   batch:vr.Count<C>@[],
-  pairedStore:U1@[],
+  additional:Unsigned(bits=std.clog2(C.commitWidth + 1))@[],
   tail:u.Index<C>@[],
   space:U1@[],
   ordered:u.Issue<C>@[],
@@ -47,6 +47,7 @@ pub mod IntRob<C=cfg.standard>(
   head:u.Index<C>@[],
   retry:U1@[],
   truncate:U1@[],
+  survivors:Unsigned(bits=32*C.retireWidth)@[],
   occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
 ) {
   comptime const n    = C.opSlots
@@ -68,7 +69,9 @@ pub mod IntRob<C=cfg.standard>(
     const op   = ops[i]
     const code = op.inst.x#[0..+7]
     solo#[i]   = U1(op.inst.fault != 0 or (op.unit == u.ordered and code != 0x23))
-    simple#[i] = U1(C.highDensityRobCompression and ((op.unit == u.alu and code != 0x17) or op.unit == u.multiply or op.unit == u.divide))
+    simple#[i] = U1(
+      C.highDensityRobCompression and ((op.unit == u.alu and code != 0x17) or op.unit == u.multiply or op.unit == u.divide or op.unit >= u.upper)
+    )
   }
   const layout = compress<C>(valid=fire, actual=fire, simple, solo, forceSingle=U1(!C.robCompression))
   wire free:Unsigned(bits=std.clog2(C.commitWidth + 1)) = nil
@@ -83,7 +86,7 @@ pub mod IntRob<C=cfg.standard>(
   for i in 0..<w {
     writes#[i]                    = u.renameDestination(inst=ops[i].inst, rd=ops[i].rd)
     typeChanges#[i]               = vt.isVSet(inst=ops[i].inst.x)
-    orderedMask#[i]               = U1(ops[i].unit == u.ordered or u.move(inst=ops[i].inst))
+    orderedMask#[i]               = U1(ops[i].unit == u.ordered or ops[i].unit == u.upper or u.move(inst=ops[i].inst))
     slots#[i*C.opBits..+C.opBits] = ops[i].slot
   }
   for i in 0..<C.completions {
@@ -191,6 +194,10 @@ pub mod IntRob<C=cfg.standard>(
     eligibleRow#[i] &= U1(!single or !boundarySeen)
     boundarySeen    = boundarySeen or endOf#[i] != 0
   }
+  // A simple former half shares the store's completion edge. Keep its
+  // issue eligibility separate so an unacknowledged store can still start.
+  mut partner:[r]u.Index<C>   = 0
+  mut joins:Unsigned(bits=r)  = 0
   mut paired:Unsigned(bits=r) = 0
   mut readySuffix             = false
   mut exceptional             = false
@@ -199,6 +206,10 @@ pub mod IntRob<C=cfg.standard>(
     const id     = (start + i)%n
     const cut    = poison#[id] != 0 or window[i].unit == u.ordered
     const status = statusWindow[i]
+    comptime const j = (i + 1)%r
+    const store = window[j].unit == u.ordered and window[j].inst.x#[0..+7] == 0x23 and window[j].inst.fault == 0
+    partner[i]  = if store { window[j].slot } else { partner[j] }
+    joins#[i]   = U1(i + 1 < r and endOf#[i] == 0 and window[i].unit != u.ordered and (store or joins#[j] != 0))
     paired#[i]  = U1(endOf#[i] == 0 and !readySuffix)
     readySuffix = cut or (completed#[id] != 0 and (endOf#[i] != 0 or readySuffix or status.trap != 0 or status.redirect != 0))
     // An older redirect or exception may discard unfinished members.
@@ -259,7 +270,7 @@ pub mod IntRob<C=cfg.standard>(
   correction = first.inst
   progress   = (offset=0, tag=0, taken=0, valid=0)
   const oldest = if issued != 0 { saved } elif special { serial } else { statusWindow[0] }
-  pairedStore = 0
+  additional = 0
   mut firstStore                                  = false
   mut vectorCount:Unsigned(bits=std.clog2(r + 1)) = 0
   mut hold                                        = false
@@ -284,23 +295,33 @@ pub mod IntRob<C=cfg.standard>(
     } else {
       statusWindow[i]
     }
-    // A second SQ entry can share the first acknowledgement only if
+    // A following SQ entry can share the first acknowledgement only if
     // the intervening ROB prefix retires and both halves are complete.
-    const extra     = firstStore and pairReady != 0 and slot == pairSlot and paired#[i] == 0 and entry.inst.fault == 0 and entry.inst.x#[0..+7] == 0x23
+    const extra     = firstStore
+      and slotsReady#[additional] != 0
+      and slot == storeSlots#[additional*C.opBits..+C.opBits]
+      and paired#[i] == 0
+      and entry.inst.fault == 0
+      and entry.inst.x#[0..+7] == 0x23
     const ready     = if vector or extra { true } elif slow { prior or (active and slot == select.slot and serial.valid != 0) } else { completed#[slot] != 0 }
-    const available = !interrupt and !stop and eligibleRow#[i] != 0 and full#[i] != 0 and ready and poison#[slot] == 0
+    const ack       = (active and partner[i] == select.slot and serial.valid != 0)
+      or (firstStore and slotsReady#[additional] != 0 and partner[i] == storeSlots#[additional*C.opBits..+C.opBits])
+    const grouped   = joins#[i] == 0 or ack or status.redirect != 0 or status.trap != 0
+    const available = grouped and !interrupt and !stop and eligibleRow#[i] != 0 and full#[i] != 0 and ready and poison#[slot] == 0
     const defer     = available and slow and entry.inst.x#[0..+7] == 0x23 and status.trap == 0 and paired#[i] != 0
     hold = hold or defer
     const take = available and status.trap == 0 and !defer
     if take and extra {
-      pairedStore = 1
+      additional = (additional + 1)#[0..+std.clog2(C.commitWidth + 1)]
     }
     if take and !prior and slow and slot == select.slot and entry.inst.x#[0..+7] == 0x23 {
       firstStore = true
     }
     const src = entry.inst.x#[15..+5]
     mut data = status.value
-    if u.move(inst=entry.inst) {
+    if entry.unit == u.upper {
+      data = (entry.inst.x#sext[12..+20] << 12)#[0..+64]
+    } elif u.move(inst=entry.inst) {
       data = trace#[src*64..+64]
       for j in 0..<i {
         if commits[j].valid != 0 and commits[j].rd == src and src != 0 {
@@ -334,19 +355,23 @@ pub mod IntRob<C=cfg.standard>(
   flush    = U1(interrupt or exception or redirect or redo)
   next     = if redo { first.inst.pc } else { target }
   batch    = vectorCount#[0..<std.clog2(C.commitWidth + 1)]
-  // Reclaim the scalar suffix once the LSQ can finish the surviving
-  // work. Other execution domains and unresolved producers still
-  // require precise recovery at retirement.
+  // Replay excludes the poisoned slot. The same window supplies the
+  // surviving FP destinations and VSETs in program order, including WAWs.
   const distance = (probe + n - start)%n
   mut safe = rollback != 0 and distance > 0 and distance <= r and distance < used and poison#[probe] != 0
+  survivors = 0
   for i in 0..<r {
-    const id     = (start + i)%n
-    const op     = window[i]
-    const code   = op.inst.x#[0..+7]
-    const scalar = op.unit <= u.divide and completed#[id] != 0 and statusWindow[i].redirect == 0 and statusWindow[i].trap == 0
-    const memory = (op.unit == u.load and code == 3) or (op.unit == u.ordered and code == 0x23)
-    if i < distance and (poison#[id] != 0 or op.inst.fault != 0 or !(scalar or memory)) {
-      safe = false
+    const id         = (start + i)%n
+    const op         = window[i]
+    const x          = op.inst.x
+    const code       = x#[0..+7]
+    const status     = statusWindow[i]
+    const serialOnly = op.unit == u.ordered and code != 0x23 and !u.fpStore(x) and code != 0x57 and !u.vectorMemory(x)
+    if i < distance and i < used {
+      survivors#[32*i..+32] = x
+      if poison#[id] != 0 or op.inst.fault != 0 or serialOnly or (completed#[id] != 0 and (status.trap != 0 or status.redirect != 0)) {
+        safe = false
+      }
     }
   }
   truncate = U1(safe and done == 0 and flush == 0 and issued == 0 and inFlight == 0 and !active)
@@ -381,7 +406,7 @@ pub mod IntRob<C=cfg.standard>(
     if fire#[i] != 0 {
       entries[op.slot%n] = op
       ends#[op.slot%n]   = layout.tails#[i]
-      const alias = u.move(inst=op.inst)
+      const alias = op.unit == u.upper or u.move(inst=op.inst)
       readyBits#[op.slot%n] = U1(alias)
       if alias {
         results[op.slot%n] = (cause=0, dst=op.dst, next=0, redirect=0, slot=op.slot, taken=0, trap=0, tval=0, valid=1, value=0)

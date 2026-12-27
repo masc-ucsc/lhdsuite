@@ -1,14 +1,16 @@
-const vec  = import("VectorAccess")
-const u    = import("../../backend/pyrope2/IntUop")
-const cfg  = import("../../common/pyrope2/XSConfig")
-const line = import("../../cache/pyrope2/Line")
-const lsu  = import("ScalarAccess")
+const vec   = import("VectorAccess")
+const u     = import("../../backend/pyrope2/IntUop")
+const order = import("Order")
+const cfg   = import("../../common/pyrope2/XSConfig")
+const line  = import("../../cache/pyrope2/Line")
+const lsu   = import("ScalarAccess")
 
 // The oldest vector load can launch its first beat before retirement.
 // Only a matching request at the head may consume the S3 data or fault.
 pub mod VectorLoad<C=cfg.standard>(
   ahead:vec.Preview<C>,
   clock:Clock,
+  companions:order.Batch<C>=(count=0, rows=0),
   covered:[C.loads]line.Read,
   flush:U1,
   fragment:line.Fragment,
@@ -85,10 +87,17 @@ pub mod VectorLoad<C=cfg.standard>(
   const bytesWritten = (mask << mem.address#[0..+6])#[0..+80]
   const written      = if sameLine { bytesWritten#[0..+64] } elif following { bytesWritten#[64..+16] } else { 0 }
   const touched      = (beat.mask << beat.address#[0..+6])#[0..+64]
+  mut stores = written
+  for j in 0..<(C.commitWidth - 1) {
+    const row = order.unpack(row=companions.rows#[204*j..+204]).store
+    if j < companions.count and row.key#[2..+58] == beat.address#[6..+58] {
+      stores |= (row.mask << (row.key#[0..+2] << 4))#[0..+64]
+    }
+  }
   if launching {
     const sector = ((mem.address#[4..+2] + fragment.valid)%4) << 4
     const extra  = if secondStore.valid != 0 and sameLine { (secondStore.mask << sector)#[0..+64] } else { 0 }
-    compared = if store != 0 { (written | extra) & touched } else { 0 }
+    compared = if store != 0 { (stores | extra) & touched } else { 0 }
   }
   exclude    = 0
   sampleRead = scalarLookup
@@ -132,7 +141,7 @@ pub mod VectorLoad<C=cfg.standard>(
   // The S1 snapshot excludes writes on the sampling edge. A late
   // overlapping store or coherence release invalidates the saved bytes.
   const nuke = sample and C.dCycles > 1 and compared != 0
-  mut invalidate = nuke or (store != 0 and (written & touched) != 0)
+  mut invalidate = nuke or (store != 0 and (stores & touched) != 0)
   for i in 0..<2 {
     invalidate = invalidate or (release[i].valid != 0 and release[i].key == key)
   }

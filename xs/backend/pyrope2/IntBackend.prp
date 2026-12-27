@@ -21,6 +21,8 @@ const rob         = import("IntRob.IntRob")
 // The decode interface transfers an ordered prefix. The ROB owns side
 // effects. Stores transfer only within a retiring prefix.
 pub mod IntBackend<C=cfg.standard>(
+  memoryBytes:U64=0,
+  capacity:Unsigned(bits=std.clog2(C.storeQueue + 1))=0,
   allowPair:U1=0,
   archKind:U9=0,
   bankRetry:Unsigned(bits=C.loads),
@@ -52,7 +54,7 @@ pub mod IntBackend<C=cfg.standard>(
   sample:[C.loads]line.Read@[],
   ahead:u.Issue<C>@[],
   batchCount:vr.Count<C>@[],
-  secondStore:line.Fragment@[],
+  companions:order.Batch<C>@[],
   vectorBase:U64@[],
   vectors:vr.Batch<C>@[],
   vectorCut:u.Cut<C>@[],
@@ -86,25 +88,25 @@ pub mod IntBackend<C=cfg.standard>(
   issued:Unsigned(bits=C.exus)@[],
   occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
 ) {
-  wire ops:[C.renameWidth]u.Op<C>        = nil
-  wire fire:Unsigned(bits=C.renameWidth) = nil
-  wire wb:[C.completions]u.Result<C>     = nil
-  wire grant:[C.exus]u.Issue<C>          = nil
-  wire poison:Unsigned(bits=C.opSlots)   = nil
-  wire watch:[C.loads]order.Watch<C>     = nil
-  wire lookup:[C.loads]order.Match<C>    = nil
-  wire matches:[C.loads]order.Match<C>   = nil
-  wire ldTags:[C.loads]u.Operand<C>      = nil
-  wire stAddr:[C.storePipes]u.Operand<C> = nil
-  wire stData:[C.storePipes]u.Operand<C> = nil
-  wire earlyInt:spec.Notice<C>           = nil
-  wire loadResults:[C.loads]u.Result<C>  = nil
-  wire recover:U1                        = nil
-  wire probe:u.Index<C>                  = nil
-  wire pairReady:U1                      = nil
-  wire pairSlot:u.Index<C>               = nil
-  wire rollback:U1                       = nil
-  const ring = rob<C>(rollback, pairReady, pairSlot, clock, reset, ops, fire, wb, serial, poison, irq, probe, recover, readySlots)
+  wire ops:[C.renameWidth]u.Op<C>                       = nil
+  wire fire:Unsigned(bits=C.renameWidth)                = nil
+  wire wb:[C.completions]u.Result<C>                    = nil
+  wire grant:[C.exus]u.Issue<C>                         = nil
+  wire poison:Unsigned(bits=C.opSlots)                  = nil
+  wire watch:[C.loads]order.Watch<C>                    = nil
+  wire lookup:[C.loads]order.Match<C>                   = nil
+  wire matches:[C.loads]order.Match<C>                  = nil
+  wire ldTags:[C.loads]u.Operand<C>                     = nil
+  wire stAddr:[C.storePipes]u.Operand<C>                = nil
+  wire stData:[C.storePipes]u.Operand<C>                = nil
+  wire earlyInt:spec.Notice<C>                          = nil
+  wire loadResults:[C.loads]u.Result<C>                 = nil
+  wire recover:U1                                       = nil
+  wire probe:u.Index<C>                                 = nil
+  wire slotsReady:Unsigned(bits=C.commitWidth)          = nil
+  wire storeSlots:Unsigned(bits=C.opBits*C.commitWidth) = nil
+  wire rollback:U1                                      = nil
+  const ring = rob<C>(rollback, slotsReady, storeSlots, clock, reset, ops, fire, wb, serial, poison, irq, probe, recover, readySlots)
   truncate = ring.truncate
   const discardWork = ring.truncate | ring.flush
   batchCount = ring.batch
@@ -112,9 +114,11 @@ pub mod IntBackend<C=cfg.standard>(
   branch     = ring.branch
   const opcode = ring.ordered.op.inst.x#[0..+7]
   const st     = opcode == 0x23 or u.fpStore(x=ring.ordered.op.inst.x)
+  wire cut:u.Cut<C>        = nil
   wire fpWrite:u.Result<C> = nil
   const dp = execute<C>(
     truncate,
+    cut,
     clock,
     reset,
     ops,
@@ -134,7 +138,6 @@ pub mod IntBackend<C=cfg.standard>(
   )
   wire fpLoads:Unsigned(bits=C.loads)       = nil
   wire storeRead:[C.storePipes]u.Operand<C> = nil
-  wire cut:u.Cut<C>                         = nil
   wire fpData:Unsigned(bits=C.storePipes)   = nil
   wire earlyFp:Unsigned(bits=C.loads)       = nil
   const flt = floats<C>(
@@ -153,7 +156,9 @@ pub mod IntBackend<C=cfg.standard>(
     arch=ring.arch,
     ordered=ring.ordered,
     serial,
-    flush=discardWork,
+    flush=ring.flush,
+    truncate,
+    survivors=ring.survivors,
     fromInt=dp.fpRead,
     grant=dp.fpGrant,
     enabled,
@@ -195,16 +200,18 @@ pub mod IntBackend<C=cfg.standard>(
     flush=ring.flush,
     released,
     loads=lookup,
-    paired=ring.pairedStore,
+    additional=ring.additional,
+    memoryBytes,
+    capacity,
     retire=U1(st and ring.ordered.valid != 0 and serial.valid != 0 and serial.trap == 0),
   )
-  pairSlot    = sq.secondSlot
-  pairReady   = allowPair & sq.second.valid & (mapped ^ 1)
-  secondStore = (bits=sq.second.bits, mask=sq.second.mask, valid=ring.pairedStore)
-  const raw = track<C>(clock, reset, head=ring.head, cut, flush=discardWork, watch, resolved=sq.resolved)
+  storeSlots = sq.storeSlots
+  slotsReady = if allowPair != 0 and mapped == 0 { sq.slotsReady } else { 0 }
+  companions = sq.companions
+  const raw = track<C>(clock, reset, head=ring.head, cut, truncate, flush=ring.flush, watch, resolved=sq.resolved)
   wire oldest:Unsigned(bits=C.opBits + 1) = nil
   wire query:Unsigned(bits=C.loads)       = nil
-  const rar = rarQ<C>(clock, reset, flush=discardWork, head=ring.head, oldest, loads=matches, query, release)
+  const rar = rarQ<C>(clock, reset, cut, truncate, flush=ring.flush, head=ring.head, oldest, loads=matches, query, release)
   // The SSIT read for a renamed group arrives alongside its dispatch.
   reg decode:[C.decodeWidth]Unsigned(bits=std.clog2(C.waitTableSize)) = nil
   wire enable:Unsigned(bits=C.decodeWidth) = nil
@@ -317,7 +324,7 @@ pub mod IntBackend<C=cfg.standard>(
       const q = delayed<T=u.Result<C>, delay=C.redirectWriteBackDelay>(
         clock,
         reset,
-        flush=discardWork,
+        flush=ring.flush,
         valid=ready,
         redirect=current.redirect,
         value=current,
@@ -349,7 +356,13 @@ pub mod IntBackend<C=cfg.standard>(
   comptime const guardCycles = 3 + levels + C.dCycles
   reg priorCut:u.Index<C>                                 = nil
   reg stable:Unsigned(bits=guardCycles):[reset_pin=reset] = 0
-  rollback = stable#[guardCycles - 1] & U1(priorCut == cut.slot and C.storeSets) & recovery.replaying & cut.valid & restarted & sq.stable & lq.isolated
+  rollback = stable#[guardCycles - 1]
+    & U1(priorCut == cut.slot and C.storeSets)
+    & recovery.replaying
+    & cut.valid
+    & restarted
+    & lq.anchored
+    & U1(raw.train.valid == 0 and recovery.frontend.valid == 0 and recovery.exu.valid == 0)
   stable   = if cut.valid == 0 or recovery.replaying == 0 or priorCut != cut.slot or discardWork != 0 { 0 } else { ((stable << 1) | 1)#[0..<guardCycles] }
   priorCut = cut.slot
   probe    = if recovery.frontend.valid != 0 { recovery.frontend.slot } else { cut.slot }
@@ -374,7 +387,7 @@ pub mod IntBackend<C=cfg.standard>(
     block=dp.block,
     divBusy=dp.divBusy,
     reserve=dp.reserve,
-    flush=discardWork,
+    flush=ring.flush,
   )
   // CtrlBlock.renamePipeDispatch holds a complete renamed group until
   // all destination queues can accept it. Replay and redirect discard it.
@@ -384,7 +397,12 @@ pub mod IntBackend<C=cfg.standard>(
   reg blocking:U1:[reset_pin=reset] = 0
   mut dispatch:[C.renameWidth]u.Op<C> = nil
   reg serializing:U1:[reset_pin=reset] = 0
-  const allowed = blocking == 0 and (serializing == 0 or ring.occupancy == 0)
+  // LSQWrapper.LsqEnqCtrl registers redirectUpdate before dispatch
+  // can allocate the recovered pointers again.
+  reg recoverStall:U1:[reset_pin=reset] = 0
+  const waitLsq = recoverStall
+  recoverStall = truncate
+  const allowed = waitLsq == 0 and blocking == 0 and (serializing == 0 or ring.occupancy == 0)
   const space   = ring.space & vectorSpace & flt.accept & queues.accept & sq.space & lq.space & U1(allowed)
   // A restored RAT can fill the empty dispatch register. Wait for
   // confirmation before sharing the circular ROB slots with the LSQ.
@@ -405,14 +423,23 @@ pub mod IntBackend<C=cfg.standard>(
   reg remainingParts:U4:[reset_pin=reset]                        = 0
   reg position:Unsigned(bits=std.clog2(w + 1)):[reset_pin=reset] = 0
   mut format = if ring.occupancy == 0 and pending == 0 and skip == 0 and remainingParts == 0 and serializing == 0 { archKind } else { predictedType }
-  mut occupied = position
-  mut remainder:U4 = 0
-  mut fixedPorts:U2 = 2
+  if cut.valid != 0 and recovery.replaying != 0 {
+    format = archKind
+    for i in 0..<C.retireWidth {
+      const setup = ring.survivors#[32*i..+32]
+      if setup#[0..+7] == 0x57 and setup#[12..+3] == 7 and setup#[30..+2] != 2 {
+        format = setup#[20..+8]
+      }
+    }
+  }
+  mut occupied                                         = position
+  mut remainder:U4                                     = 0
+  mut fixedPorts:U2                                    = 2
   mut ports:Unsigned(bits=std.clog2(2*C.vecLanes + 1)) = 2*C.vecLanes
-  mut batch:[w]u.Inst = nil
-  mut take:Unsigned(bits=w) = 0
-  mut used:Unsigned(bits=std.clog2(w + 1)) = 0
-  mut stop = false
+  mut batch:[w]u.Inst                                  = nil
+  mut take:Unsigned(bits=w)                            = 0
+  mut used:Unsigned(bits=std.clog2(w + 1))             = 0
+  mut stop                                             = false
   for i in 0..<w {
     batch[i] = inst[(skip + i)%w]
     const wait = u.csrWait(x=batch[i].x) or u.isFence(x=batch[i].x)
@@ -526,22 +553,28 @@ pub mod IntBackend<C=cfg.standard>(
   enable      = rat.fire
   resolutions = dp.resolutions
   arch        = ring.arch
-  forceWrite  = sq.forceWrite
-  drainAll    = U1(ring.ordered.valid != 0 and needsDrain)
-  ordered     = (op=ring.ordered.op, valid=U1(ring.ordered.valid != 0 and ((st and sq.headReady != 0) or (!st and canOrder and dp.orderedReady != 0))))
-  a           = if st { sq.headAddress } else { dp.orderedA }
-  compare     = dp.compare
-  b           = if st { sq.headData } elif u.vectorScalar(x=ring.ordered.op.inst.x) { flt.scalar } else { dp.orderedB }
-  flush       = ring.flush
-  next        = ring.next
-  correction  = ring.correction
-  progress    = ring.progress
-  cause       = ring.cause
-  trap        = ring.trap
-  tval        = ring.tval
-  headPC      = ring.headPC
-  retired     = ring.count
-  occupancy   = ring.occupancy
+  // Report the architectural LUI even though the RAB has one write.
+  for i in 0..<C.retireWidth {
+    if ring.arch[i].x#[0..+7] == 0x37 {
+      arch[i].rd = ring.arch[i].x#[7..+5]
+    }
+  }
+  forceWrite = sq.forceWrite
+  drainAll   = U1(ring.ordered.valid != 0 and needsDrain)
+  ordered    = (op=ring.ordered.op, valid=U1(ring.ordered.valid != 0 and ((st and sq.headReady != 0) or (!st and canOrder and dp.orderedReady != 0))))
+  a          = if st { sq.headAddress } else { dp.orderedA }
+  compare    = dp.compare
+  b          = if st { sq.headData } elif u.vectorScalar(x=ring.ordered.op.inst.x) { flt.scalar } else { dp.orderedB }
+  flush      = ring.flush
+  next       = ring.next
+  correction = ring.correction
+  progress   = ring.progress
+  cause      = ring.cause
+  trap       = ring.trap
+  tval       = ring.tval
+  headPC     = ring.headPC
+  retired    = ring.count
+  occupancy  = ring.occupancy
   for i in 0..<C.exus {
     issued#[i] = queues.issue[i].valid & dp.granted#[i]
   }

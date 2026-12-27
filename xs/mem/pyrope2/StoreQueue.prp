@@ -1,9 +1,10 @@
-const line   = import("../../cache/pyrope2/Line")
-const ctrl   = import("StoreDrain")
-const cfg    = import("../../common/pyrope2/XSConfig")
-const order  = import("Order")
-const u      = import("../../backend/pyrope2/IntUop")
-const scalar = import("ScalarAccess")
+const dispatch = import("MemoryDispatch.MemoryDispatch")
+const line     = import("../../cache/pyrope2/Line")
+const ctrl     = import("StoreDrain")
+const cfg      = import("../../common/pyrope2/XSConfig")
+const order    = import("Order")
+const u        = import("../../backend/pyrope2/IntUop")
+const scalar   = import("ScalarAccess")
 
 type Pending<C> = (slot:u.Index<C>, a:u.Tag<C>, b:u.Tag<C>, x:U32)
 
@@ -17,6 +18,7 @@ pub mod StoreRelease<N, W>(
   first:Unsigned(bits=std.clog2(N)),
   clock:Clock,
   flush:U1,
+  additional:Unsigned(bits=std.clog2(W + 1))=0,
   paired:U1,
   reset:Reset,
   retire:U1,
@@ -26,9 +28,9 @@ pub mod StoreRelease<N, W>(
   // VirtualStoreQueue captures the ROB head, then registers the
   // retiring prefix and its request count before exporting the pointer.
   comptime const b = std.clog2(N + 1)
-  reg completed:U2:[reset_pin=reset]               = 0
-  reg head:U2:[reset_pin=reset]                    = 0
-  reg sampled:U2:[reset_pin=reset]                 = 0
+  reg completed:Unsigned(bits=b):[reset_pin=reset] = 0
+  reg head:Unsigned(bits=b):[reset_pin=reset]      = 0
+  reg sampled:Unsigned(bits=b):[reset_pin=reset]   = 0
   reg waiting:Unsigned(bits=b):[reset_pin=reset]   = 0
   reg carry:Unsigned(bits=b):[reset_pin=reset]     = 0
   reg requests:Unsigned(bits=b):[reset_pin=reset]  = 0
@@ -39,7 +41,7 @@ pub mod StoreRelease<N, W>(
   offered  = entering
   retained = pending
   released = accepted
-  const count = retire + paired
+  const count = (retire + paired + additional)#[0..<b]
   // The retiring window cannot advance twice using the same registered
   // mask. Accumulate any arrivals during that cycle for the next prefix.
   const available = waiting + sampled
@@ -79,7 +81,9 @@ pub mod StoreQueue<C=cfg.standard>(
   head:u.Index<C>,
   loads:[C.loads]order.Match<C>,
   ops:[C.renameWidth]u.Op<C>,
-  paired:U1=0,
+  additional:Unsigned(bits=std.clog2(C.commitWidth + 1))=0,
+  memoryBytes:U64=0,
+  capacity:Unsigned(bits=std.clog2(C.storeQueue + 1))=0,
   released:U2=0,
   reset:Reset,
   retire:U1,
@@ -89,13 +93,13 @@ pub mod StoreQueue<C=cfg.standard>(
   forward:[C.loads]order.Forward<C>@[],
   headReady:U1@[],
   dequeued:U2@[],
-  second:line.Fragment@[],
-  secondSlot:u.Index<C>@[],
+  companions:order.Batch<C>@[],
+  slotsReady:Unsigned(bits=C.commitWidth)@[],
+  storeSlots:Unsigned(bits=C.opBits*C.commitWidth)@[],
   forceWrite:U1@[],
   headAddress:U64@[],
   headData:U64@[],
   resolved:[C.storePipes]order.Address<C>@[],
-  stable:U1@[],
   tailIndex:Unsigned(bits=std.clog2(C.storeQueue))@[],
   missingData:Unsigned(bits=C.storeQueue)@[],
   unresolved:Unsigned(bits=C.storeQueue)@[],
@@ -144,26 +148,35 @@ pub mod StoreQueue<C=cfg.standard>(
   headAddress = (addr[committing].word << 3) | pos[committing]
   headData    = data[committing]
   headReady   = U1(used > credit) & live#[committing] & complete#[committing] & filled#[committing]
-  // Merge two aligned integer stores in the same SBuffer sector.
-  // Translation, PMP and triggers are handled one at a time upstream.
-  const nextStore   = (committing + 1)%n
-  const following   = queue[nextStore]
-  const firstX      = queue[committing].x
-  const secondX     = following.x
-  const firstBytes  = 1 << firstX#[12..+2]
-  const secondBytes = 1 << secondX#[12..+2]
-  const sectorPos   = (addr[nextStore].word#[0] << 3) | pos[nextStore]
-  const aligned     = (pos[committing] & (firstBytes - 1)) == 0 and (pos[nextStore] & (secondBytes - 1)) == 0
-  const same        = addr[committing].word#[1..+60] == addr[nextStore].word#[1..+60]
-  const integer     = firstX#[0..+7] == 0x23 and secondX#[0..+7] == 0x23 and firstX#[14] == 0 and secondX#[14] == 0
-  secondSlot = following.slot
-  second     = (
-    bits=(data[nextStore] << (sectorPos << 3))#[0..+128],
-    mask=(((1 << secondBytes) - 1) << sectorPos)#[0..+16],
-    valid=U1(
-      p >= 2 and used > credit + 1 and same and integer and aligned
-    ) & headReady & live#[nextStore] & complete#[nextStore] & filled#[nextStore],
-  )
+  // Only plain aligned stores in the host SRAM can share a successful
+  // acknowledgement. A split, a fault or a missing operand ends the group.
+  const firstX = queue[committing].x
+  mut allow = headReady != 0 and firstX#[0..+7] == 0x23 and firstX#[14] == 0 and (pos[committing] & ((1 << firstX#[12..+2]) - 1)) == 0
+  companions = (count=additional, rows=0)
+  slotsReady = 0
+  storeSlots = 0
+  for i in 0..<(C.commitWidth - 1) {
+    const index  = (committing + i + 1)%n
+    const x      = queue[index].x
+    const bytes  = 1 << x#[12..+2]
+    const key    = addr[index].word#[1..+60]
+    const offset = (addr[index].word#[0] << 3) | pos[index]
+    const mask   = (((1 << bytes) - 1) << offset)#[0..+16]
+    const value  = (data[index] << (offset << 3))#[0..+128]
+    allow                              = allow
+      and i + 1 + credit < used
+      and i + 1 < capacity
+      and live#[index] != 0
+      and complete#[index] != 0
+      and filled#[index] != 0
+      and x#[0..+7] == 0x23
+      and x#[14] == 0
+      and (offset & (bytes - 1)) == 0
+      and ((key << 4) - C.resetVector)#[0..+64] + 16 <= memoryBytes
+    slotsReady#[i]                     = U1(allow)
+    storeSlots#[i*C.opBits..+C.opBits] = queue[index].slot
+    companions.rows#[204*i..+204]      = (value << 76) | (mask << 60) | key
+  }
   reg issuing:Unsigned(bits=n):[reset_pin=reset] = 0
   reg reading:Unsigned(bits=n):[reset_pin=reset] = 0
   mut readingNext:Unsigned(bits=n)    = 0
@@ -182,17 +195,16 @@ pub mod StoreQueue<C=cfg.standard>(
   // released. Never compare their recycled ROB tags with the cut.
   mut drop:Unsigned(bits=n)        = 0
   mut removed:Unsigned(bits=b + 1) = 0
-  stable = 1
+  reg bank:[n]Unsigned(bits=std.clog2(p + 1)) = nil
+  const routing = dispatch<N=n, P=p>(clock, reset, flush, bank, waiting=live & ~known & ~issuing)
   for i in 0..<n {
-    comptime const j = i%p
+    const j     = bank[i]%p
     const entry = queue[i]
     const rank  = (i + n - first)#[0..<b]
     if live#[i] != 0 and rank >= credit {
       if u.squash<C>(cut, slot=entry.slot).kill != 0 {
         drop#[i] = 1
         removed  += 1
-      } else {
-        stable &= complete#[i]
       }
     }
     if live#[i] != 0 and u.squash<C>(cut, slot=entry.slot).kill == 0 and known#[i] == 0 and issuing#[i] == 0 and busy#[entry.a] == 0 and rank
@@ -367,10 +379,13 @@ pub mod StoreQueue<C=cfg.standard>(
     nextLive#[first] = 0
     wb#[first]       = 0
   }
-  mut end   = tail
-  mut count = used
+  mut end                                                 = tail
+  mut count                                               = used
+  mut ordinal:Unsigned(bits=std.clog2(C.renameWidth + 1)) = 0
   for i in 0..<C.renameWidth {
     if fire#[i] != 0 and ops[i].unit == u.ordered and (ops[i].inst.x#[0..+7] == 0x23 or u.fpStore(x=ops[i].inst.x)) {
+      bank[end%n]      = routing.route[ordinal%p]
+      ordinal          += 1
       queue[end]       = (a=ops[i].a, b=ops[i].b, slot=ops[i].slot, x=ops[i].inst.x)
       nextLive#[end]   = 1
       nextKnown#[end]  = 0
@@ -390,7 +405,7 @@ pub mod StoreQueue<C=cfg.standard>(
   filled   = nextFilled
   live     = if flush != 0 { 0 } else { nextLive }
   tail     = if flush != 0 { 0 } else { end }
-  credit   = if flush != 0 { 0 } else { (credit + retire + paired - released)#[0..+std.clog2(n + 1)] }
+  credit   = if flush != 0 { 0 } else { (credit + retire + additional - released)#[0..+std.clog2(n + 1)] }
   first    = if flush != 0 { 0 } else { (first + dequeued)%n }
   used     = if flush != 0 { 0 } else { (count - dequeued)#[0..+(b + 1)] }
 }
