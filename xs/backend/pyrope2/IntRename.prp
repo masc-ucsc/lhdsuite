@@ -13,6 +13,7 @@ pub mod IntRename<C=cfg.standard>(
   clock:Clock,
   flush:U1,
   redirect:U1=0,
+  restarted:U1=0,
   early:u.Cut<C>=(head=0, slot=0, valid=0),
   head:u.Index<C>=0,
   retired:Unsigned(bits=std.clog2(C.retireWidth + 1))=0,
@@ -22,7 +23,14 @@ pub mod IntRename<C=cfg.standard>(
   space:U1,
   tail:u.Index<C>,
   valid:Unsigned(bits=C.renameWidth),
-) -> (accept:U1@[], fire:Unsigned(bits=C.renameWidth)@[], ops:[C.renameWidth]u.Op<C>@[], available:Unsigned(bits=std.clog2(C.intPregs))@[]) {
+) -> (
+  resume:U1@[],
+  confirmed:U1@[],
+  accept:U1@[],
+  fire:Unsigned(bits=C.renameWidth)@[],
+  ops:[C.renameWidth]u.Op<C>@[],
+  available:Unsigned(bits=std.clog2(C.intPregs))@[],
+) {
   comptime const w = C.renameWidth
   comptime const b = C.tagBits
   cassert(w == C.rabWidth and C.commitWidth == w)
@@ -37,11 +45,15 @@ pub mod IntRename<C=cfg.standard>(
   // drain. A superseding branch, replay or trap still rewinds at commit.
   reg armed:U1:[reset_pin=reset] = 0
   reg selected:u.Index<C>        = nil
-  const confirmed = armed != 0 and redirect != 0 and retired != 0 and (head + retired - 1)%C.opSlots == selected
-  const rewind    = flush & U1(!confirmed)
-  const cp        = checkpoint<C>(clock, reset, flush=rewind, early, redirect, head, tail, retired, branches, aliases, add=spec)
-  const ctrl      = cp.control
-  const rab       = buffer<C>(clock, reset, flush=rewind | ctrl.useSaved, arch, aliases, add=spec, control=ctrl, walk=cp.walk)
+  // Once both ends agree on the redirect, the first corrected group
+  // may fill renamePipeDispatch while older ROB entries still drain.
+  // Only the selected branch can preserve it through the final flush.
+  resume    = U1(armed != 0 and early.valid != 0 and selected == early.slot and restarted != 0)
+  confirmed = U1(armed != 0 and redirect != 0 and retired != 0 and (head + retired - 1)%C.opSlots == selected)
+  const rewind = flush & (confirmed ^ 1)
+  const cp     = checkpoint<C>(clock, reset, flush=rewind, early, redirect, head, tail, retired, branches, aliases, add=spec)
+  const ctrl   = cp.control
+  const rab    = buffer<C>(clock, reset, flush=rewind | ctrl.useSaved, arch, aliases, add=spec, control=ctrl, walk=cp.walk)
   if flush != 0 {
     armed = 0
   } elif ctrl.useSaved != 0 {
@@ -100,15 +112,16 @@ pub mod IntRename<C=cfg.standard>(
     walkReq=cp.request,
   )
   available = tags.available
-  const running = flush == 0 and early.valid == 0 and armed == 0 and recovery == 0 and rab.recovering == 0
-  const send    = running and space != 0 and tags.canAllocate != 0 and rab.room != 0
+  const permitted = (early.valid == 0 and armed == 0) or resume != 0
+  const running   = flush == 0 and permitted and recovery == 0 and rab.recovering == 0
+  const send      = running and space != 0 and tags.canAllocate != 0 and rab.room != 0
   // The RAT read addresses can enter on the restore edge. The held
   // group cannot allocate until both recovery pipelines have released.
-  accept   = U1(send or (held == 0 and (running or (flush == 0 and recovery == 2))))
+  accept   = U1(send or (held == 0 and (running or (permitted and flush == 0 and recovery == 2))))
   allocate = U1(send or recovery#[1] != 0)
   fire     = if send { held } else { 0 }
   recovery = (recovery#[0] << 1) | restore
-  if flush != 0 or early.valid != 0 {
+  if rewind != 0 or (early.valid != 0 and resume == 0) {
     held = 0
   } elif accept != 0 {
     held = valid

@@ -27,11 +27,12 @@ pub mod vectorRename(
   stall = q.stall
   space = q.space
   issue = (q.lanes[1].valid << 1) | q.lanes[0].valid
-  a     = q.lanes[0].tags.a
-  old   = q.lanes[0].tags.prior
-  dst   = q.lanes[0].tags.dst
-  v1    = q.arch[1]
-  v2    = q.arch[2]
+  const chosen = if q.lanes[0].valid != 0 { q.lanes[0].tags } else { q.lanes[1].tags }
+  a   = chosen.a
+  old = chosen.prior
+  dst = chosen.dst
+  v1  = q.arch[1]
+  v2  = q.arch[2]
 }
 
 test vectorRename.recover {
@@ -49,7 +50,7 @@ test vectorRename.recover {
     if clock == 1 {
       assert(d.stall == 1 and d.v1 == 1)
     } elif clock == 2 {
-      assert(d.issue == 1 and d.a == 1 and d.dst == 32 and d.stall == 1)
+      assert(d.issue == 2 and d.a == 1 and d.dst == 32 and d.stall == 1)
     } elif clock == 3 {
       assert(d.issue == 1)
       assert(d.a == 32)
@@ -58,7 +59,7 @@ test vectorRename.recover {
     } elif clock == 4 {
       assert(d.issue == 0 and d.v1 == 32 and d.v2 == 2)
     } elif clock == 6 {
-      assert(d.issue == 1 and d.a == 32 and d.old == 32 and d.dst == 33)
+      assert(d.issue != 0 and d.a == 32 and d.old == 32 and d.dst == 33)
     } elif clock == 9 {
       assert(d.v1 == 33 and d.v2 == 2)
     }
@@ -78,7 +79,7 @@ test vectorRename.recycle {
     d.flush  = 0
     step
     if clock%4 == 2 {
-      assert(d.issue == 1 and d.a == d.v1 and d.old == d.a and d.dst != d.a)
+      assert(d.issue != 0 and d.a == d.v1 and d.old == d.a and d.dst != d.a)
     }
     if clock == 68 {
       assert(d.v1 == 1)
@@ -99,7 +100,7 @@ test vectorRename.redirect {
     d.flush  = U1(clock == 5)
     step
     if clock == 2 {
-      assert(d.issue == 1 and d.dst == 32)
+      assert(d.issue == 2 and d.dst == 32)
     }
     if clock >= 4 {
       assert(d.issue == 0 and d.v1 == 32 and d.v2 == 2)
@@ -153,7 +154,7 @@ comb instruction(bits:U16) -> (x:U32) {
   x = (fn << 26) | (vm << 25) | (src << 20) | (rhs << 15) | (ctrl#[0..+3] << 12) | (vd << 7) | 0x57
 }
 
-pub mod vectorPair(clock:Clock, reset:Reset, phase:U5, seed:U32, keep:U3) -> (mismatch:U1@[]) {
+pub mod vectorPair(clock:Clock, reset:Reset, phase:U5, seed:U32, keep:U3, wide:U1) -> (mismatch:U1@[]) {
   comptime const C = cfg.small
   reg pending:[6]U32 = nil
   const first             = instruction(bits=seed#[0..+16])
@@ -170,12 +171,17 @@ pub mod vectorPair(clock:Clock, reset:Reset, phase:U5, seed:U32, keep:U3) -> (mi
     valid=if send { 3 } else { 0 },
     xs=(second.x << 32) | first.x,
   )
+  const pair              = commit and wide != 0
+  const oddTail           = phase == 8 + keep
+  const count             = if !pair { 0 } elif phase#[0] == 0 { 2 } elif oddTail { 1 } else { 0 }
   const spec              = vector<C=C, buffered=true>(
     clock,
     reset,
     x,
-    active,
+    active=if pair { 0 } else { active },
     owner=slot,
+    cut=(head=slot & 6, slot=0, valid=0),
+    batch=count,
     vectors=batch,
     flush=U1(phase == 15),
     a=0,
@@ -203,13 +209,17 @@ pub mod vectorPair(clock:Clock, reset:Reset, phase:U5, seed:U32, keep:U3) -> (mi
     setStart=0,
     startValue=0,
   )
+  reg priorFlags:U5 = nil
+  const mismatchPair = (count == 2 and (spec.readySlots#[0..+2] != 3 or spec.batchFlags != (serial.flags | priorFlags)))
+    or (count == 1 and (spec.readySlots#[0] == 0 or spec.batchFlags != serial.flags))
+  priorFlags = serial.flags
   reg failed:U1 = nil
   mismatch = failed
   failed   = U1(
     (
       send and spec.space == 0
     ) or (
-        (commit or start) and (spec.done == 0 or serial.done == 0 or spec.flags != serial.flags)
+        (commit or start) and (serial.done == 0 or (if pair { mismatchPair } else { spec.done == 0 or spec.flags != serial.flags }))
       ) or (scan and (spec.fragment.valid == 0 or serial.fragment.valid == 0 or spec.fragment.bits != serial.fragment.bits))
   )
   if send {
@@ -222,6 +232,30 @@ test vectorPair.differential {
   mut d         = vectorPair
   mut state:U32 = 0x73ab9102
   mut keep:U3   = 0
+  d.wide = 0
+  tick 6146 {
+    d.reset = clock == 0
+    d.phase = if clock < 2 { 31 } else { (clock - 2)%24 }
+    if d.phase == 0 {
+      keep = state#[0..+3]
+    }
+    d.keep = keep
+    d.seed = state
+    state  ^= (state << 13)#[0..+32]
+    state  ^= state >> 17
+    state  ^= (state << 5)#[0..+32]
+    step
+    if clock > 0 {
+      assert(d.mismatch == 0)
+    }
+  }
+}
+
+test vectorPair.batch {
+  mut d         = vectorPair
+  mut state:U32 = 0x73ab9102
+  mut keep:U3   = 0
+  d.wide = 1
   tick 6146 {
     d.reset = clock == 0
     d.phase = if clock < 2 { 31 } else { (clock - 2)%24 }

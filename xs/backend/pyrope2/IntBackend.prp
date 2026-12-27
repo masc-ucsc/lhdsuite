@@ -21,6 +21,7 @@ const rob         = import("IntRob.IntRob")
 // The decode interface transfers an ordered prefix. The ROB owns side
 // effects. Stores transfer only within a retiring prefix.
 pub mod IntBackend<C=cfg.standard>(
+  allowPair:U1=0,
   bankRetry:Unsigned(bits=C.loads),
   clock:Clock,
   drained:U1,
@@ -31,9 +32,11 @@ pub mod IntBackend<C=cfg.standard>(
   irq:U64=0,
   mapped:U1=0,
   probeLoads:U1=0,
+  readySlots:vr.Ready<C>=0,
   release:[2]line.Query,
   reply:[C.loads]line.Reply,
   reset:Reset,
+  restarted:U1=0,
   serial:u.Result<C>,
   sharedBeat:U1,
   tailBusy:U1=0,
@@ -48,6 +51,8 @@ pub mod IntBackend<C=cfg.standard>(
   probes:dtlb.Probe<C>@[],
   sample:[C.loads]line.Read@[],
   ahead:u.Issue<C>@[],
+  batchCount:vr.Count<C>@[],
+  secondStore:line.Fragment@[],
   vectorBase:U64@[],
   vectors:vr.Batch<C>@[],
   vectorCut:u.Cut<C>@[],
@@ -95,9 +100,12 @@ pub mod IntBackend<C=cfg.standard>(
   wire loadResults:[C.loads]u.Result<C>  = nil
   wire recover:U1                        = nil
   wire probe:u.Index<C>                  = nil
-  const ring = rob<C>(clock, reset, ops, fire, wb, serial, poison, irq, probe, recover)
-  head   = ring.head
-  branch = ring.branch
+  wire pairReady:U1                      = nil
+  wire pairSlot:u.Index<C>               = nil
+  const ring = rob<C>(pairReady, pairSlot, clock, reset, ops, fire, wb, serial, poison, irq, probe, recover, readySlots)
+  batchCount = ring.batch
+  head       = ring.head
+  branch     = ring.branch
   const opcode = ring.ordered.op.inst.x#[0..+7]
   const st     = opcode == 0x23 or u.fpStore(x=ring.ordered.op.inst.x)
   wire fpWrite:u.Result<C> = nil
@@ -165,7 +173,7 @@ pub mod IntBackend<C=cfg.standard>(
     }
     floating = fpData#[i]
   }
-  const sq  = stores<C>(
+  const sq = stores<C>(
     cut,
     clock,
     reset,
@@ -181,8 +189,12 @@ pub mod IntBackend<C=cfg.standard>(
     flush=ring.flush,
     tailBusy,
     loads=lookup,
+    paired=ring.pairedStore,
     retire=U1(st and ring.ordered.valid != 0 and serial.valid != 0 and serial.trap == 0),
   )
+  pairSlot    = sq.secondSlot
+  pairReady   = allowPair & sq.second.valid & (mapped ^ 1)
+  secondStore = (bits=sq.second.bits, mask=sq.second.mask, valid=ring.pairedStore)
   const raw = track<C>(clock, reset, flush=ring.flush, watch, resolved=sq.resolved)
   wire oldest:Unsigned(bits=C.opBits + 1) = nil
   wire query:Unsigned(bits=C.loads)       = nil
@@ -227,6 +239,7 @@ pub mod IntBackend<C=cfg.standard>(
     rarFull=rar.full,
     rarSpace=rar.space,
     resolving=raw.resolving,
+    vectorCommits=ring.batch,
     barrierDone=U1(!st and ring.ordered.op.unit == u.ordered and ring.ordered.valid != 0 and ring.arch[0].valid != 0),
   )
   ahead      = (op=ring.ahead.op, valid=ring.ahead.valid & dp.vectorReady & (dp.pending#[ring.ahead.op.a] ^ 1))
@@ -350,7 +363,10 @@ pub mod IntBackend<C=cfg.standard>(
   reg serializing:U1:[reset_pin=reset] = 0
   const allowed = blocking == 0 and (serializing == 0 or ring.occupancy == 0)
   const space   = ring.space & vectorSpace & flt.accept & queues.accept & sq.space & lq.space & U1(allowed)
-  const advance = U1(cut.valid == 0 and (pending == 0 or space != 0))
+  // A restored RAT can fill the empty dispatch register. Wait for
+  // confirmation before sharing the circular ROB slots with the LSQ.
+  wire resume:U1 = nil
+  const advance = U1((cut.valid == 0 and (pending == 0 or space != 0)) or (resume != 0 and pending == 0 and ring.flush == 0))
   const issue   = if space != 0 and ring.flush == 0 and cut.valid == 0 { pending } else { 0 }
   mut count:Unsigned(bits=std.clog2(C.renameWidth + 1)) = 0
   for i in 0..<C.renameWidth {
@@ -381,16 +397,19 @@ pub mod IntBackend<C=cfg.standard>(
     reset,
     inst=batch,
     early=cut,
+    restarted,
     head=ring.head,
     retired=ring.count,
     redirect=ring.flush & (ring.retry ^ 1) & (ring.trap ^ 1),
     valid=take,
     mapped=mapped & (probeLoads ^ 1),
     arch=ring.arch,
-    tail=(ring.tail + count)%C.opSlots,
+    tail=(if resume != 0 { (cut.slot + 1)%C.opSlots } else { (ring.tail + count)%C.opSlots })#[0..<C.opBits],
     flush=ring.flush,
     space=advance,
   )
+  resume = rat.resume
+  const discard = (ring.flush != 0 and rat.confirmed == 0) or (cut.valid != 0 and resume == 0)
   for i in 0..<C.renameWidth {
     reg lane:u.Op<C> = nil
     dispatch[i] = lane
@@ -398,7 +417,7 @@ pub mod IntBackend<C=cfg.standard>(
       lane = rat.ops[i]
     }
   }
-  if ring.flush != 0 {
+  if discard {
     skip        = 0
     blocking    = 0
     serializing = 0
@@ -425,7 +444,7 @@ pub mod IntBackend<C=cfg.standard>(
   fire       = issue
   dispatched = issue#[0]
   ops        = dispatch
-  if ring.flush != 0 or cut.valid != 0 {
+  if discard {
     pending = 0
   } elif advance != 0 {
     pending = rat.fire
@@ -437,16 +456,13 @@ pub mod IntBackend<C=cfg.standard>(
   }
   grant       = queues.issue
   renamed     = rat.fire#[0]
-  accept      = rat.accept & U1(done and cut.valid == 0)
+  accept      = rat.accept & U1(done and !discard)
   enable      = rat.fire
   resolutions = dp.resolutions
   arch        = ring.arch
   forceWrite  = sq.forceWrite
   drainAll    = U1(ring.ordered.valid != 0 and needsDrain)
-  ordered     = (
-    op=ring.ordered.op,
-    valid=U1(ring.ordered.valid != 0 and ((st and sq.headReady != 0) or (!st and canOrder and dp.orderedReady != 0))),
-  )
+  ordered     = (op=ring.ordered.op, valid=U1(ring.ordered.valid != 0 and ((st and sq.headReady != 0) or (!st and canOrder and dp.orderedReady != 0))))
   a           = if st { sq.headAddress } else { dp.orderedA }
   compare     = dp.compare
   b           = if st { sq.headData } elif u.vectorScalar(x=ring.ordered.op.inst.x) { flt.scalar } else { dp.orderedB }

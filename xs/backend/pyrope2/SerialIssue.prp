@@ -9,10 +9,11 @@ pub mod SerialIssue<C=cfg.standard>(
   change:U1,
   clock:Clock,
   reset:Reset,
+  setupAge:U2=0,
   slot:Unsigned(bits=C.opBits),
   valid:U1,
   x:U32,
-) -> (forwarding:U1@[], grant:U1@[]) {
+) -> (forwarding:U1@[], grant:U1@[], waitingForSet:U1@[]) {
   const op        = x#[0..+7]
   const csr       = op == 0x73 and x#[12..+2] != 0
   const setup     = C.hasVPU and op == 0x57 and x#[12..+3] == 7
@@ -27,9 +28,9 @@ pub mod SerialIssue<C=cfg.standard>(
   const request = issue#[4]
   const offset  = if u.csrWait(x) { 2 } else { 0 }
   issue = (issue#[0..+4] << 1) | ((launch & U1(csr)) << offset)
-  const reply = access(clock, reset, valid=request, external=0, arrived=0, killed=0, ready=1)
+  const reply                          = access(clock, reset, valid=request, external=0, arrived=0, killed=0, ready=1)
   const position:writeback.Position<C> = (flag=0, former=0, row=slot#[0..<C.robBits])
-  const wb = writeback.CsrWriteback<C>(clock, reset, position, boundary=position, valid=reply.reply, flush=0, inclusive=0, xret=0)
+  const wb                             = writeback.CsrWriteback<C>(clock, reset, position, boundary=position, valid=reply.reply, flush=0, inclusive=0, xret=0)
   // NewCSR responds four cycles after issue. The ROB can commit two
   // cycles later. A mode change adds the flush/redirect handshake.
   reg completion:U2:[reset_pin=reset] = 0
@@ -48,10 +49,11 @@ pub mod SerialIssue<C=cfg.standard>(
   // A vector memory issue can use the ALU3 result before VSET
   // retires. The architectural registers still change at retirement.
   forwarding = U1(valid != 0 and setup and vset#[2..+3] != 0)
-  const configured = vset#[4]
+  const configured = if setupAge != 0 { U1(valid != 0 and setup and setupAge >= 2) } else { vset#[4] }
   const waiting    = wake != 0
-  vset   = (vset#[0..+4] << 1) | (launch & U1(setup))
-  wake   = (wake#[0..+3] << 1) | configured
-  grant  = valid & (if csr { responded } elif setup { configured } else { U1(!dependent or !waiting) })
-  active = valid & U1(csr or setup) & (grant ^ 1)
+  waitingForSet = U1(waiting)
+  vset          = (vset#[0..+4] << 1) | (launch & U1(setup and setupAge == 0))
+  wake          = (wake#[0..+3] << 1) | (configured & U1(setupAge != 3))
+  grant         = valid & (if csr { responded } elif setup { configured } else { U1(!dependent or !waiting) })
+  active        = valid & U1(csr or setup) & (grant ^ 1)
 }

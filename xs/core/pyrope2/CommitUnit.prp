@@ -45,6 +45,8 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   previewRow:U5=0,
   probes:dtlb.Probe<C>=(tail=0, va=0, valid=0),
   vectors:vr.Batch<C>=(slots=0, valid=0, xs=0),
+  batch:vr.Count<C>=0,
+  allowPair:U1=0,
   owner:u.Index<C>=0,
   cut:u.Cut<C>=(head=0, slot=0, valid=0),
   squash:U1=0,
@@ -76,9 +78,12 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   previewOffset:U64@[],
   probeLoads:U1@[],
   rd:U5@[],
+  readySlots:vr.Ready<C>@[],
   request:U1@[],
   restart:U1@[],
   result:U64@[],
+  secondStore:line.Fragment@[],
+  setupAge:U2@[],
   setupKind:U9@[],
   setupLength:Unsigned(bits=C.vlBits)@[],
   tailLine:line.Query@[],
@@ -196,6 +201,8 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     clock,
     reset,
     vectors,
+    allowPair,
+    batch,
     owner,
     cut,
     flush=squash,
@@ -226,11 +233,14 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   }
   finalBeat     = vec.finalBeat
   fragment      = vec.fragment
+  secondStore   = vec.secondStore
   previewMask   = vec.previewMask
   previewOffset = vec.previewOffset
   indexReady    = U1(!vecEnable)
   vectorSpace   = vec.space
   vectorEnabled = U1(C.hasVPU and state.status#[9..+2] != 0)
+  setupAge      = vec.setupAge
+  readySlots    = if vectorEnabled != 0 { vec.readySlots } else { 0 }
   setupLength   = vec.setupLength
   setupKind     = vec.setupKind
   vectorResult  = vec.value
@@ -250,8 +260,9 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   )
   const systemOp = x & 0xfe007fff
   const sfence   = systemOp == 0x12000073 or (C.hasSvinval and (systemOp == 0x16000073 or x == 0x18000073 or x == 0x18100073))
-  const hfence   = C.hasH
-    and (systemOp == 0x62000073 or systemOp == 0x22000073 or (C.hasSvinval and (systemOp == 0x66000073 or systemOp == 0x26000073)))
+  const hfence   = C.hasH and (
+      systemOp == 0x62000073 or systemOp == 0x22000073 or (C.hasSvinval and (systemOp == 0x66000073 or systemOp == 0x26000073))
+    )
   const hs       = state.mode == 1 and state.guest == 0
   const fence    = (sfence or hfence) and state.mode != 0 and !(hs and state.status#[20] != 0 and (sfence or x#[30] != 0))
   const hyper    = C.hasH and op == 0x73 and x#[12..+3] == 4 and x#[28..+4] == 6
@@ -357,13 +368,11 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   const assisted = if command == 0 { C.hardwareLoadMisalign } else { C.hardwareStoreMisalign }
   // The committed buffer can retain a second physical line while the
   // SQ retires. Protected stores still check both translations first.
-  const queuedStore   = buffered and !vop and (op == 0x23 or (fpMem and d.store))
+  const queuedStore = buffered and !vop and (op == 0x23 or (fpMem and d.store))
   const bufferedStore = queuedStore and mapped == 0 and C.hardwareStoreMisalign
-  const split         = assisted
-    and !bufferedStore
-    and (if vecMem { (address & ((1 << width) - 1)) != 0 } else { scalarMem and misaligned and op != 0x2f and !hyp })
-  const unaligned     = misaligned and !split and !bufferedStore
-  const watchAccess   = if op == 0x2f and command != 0 and x#[27..+5] != 3 { 3 } elif command != 0 { 2 } else { 1 }
+  const split = assisted and !bufferedStore and (if vecMem { (address & ((1 << width) - 1)) != 0 } else { scalarMem and misaligned and op != 0x2f and !hyp })
+  const unaligned = misaligned and !split and !bufferedStore
+  const watchAccess = if op == 0x2f and command != 0 and x#[27..+5] != 3 { 3 } elif command != 0 { 2 } else { 1 }
   // With a data trigger armed, mapped forces vector accesses to run
   // one element at a time. No byte beyond the faulting element commits.
   const mask    = (((1 << (1 << width)) - 1) << address#[0..+4])#[0..+16]
@@ -394,10 +403,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   const checking   = valid and (!split or parts.probe != 0)
   const invalidate = csr.write != 0
     and (
-      prot.changesRange(
-        id,
-        table=state.pmp,
-      ) or id == 0x180 or id == 0x280 or id == 0x680 or id == 0x10a or id == 0x30a or id == 0x60a or id == 0x747
+      prot.changesRange(id, table=state.pmp) or id == 0x180 or id == 0x280 or id == 0x680 or id == 0x10a or id == 0x30a or id == 0x60a or id == 0x747
     )
   const splitFault = fault != 0 and current#[0..+12] == 4094 and raw#[0..+2] == 3
   const faultPC    = if splitFault { (current + 2)#[0..+64] } else { current }
@@ -510,9 +516,9 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   }
   const badMem   = translationFault or (request != 0 and memReady != 0 and memFault != 0 and pt.request == 0 and !(vop and vec.done != 0))
   const badInst  = !good or !okay or virtual
-  const taken    = busy != 0
-    and (!retryFetch or pt.done != 0)
-    and (badInst or unaligned or badMem or calc.misaligned != 0 or ecall or breakpoint or watched)
+  const taken    = busy != 0 and (!retryFetch or pt.done != 0) and (
+      badInst or unaligned or badMem or calc.misaligned != 0 or ecall or breakpoint or watched
+    )
   const complete = if wfi { (pending & state.mie) != 0 }
     elif wrs { resume }
     elif vop { vec.done != 0 }
@@ -551,8 +557,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     elif access.legal != 0 { access.loaded }
     elif calc.divide != 0 { quotient }
     else { calc.value }
-  const writes = (floating and d.toX) or (hyp and store == 0) or calc.write != 0 or op == 3 or op == 0x2f or (vop and vec.write != 0) or csr.legal
-      != 0
+  const writes = (floating and d.toX) or (hyp and store == 0) or calc.write != 0 or op == 3 or op == 0x2f or (vop and vec.write != 0) or csr.legal != 0
   rd = if retire and writes { dst } else { 0 }
 
   change = mach.changeMode<C>(id, old=csr.value, data=csr.operand, write=csr.write)
@@ -564,7 +569,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   )
   setStart   = U1(retire and csr.write != 0 and id == mach.vstart)
   startValue = csr.operand
-  const dirty  = (vecEnable and vec.legal != 0) or (retire and csr.write != 0 and id >= 8 and id <= 15)
+  const dirty  = batch != 0 or (vecEnable and vec.legal != 0) or (retire and csr.write != 0 and id >= 8 and id <= 15)
   const update = mach.update<C>(
     prior=state,
     commit=if single { commit } else { committed },
@@ -600,8 +605,8 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   mut updated = update
   const vf = retire and vop and (x#[12..+3] == 1 or x#[12..+3] == 5)
   fpCommit = U1(single and retire and ((floating and !d.store and !d.toX) or (vop and vec.fpWrite != 0)))
-  if (single and retire and floating and !d.store and (!d.toX or exceptions != 0)) or (!single and fpDirty != 0) or vf {
-    updated.fcsr            = state.fcsr | exceptions | (if vf { vec.flags } else { 0 })
+  if (single and retire and floating and !d.store and (!d.toX or exceptions != 0)) or (!single and fpDirty != 0) or vf or vec.batchFp != 0 {
+    updated.fcsr            = state.fcsr | exceptions | vec.batchFlags | (if vf { vec.flags } else { 0 })
     updated.status#[13..+2] = 3
     updated.status#[63]     = 1
     if state.guest != 0 {

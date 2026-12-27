@@ -42,6 +42,7 @@ pub mod WideCore<C=cfg.standard>(
   sharedBeat:U1,
   drained:U1,
   tailBusy:U1=0,
+  allowPair:U1=0,
   release:[2]line.Query,
   bankRetry:Unsigned(bits=C.loads),
   handled:Unsigned(bits=C.loads),
@@ -71,6 +72,7 @@ pub mod WideCore<C=cfg.standard>(
   pc:U64@[],
   request:U1@[],
   plainStore:U1@[],
+  secondStore:line.Fragment@[],
   tailLine:line.Query@[],
   drainAll:U1@[],
   forceWrite:U1@[],
@@ -180,15 +182,18 @@ pub mod WideCore<C=cfg.standard>(
   wire irq:U64            = nil
   wire mapped:U1          = nil
   // A younger redirect can arrive while older work is still pending.
-  // Fetch its target, but withhold decode until the ROB confirms recovery.
+  // Decode can resume when the rename snapshot matches the fetch redirect.
   reg speculative:U1:[reset_pin=reset] = 0
-  wire enabled:U1                = nil
-  wire frm:U3                    = nil
-  wire probeLoads:U1             = nil
-  wire translation:dtlb.Reply<C> = nil
-  wire vectorSpace:U1            = nil
+  wire enabled:U1                              = nil
+  wire frm:U3                                  = nil
+  wire probeLoads:U1                           = nil
+  wire translation:dtlb.Reply<C>               = nil
+  wire vectorSpace:U1                          = nil
+  wire readySlots:Unsigned(bits=C.retireWidth) = nil
   const back = engine<C>(
+    readySlots,
     vectorSpace,
+    allowPair,
     probeLoads,
     translation,
     enabled,
@@ -207,19 +212,17 @@ pub mod WideCore<C=cfg.standard>(
     reset,
     inst,
     serial,
-    valid=if speculative != 0 {
-      0
-    } else {
-      q.valid
-    },
+    restarted=speculative & (steer ^ 1),
+    valid=if steer != 0 { 0 } else { q.valid },
   )
   // CtrlBlock.decodeCanAccept allows bypass into an empty output
   // register during recovery. Only a full output needs a consumer.
-  accept = U1(q.valid == 0) | (back.accept & (speculative ^ 1) & (steer ^ 1))
+  accept = U1(q.valid == 0) | (back.accept & (steer ^ 1))
   stages = (back.dispatched << 7) | (back.renamed << 6) | ((q.valid#[0] & accept) << 5) | front.stages
   const op = back.ordered.op
-  wire change:U1 = nil
-  const issue = serialIssue<C>(clock, reset, valid=back.ordered.valid, x=op.inst.x, slot=op.slot, change)
+  wire change:U1   = nil
+  wire setupAge:U2 = nil
+  const issue = serialIssue<C>(setupAge, clock, reset, valid=back.ordered.valid, x=op.inst.x, slot=op.slot, change)
   wire probes:dtlb.Probe<C> = nil
   const unit = commitUnit<C=C, single=false>(
     probes,
@@ -227,6 +230,8 @@ pub mod WideCore<C=cfg.standard>(
     walkReply,
     cut=back.vectorCut,
     vectors=back.vectors,
+    batch=back.batchCount,
+    allowPair,
     owner=op.slot,
     squash=back.flush,
     clock,
@@ -255,6 +260,8 @@ pub mod WideCore<C=cfg.standard>(
     code=back.cause,
     badAddr=back.tval,
   )
+  setupAge    = unit.setupAge
+  readySlots  = if issue.waitingForSet != 0 { 0 } else { unit.readySlots }
   vectorSpace = unit.vectorSpace
   triggers    = unit.triggers
   irq         = unit.interrupt
@@ -335,11 +342,7 @@ pub mod WideCore<C=cfg.standard>(
   const target     = resumePC
   clear    = (back.flush & (confirmed ^ 1)) | U1(pending != 0) | delayed | provisional
   redirect = steer | (back.flush & (confirmed ^ 1) & (modeChange ^ 1) & (waitBranch ^ 1)) | pending#[1] | delayed
-  restart  = if steer != 0 { earlyPC }
-    elif delayed != 0 { held.target }
-    elif pending#[1] != 0 { target }
-    elif back.trap != 0 { unit.handler }
-    else { back.next }
+  restart  = if steer != 0 { earlyPC } elif delayed != 0 { held.target } elif pending#[1] != 0 { target } elif back.trap != 0 { unit.handler } else { back.next }
   delayed  = waitBranch
   if waitBranch != 0 {
     held   = resolved
@@ -402,6 +405,7 @@ pub mod WideCore<C=cfg.standard>(
   request       = unit.request
   finalBeat     = unit.finalBeat
   fragment      = unit.fragment
+  secondStore   = if unit.fragment.valid != 0 { unit.secondStore } else { back.secondStore }
   tailLine      = unit.tailLine
   forceWrite    = back.forceWrite
   drainAll      = back.drainAll

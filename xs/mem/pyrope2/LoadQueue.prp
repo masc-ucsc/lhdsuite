@@ -38,8 +38,9 @@ pub mod LoadQueue<C=cfg.standard>(
   probeLoads:U1=0,
   translation:dtlb.Reply<C>=(busy=0, cause=0, miss=0, physical=0, va=0),
   storeDone:U1=0,
-  storeDequeue:U1=0,
+  storeDequeue:U2=0,
   barrierDone:U1,
+  vectorCommits:Unsigned(bits=std.clog2(C.commitWidth + 1))=0,
   fpEnabled:U1=0,
   bankRetry:Unsigned(bits=C.loads),
   handled:Unsigned(bits=C.loads),
@@ -278,13 +279,7 @@ pub mod LoadQueue<C=cfg.standard>(
     const lookupOp = if d == 1 { incoming } else { queue[stageIdx[s1]%n] }
     const announce = if d == 1 { U1(launch) } else { valid#[s1] & (u.squash<C>(cut, slot=lookupOp.slot).kill ^ 1) }
     const checked  = if d == 1 { miss == 0 and failure == 0 } else { lookupMiss#[s1] == 0 and faults[s1] == 0 }
-    sample[j] = (
-      valid=announce & U1(checked),
-      address=early,
-      size=lookupOp.x#[12..+2],
-      age=order.distance<C>(head, slot=lookupOp.slot),
-      covered=0,
-    )
+    sample[j] = (valid=announce & U1(checked), address=early, size=lookupOp.x#[12..+2], age=order.distance<C>(head, slot=lookupOp.slot), covered=0)
     // Only the last beat can promise a register result.
     const promise = announce & (if d == 1 { U1(!headBeat) } else { splitHeads#[s1] ^ 1 })
     earlyFp#[j]                             = promise & U1(lookupOp.x#[0..+7] == 7)
@@ -292,18 +287,18 @@ pub mod LoadQueue<C=cfg.standard>(
     earlyInt.tags#[j*C.tagBits..+C.tagBits] = lookupOp.dst
     earlyInt.slots#[j*C.opBits..+C.opBits]  = lookupOp.slot
     lookup[j]                               = (mask=if d == 1 { byteMask } else { masks[s1] }, slot=lookupOp.slot, word=early#[3..+61])
-    const active = valid#[d - 1] != 0 and (tails#[d - 1] == 0 or goodHead != 0) and u.squash<C>(cut, slot=queue[stageIdx[d - 1]%n].slot).kill == 0
-    const retryMap = lookupMiss#[d - 1]
-    const fault = faults[d - 1]
-    const index = stageIdx[d - 1]
-    const addr = address[d - 1]
-    const op = queue[index%n]
-    const size = op.x#[12..+2]
-    const fp = op.x#[0..+7] == 7
-    const invalid = fp and (fpEnabled == 0 or (8 << size) > C.fLen or (8 << size) < C.minFLen)
-    const misaligned = !C.hardwareLoadMisalign and (addr & ((1 << size) - 1)) != 0
+    const active               = valid#[d - 1] != 0 and (tails#[d - 1] == 0 or goodHead != 0) and u.squash<C>(cut, slot=queue[stageIdx[d - 1]%n].slot).kill == 0
+    const retryMap             = lookupMiss#[d - 1]
+    const fault                = faults[d - 1]
+    const index                = stageIdx[d - 1]
+    const addr                 = address[d - 1]
+    const op                   = queue[index%n]
+    const size                 = op.x#[12..+2]
+    const fp                   = op.x#[0..+7] == 7
+    const invalid              = fp and (fpEnabled == 0 or (8 << size) > C.fLen or (8 << size) < C.minFLen)
+    const misaligned           = !C.hardwareLoadMisalign and (addr & ((1 << size) - 1)) != 0
     const entry:order.Match<C> = (mask=masks[d - 1], slot=op.slot, word=addr#[3..+61])
-    const unused = ((masks[d - 1] >> addr#[0..+3]) ^ 255)#[0..+8]
+    const unused               = ((masks[d - 1] >> addr#[0..+3]) ^ 255)#[0..+8]
     reads[j] = (
       // A matching SQ address without its data cannot cover a cache miss.
       covered=unused | (if forward[j].blocked == 0 { (forward[j].mask >> addr#[0..+3])#[0..+8] } else { 0 }),
@@ -552,6 +547,9 @@ pub mod LoadQueue<C=cfg.standard>(
   first      = if flush != 0 { 0 } else { begin }
   used       = if flush != 0 { 0 } else { count }
   vectors    = if flush != 0 { 0 } else { preceding }
-  served     = if flush != 0 { 0 } else { (served + (barrierDone & U1(!orderedVector)))#[0..+(C.opBits + 1)] }
-  barriers   = if flush != 0 { 0 } else { ordered }
+  // Without speculative loads every ordered OP-V allocates a barrier.
+  // A multi-lane retirement returns one credit per such instruction.
+  const released = (barrierDone & U1(!orderedVector)) + (if C.loadSpeculation { 0 } else { vectorCommits })
+  served   = if flush != 0 { 0 } else { (served + released)#[0..+(C.opBits + 1)] }
+  barriers = if flush != 0 { 0 } else { ordered }
 }

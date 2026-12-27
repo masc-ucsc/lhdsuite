@@ -1,3 +1,4 @@
+const line   = import("../../cache/pyrope2/Line")
 const ctrl   = import("StoreDrain")
 const cfg    = import("../../common/pyrope2/XSConfig")
 const order  = import("Order")
@@ -22,6 +23,7 @@ pub mod StoreQueue<C=cfg.standard>(
   head:u.Index<C>,
   loads:[C.loads]order.Match<C>,
   ops:[C.renameWidth]u.Op<C>,
+  paired:U1=0,
   reset:Reset,
   retire:U1,
   tailBusy:U1=0,
@@ -29,7 +31,9 @@ pub mod StoreQueue<C=cfg.standard>(
 ) -> (
   forward:[C.loads]order.Forward<C>@[],
   headReady:U1@[],
-  dequeued:U1@[],
+  dequeued:U2@[],
+  second:line.Fragment@[],
+  secondSlot:u.Index<C>@[],
   forceWrite:U1@[],
   headAddress:U64@[],
   headData:U64@[],
@@ -75,13 +79,33 @@ pub mod StoreQueue<C=cfg.standard>(
   // Never re-read the same operands through the serialized RF ports.
   // NewStoreQueue uses last cycle's SBuffer credit. The ROB can
   // transfer the following store while the prior one still forwards.
-  reg credit:U1:[reset_pin=reset] = 0
+  reg credit:U2:[reset_pin=reset] = 0
   const committing = (first + credit)#[0..<b]
   headAddress = (addr[committing].word << 3) | pos[committing]
   headData    = data[committing]
   headReady   = live#[committing] & complete#[committing] & filled#[committing]
   // A split transfer earns one credit, only after its suffix arrives.
-  dequeued = credit & (tailBusy ^ 1)
+  dequeued = if tailBusy != 0 { 0 } else { credit }
+  // Merge two aligned integer stores in the same SBuffer sector.
+  // Translation, PMP and triggers are handled one at a time upstream.
+  const nextStore   = (committing + 1)%n
+  const following   = queue[nextStore]
+  const firstX      = queue[committing].x
+  const secondX     = following.x
+  const firstBytes  = 1 << firstX#[12..+2]
+  const secondBytes = 1 << secondX#[12..+2]
+  const sectorPos   = (addr[nextStore].word#[0] << 3) | pos[nextStore]
+  const aligned     = (pos[committing] & (firstBytes - 1)) == 0 and (pos[nextStore] & (secondBytes - 1)) == 0
+  const same        = addr[committing].word#[1..+60] == addr[nextStore].word#[1..+60]
+  const integer     = firstX#[0..+7] == 0x23 and secondX#[0..+7] == 0x23 and firstX#[14] == 0 and secondX#[14] == 0
+  secondSlot = following.slot
+  second     = (
+    bits=(data[nextStore] << (sectorPos << 3))#[0..+128],
+    mask=(((1 << secondBytes) - 1) << sectorPos)#[0..+16],
+    valid=U1(
+      p >= 2 and used > credit + 1 and same and integer and aligned
+    ) & headReady & live#[nextStore] & complete#[nextStore] & filled#[nextStore],
+  )
   reg issuing:Unsigned(bits=n):[reset_pin=reset] = 0
   reg reading:Unsigned(bits=n):[reset_pin=reset] = 0
   mut readingNext:Unsigned(bits=n)    = 0
@@ -197,7 +221,7 @@ pub mod StoreQueue<C=cfg.standard>(
     mut multiple:U1               = 0
     for i in 0..<n {
       const st    = addr[i]
-      const older = live#[i] != 0 and ((credit != 0 and i == first) or order.distance<C>(head, slot=queue[i].slot) < distance)
+      const older = live#[i] != 0 and ((i + n - first)%n < credit or order.distance<C>(head, slot=queue[i].slot) < distance)
       unknown#[i] = U1(older and known#[i] == 0)
       if older and known#[i] != 0 and order.lanes<C>(st, ld) != 0 {
         // Wrapped entries are younger. Within each region the largest index wins.
@@ -260,6 +284,10 @@ pub mod StoreQueue<C=cfg.standard>(
   }
   reading = if flush != 0 { 0 } else { readingNext }
   issuing = if flush != 0 { 0 } else { launched }
+  if dequeued == 2 {
+    nextLive#[(first + 1)%n] = 0
+    wb#[(first + 1)%n]       = 0
+  }
   if dequeued != 0 {
     nextLive#[first] = 0
     wb#[first]       = 0
@@ -283,5 +311,5 @@ pub mod StoreQueue<C=cfg.standard>(
   tail     = if flush != 0 { 0 } else { end }
   first    = if flush != 0 { 0 } else { (first + dequeued)%n }
   used     = if flush != 0 { 0 } else { (count - dequeued)#[0..+(b + 1)] }
-  credit   = (retire | (credit & tailBusy)) & (flush ^ 1)
+  credit   = if flush != 0 { 0 } elif tailBusy != 0 { credit } else { retire + paired }
 }

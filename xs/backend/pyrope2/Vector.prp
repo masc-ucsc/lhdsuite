@@ -26,7 +26,9 @@ comb position<C>(base:U5, bit:Bool, idx:Unsigned(bits=C.vlBits), size:U2) -> (ro
 pub mod Vector<C=cfg.standard, buffered=false>(
   a:U64,
   active:U1,
+  allowPair:U1=0,
   b:U64,
+  batch:vr.Count<C>=0,
   breakpoint:U1=0,
   clock:Clock,
   cut:u.Cut<C>=(head=0, slot=0, valid=0),
@@ -49,6 +51,8 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   x:U32,
 ) -> (
   address:U64@[],
+  batchFlags:U5@[],
+  batchFp:U1@[],
   data:U64@[],
   done:U1@[],
   finalBeat:U1@[],
@@ -58,8 +62,11 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   legal:U1@[],
   previewMask:U16@[],
   previewOffset:U64@[],
+  readySlots:vr.Ready<C>@[],
   request:U1@[],
   saturated:U1@[],
+  secondStore:line.Fragment@[],
+  setupAge:U2@[],
   setupKind:U9@[],
   setupLength:Unsigned(bits=C.vlBits)@[],
   size:U2@[],
@@ -89,9 +96,34 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   mut writeTags:[C.vecLanes]vr.Tag<C>     = nil
   mut writeMask:Unsigned(bits=C.vecLanes) = 0
   wire retire:U1 = nil
-  space = 1
+  setupAge   = 0
+  readySlots = 0
+  batchFlags = 0
+  batchFp    = 0
+  space      = 1
   if rename {
-    const q = vr.VecRename<C>(clock, reset, vectors, owner, cut, flush, retire, kind, start=U1(index != 0))
+    const q = vr.VecRename<C>(
+      clock,
+      reset,
+      vectors,
+      owner,
+      cut,
+      flush,
+      retire,
+      kind,
+      batch,
+      fpAllowed=U1(fpEnabled != 0 and frm <= 4 and kind#[3..+2] != 0),
+      start=U1(index != 0),
+    )
+    setupAge   = q.setupAge
+    readySlots = q.readySlots
+    batchFp    = U1(q.published != 0)
+    for i in 0..<C.commitWidth {
+      const id = q.destinations#[C.vfBits*i..+C.vfBits]
+      if q.published#[i] != 0 {
+        batchFlags = batchFlags | exceptions[id%phys]
+      }
+    }
     arch          = q.arch
     handled       = q.handled
     stall         = q.stall
@@ -103,6 +135,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       const inst          = lane.x
       const f             = inst#[26..+6]
       const width         = kind#[3..+2]
+      const baseIndex     = ((lane.part*(C.vlen/8)) >> width)#[0..<C.vlBits]
       const m             = regs[t.mask%phys]
       const lhs           = regs[t.a%phys]
       const rhs           = moves<C>(
@@ -110,7 +143,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
         b=regs[t.b%phys],
         broadcast=U1(inst#[12..+3] == 3),
         scalar=inst#sext[15..+5]#[0..+64],
-        index=0,
+        index=baseIndex,
         mask=m,
         sew=width,
         vm=inst#[25],
@@ -124,7 +157,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
         broadcast=0,
         scalar=0,
         fn=f,
-        index=0,
+        index=baseIndex,
         length,
         sew=width,
         mask=m,
@@ -137,7 +170,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
         broadcast=0,
         floating=U1(fpLane),
         fn=f#[0..+3],
-        index=0,
+        index=baseIndex,
         length,
         mask=m,
         prior=regs[t.prior%phys],
@@ -148,7 +181,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       const merged        = indices<C>(
         vid=U1(f == 20),
         computed=if fpLane { fpData.data } elif f == 23 { rhs.result } else { packedData.data },
-        index=0,
+        index=baseIndex,
         length,
         sew=width,
         vm=inst#[25] | U1(f == 23),
@@ -207,24 +240,24 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const lmul   = kind#sext[0..+3]
   const memory = op == 7 or op == 39
   reg field:U3:[reset_pin=reset] = 0
-  const access      = lsu.decode<C>(x, field, sew, lmul, length)
-  const limit       = access.limit
-  const floating    = op == 0x57 and (form == 1 or form == 5)
-  const vf          = floating and form == 5
-  const moveF       = floating and fn == 16 and vm != 0 and (if vf { vs2 == 0 } else { vs1 == 0 })
-  const mergeF      = vf and fn == 23 and (vm == 0 or vs2 == 0)
-  const slideF      = vf and (fn == 14 or fn == 15)
-  const foldF       = floating and form == 1 and (fn == 1 or fn == 3 or fn == 5 or fn == 7 or fn == 49 or fn == 51)
-  const conv        = floating and form == 1 and fn == 18
-  const narrow      = conv and vs1#[4] != 0
-  const widen       = floating and (fn >= 48 or (conv and vs1#[3] != 0))
-  const wideSrc     = narrow or (floating and (fn == 52 or fn == 54))
-  const wideSize    = (sew + 1)#[0..+2]
-  const signedSub   = vs1#[0..+3]
-  const convOk      = conv and (vs1 < 24 and ((signedSub != 4 and signedSub != 5) or vs1 == 12 or vs1 == 20 or vs1 == 21))
-  const unary       = form == 1 and fn == 19 and (vs1 == 0 or vs1 == 4 or vs1 == 5 or vs1 == 16)
-  const maskF       = floating and (fn == 24 or fn == 25 or fn == 27 or fn == 28 or (vf and (fn == 29 or fn == 31)))
-  const binary      = fn == 0
+  const access = lsu.decode<C>(x, field, sew, lmul, length)
+  const limit = access.limit
+  const floating = op == 0x57 and (form == 1 or form == 5)
+  const vf = floating and form == 5
+  const moveF = floating and fn == 16 and vm != 0 and (if vf { vs2 == 0 } else { vs1 == 0 })
+  const mergeF = vf and fn == 23 and (vm == 0 or vs2 == 0)
+  const slideF = vf and (fn == 14 or fn == 15)
+  const foldF = floating and form == 1 and (fn == 1 or fn == 3 or fn == 5 or fn == 7 or fn == 49 or fn == 51)
+  const conv = floating and form == 1 and fn == 18
+  const narrow = conv and vs1#[4] != 0
+  const widen = floating and (fn >= 48 or (conv and vs1#[3] != 0))
+  const wideSrc = narrow or (floating and (fn == 52 or fn == 54))
+  const wideSize = (sew + 1)#[0..+2]
+  const signedSub = vs1#[0..+3]
+  const convOk = conv and (vs1 < 24 and ((signedSub != 4 and signedSub != 5) or vs1 == 12 or vs1 == 20 or vs1 == 21))
+  const unary = form == 1 and fn == 19 and (vs1 == 0 or vs1 == 4 or vs1 == 5 or vs1 == 16)
+  const maskF = floating and (fn == 24 or fn == 25 or fn == 27 or fn == 28 or (vf and (fn == 29 or fn == 31)))
+  const binary = fn == 0
     or fn == 2
     or fn == 4
     or fn == 6
@@ -238,36 +271,35 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     or fn == 54
     or fn == 56
     or fn >= 60
-  const sizeOk      = if sew == 0 { conv and (vs1 == 10 or vs1 == 11 or vs1 == 16 or vs1 == 17 or vs1 == 22 or vs1 == 23) }
-    else { !(widen or narrow) or sew != 3 }
-  const mv          = form == 2 or form == 6
-  const divide      = !memory and mv and fn >= 32 and fn <= 35
-  const toInt       = fn == 16 and form == 2 and vs1 == 0 and vm != 0
-  const fromInt     = !memory and fn == 16 and form == 6 and vs2 == 0 and vm != 0
-  const vid         = op == 0x57 and form == 2 and fn == 20 and vs1 == 17 and vs2 == 0
-  const merge       = op == 0x57 and (form == 0 or form == 3 or form == 4) and fn == 23
-  const reduction   = op == 0x57 and form == 2 and fn < 8
-  const bitOp       = form == 2 and fn >= 24 and fn <= 31
-  const count       = form == 2 and fn == 16 and (vs1 == 16 or vs1 == 17)
-  const iota        = form == 2 and fn == 20 and vs1 == 16
-  const prefix      = form == 2 and fn == 20 and vs1 >= 1 and vs1 <= 3
-  const scan        = count or iota or prefix
-  const compress    = form == 2 and fn == 23 and vm != 0
-  const fold        = reduction or scan or compress
+  const sizeOk = if sew == 0 { conv and (vs1 == 10 or vs1 == 11 or vs1 == 16 or vs1 == 17 or vs1 == 22 or vs1 == 23) } else { !(widen or narrow) or sew != 3 }
+  const mv = form == 2 or form == 6
+  const divide = !memory and mv and fn >= 32 and fn <= 35
+  const toInt = fn == 16 and form == 2 and vs1 == 0 and vm != 0
+  const fromInt = !memory and fn == 16 and form == 6 and vs2 == 0 and vm != 0
+  const vid = op == 0x57 and form == 2 and fn == 20 and vs1 == 17 and vs2 == 0
+  const merge = op == 0x57 and (form == 0 or form == 3 or form == 4) and fn == 23
+  const reduction = op == 0x57 and form == 2 and fn < 8
+  const bitOp = form == 2 and fn >= 24 and fn <= 31
+  const count = form == 2 and fn == 16 and (vs1 == 16 or vs1 == 17)
+  const iota = form == 2 and fn == 20 and vs1 == 16
+  const prefix = form == 2 and fn == 20 and vs1 >= 1 and vs1 <= 3
+  const scan = count or iota or prefix
+  const compress = form == 2 and fn == 23 and vm != 0
+  const fold = reduction or scan or compress
   const compareMask = op == 0x57 and !mv and !floating and fn >= 24 and fn <= 31
-  const predicate   = maskF or prefix or compareMask or bitOp
-  const packedF     = floating and (fn == 4 or fn == 6 or (fn >= 8 and fn <= 10) or (fn == 19 and vs1 == 16))
-  const packedInt   = op == 0x57 and (form == 0 or form == 3 or form == 4) and (fn == 0 or fn == 2 or fn == 3 or (fn >= 9 and fn <= 11))
-  const iv          = form == 0 or form == 3 or form == 4
-  const saturation  = iv and (fn == 32 or fn == 33 or ((fn == 34 or fn == 35) and form != 3))
-  const extreme     = iv and form != 3 and fn >= 4 and fn <= 7
-  const fixed       = op == 0x57 and (saturation or extreme)
-  const average     = op == 0x57 and mv and fn >= 8 and fn <= 11
-  const scaling     = op == 0x57 and iv and (fn == 42 or fn == 43)
-  const parallel    = fixed or average or scaling or packedInt or maskF or packedF or vid or compareMask or divide or merge or reduction
-  const maskBit     = regs[arch[0]%phys]#[index#[0..<std.clog2(C.vlen)]]
-  const enabled     = vm != 0 or maskBit != 0 or merge or mergeF
-  const single      = fromInt or toInt or moveF
+  const predicate = maskF or prefix or compareMask or bitOp
+  const packedF = floating and (fn == 4 or fn == 6 or (fn >= 8 and fn <= 10) or (fn == 19 and vs1 == 16))
+  const packedInt = op == 0x57 and (form == 0 or form == 3 or form == 4) and (fn == 0 or fn == 2 or fn == 3 or (fn >= 9 and fn <= 11))
+  const iv = form == 0 or form == 3 or form == 4
+  const saturation = iv and (fn == 32 or fn == 33 or ((fn == 34 or fn == 35) and form != 3))
+  const extreme = iv and form != 3 and fn >= 4 and fn <= 7
+  const fixed = op == 0x57 and (saturation or extreme)
+  const average = op == 0x57 and mv and fn >= 8 and fn <= 11
+  const scaling = op == 0x57 and iv and (fn == 42 or fn == 43)
+  const parallel = fixed or average or scaling or packedInt or maskF or packedF or vid or compareMask or divide or merge or reduction
+  const maskBit = regs[arch[0]%phys]#[index#[0..<std.clog2(C.vlen)]]
+  const enabled = vm != 0 or maskBit != 0 or merge or mergeF
+  const single = fromInt or toInt or moveF
   const elementSize = if widen { wideSize } else { access.size }
 
   const ei16       = form == 0 and fn == 14
@@ -285,12 +317,8 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     second=second & alu.mask(size=rightSize),
     vs1,
   )
-  const left       = position<C>(
-    base=vs2,
-    bit=bitOp or scan,
-    idx=if toInt or moveF { 0 } else { move.idx },
-    size=if wideSrc { wideSize } else { access.leftSize },
-  )
+  const left       = position<C>(base=vs2, bit=bitOp or scan, idx=if toInt or moveF { 0 } else { move.idx }, size=if wideSrc { wideSize }
+      else { access.leftSize })
   // Borrow the VS2 read port for a following indexed load only when
   // this instruction is not using it. The mask port already reads v0.
   const leftData = regs[arch[if active == 0 and buffered { previewRow } else { left.row }]%phys]
@@ -317,9 +345,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const calc      = alu.element(a=first, b=operand, d=previous, fn, form, size=sew)
   const srcOk     = (bitOp or single or scan or vid or vt.aligned(base=vs2, scale=lmul))
     and (
-      (
-        form != 0 and form != 2
-      ) or fold or bitOp or toInt or vid or (rightScale >= -3 and rightScale <= 3 and vt.aligned(base=vs1, scale=rightScale))
+      (form != 0 and form != 2) or fold or bitOp or toInt or vid or (rightScale >= -3 and rightScale <= 3 and vt.aligned(base=vs1, scale=rightScale))
     )
   const dstOk     = predicate or reduction or single or count or vt.aligned(base=vd, scale=lmul)
   const goodMask  = vm != 0 or ((vd != 0 or predicate or reduction or count or op == 39) and !bitOp)
@@ -413,18 +439,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     else { unit.quotient }
   const progress = issue and !launch and (!startDiv or unit.done != 0) and (!needs or shorten or (memReady != 0 and memFault == 0))
   const advance  = !needs or shorten or field == access.last
-  const group    = indices<C>(
-    vid=U1(vid),
-    computed,
-    index,
-    length,
-    sew,
-    vm=vm | U1(merge),
-    vta=kind#[6],
-    vma=kind#[7],
-    mask=regs[arch[0]%phys],
-    prior,
-  )
+  const group    = indices<C>(vid=U1(vid), computed, index, length, sew, vm=vm | U1(merge), vta=kind#[6], vma=kind#[7], mask=regs[arch[0]%phys], prior)
   reg saturating:U1:[reset_pin=reset] = 0
   const overflow = U1(body and (group.active & clipped) != 0)
   const sticky   = overflow | saturating
@@ -473,8 +488,32 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     valid=U1(buffered and mapped == 0 and issue and needs and memory and access.unit and access.last == 0 and !access.faultFirst),
   )
   fragment = chunk.fragment
-  const following = if parallel { group.next } elif fragment.valid != 0 { chunk.next } else { index + 1 }
-  const last      = advance and (shorten or set or single or following >= limit or (parallel and !body))
+  // VSTD0 and VSTD1 can send adjacent sectors on a single line.
+  // Protected stores, partial first beats and segment boundaries keep
+  // the element restart point. Both fragments share one acknowledgement.
+  const paired = allowPair != 0
+    and C.storePipes >= 2
+    and C.loads >= 2
+    and op == 39
+    and fragment.valid != 0
+    and fragment.mask == 65535
+    and address#[0..+4] == 0
+    and address#[4..+2] < 3
+    and chunk.next < limit
+  const upper  = position<C>(base=access.base, bit=false, idx=chunk.next, size=elementSize)
+  const more   = lsu.pack<C>(
+    addr=(address + 16)#[0..+64],
+    data=regs[arch[upper.row]%phys],
+    index=chunk.next,
+    limit,
+    mask=regs[arch[0]%phys],
+    size=elementSize,
+    vm,
+    valid=U1(paired),
+  )
+  secondStore = more.fragment
+  const following = if parallel { group.next } elif more.fragment.valid != 0 { more.next } elif fragment.valid != 0 { chunk.next } else { index + 1 }
+  const last      = advance and (handled != 0 or shorten or set or single or following >= limit or (parallel and !body))
   data      = previous & alu.mask(size=elementSize)
   write     = U1(set or toInt or count)
   value     = if moveF and !vf { first | (alu.mask(size=sew) ^ 0xffffffffffffffff) }

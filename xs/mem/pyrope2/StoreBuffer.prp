@@ -24,6 +24,7 @@ pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
   fault:U1,
   forceWrite:U1=0,
   fragment:line.Fragment,
+  secondStore:line.Fragment=line.noFragment,
   tailLine:line.Query=line.idle,
   lookup:[C.loads]U61,
   mem:lsu.Request,
@@ -155,16 +156,7 @@ pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
     scan = (first + 1)%n
   }
   const drainingLines = q.flight | (U1(send) << first)
-  const miss          = stores<N=C.misses, P=C.loads>(
-    clock,
-    reset,
-    accept=transfer,
-    key=keys[first],
-    data=data[first],
-    mask=masks[first],
-    lookup,
-    refill,
-  )
+  const miss          = stores<N=C.misses, P=C.loads>(clock, reset, accept=transfer, key=keys[first], data=data[first], mask=masks[first], lookup, refill)
   install = miss.install
   empty   = U1(live == 0 and miss.busy == 0 and !extra)
   drain   = (address=keys[first] << 6, command=cmd.store, compare=0, data=0, size=3, store=1)
@@ -249,11 +241,16 @@ pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
       suffix = mem.data >> (bytes << 3)
       keep   = (enabled >> bytes)#[0..+8]
     }
-    const old = if hit { data[pos] } else { 0 }
+    const old      = if hit { data[pos] } else { 0 }
+    const offset   = ((mem.address#[4..+2] + fragment.valid)%4) << 4
+    const more     = if secondStore.valid != 0 and !extra { (secondStore.mask << offset)#[0..+64] } else { 0 }
+    const younger  = (secondStore.bits << (offset << 3))#[0..+512]
+    const combined = line.overlay<N=64>(prior=bits, value=younger, lanes=more)
+    const written  = mask | more
     age[pos]   = 0
     keys[pos]  = key
-    data[pos]  = line.overlay<N=64>(prior=old, value=bits, lanes=mask)
-    masks[pos] = if hit { masks[pos] | mask } else { mask }
+    data[pos]  = line.overlay<N=64>(prior=old, value=combined, lanes=written)
+    masks[pos] = if hit { masks[pos] | written } else { written }
     if !hit {
       put = (tail + 1)%n
     }

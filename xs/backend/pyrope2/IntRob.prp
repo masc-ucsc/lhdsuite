@@ -1,3 +1,4 @@
+const vr         = import("VecRename")
 const walk       = import("RobWalk.Recovery")
 const vt         = import("VTypeGen")
 const robEntries = import("RobEntries.RobEntries")
@@ -15,13 +16,18 @@ pub mod IntRob<C=cfg.standard>(
   fire:Unsigned(bits=C.renameWidth),
   irq:U64=0,
   ops:[C.renameWidth]u.Op<C>,
+  pairReady:U1=0,
+  pairSlot:u.Index<C>=0,
   poison:Unsigned(bits=C.opSlots),
   probe:u.Index<C>=0,
+  readySlots:vr.Ready<C>=0,
   recover:U1=0,
   reset:Reset,
   serial:u.Result<C>,
   wb:[C.completions]u.Result<C>,
 ) -> (
+  batch:vr.Count<C>@[],
+  pairedStore:U1@[],
   tail:u.Index<C>@[],
   space:U1@[],
   ordered:u.Issue<C>@[],
@@ -143,7 +149,14 @@ pub mod IntRob<C=cfg.standard>(
   // Recover the exact nested walk GPA for htval/mtval2 on a guest
   // page fault. Successful accesses never traverse the ordered port.
   const recheck = first.unit == u.load and completed#[start] != 0 and statusWindow[0].trap != 0 and statusWindow[0].cause == 21
-  const special = used != 0 and (first.unit == u.ordered or recheck)
+  // Only renamed OP-V results can bypass the ordered execution port.
+  // An instruction fetch fault must take the normal precise trap path.
+  mut fast:vr.Ready<C> = 0
+  for i in 0..<r {
+    const inst = window[i].inst
+    fast#[i] = readySlots#[i] & U1(inst.fault == 0 and inst.x#[0..+7] == 0x57)
+  }
+  const special = used != 0 and ((first.unit == u.ordered and fast#[0] == 0) or recheck)
   // Select before consulting the store response. Poison, exception and
   // redirect boundaries must never expose a younger store to the buffer.
   // Compute eligibility before evaluating the serial port. A compressed
@@ -227,7 +240,10 @@ pub mod IntRob<C=cfg.standard>(
   correction = first.inst
   progress   = (offset=0, tag=0, taken=0, valid=0)
   const oldest = if issued != 0 { saved } elif special { serial } else { statusWindow[0] }
-  mut hold = false
+  pairedStore = 0
+  mut firstStore                                  = false
+  mut vectorCount:Unsigned(bits=std.clog2(r + 1)) = 0
+  mut hold                                        = false
   // Commit trace only. An eliminated ADDI has no execution value.
   // Read its architectural source including earlier lanes of this retire group.
   wire trace:U2048 = nil
@@ -235,17 +251,35 @@ pub mod IntRob<C=cfg.standard>(
   cause = if interrupt { irq } else { oldest.cause }
   tval  = if interrupt { 0 } else { oldest.tval }
   for i in 0..<r {
-    const slot      = (start + i)%n
-    const entry     = window[i]
-    const slow      = entry.unit == u.ordered or (i == 0 and recheck)
-    const prior     = i == 0 and issued != 0
-    const status    = if prior { saved } elif slow { serial } else { statusWindow[i] }
-    const ready     = if slow { prior or (active and slot == select.slot and serial.valid != 0) } else { completed#[slot] != 0 }
+    const slot   = (start + i)%n
+    const entry  = window[i]
+    const vector = fast#[i] != 0
+    const slow   = (entry.unit == u.ordered and !vector) or (i == 0 and recheck)
+    const prior  = i == 0 and issued != 0
+    const status = if prior {
+      saved
+    } elif slow {
+      serial
+    } elif vector {
+      (cause=0, dst=0, next=0, redirect=0, slot=slot, taken=0, trap=0, tval=0, valid=1, value=0)
+    } else {
+      statusWindow[i]
+    }
+    // A second SQ entry can share the first acknowledgement only if
+    // the intervening ROB prefix retires and both halves are complete.
+    const extra     = firstStore and pairReady != 0 and slot == pairSlot and paired#[i] == 0 and entry.inst.fault == 0 and entry.inst.x#[0..+7] == 0x23
+    const ready     = if vector or extra { true } elif slow { prior or (active and slot == select.slot and serial.valid != 0) } else { completed#[slot] != 0 }
     const available = !interrupt and !stop and eligibleRow#[i] != 0 and full#[i] != 0 and ready and poison#[slot] == 0
     const defer     = available and slow and entry.inst.x#[0..+7] == 0x23 and status.trap == 0 and paired#[i] != 0
     hold = hold or defer
     const take = available and status.trap == 0 and !defer
-    const src  = entry.inst.x#[15..+5]
+    if take and extra {
+      pairedStore = 1
+    }
+    if take and !prior and slow and slot == select.slot and entry.inst.x#[0..+7] == 0x23 {
+      firstStore = true
+    }
+    const src = entry.inst.x#[15..+5]
     mut data = status.value
     if u.move(inst=entry.inst) {
       data = trace#[src*64..+64]
@@ -267,9 +301,10 @@ pub mod IntRob<C=cfg.standard>(
       target     = status.next
       correction = entry.inst
     }
-    stop     = !take or redirect or (slow and entry.inst.x#[0..+7] != 0x23)
-    done     += U1(take)
-    released += U1(take) & endOf#[i]
+    stop        = !take or redirect or (slow and entry.inst.x#[0..+7] != 0x23)
+    vectorCount += U1(take and vector)
+    done        += U1(take)
+    released    += U1(take) & endOf#[i]
   }
   if hold and issued == 0 {
     saved = serial
@@ -279,6 +314,7 @@ pub mod IntRob<C=cfg.standard>(
   trap     = U1(exception or interrupt)
   flush    = U1(interrupt or exception or redirect or redo)
   next     = if redo { first.inst.pc } else { target }
+  batch    = vectorCount#[0..<std.clog2(C.commitWidth + 1)]
   count    = done
   arch     = commits
   mut history:U2048 = nil
