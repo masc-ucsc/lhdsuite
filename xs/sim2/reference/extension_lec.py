@@ -311,6 +311,38 @@ wire [2:0] io_dataEntriesIn_0_size = {1'b0,stSize};
 CASES["StoreSectorOverlap"] = store_sector
 
 
+def raw_overlap(name, rtl):
+    """One scalar RAW CAM entry. Compare both halves of a split store."""
+    import re
+
+    def cell(module, query, stored):
+        src = (rtl / (module + ".sv")).read_text()
+        expr = re.search(r"assign io_violationMmask_0_0\s*=\s*([^;]+);", src)[1]
+        return (expr.replace("io_violationCheckLine_0", "1'b0")
+                .replace("io_violationMdata_0", query).replace("data_0", stored))
+
+    fields = {"ldWord": 45, "stWord": 45, "ldMask": 8, "stMask": 16}
+    ref = """wire [44:0] nextWord = stWord + 45'd1;
+wire [23:0] ld = ldWord[24:1], lo = stWord[24:1], hi = nextWord[24:1];
+wire [15:0] bytesLd = {8'd0,ldMask} << (ldWord[0]*8);
+wire [15:0] bytesLo = {8'd0,stMask[7:0]} << (stWord[0]*8);
+wire [15:0] bytesHi = {8'd0,stMask[15:8]} << (nextWord[0]*8);
+"""
+    terms = []
+    for word, mask in (("lo", "bytesLo"), ("hi", "bytesHi")):
+        address = cell("LqPAddrModule_1", word, "ld")
+        overlap = cell("LqMaskModule", mask, "bytesLd")
+        terms.append(f"(({address}) & ({overlap}))")
+    ref += "assign result = " + " | ".join(terms) + ";"
+    body = """  const ld:order.Match<cfg.small> = (slot=1,word=ldWord,mask=ldMask)
+  const st:order.Match<cfg.small> = (slot=0,word=stWord,mask=stMask)
+  result=U1(order.violation<C=cfg.small>(ld,st).hit)"""
+    return fields, 1, 0, ref, body
+
+
+CASES["RawStoreOverlap"] = raw_overlap
+
+
 def fence(name, rtl):
     """Unconstrained operation, request and drain stalls, always-ready writeback."""
     ref = """Fence dut(.clock(clock),.reset(reset),.io_in_valid(request),
@@ -396,7 +428,7 @@ def run(args, name):
         return mmu_lec.run(args, name, CASES, {"file": "cache/pyrope2/MissFile.MissFile", "line": "cache/pyrope2/Line"}, cut=True)
     if CASES[name] is fence:
         return mmu_lec.run(args, name, CASES, {"barrier": "backend/pyrope2/Fence"})
-    if CASES[name] is store_sector:
+    if CASES[name] in (store_sector, raw_overlap):
         return mmu_lec.run(args, name, CASES, {"order": "mem/pyrope2/Order", "cfg": "common/pyrope2/XSConfig"}, cut=True)
     if CASES[name] is store_forward:
         return mmu_lec.run(args, name, CASES, {"order": "mem/pyrope2/Order"}, cut=True)

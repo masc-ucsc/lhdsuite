@@ -85,7 +85,9 @@ test Boot.{name}{'Training' if training else 'Long' if long else ''} {{
     if name == 'replay' and ooo:
         print('  puts("LSQ events {seen} retries {retries}")')
         if training:
-            expected = {'oooWait': 2, 'ooo256': 0}.get(profile, 1)
+            # Divider retries allow the later trained store to resolve first.
+            # Waiting for that store still leaves an older alias and retrains the pair.
+            expected = 0 if profile == 'ooo256' else 2
             print(f'  assert(retries=={expected},"learn the repeated load/store pair")')
         print('  assert(seen#[0]!=0,"store forwarding")')
         if profile == 'ooo256':

@@ -2,6 +2,65 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Memory-order recovery and divider retries, December 27
+
+[All 18 binaries](rawrecovery-summary.csv) match the preceding run
+byte for byte. The architectural checks cover 1,658 retirements.
+[Prefixes](rawrecovery-prefix.csv) contain 1,018 instructions. Exact
+retirement matches rose from 449 to 458. Paired execution matches fell
+from 391 to 385. [Conflict](rawrecovery-conflict.execute.csv) shortened
+from 1,031 to 955 cycles against 1,018 in stock. The 18 absolute span
+differences sum to 157 cycles, previously 141.
+
+[Replay128](rawrecovery-replay128.execute.csv) changed from 252 to 310
+retirement cycles against 299 in stock. The [order trace](rawrecovery-replay128.order.csv)
+includes speculative work that never commits. Cycle zero is the first
+decode. The initial 14 ALU1 divisions execute at the same cycles in
+both cores. In particular the divide at 0x800000ac retries while newer
+requests win the port, then executes at 102. The next two rows show
+the first [forwarded loads](rawrecovery-replay128.sq.csv) that conflict
+with a late store. Times are stock / Pyrope.
+
+| Load PC | Address | S2 success | RAW request | Next accepted decode |
+|---|---|---|---|---|
+| 0x800001e4 | 0x800005c8 | 91 / 92 | 96 / 96 | 107 / 142 |
+| 0x800000b4 | 0x80000498 | 82 / 77 | 112 / 112 | 123 / 133 |
+
+The [decode attempts](rawrecovery-replay128.attempts.csv) include
+repeated PCs. The 112 redirect supersedes the first recovery. Pyrope
+can fetch early and still waits for the poisoned head before accepting
+the corrected path. Subsequent RAW requests start at 141 / 150.
+There are 13 stock per-port requests and 9 Pyrope selected requests.
+Concurrent store ports and subsequent flushes mean neither count
+measures the number of architectural restarts.
+
+Rebuild the stock monitor with `pipeline_probe.py` and instrument
+the Pyrope copy with `pipeline_monitor.py`. Run
+`python3 order_trace.py STOCK_LOG MONITOR_LOG replay128` to reproduce
+the order CSV. OG is the registered ALU1 issue attempt on stock and
+the scheduler decision on Pyrope. Compare the ALU events at execution.
+STA_OUT observes the registered stock S1 output, one edge after the
+query. STA_IN observes Pyrope's S1 query. Both use sector byte masks.
+The ROB column is local to each design. The stock RAW probe reports
+a compressed row and leaves the PC blank.
+
+The small and default store-set training tests now expect two retries.
+In the small-core run the second learned pair waits for SQ5, which
+resolves at cycle 478. Older SQ2 still aliases and resolves at 532.
+The no-speculation control expects zero retries. For wide simulations
+we used `LHD_SIM_LNAST_CHUNK=120`. With the default kernel size LLVM
+spent over five minutes in x86 instruction selection on this machine.
+LiveHD and Verilator matched all 25,381 sampled edges of replay128,
+specChain and vgroup.
+
+The scalar RAW CAM check in `../reference/extension_lec.py` extracts
+entry zero from LqPAddrModule_1 and LqMaskModule. It compares both
+halves of a split store with one scalar load beat. The formal scope
+excludes line operations, queue allocation and sequential recovery.
+Of [35 checks](rawrecovery-lec.csv), 11 proved fully and 20 within their bounds. The reduced
+divider, reduced RAR, connected replay and LoadQueueReplay swap timed
+out. No check refuted.
+
 ## Speculative vector-store data, concurrent misses and replay, December 27
 
 The [18-image comparison](issuereplay-summary.csv) uses hardware

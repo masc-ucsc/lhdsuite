@@ -2,7 +2,7 @@ const cfg     = import("../common/pyrope2/XSConfig")
 const u       = import("../backend/pyrope2/IntUop")
 const recover = import("../backend/pyrope2/RedirectGenerator.RedirectGenerator")
 
-pub mod redirect(clock:Clock, reset:Reset, clear:U1, mask:U2, a:U8, b:U8) -> (kill:U1@[], target:U64@[], valid:U1@[]) {
+pub mod redirect(clock:Clock, reset:Reset, clear:U1, mask:U2, a:U8, b:U8, load:U1=0) -> (kill:U1@[], replay:U1@[], target:U64@[], valid:U1@[]) {
   const C = cfg.small
   mut wb:[C.completions]u.Result<C> = nil
   for i in 0..<C.completions {
@@ -20,10 +20,36 @@ pub mod redirect(clock:Clock, reset:Reset, clear:U1, mask:U2, a:U8, b:U8) -> (ki
       value=0,
     )
   }
-  const r = recover<C>(clock, reset, wb, head=C.opSlots - 2, clear)
+  const r = recover<C>(clock, reset, wb, head=C.opSlots - 2, clear, rollback=(ld=0, st=22, valid=load))
+  replay = r.frontend.replay
   kill   = u.squash<C>(cut=r.cut, slot=2).kill
   valid  = r.frontend.valid
   target = r.frontend.target
+}
+
+// A replay at slot 0 outranks branch 2. The older branch at 23
+// supersedes both. A younger replay cannot undo that redirect.
+test redirect.rollback {
+  mut d = redirect
+  tick 7 {
+    d.reset = clock == 0
+    d.clear = U1(clock == 6)
+    d.mask  = U2(clock == 1 or clock == 2)
+    d.a     = if clock == 2 { 255 } else { 2 }
+    d.b     = 0
+    d.load  = U1(clock >= 1)
+    step
+    if clock == 2 {
+      assert(d.valid == 1 and d.replay == 1 and d.kill == 1)
+    } elif clock == 3 {
+      assert(d.valid == 1 and d.replay == 0 and d.target == 255)
+    } else {
+      assert(d.valid == 0)
+    }
+    if clock == 6 {
+      assert(d.kill == 0)
+    }
+  }
 }
 
 test redirect.age {

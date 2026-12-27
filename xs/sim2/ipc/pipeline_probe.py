@@ -53,6 +53,14 @@ def probe(header):
                 fields.extend(['0', pin('data_ctrl_ftqIdx_value', prefix), pin('data_ctrl_ftqOffset', prefix)])
             record(kind, i, pin('valid', prefix), fields)
 
+    # Registered issue attempts include operations rejected at operand
+    # gather. Compare them with pipeToALU1 to locate divider retries.
+    queue = (CORE + 'backend__DOT__inner_intRegion__DOT__'
+             'issueQueueALU1BJU1_AluDivBrhNjmp__DOT__deqDelay_0_')
+    record('OG', 1, pin('valid', queue),
+           [pin('bits_' + f, queue) for f in
+            ('robIdx_value', 'robIdx_flag', 'robIdx_isFormer', 'pdest')] + ['0', '0'])
+
     # Track every part of an LMUL group with its native ROB identity.
     for i in range(4):
         unit = "issuePipes" + (f"_{i}" if i else "")
@@ -76,6 +84,19 @@ def probe(header):
     ptrs = [pin(f'{name}PtrExt_0_value', sq) for name in ('commit', 'rdata', 'deq')]
     lines.append('fprintf(stderr, "SQPTR %u %u %u %u\\n", tick, ' +
                  ', '.join(f'unsigned({ptr})' for ptr in ptrs) + ');')
+    # NewStoreUnit S1 outgoing address and the LSQ's final RAW
+    # redirect. Log the physical ROB index so a repeated PC is unambiguous.
+    raw = PREFIX + 'inner_lsq__DOT__loadQueue__DOT__loadQueueRAW__DOT__'
+    for lane in range(2):
+        stage = PREFIX + f'inner_StoreUnit_{lane}__DOT__s1__DOT__'
+        fields = [pin('pipeOutBits_' + name, stage) for name in
+                  ('uop_robIdx_value', 'uop_sqIdx_value', 'paddr', 'mask')]
+        lines.append(f'if ({pin("pipeOutValid", stage)}) fprintf(stderr, "STA %u {lane} %u %u %llx %x\\n", '
+                     f'tick, unsigned({fields[0]}), unsigned({fields[1]}), '
+                     f'(unsigned long long){fields[2]}, unsigned({fields[3]}));')
+        fire = pin(f'_inner_lsq_io_nuke_rollback_{lane}_valid', PREFIX)
+        target = pin('detectedRollback_2' + ('_1' if lane else '') + '_robIdx_value', raw)
+        lines.append(f'if ({fire}) fprintf(stderr, "RAW %u {lane} %u\\n", tick, unsigned({target}));')
     from replay_probe import probe as loads
     lines.append("}")
     lines.append("{" + loads(header))

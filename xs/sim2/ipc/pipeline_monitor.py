@@ -55,7 +55,7 @@ def inserter(root):
 
 def instrument(directory, reference=None, predictor=False, rom=None):
     root = Path(directory) / 'xs'
-    bundle = 'trace:U2630@[], '
+    bundle = 'trace:U2874@[], '
 
     edit = inserter(root)
     backend = 'backend/pyrope2/IntBackend'
@@ -80,7 +80,7 @@ def instrument(directory, reference=None, predictor=False, rom=None):
       | (route.direct << 123) | (serviced#[j] << 124) | (lead << 125) | (route.fromHead << 126)
 """)
     edit(backend, '  fire       = issue', '''  cassert(C.renameWidth == 8 and C.decodeWidth == 8 and C.opSlots == 1280)
-  mut lanes:U2630 = ring.head << 1944
+  mut lanes:U2874 = ring.head << 1944
   for j in 0..<8 {
     if take#[j] != 0 and rat.accept != 0 {
       lanes |= ((batch[j].pc << 1) | 1) << (81*j)
@@ -91,6 +91,19 @@ def instrument(directory, reference=None, predictor=False, rom=None):
     if issue#[j] != 0 {
       lanes |= ((U1(u.move(inst=dispatch[j].inst)) << 80) | (dispatch[j].slot << 65) | (dispatch[j].inst.pc << 1) | 1) << (81*(16+j))
     }
+  }
+  cassert(C.storePipes == 2)
+  for j in 0..<2 {
+    const storeSample = sq.resolved[j]
+    lanes#[(2630+j*100)..+100] = storeSample.valid | (storeSample.entry.slot << 1) | (storeSample.idx << 12) | (storeSample.entry.word << 19) | (storeSample.entry.mask << 80)
+  }
+  const alu1 = queues.issue[1]
+  if queues.divRetry != 0 or alu1.valid != 0 {
+    lanes#[2856..+13] = 1 | (queues.divRetry << 1) | (alu1.op.slot << 2)
+  }
+  lanes#[2830..+23] = raw.train.valid | (raw.train.ld << 1) | (raw.train.st << 12)
+  for j in 0..<3 {
+    lanes#[2853+j] = watch[j].valid
   }
   reg predicted:U9 = nil
   trace = lanes | (dp.executing << 1960) | (dp.revoke << 2068) | (predicted << 2077) | (lq.attempts << 2134)
@@ -109,7 +122,7 @@ def instrument(directory, reference=None, predictor=False, rom=None):
          '    | (transfers.address << 5) | (transfers.primary.mask << 69) | (transfers.secondary.valid << 85)\n'
          '    | (transfers.sector << 86) | (transfers.secondary.mask << 88)\n'
          '  trace = cpu.trace | (moved << 2526)\n')
-    edit(monitor, '  reg n:U7', '''  reg sampled:U2630 = nil
+    edit(monitor, '  reg n:U7', '''  reg sampled:U2874 = nil
   trace = sampled
   sampled = core.trace
 ''')
@@ -154,6 +167,28 @@ def instrument(directory, reference=None, predictor=False, rom=None):
           puts("VFEX NAME {clock} {j} {slotV}")
         }
       }
+      for j in 0..<2 {
+        const st = d.trace#[(2630+j*100)..+100]
+        if st#[0] != 0 {
+          const tagS = st#[1..+11]
+          const ptrS = st#[12..+7]
+          const wordS = st#[19..+61]
+          const maskS = st#[80..+16]
+          puts("STA NAME {clock} {j} {tagS} {ptrS} {wordS} {maskS}")
+        }
+      }
+      if d.trace#[2856] != 0 {
+        const tagQ = d.trace#[2858..+11]
+        const retryQ = d.trace#[2857]
+        puts("OG NAME {clock} {tagQ} {retryQ}")
+      }
+      if d.trace#[2830] != 0 {
+        const ldTag = d.trace#[2831..+11]
+        const stTag = d.trace#[2842..+11]
+        puts("RAW NAME {clock} {ldTag} {stTag}")
+      }
+      const watching = d.trace#[2853..+3]
+      if watching != 0 { puts("WATCH NAME {clock} {watching}") }
       const moved = d.trace#[2526..+104]
       if moved#[0..+5] != 0 {
         const inputStore = moved#[0]

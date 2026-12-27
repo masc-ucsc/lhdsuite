@@ -33,3 +33,82 @@ test issueRouting.parallel {
     }
   }
 }
+
+const execute = import("../backend/pyrope2/IntExecute.IntExecute")
+
+// The divider and ALU share a write port. Interleaving ADDI changes
+// the input function and destination while the divider owns its operands.
+pub mod divideIssue(clock:Clock, reset:Reset, flush:U1, send:U1, divide:U1) -> (block:U1@[], busy:U1@[], slot:U5@[], valid:U1@[], value:U64@[]) {
+  const inst:u.Inst        = (fault=0, ftq=0, offset=1, pc=0, predTaken=0, predicted=4, rvc=0, x=if divide != 0 { 0x02005033 } else { 0x00100013 })
+  const op:u.Op<cfg.small> = (inst=inst, rd=0, unit=if divide != 0 { u.divide } else { u.alu }, a=0, b=0, compare=0, dst=0, slot=if divide != 0 { 7 }
+      else { 8 })
+  const ex                 = execute<C=cfg.small, withDiv=true, withMul=false>(clock, reset, flush, op, a=if divide != 0 { 99 } else { 7 }, b=1, valid=send)
+  busy  = ex.divBusy
+  block = ex.block
+  value = ex.wb.value
+  slot  = ex.wb.slot
+  valid = ex.wb.valid
+}
+
+test divideIssue.shared {
+  mut d = divideIssue
+  tick 17 {
+    d.reset  = clock == 0
+    d.flush  = U1(clock == 10)
+    d.divide = U1(clock == 1 or clock == 8)
+    d.send   = U1(clock == 1 or clock == 2 or clock == 4 or clock == 8)
+    step
+    if clock == 2 or clock == 4 {
+      assert(d.valid == 1 and d.slot == 8 and d.value == 8)
+    } elif clock == 5 {
+      assert(d.valid == 1 and d.slot == 7 and d.value == 99)
+    } elif clock != 0 {
+      assert(d.valid == 0)
+    }
+    if clock >= 2 and clock < 6 {
+      assert(d.busy == 1)
+    }
+    if clock == 6 or clock > 10 {
+      assert(d.busy == 0)
+    }
+    assert(d.block == U1(clock == 4))
+  }
+}
+
+const queue = import("../backend/pyrope2/IntIssueQueue.IntIssueQueue")
+
+pub mod divideRetry(clock:Clock, reset:Reset, flush:U1, send:U1, busy:U1) -> (attempt:U3@[]) {
+  const inst:u.Inst = (fault=0, ftq=0, offset=1, pc=0, predTaken=0, predicted=4, rvc=0, x=0x02005033)
+  mut pair:[2]u.Issue<cfg.small> = nil
+  for i in 0..<2 {
+    pair[i] = (op=(inst=inst, rd=0, unit=u.divide, a=0, b=0, compare=0, dst=0, slot=i), valid=send)
+  }
+  const q = queue<C=cfg.small, N=4>(clock, reset, flush, grant=3, busy=0, enq=pair, block=0, reserve=0, divBusy=busy)
+  reg seen:U3 = nil
+  attempt = seen
+  seen    = (q.rejected << 2) | (q.issue[0].valid << 1) | (q.issue[0].op.slot#[0] & (q.rejected | q.issue[0].valid))
+}
+
+// With a busy divider, the two requests alternate. The younger can
+// take the open port while the older attempt is awaiting OG1 feedback.
+test divideRetry.retry {
+  mut d = divideRetry
+  tick 14 {
+    d.reset = clock == 0
+    d.send  = U1(clock == 1 or clock == 10)
+    d.busy  = U1(clock < 6 or clock == 11)
+    d.flush = U1(clock == 12)
+    step
+    if clock == 2 or clock == 5 or clock == 11 {
+      assert(d.attempt == 4)
+    } elif clock == 3 {
+      assert(d.attempt == 5)
+    } elif clock == 6 {
+      assert(d.attempt == 3)
+    } elif clock == 8 {
+      assert(d.attempt == 2)
+    } elif clock != 0 {
+      assert(d.attempt == 0)
+    }
+  }
+}

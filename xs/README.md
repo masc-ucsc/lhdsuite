@@ -6,6 +6,31 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Memory-order recovery, December 27
+
+The [new trace comparison](sim2/ipc/README.md) covers hardware
+`451a1bb3`. XiangShan and Pyrope execute the first 14 Replay128
+divisions at identical PCs and cycles. Both first request load rollback
+at cycles 96 and 112. Fetch recovery and subsequent retries still diverge.
+
+* [Integer issue](backend/pyrope2/IntIssueQueue.prp) retains the age of
+  a divide rejected during operand gather. Other divides can try while
+  the rejected entry awaits feedback. The divider holds its own control
+  and reserves the shared write port before completion.
+* The [miss file](cache/pyrope2/MissFile.prp) records which requests
+  L2 accepted per channel. Unsent acquires take priority over polling.
+  A [queued load](mem/pyrope2/LoadQueue.prp) retries from its saved
+  virtual address, including when the original access crossed a word.
+* [LoadQueueRAW](mem/pyrope2/LoadQueueRAW.prp) marks affected loads
+  immediately. The registered selector chooses the oldest by circular
+  ROB age. A 24-bit sector alias can trigger a conservative replay.
+  Store forwarding still checks the full address.
+* [RedirectGenerator](backend/pyrope2/RedirectGenerator.prp) arbitrates
+  load replay against branch recovery. A replay discards the load and
+  later parcels from the fetch packet and suppresses branch training.
+  Older work drains before the precise ROB flush. The port still lacks
+  independent dispatch of the corrected memory path during this drain.
+
 ## Speculative store data, cache conflicts and replay, December 27
 
 Hardware `0108f6af` uses LiveHD `ae120c54f`.
