@@ -23,6 +23,7 @@ pub mod IntRob<C=cfg.standard>(
   readySlots:vr.Ready<C>=0,
   recover:U1=0,
   reset:Reset,
+  rollback:U1=0,
   serial:u.Result<C>,
   wb:[C.completions]u.Result<C>,
 ) -> (
@@ -45,6 +46,7 @@ pub mod IntRob<C=cfg.standard>(
   headPC:U64@[],
   head:u.Index<C>@[],
   retry:U1@[],
+  truncate:U1@[],
   occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
 ) {
   comptime const n    = C.opSlots
@@ -88,6 +90,7 @@ pub mod IntRob<C=cfg.standard>(
     written#[i]                       = wb[i].valid
     resultsAt#[i*C.opBits..+C.opBits] = wb[i].slot
   }
+  wire reclaim:U1 = nil
   const banks = robEntries<C>(
     clock,
     reset,
@@ -95,6 +98,7 @@ pub mod IntRob<C=cfg.standard>(
     slots,
     probe,
     redirect=recover,
+    truncate=reclaim,
     kinds=layout.kinds,
     walkRow,
     writes,
@@ -330,6 +334,23 @@ pub mod IntRob<C=cfg.standard>(
   flush    = U1(interrupt or exception or redirect or redo)
   next     = if redo { first.inst.pc } else { target }
   batch    = vectorCount#[0..<std.clog2(C.commitWidth + 1)]
+  // Reclaim the scalar suffix once the LSQ can finish the surviving
+  // work. Other execution domains and unresolved producers still
+  // require precise recovery at retirement.
+  const distance = (probe + n - start)%n
+  mut safe = rollback != 0 and distance > 0 and distance <= r and distance < used and poison#[probe] != 0
+  for i in 0..<r {
+    const id     = (start + i)%n
+    const op     = window[i]
+    const code   = op.inst.x#[0..+7]
+    const scalar = op.unit <= u.divide and completed#[id] != 0 and statusWindow[i].redirect == 0 and statusWindow[i].trap == 0
+    const memory = (op.unit == u.load and code == 3) or (op.unit == u.ordered and code == 0x23)
+    if i < distance and (poison#[id] != 0 or op.inst.fault != 0 or !(scalar or memory)) {
+      safe = false
+    }
+  }
+  truncate = U1(safe and done == 0 and flush == 0 and issued == 0 and inFlight == 0 and !active)
+  reclaim  = truncate
   count    = done
   arch     = commits
   mut history:U2048 = nil
@@ -369,11 +390,14 @@ pub mod IntRob<C=cfg.standard>(
     }
   }
   const after = (start + done)%n
+  if truncate != 0 {
+    ends#[(probe + n - 1)%n] = 1
+  }
   clear     = flush
   free      = released#[0..<std.clog2(C.commitWidth + 1)]
   start     = after
-  endPtr    = if flush != 0 { after } else { (endPtr + added)%n }
+  endPtr    = if flush != 0 { after } elif truncate != 0 { probe } else { (endPtr + added)%n }
   boundary  = ends
   completed = if flush != 0 { 0 } else { readyBits }
-  used      = if flush != 0 { 0 } else { (used + added - done)#[0..<std.clog2(n + 1)] }
+  used      = if flush != 0 { 0 } elif truncate != 0 { distance#[0..<std.clog2(n + 1)] } else { (used + added - done)#[0..<std.clog2(n + 1)] }
 }

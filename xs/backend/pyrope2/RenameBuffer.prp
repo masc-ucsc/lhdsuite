@@ -1,8 +1,9 @@
-const snap = import("Snapshot")
-const rab  = import("RabControl.RabControl")
-const cfg  = import("../../common/pyrope2/XSConfig")
-const u    = import("IntUop")
-const rat  = import("RenameTable")
+const order = import("../../mem/pyrope2/Order")
+const snap  = import("Snapshot")
+const rab   = import("RabControl.RabControl")
+const cfg   = import("../../common/pyrope2/XSConfig")
+const u     = import("IntUop")
+const rat   = import("RenameTable")
 
 // Queue physical destinations in program order at rename. A compressed
 // ROB row may release many more destinations than the RAT can write.
@@ -16,8 +17,19 @@ pub mod RenameBuffer<C=cfg.standard>(
   control:snap.Control<C>,
   flush:U1,
   reset:Reset,
+  rollback:u.Cut<C>,
+  tail:u.Index<C>,
   walk:[C.rabWidth]rat.Write<32,C.tagBits>,
-) -> (allocated:Unsigned(bits=C.rabWidth)@[], recovering:U1@[], restore:U1@[], room:U1@[], write:[C.rabWidth]rat.Write<32,C.tagBits>@[]) {
+) -> (
+  allocated:Unsigned(bits=C.rabWidth)@[],
+  physical:Unsigned(bits=C.rabWidth)@[],
+  recovering:U1@[],
+  replay:[C.rabWidth]rat.Write<32,C.tagBits>@[],
+  restore:U1@[],
+  restoring:U1@[],
+  room:U1@[],
+  write:[C.rabWidth]rat.Write<32,C.tagBits>@[],
+) {
   comptime const n = C.rabSize
   comptime const b = std.clog2(n)
   reg moves:Unsigned(bits=n)             = nil
@@ -36,7 +48,37 @@ pub mod RenameBuffer<C=cfg.standard>(
   for i in 0..<C.renameWidth {
     added += add[i].enable
   }
-  const q = rab<C>(clock, reset, redirect=flush, control, commit=credit, walk=prefix, last=1, added)
+  // A memory redirect excludes the violating load. After draining
+  // already committed mappings, walk from the architectural head to
+  // that boundary. New commits accumulate as credits during the walk.
+  reg slots:[n]u.Index<C>         = nil
+  reg stream:U1:[reset_pin=reset] = 0
+  reg origin:u.Index<C>           = nil
+  reg limit:u.Index<C>            = nil
+  wire stepSize:Unsigned(bits=b) = nil
+  wire last:U1                   = nil
+  const q = rab<C>(clock, reset, redirect=flush, control, commit=credit, walk=stepSize, last, stream, added)
+  restoring = stream & q.walking & (q.committing ^ 1)
+  mut amount:Unsigned(bits=b) = 0
+  mut live                    = restoring != 0
+  for i in 0..<C.rabWidth {
+    const slot = (q.cursor + i)%n
+    const age  = order.distance<C>(head=origin, slot=slots[slot])
+    live             = live and i < q.available and age < limit
+    replay[i]        = entries[slot]
+    replay[i].enable = U1(live)
+    physical#[i]     = U1(live) & (moves#[slot] ^ 1)
+    amount           += U1(live)
+  }
+  stepSize = if stream != 0 { amount } else { prefix }
+  last     = U1(stream == 0 or !live or amount == q.available)
+  if flush != 0 {
+    stream = rollback.valid
+    origin = rollback.head
+    limit  = order.distance<C>(head=rollback.head, slot=rollback.slot)
+  } elif restoring != 0 and last != 0 {
+    stream = 0
+  }
   room       = q.ready
   recovering = q.walking
   restore    = q.startRestore
@@ -50,6 +92,7 @@ pub mod RenameBuffer<C=cfg.standard>(
   mut end = q.tail
   for i in 0..<C.renameWidth {
     if add[i].enable != 0 {
+      slots[end%n]   = (tail + i)%C.opSlots
       moves#[end%n]  = aliases#[i]
       entries[end%n] = add[i]
       end            = (end + 1)%n

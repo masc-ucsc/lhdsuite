@@ -69,6 +69,7 @@ pub mod IntBackend<C=cfg.standard>(
   b:U64@[],
   compare:U64@[],
   flush:U1@[],
+  truncate:U1@[],
   next:U64@[],
   correction:u.Inst@[],
   head:u.Index<C>@[],
@@ -102,7 +103,10 @@ pub mod IntBackend<C=cfg.standard>(
   wire probe:u.Index<C>                  = nil
   wire pairReady:U1                      = nil
   wire pairSlot:u.Index<C>               = nil
-  const ring = rob<C>(pairReady, pairSlot, clock, reset, ops, fire, wb, serial, poison, irq, probe, recover, readySlots)
+  wire rollback:U1                       = nil
+  const ring = rob<C>(rollback, pairReady, pairSlot, clock, reset, ops, fire, wb, serial, poison, irq, probe, recover, readySlots)
+  truncate = ring.truncate
+  const discardWork = ring.truncate | ring.flush
   batchCount = ring.batch
   head       = ring.head
   branch     = ring.branch
@@ -110,6 +114,7 @@ pub mod IntBackend<C=cfg.standard>(
   const st     = opcode == 0x23 or u.fpStore(x=ring.ordered.op.inst.x)
   wire fpWrite:u.Result<C> = nil
   const dp = execute<C>(
+    truncate,
     clock,
     reset,
     ops,
@@ -148,7 +153,7 @@ pub mod IntBackend<C=cfg.standard>(
     arch=ring.arch,
     ordered=ring.ordered,
     serial,
-    flush=ring.flush,
+    flush=discardWork,
     fromInt=dp.fpRead,
     grant=dp.fpGrant,
     enabled,
@@ -174,6 +179,7 @@ pub mod IntBackend<C=cfg.standard>(
     floating = fpData#[i]
   }
   const sq = stores<C>(
+    truncate,
     cut,
     clock,
     reset,
@@ -195,14 +201,15 @@ pub mod IntBackend<C=cfg.standard>(
   pairSlot    = sq.secondSlot
   pairReady   = allowPair & sq.second.valid & (mapped ^ 1)
   secondStore = (bits=sq.second.bits, mask=sq.second.mask, valid=ring.pairedStore)
-  const raw = track<C>(clock, reset, head=ring.head, cut, flush=ring.flush, watch, resolved=sq.resolved)
+  const raw = track<C>(clock, reset, head=ring.head, cut, flush=discardWork, watch, resolved=sq.resolved)
   wire oldest:Unsigned(bits=C.opBits + 1) = nil
   wire query:Unsigned(bits=C.loads)       = nil
-  const rar = rarQ<C>(clock, reset, flush=ring.flush, head=ring.head, oldest, loads=matches, query, release)
+  const rar = rarQ<C>(clock, reset, flush=discardWork, head=ring.head, oldest, loads=matches, query, release)
   // The SSIT read for a renamed group arrives alongside its dispatch.
   reg decode:[C.decodeWidth]Unsigned(bits=std.clog2(C.waitTableSize)) = nil
   wire enable:Unsigned(bits=C.decodeWidth) = nil
   const lq = loads<C>(
+    truncate,
     probeLoads,
     translation,
     storeDequeue=sq.dequeued,
@@ -310,7 +317,7 @@ pub mod IntBackend<C=cfg.standard>(
       const q = delayed<T=u.Result<C>, delay=C.redirectWriteBackDelay>(
         clock,
         reset,
-        flush=ring.flush,
+        flush=discardWork,
         valid=ready,
         redirect=current.redirect,
         value=current,
@@ -322,13 +329,13 @@ pub mod IntBackend<C=cfg.standard>(
       delivered[i]       = current
       delivered[i].valid = ready & (killed.kill ^ 1)
     }
-    ready = event.valid & (ring.flush ^ 1)
+    ready = event.valid & (ring.flush ^ 1) & (u.squash<C>(cut, slot=event.slot).kill ^ 1)
     if event.valid != 0 {
       payload = event
     }
   }
   wb = delivered
-  const recovery = redirectGen.RedirectGenerator<C>(clock, reset, head=ring.head, wb=complete, rollback=raw.train, clear=ring.flush)
+  const recovery = redirectGen.RedirectGenerator<C>(clock, reset, head=ring.head, wb=complete, rollback=raw.train, clear=discardWork)
   taken     = recovery.frontend.taken
   vectorCut = recovery.cut
   cut       = recovery.cut
@@ -336,8 +343,17 @@ pub mod IntBackend<C=cfg.standard>(
   if recovery.frontend.replay != 0 {
     early.target = ring.branch.pc
   }
-  probe   = recovery.frontend.slot
-  recover = recovery.frontend.valid
+  // Drain fixed-latency address, response and RAW selector stages
+  // before reusing LSQ indices. An older redirect restarts the guard.
+  comptime const levels      = (std.clog2(C.rawEntries) + std.clog2(C.rollbackGroupSize) - 1)/std.clog2(C.rollbackGroupSize)
+  comptime const guardCycles = 3 + levels + C.dCycles
+  reg priorCut:u.Index<C>                                 = nil
+  reg stable:Unsigned(bits=guardCycles):[reset_pin=reset] = 0
+  rollback = stable#[guardCycles - 1] & U1(priorCut == cut.slot and C.storeSets) & recovery.replaying & cut.valid & restarted & sq.stable & lq.isolated
+  stable   = if cut.valid == 0 or recovery.replaying == 0 or priorCut != cut.slot or discardWork != 0 { 0 } else { ((stable << 1) | 1)#[0..<guardCycles] }
+  priorCut = cut.slot
+  probe    = if recovery.frontend.valid != 0 { recovery.frontend.slot } else { cut.slot }
+  recover  = recovery.frontend.valid
   // If a branch retires immediately after writeback, its redirect still
   // has to cross the second register on the way to the FTQ.
   delay = U1(
@@ -358,7 +374,7 @@ pub mod IntBackend<C=cfg.standard>(
     block=dp.block,
     divBusy=dp.divBusy,
     reserve=dp.reserve,
-    flush=ring.flush,
+    flush=discardWork,
   )
   // CtrlBlock.renamePipeDispatch holds a complete renamed group until
   // all destination queues can accept it. Replay and redirect discard it.
@@ -438,6 +454,9 @@ pub mod IntBackend<C=cfg.standard>(
     reset,
     inst=batch,
     early=cut,
+    truncate,
+    replaying=recovery.replaying,
+    retry=ring.retry & (ring.trap ^ 1),
     restarted,
     head=ring.head,
     retired=ring.count,
@@ -445,7 +464,7 @@ pub mod IntBackend<C=cfg.standard>(
     valid=take,
     mapped=mapped & (probeLoads ^ 1),
     arch=ring.arch,
-    tail=(if resume != 0 { (cut.slot + 1)%C.opSlots } else { (ring.tail + count)%C.opSlots })#[0..<C.opBits],
+    tail=(if resume != 0 { (cut.slot + (recovery.replaying ^ 1))%C.opSlots } else { (ring.tail + count)%C.opSlots })#[0..<C.opBits],
     flush=ring.flush,
     space=advance,
   )

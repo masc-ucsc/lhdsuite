@@ -83,6 +83,7 @@ pub mod StoreQueue<C=cfg.standard>(
   released:U2=0,
   reset:Reset,
   retire:U1,
+  truncate:U1=0,
   values:[C.storePipes]order.Data,
 ) -> (
   forward:[C.loads]order.Forward<C>@[],
@@ -94,6 +95,7 @@ pub mod StoreQueue<C=cfg.standard>(
   headAddress:U64@[],
   headData:U64@[],
   resolved:[C.storePipes]order.Address<C>@[],
+  stable:U1@[],
   tailIndex:Unsigned(bits=std.clog2(C.storeQueue))@[],
   missingData:Unsigned(bits=C.storeQueue)@[],
   unresolved:Unsigned(bits=C.storeQueue)@[],
@@ -176,10 +178,23 @@ pub mod StoreQueue<C=cfg.standard>(
     bestA[j] = n
     bestD[j] = n
   }
+  // Committed entries behind the SQ read pointer still forward until
+  // released. Never compare their recycled ROB tags with the cut.
+  mut drop:Unsigned(bits=n)        = 0
+  mut removed:Unsigned(bits=b + 1) = 0
+  stable = 1
   for i in 0..<n {
     comptime const j = i%p
     const entry = queue[i]
     const rank  = (i + n - first)#[0..<b]
+    if live#[i] != 0 and rank >= credit {
+      if u.squash<C>(cut, slot=entry.slot).kill != 0 {
+        drop#[i] = 1
+        removed  += 1
+      } else {
+        stable &= complete#[i]
+      }
+    }
     if live#[i] != 0 and u.squash<C>(cut, slot=entry.slot).kill == 0 and known#[i] == 0 and issuing#[i] == 0 and busy#[entry.a] == 0 and rank
         < bestA[j] {
       issueA[j] = i
@@ -363,6 +378,12 @@ pub mod StoreQueue<C=cfg.standard>(
       wrap end   += 1
       wrap count += 1
     }
+  }
+  if truncate != 0 {
+    nextLive &= ~drop
+    wb       &= ~drop
+    end      = (tail + n - removed)#[0..<b]
+    count    = (used - removed)#[0..+(b + 1)]
   }
   complete = if flush != 0 { 0 } else { wb }
   known    = nextKnown

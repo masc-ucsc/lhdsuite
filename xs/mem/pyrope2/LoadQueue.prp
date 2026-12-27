@@ -35,6 +35,7 @@ comb overlap<C>(x:U32) -> (allowed:Bool) {
 pub mod LoadQueue<C=cfg.standard>(
   arch:[C.retireWidth]u.Retire<C>,
   probeLoads:U1=0,
+  truncate:U1=0,
   translation:dtlb.Reply<C>=(busy=0, cause=0, miss=0, physical=0, va=0),
   storeDone:U1=0,
   storeDequeue:U2=0,
@@ -77,6 +78,7 @@ pub mod LoadQueue<C=cfg.standard>(
   earlyInt:spec.Notice<C>@[],
   forwarded:U1@[],
   fpWrite:Unsigned(bits=C.loads)@[],
+  isolated:U1@[],
   issued:U1@[],
   loads:[C.loads]order.Match<C>@[],
   lookup:[C.loads]order.Match<C>@[],
@@ -131,7 +133,13 @@ pub mod LoadQueue<C=cfg.standard>(
   const vectorDone    = U1(orderedVector and retiring#[0..+7] == 0x27) & barrierDone
   retired = if flush != 0 { 0 } else { (retired + vectorDone + (storeDone & probeLoads))#[0..+(C.opBits + 1)] }
   space   = U1(used + C.renameWidth <= n)
-  const pred = predict<C>(clock, reset, decode, enable, fire, flush, ops, pc, retry, train, tail=storeTail, resolved)
+  const pred = predict<C>(clock, reset, decode, enable, fire, flush=flush | truncate, ops, pc, retry, train, tail=storeTail, resolved)
+  // With at most one preceding load there is no surviving
+  // load-load comparison to preserve.
+  const keep   = U1(queue[first%n].slot != cut.slot)
+  const target = (first + keep)%n
+  const anchor = queue[target%n]
+  isolated = U1(used > keep and anchor.slot == cut.slot and anchor.x#[0..+7] == 3)
   // TLB misses retain the virtual queue entry. Coalesce misses while
   // the walk is active, then recheck the shared TLB on every pipe.
   // An older mapped store still has a virtual SQ address. Let the
@@ -588,6 +596,23 @@ pub mod LoadQueue<C=cfg.standard>(
         }
       }
     }
+  }
+  // The replayed load captured all three allocation frontiers. Keep
+  // the original physical index and pipeline of its predecessor.
+  if truncate != 0 {
+    const retained = (keep << first)#[0..<n]
+    pending     &= retained
+    next        &= retained
+    waitingNext &= retained
+    drain       &= retained
+    waitData    &= retained
+    parked      &= retained
+    waitingPage &= retained
+    end         = target
+    count       = keep
+    stores      = anchor.limit
+    preceding   = anchor.vector
+    ordered     = anchor.barrier
   }
   allocated  = if flush != 0 { 0 } else { stores }
   dequeued   = if flush != 0 { 0 } else { (dequeued + storeDequeue)#[0..+(s + 1)] }
