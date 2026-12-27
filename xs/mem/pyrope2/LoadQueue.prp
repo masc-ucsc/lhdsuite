@@ -170,8 +170,10 @@ pub mod LoadQueue<C=cfg.standard>(
     // Compare the extended pointers. A replay may arrive after its last
     // older store has already left the queue.
     const remaining = (op.limit - dequeued)#[0..+(s + 1)]
-    drain#[i]     &= U1(remaining != 0 and remaining <= C.storeQueue)
-    waitData#[i]  &= missingData#[producer[i]]
+    drain#[i]    &= U1(remaining != 0 and remaining <= C.storeQueue)
+    waitData#[i] &= missingData#[producer[i]]
+    // The registered SQ pointer drives S0. The RF grant between
+    // replay selection and reissue supplies the request register.
     storeWait#[i] = drain#[i] | waitData#[i]
     const dependent = waiting#[i] != 0 and unresolved#[op.store] != 0
     waitingNext#[i] = U1(dependent)
@@ -286,7 +288,17 @@ pub mod LoadQueue<C=cfg.standard>(
     earlyInt.valid#[j]                      = promise & U1(lookupOp.x#[0..+7] == 3)
     earlyInt.tags#[j*C.tagBits..+C.tagBits] = lookupOp.dst
     earlyInt.slots#[j*C.opBits..+C.opBits]  = lookupOp.slot
-    lookup[j]                               = (mask=if d == 1 { byteMask } else { masks[s1] }, slot=lookupOp.slot, word=early#[3..+61])
+    // Keep a same-sector split in one SQ age comparison. The separate
+    // high-word lookup still supplies its own data on the next beat.
+    const firstHalf = if d == 1 { headBeat } else { splitHeads#[s1] != 0 }
+    const requested = if firstHalf and early#[3] == 0 {
+      order.bytes(address=early, size=lookupOp.x#[12..+2]).mask
+    } elif d == 1 {
+      byteMask
+    } else {
+      masks[s1]
+    }
+    lookup[j] = (mask=requested, slot=lookupOp.slot, word=early#[3..+61])
     const active               = valid#[d - 1] != 0 and (tails#[d - 1] == 0 or goodHead != 0) and u.squash<C>(cut, slot=queue[stageIdx[d - 1]%n].slot).kill == 0
     const retryMap             = lookupMiss#[d - 1]
     const fault                = faults[d - 1]

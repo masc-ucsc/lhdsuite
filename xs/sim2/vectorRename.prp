@@ -273,3 +273,62 @@ test vectorPair.batch {
     }
   }
 }
+
+// An LMUL2 move feeds both registers of the following add. The low
+// add must bypass while the high move is still occupying VFEX0.
+pub mod vectorOverlap(clock:Clock, reset:Reset, send:U1, batch:U2, flush:U1) -> (high:U6@[], low:U6@[], overlap:U1@[], ready:U2@[], result:U6@[]) {
+  comptime const c = cfg.small
+  const q = vr.VecRename<C=c>(
+    clock,
+    reset,
+    kind=1,
+    start=0,
+    owner=0,
+    retire=0,
+    flush,
+    batch,
+    vectors=(slots=1 << c.opBits, valid=if send != 0 { 3 } else { 0 }, xs=(0x02840557 << 32) | 0x5e01b457),
+  )
+  low    = q.arch[8]
+  high   = q.arch[9]
+  result = q.arch[10]
+  ready  = q.readySlots#[0..+2]
+  const a = q.lanes[0]
+  const b = q.lanes[1]
+  overlap = U1(a.valid != 0 and a.slot == 0 and a.part == 1 and b.valid != 0 and b.slot == 1 and b.part == 0 and b.tags.a == 32 and b.tags.b == 32)
+}
+
+test vectorOverlap.rollback {
+  mut d = vectorOverlap
+  tick 9 {
+    d.reset = clock == 0
+    d.send  = U1(clock == 1)
+    d.batch = U1(clock == 6)
+    d.flush = U1(clock == 6)
+    step
+    if clock == 3 {
+      assert(d.overlap != 0)
+    }
+    if clock == 5 {
+      assert(d.ready == 3)
+    }
+    if clock >= 6 {
+      assert(d.low == 32 and d.high == 33 and d.result == 10)
+    }
+  }
+}
+
+test vectorOverlap.recycle {
+  mut d = vectorOverlap
+  tick 514 {
+    d.reset = clock == 0
+    d.send  = U1(clock%8 == 1)
+    d.batch = if clock%8 == 6 { 2 } else { 0 }
+    d.flush = 0
+    step
+    if clock%8 == 5 {
+      assert(d.ready == 3)
+      assert(d.low != d.high and d.low != d.result and d.high != d.result)
+    }
+  }
+}

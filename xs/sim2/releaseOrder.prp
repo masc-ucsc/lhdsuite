@@ -364,3 +364,72 @@ test slotWindow.exhaust {
     }
   }
 }
+
+const release = import("../mem/pyrope2/StoreQueue.StoreRelease")
+
+// A virtual prefix can contain four stores but the physical read
+// stage can consume at most two. Either 16-byte split consumes both ports.
+pub mod storeWindow(clock:Clock, reset:Reset, flush:U1, take:U2, tailBusy:U1, split:U16) -> (popped:U2@[], used:U5@[]) {
+  reg first:U4:[reset_pin=reset] = 0
+  const q = release<N=16, W=4>(clock, reset, flush, first, split, tailBusy, retire=U1(take != 0), paired=U1(take == 2))
+  first  = if flush != 0 { 0 } else { (first + q.released)#[0..+4] }
+  used   = q.retained
+  popped = q.released
+}
+
+test storeWindow.burst {
+  mut d = storeWindow
+  tick 19 {
+    d.reset    = clock == 0
+    d.flush    = 0
+    d.tailBusy = 0
+    d.take     = if clock >= 1 and clock <= 3 { 2 } else { 0 }
+    d.split    = 8
+    step
+    if clock == 3 {
+      assert(d.used == 6)
+    }
+    if clock >= 16 {
+      assert(d.used == 0)
+    }
+    // The third and fourth stores cannot share either transfer port.
+    const expected = if clock == 9 or clock == 13 { 2 } elif clock == 11 or clock == 12 { 1 } else { 0 }
+    assert(d.popped == expected)
+  }
+}
+
+test storeWindow.split {
+  mut d = storeWindow
+  tick 27 {
+    d.reset    = clock == 0
+    d.flush    = U1(clock == 14)
+    d.tailBusy = U1(clock >= 2 and clock <= 4)
+    d.take     = U1(clock == 1 or clock == 6)
+    d.split    = 1
+    step
+    if clock >= 1 and clock <= 11 {
+      assert(d.used != 0 and d.popped == 0)
+    }
+    if clock >= 14 {
+      assert(d.used == 0 and d.popped == 0)
+    }
+  }
+}
+
+pub mod sectorMatch(ld:U16, st:U16, upper:U1, nextWord:U1) -> (hit:U1@[]) {
+  comptime const c = cfg.small
+  const load:order.Match<c>  = (mask=ld, slot=2, word=upper)
+  const store:order.Match<c> = (mask=st, slot=1, word=upper + nextWord)
+  hit = U1(order.intersects<C=c>(ld=load, st=store).hit)
+}
+test sectorMatch.boundary {
+  mut d = sectorMatch
+  tick 32 {
+    d.ld       = 0xff0
+    d.st       = 1 << (clock%8)
+    d.upper    = clock#[4]
+    d.nextWord = clock#[3]
+    step
+    assert(d.hit == U1(if clock#[3] == 0 { clock%8 >= 4 } else { clock#[4] == 0 and clock%8 < 4 }))
+  }
+}

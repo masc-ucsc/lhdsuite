@@ -28,13 +28,24 @@ comb eligible(kind:U9, start:U1, x:U32) -> (ok:U1) {
   )
 }
 
+comb grouped(kind:U9, low:U4, start:U1, x:U32) -> (ok:U1) {
+  const form = x#[12..+3]
+  ok = U1(
+    low != 0 and form != 1 and x#[26..+6] < 24 and (
+        x#[7..+5] & low
+      ) == 0 and (x#[20..+5] & low) == 0 and (form != 0 or (x#[15..+5] & low) == 0) and eligible(kind=kind & 0x1f8, start, x).ok != 0
+  )
+}
+
 pub mod VecRename<C=cfg.standard>(
   batch:Count<C>=0,
   clock:Clock,
   cut:u.Cut<C>=(head=0, slot=0, valid=0),
   flush:U1,
   fpAllowed:U1=0,
+  full:U1=0,
   kind:U9,
+  nonempty:U1=0,
   owner:u.Index<C>,
   reset:Reset,
   retire:U1,
@@ -60,16 +71,25 @@ pub mod VecRename<C=cfg.standard>(
   reg used:Unsigned(bits=std.clog2(n + 1)):[reset_pin=reset]    = 0
   reg renamed:Unsigned(bits=std.clog2(n + 1)):[reset_pin=reset] = 0
   comptime const bankBits = std.clog2(w + 1)
-  reg banks:[n]Unsigned(bits=bankBits)                 = nil
-  reg cursor:Unsigned(bits=bankBits):[reset_pin=reset] = 0
-  reg inst:[n]U32                                      = nil
-  reg slots:[n]u.Index<C>                              = nil
-  reg tags:[n]Tags<C>                                  = nil
-  reg busy:Unsigned(bits=C.vfPregs):[reset_pin=reset]  = 0
-  reg waiting:Unsigned(bits=n):[reset_pin=reset]       = 0
-  reg committed:[32]Tag<C>:[reset_pin=reset]           = 0
-  reg speculative:[32]Tag<C>:[reset_pin=reset]         = 0
-  reg free:[m]Tag<C>:[reset_pin=reset]                 = 0
+  // The instruction queue holds one slot per ROB entry. The issue ring
+  // holds one entry per physical destination until in-order publication.
+  // A narrow core can stream an LMUL8 instruction through smaller banks.
+  comptime const q  = if n < 8 { 8 } else { n }
+  comptime const qb = std.clog2(q + 1)
+  reg front:Unsigned(bits=std.clog2(q)):[reset_pin=reset] = 0
+  reg allocated:Unsigned(bits=qb):[reset_pin=reset]       = 0
+  reg banks:[q]Unsigned(bits=bankBits)                    = nil
+  reg parent:[q]Unsigned(bits=std.clog2(n))               = nil
+  reg parts:[q]U3                                         = nil
+  reg cursor:Unsigned(bits=bankBits):[reset_pin=reset]    = 0
+  reg inst:[n]U32                                         = nil
+  reg slots:[n]u.Index<C>                                 = nil
+  reg tags:[q]Tags<C>                                     = nil
+  reg busy:Unsigned(bits=C.vfPregs):[reset_pin=reset]     = 0
+  reg waiting:Unsigned(bits=q):[reset_pin=reset]          = 0
+  reg committed:[32]Tag<C>:[reset_pin=reset]              = 0
+  reg speculative:[32]Tag<C>:[reset_pin=reset]            = 0
+  reg free:[m]Tag<C>:[reset_pin=reset]                    = 0
   // XOR encoding gives both maps and the free list identity reset values.
   mut rat:[32]Tag<C> = nil
   for i in 0..<32 {
@@ -112,42 +132,30 @@ pub mod VecRename<C=cfg.standard>(
   const first = inst[head%n]
   reg setupWake:U2:[reset_pin=reset] = 0
   const waking = setupWake != 0
-  // Aligned LMUL groups read one immutable map. Wait for the older
-  // vector prefix to drain, then reserve adjacent free-list positions
-  // until every part can publish together. No partial map is visible.
-  reg issuedParts:U4:[reset_pin=reset] = 0
-  const size       = (1 << kind#[0..+2])#[0..+4]
-  const low        = size - 1
-  const firstDst   = first#[7..+5]
-  const firstForm  = first#[12..+3]
-  const grouped    = used != 0
-    and renamed == 0
-    and size > 1
-    and kind#[2] == 0
-    and firstForm != 1
-    and first#[26..+6] < 24
-    and (firstDst & low) == 0
-    and (first#[20..+5] & low) == 0
-    and (firstForm != 0 or (first#[15..+5] & low) == 0)
-    and eligible(kind=kind & 0x1f8, start, x=first).ok != 0
-  const killed     = u.squash<C>(cut, slot=slots[head%n]).kill != 0
-  const movement   = first#[26..+6] == 23 and first#[25] != 0
-  const width      = if movement { 1 } else { w }
-  const groupIssue = grouped and !waking and !killed and reading#[head%n] == 0 and issuedParts < size
-  const groupReady = grouped and issuedParts == size and !killed and writing#[head%n] == 0
-  const matches    = used != 0 and slots[head%n] == owner
-  const immediate  = matches and first#[0..+7] == 0x57 and firstForm == 7 and first#[30..+2] == 3
+  // VSET and ordered operations stop rename, so all reservations share
+  // the current LMUL. Fractional groups occupy one physical register.
+  const shift     = if kind#[2] != 0 { 0 } else { kind#[0..+2] }
+  const size      = (1 << shift)#[0..+4]
+  const low       = size - 1
+  const firstForm = first#[12..+3]
+  mut unfinished = writing
+  for i in 0..<q {
+    if waiting#[i] != 0 {
+      unfinished#[parent[i]%n] = 1
+    }
+  }
+  const matches   = used != 0 and slots[head%n] == owner
+  const immediate = matches and first#[0..+7] == 0x57 and firstForm == 7 and first#[30..+2] == 3
   setupAge = if !immediate { 0 } elif setupPending#[head%n] != 0 { 1 } elif recentSetup#[head%n] != 0 { 2 } else { 3 }
-  handled  = U1(matches and (renamed != 0 or grouped))
-  tag      = tags[head%n].dst
+  handled  = U1(matches and renamed != 0)
+  tag      = tags[front%q].dst
   stall    = if !matches { 0 }
-    elif grouped { U1(!groupReady) }
-    elif renamed != 0 { busy#[tags[head%n].dst] | writing#[head%n] }
-    else { eligible(kind, start, x=first).ok }
+    elif allocated != 0 { U1(renamed == 0 or unfinished#[head%n] != 0) }
+    else { eligible(kind, start, x=first).ok | grouped(kind, low, start, x=first).ok }
   space    = U1(used + C.renameWidth <= n)
   const serial  = U1(matches and retire != 0 and stall == 0)
   const pop     = if batch != 0 { batch } else { serial }
-  const publish = if grouped { 0 } elif batch != 0 { batch } else { serial & handled }
+  const publish = if batch != 0 { batch } else { serial & handled }
   // A vector instruction owns a whole ROB entry. Track readiness by
   // distance from the current ROB head, including intervening scalar slots.
   readySlots = 0
@@ -155,9 +163,9 @@ pub mod VecRename<C=cfg.standard>(
     const row       = (head + i)%n
     const distance  = (slots[row] + C.opSlots - cut.head)%C.opSlots
     const fp        = inst[row]#[12..+3] == 1
-    const tagId     = tags[row].dst
-    const available = i < renamed and writing#[row] == 0 and busy#[tagId%C.vfPregs] == 0 and (!fp or fpAllowed != 0)
-    if distance < C.retireWidth and (available or (i == 0 and groupReady)) and u.squash<C>(cut, slot=slots[row]).kill == 0 {
+    const tagId     = tags[(front + i)%q].dst
+    const available = i < renamed and unfinished#[row] == 0 and (!fp or fpAllowed != 0)
+    if distance < C.retireWidth and available and u.squash<C>(cut, slot=slots[row]).kill == 0 {
       readySlots#[distance%C.retireWidth] = 1
     }
     published#[i]                        = U1(i < batch and fp)
@@ -180,78 +188,84 @@ pub mod VecRename<C=cfg.standard>(
   for i in 0..<w {
     lanes[i] = (part=0, slot=0, tags=(a=0, b=0, dst=0, mask=0, prior=0), valid=0, x=0)
   }
-  for i in 0..<n {
-    const row = (head + i)%n
-    // Only VFEX0 has Vmove. Vialu requests can use every bank.
-    const port  = banks[row]%w
-    const t     = tags[row]
-    const x     = inst[row]
-    const ready = busy#[t.a%C.vfPregs] == 0 and busy#[t.b%C.vfPregs] == 0 and busy#[t.prior%C.vfPregs] == 0 and (
-        x#[25] != 0 or busy#[t.mask%C.vfPregs] == 0
-      )
-    if waiting#[row] != 0 and u.squash<C>(cut, slot=slots[row]).kill != 0 {
-      pending#[row]             = 0
+  for i in 0..<q {
+    const id   = (front + i)%q
+    const row  = parent[id]%n
+    const port = banks[id]%w
+    const t    = tags[id]
+    const x    = inst[row]
+    // Dispatch can drop old VD only if neither inactive nor tail
+    // elements can preserve it. A zero VL always preserves VD.
+    const replace = nonempty != 0 and (full != 0 or kind#[6] != 0) and (x#[25] != 0 or kind#[7] != 0) and x#[26..+6] < 24
+    const useA    = x#[12..+3] != 2 and !(x#[26..+6] == 23 and x#[25] != 0)
+    const useB    = x#[12..+3] < 2
+    const ready   = (!useA or busy#[t.a%C.vfPregs] == 0)
+      and (!useB or busy#[t.b%C.vfPregs] == 0)
+      and (replace or busy#[t.prior%C.vfPregs] == 0)
+      and (x#[25] != 0 or busy#[t.mask%C.vfPregs] == 0)
+    if waiting#[id] != 0 and u.squash<C>(cut, slot=slots[row]).kill != 0 {
+      pending#[id]              = 0
       blocked#[t.dst%C.vfPregs] = 0
-    } elif waiting#[row] != 0 and !waking and reading#[row] == 0 and issued#[port] == 0 and ready {
-      lanes[port]               = (slot=slots[row], part=0, valid=1, x=x, tags=t)
+    } elif waiting#[id] != 0 and !waking and reading#[row] == 0 and issued#[port] == 0 and ready {
+      lanes[port]               = (slot=slots[row], part=parts[id], valid=1, x=x, tags=t)
       issued#[port]             = 1
       executed#[row]            = 1
-      pending#[row]             = 0
+      pending#[id]              = 0
       blocked#[t.dst%C.vfPregs] = 0
-    } elif waiting#[row] != 0 {
+    } elif waiting#[id] != 0 {
       retained[port] = (retained[port] + 1)#[0..<fillBits]
     }
   }
-  for i in 0..<w {
-    const part  = issuedParts + i
-    const which = (base + part)%m
-    const dst   = free[which] ^ (32 + which)
-    if groupIssue and i < width and part < size {
-      const t:Tags<C> = (
-        a=arch[(first#[20..+5] + part)%32],
-        b=arch[(first#[15..+5] + part)%32],
-        prior=arch[(firstDst + part)%32],
-        mask=arch[0],
-        dst=dst,
-      )
-      lanes[i] = (slot=slots[head%n], part=part#[0..+3], valid=1, x=first, tags=t)
-    }
-  }
-  if groupIssue {
-    executed#[head%n] = 1
-  }
-  issuedParts = if flush != 0 or !grouped or pop != 0 or killed { 0 }
-    elif !groupIssue { issuedParts }
-    elif issuedParts + width < size { (issuedParts + width)#[0..+4] }
-    else { size }
   comptime const enq = if C.renameWidth < w*2 { C.renameWidth } else { w*2 }
-  mut added:Unsigned(bits=std.clog2(enq + 1)) = 0
-  mut turn                                    = cursor
-  mut accepted:[w]U2                          = 0
+  // Rank banks by outstanding reservations for each expanded packet.
+  // An older packet can take several cycles to dispatch. Recompute the
+  // ranking for the remaining parts on the next cycle.
+  mut rank:[w]Unsigned(bits=bankBits) = 0
+  for i in 0..<w {
+    mut before:Unsigned(bits=bankBits) = 0
+    for j in 0..<w {
+      before = (before + U1(retained[j] < retained[i] or (retained[j] == retained[i] and j < i)))#[0..<bankBits]
+    }
+    rank[before%w] = i
+  }
+  mut flexible:Unsigned(bits=std.clog2(enq + 1)) = 0
+  mut added:Unsigned(bits=std.clog2(enq + 1))    = 0
+  mut turn                                       = cursor
+  mut accepted:[w]U2                             = 0
   for i in 0..<enq {
-    const row   = (head + renamed + i)%n
-    const x     = inst[row]
-    const vd    = x#[7..+5]
-    const which = (base + renamed + i)%m
-    const dst   = free[which] ^ (32 + which)
-    const move  = x#[26..+6] == 23 and x#[25] != 0
-    const bank  = if move { 0 } else { (turn + 1)%w }
+    const index  = allocated + i
+    const id     = (front + index)%q
+    const offset = index >> shift
+    const part   = (index & low)#[0..+3]
+    const row    = (head + offset)%n
+    const x      = inst[row]
+    const vd     = (x#[7..+5] + part)%32
+    const which  = (base + index)%m
+    const dst    = free[which] ^ (32 + which)
+    const move   = x#[26..+6] == 23 and x#[25] != 0
+    const bank   = if move { 0 } elif shift != 0 { rank[flexible%w]%w } else { (turn + 1)%w }
     if added == i
       and accepted[bank] < 2
       and accepted[bank] + retained[bank] < depth
-      and renamed + i < used
+      and index < q
+      and offset < used
       and u.squash<C>(cut, slot=slots[row]).kill == 0
-      and eligible(kind, start, x).ok != 0 {
-      const a = if x#[12..+3] == 2 { rat[vd] } else { rat[x#[20..+5]] }
-      const b = if x#[12..+3] >= 2 { rat[vd] } else { rat[x#[15..+5]] }
-      banks[row]     = bank
+      and (eligible(kind, start, x).ok != 0 or grouped(kind, low, start, x).ok != 0) {
+      // Group alignment prevents an earlier part clobbering the source
+      // of a later part. An unmasked move has no VS2 dependency.
+      const a = if x#[12..+3] == 2 or move { rat[vd] } else { rat[(x#[20..+5] + part)%32] }
+      const b = if x#[12..+3] >= 2 { rat[vd] } else { rat[(x#[15..+5] + part)%32] }
+      banks[id]      = bank
+      parts[id]      = part
+      parent[id]     = row
       accepted[bank] = (accepted[bank] + 1)#[0..+2]
       if !move {
-        turn = bank
+        flexible = (flexible + 1)#[0..<std.clog2(enq + 1)]
+        turn     = bank
       }
-      tags[row]     = (a=a, b=b, prior=rat[vd], mask=rat[0], dst=dst)
+      tags[id]      = (a=a, b=b, prior=rat[vd], mask=rat[0], dst=dst)
       blocked#[dst] = 1
-      pending#[row] = 1
+      pending#[id]  = 1
       rat[vd]       = dst
       added         += 1
     }
@@ -269,42 +283,30 @@ pub mod VecRename<C=cfg.standard>(
   }
   inserted  = enqueued
   completed = executed
-  // Reserve tags in program order. Only retirement advances the free
-  // head, so a redirect can release the entire speculative prefix at once.
-  // Each writer frees its own old tag, including a tag produced
-  // earlier in the same retirement group. The youngest mapping wins.
-  mut freeTag:[8]Tag<C> = nil
-  for i in 0..<8 {
-    const which = (base + i)%m
-    freeTag[i] = free[which] ^ (32 + which)
-  }
+  // Return each predecessor tag in order, including any destination
+  // overwritten again in this batch. A partial group stays speculative.
+  const released = publish << shift
   mut surviving = arch
-  for i in 0..<C.commitWidth {
-    const row   = (head + i)%n
-    const vd    = inst[row]#[7..+5]
+  for i in 0..<q {
+    const id    = (front + i)%q
+    const vd    = (inst[parent[id]%n]#[7..+5] + parts[id])%32
     const which = (base + i)%m
-    if i < publish {
-      free[which]   = tags[row].prior ^ (32 + which)#[0..<C.vfBits]
-      surviving[vd] = tags[row].dst
+    if i < released {
+      free[which]   = tags[id].prior ^ (32 + which)#[0..<C.vfBits]
+      surviving[vd] = tags[id].dst
     }
   }
-  const commitGroup = groupReady and pop != 0
-  for i in 0..<8 {
-    const vd    = (firstDst + i)%32
-    const which = (base + i)%m
-    if commitGroup and i < size {
-      free[which]   = arch[vd] ^ (32 + which)#[0..<C.vfBits]
-      surviving[vd] = freeTag[i]
-    }
-  }
-  base = (base + (if commitGroup { size } else { publish }))%m
+  base  = (base + released)%m
+  front = if flush != 0 { 0 } else { (front + released)%q }
+  const remaining = (allocated + added - released)#[0..<qb]
+  allocated = if flush != 0 { 0 } else { remaining }
   for i in 0..<32 {
     committed[i]   = surviving[i] ^ i
-    speculative[i] = (if flush != 0 or commitGroup { surviving[i] } else { rat[i] }) ^ i
+    speculative[i] = (if flush != 0 { surviving[i] } else { rat[i] }) ^ i
   }
   head    = if flush != 0 { 0 } else { (head + pop)%n }
   used    = if flush != 0 { 0 } else { (used + pushed - pop)#[0..<std.clog2(n + 1)] }
-  renamed = if flush != 0 { 0 } else { (renamed + added - publish)#[0..<std.clog2(n + 1)] }
+  renamed = if flush != 0 { 0 } else { (remaining >> shift)#[0..<std.clog2(n + 1)] }
   waiting = if flush != 0 { 0 } else { pending }
   busy    = if flush != 0 { 0 } else { blocked }
 }
