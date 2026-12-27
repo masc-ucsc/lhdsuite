@@ -6,6 +6,37 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Load and store issue and replay, December 27
+
+[Timing traces and test coverage](sim2/ipc/README.md) for `c5cd3520`
+include both mixed vector and FP replay tests. This remains a partial
+port. Agreement on a program's total cycles can hide different retirement
+groups and issue times.
+
+* [MemoryDispatch](mem/pyrope2/MemoryDispatch.prp) uses the registered
+  queue occupancy and incoming operations to choose a bank. Loads and
+  stores select their oldest ready operands within each bank. A queued
+  load retry uses the port that won replay arbitration.
+* [IntRename](backend/pyrope2/IntRename.prp) folds eligible same-register
+  LUI and ADDI or ADDIW pairs in one compressed run. The pair uses one
+  destination and one ALU operation. Both instructions remain in the trace.
+* [IntRob](backend/pyrope2/IntRob.prp) can retire an aligned group of
+  integer stores across sectors and lines, up to the commit width and
+  available buffer space. Translation, protection checks, split stores and
+  FP stores still use the ordered port. [StoreTransfer](mem/pyrope2/StoreTransfer.prp)
+  preserves the retired group across redirects and drains up to two
+  sectors per cycle. Vector load invalidation covers every member.
+* A load rollback retains older outstanding loads, unresolved stores,
+  ordering checks, integer and FP issue state and renamed vector parts.
+  [StoreSet](mem/pyrope2/StoreSet.prp) rewinds the extended SQ pointer.
+  [FpBackend](backend/pyrope2/FpBackend.prp) rebuilds the speculative map in
+  ROB order. [VecRename](backend/pyrope2/VecRename.prp) restores surviving
+  row and destination counts independently, including partial groups.
+  Early reclamation still requires a stable store-set redirect inside the
+  retirement window and an idle ordered port. A deeper prefix, an older
+  fault or a serial operation can require precise recovery at the head.
+
+
 ## Rollback dispatch and L2 hit timing, December 27
 
 [Program traces](sim2/ipc/README.md) for hardware `b2e75cd9` cover
@@ -24,7 +55,7 @@ and retirement groups.
   a physical entry or half-entry boundary. The load restores the
   allocation counters it sampled at dispatch. The SQ preserves
   committed stores and older speculative stores with resolved addresses.
-  Early release currently requires store sets, a stable cut, a surviving
+  At that checkpoint early release required store sets, a stable cut, a surviving
   prefix within the retire window, at most one older integer load and
   no outstanding non-memory execution. Other paths retain precise
   retirement recovery, including FP and vector work in the prefix.

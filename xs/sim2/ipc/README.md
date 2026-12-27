@@ -2,6 +2,88 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Load and store issue and replay, December 27
+
+The [same 18 binaries](multireplay-summary.csv) on hardware `c5cd3520`
+cover 1,658 retirements. Across the [first 128 instructions per image](multireplay-prefix.csv)
+or the entire shorter program, 385 of 1,018 execution times and 490
+retirement times match exactly. The previous counts were 387 and 488.
+A fused LUI plus ADDI or ADDIW issues once. The stock trace attributes
+that execution to the first PC and Pyrope to the second. The comparison
+leaves those events unpaired.
+
+| First-to-last retirement span | XiangShan | Previous Pyrope | Pyrope |
+|---|---:|---:|---:|
+| [Copy](multireplay-copy.execute.csv) | 78 | 83 | 78 |
+| [Replay128](multireplay-replay128.execute.csv) | 299 | 297 | 291 |
+| [Absolute differences summed across all 18 images](multireplay-summary.csv) | | 84 | 81 |
+
+### Issue and retirement order
+
+* Replay128 instructions 9 through 16 now retire together at cycle 63
+  on both cores. The [store transfers](multireplay-replay128.transfers.csv)
+  still drain separately. The enqueue flag marks acceptance of a group.
+  The first mismatch is earlier. The load at 0x80000400 succeeds in
+  [S2](multireplay-replay128.sq.csv) at 58 on stock and 59 on Pyrope.
+  Its group retires at 61 and 62 respectively.
+* The first two [rollback requests](multireplay-replay128.order.csv)
+  still agree at 96 and 112. The [corrected decode](multireplay-replay128.attempts.csv)
+  of 0x800000b4 is one cycle early at 122 on Pyrope.
+  LUI fusion puts the base producer at 0x80000134 back on ALU3.
+  The load at 0x80000174 now beats the stores to 0x80000540, seeing
+  no SQ bytes at 136 on Pyrope and 137 on stock. Pyrope requests
+  replay at 140 and 141, stock at 141 and 142. Previously Pyrope
+  retried locally and missed those requests entirely.
+* The cores then diverge. Stock reports two requests at 144 for
+  0x800001c0 and 0x80000198. Pyrope next reports 0x80000100 at 145,
+  one cycle ahead of that request on stock. The RAW probe shows
+  candidates, including those superseded before recovery. STA_IN on
+  Pyrope precedes the stock STA_OUT observation point by one register.
+
+### Mixed FP and vector recovery
+
+[MultiReplay](../../programs/multiReplay.S) holds two store addresses
+behind divides. Three older cold loads, including FLD, overlap a pair
+of speculative loads. An LMUL4 vector destination and an FP destination
+are overwritten on the discarded path. With cycle zero at the first
+accepted decode, the [RAW request](multireplay-multiReplay.order.csv)
+occurs at 141 on Pyrope. The load at 0x80000500 succeeds at 149,
+the ROB drops slot 28 and its suffix at 150, and older loads from
+0x80000540 and 0x80000580 succeed at 152 and 155. Both replayed loads
+read from the SQ at 157.
+
+The final signature agrees with QEMU at VLEN 128 and 256. On the
+pinned stock RTL, NEMU DiffTest aborts at `vmv.x.s a1,v8` at 0x80000090.
+NEMU expects 21 and the RTL commit trace reports 0x1171308c969676e8.
+Replacing both divides with right shifts or inserting a fence before
+the move independently reproduces that value. The failed stock run
+is excluded from IPC totals.
+
+[MultiStore](../../programs/ipc/multiStore.S) writes all eight elements
+using VSE64 instead. Stock reaches the breakpoint with DiffTest enabled
+and the [46 guest retirements](multireplay-multiStore.execute.csv) agree
+in program order. The [spans](multireplay-multiStore.summary.csv) are
+167 and 160 cycles. The [order trace](multireplay-multiStore.order.csv)
+and [SQ trace](multireplay-multiStore.sq.csv) show differences in
+request timing. Both mixed images are additional diagnostics outside
+the 18-image comparison.
+
+### Checks
+
+* 199 block tests in 73 simulation modules, 268 boot cases across
+  nine configurations, four VM programs and 49 trace tests passed.
+  QEMU checked 63 images at both VLENs.
+* LiveHD simulation and Verilator agreed at 17,048 edges and 179
+  retirements on MultiReplay and Replay128. This compares two
+  simulators running the same Pyrope hardware.
+* The [41 component comparisons](multireplay-lec.csv) include 12 full
+  proofs, 22 bounded passes and seven unresolved work or time limits.
+  The limit was 600 seconds per case. The new LuiPair check compares
+  both fused immediate forms with AluDataModule over three cycles.
+  Reduced rename-buffer and replay-slot tests also passed 65,536
+  randomized cycles each. These checks do not establish core equivalence.
+
+
 ## Rollback dispatch and L2 hit timing, December 27
 
 The [18-image run](replaydispatch-summary.csv) uses hardware `b2e75cd9`
