@@ -55,7 +55,7 @@ def inserter(root):
 
 def instrument(directory, reference=None, predictor=False, rom=None):
     root = Path(directory) / 'xs'
-    bundle = 'trace:U2086@[], '
+    bundle = 'trace:U2134@[], '
 
     edit = inserter(root)
     backend = 'backend/pyrope2/IntBackend'
@@ -72,7 +72,7 @@ def instrument(directory, reference=None, predictor=False, rom=None):
     edit(system, 'stages:U8@[]', bundle)
     edit(monitor, 'cause:U64@[]', bundle)
     edit(backend, '  fire       = issue', '''  cassert(C.renameWidth == 8 and C.decodeWidth == 8 and C.opSlots == 1280)
-  mut lanes:U2086 = ring.head << 1944
+  mut lanes:U2134 = ring.head << 1944
   for j in 0..<8 {
     if take#[j] != 0 and rat.accept != 0 {
       lanes |= ((batch[j].pc << 1) | 1) << (81*j)
@@ -88,9 +88,16 @@ def instrument(directory, reference=None, predictor=False, rom=None):
   trace = lanes | (dp.executing << 1960) | (dp.revoke << 2068) | (predicted << 2077)
   predicted = dp.tentative
 ''')
-    edit(core, '  sample     = back.sample', '  trace = back.trace\n')
+    vector = 'backend/pyrope2/Vector'
+    unit = 'core/pyrope2/CommitUnit'
+    for path in (vector, unit):
+        edit(path, 'readySlots:vr.Ready<C>@[]', 'vfex:U48@[], ')
+    edit(vector, '  readySlots = 0', '  vfex = 0\n')
+    edit(vector, '      const t = lane.tags', '      vfex#[12*i..+12] = (lane.slot << 1) | lane.valid\n')
+    edit(unit, '  readySlots = if vectorEnabled', '  vfex = vec.vfex\n')
+    edit(core, '  sample     = back.sample', '  trace = back.trace | (unit.vfex << 2086)\n')
     edit(system, '  stages      = cpu.stages', '  trace = cpu.trace\n')
-    edit(monitor, '  reg n:U7', '''  reg sampled:U2086 = nil
+    edit(monitor, '  reg n:U7', '''  reg sampled:U2134 = nil
   trace = sampled
   sampled = core.trace
 ''')
@@ -126,6 +133,13 @@ def instrument(directory, reference=None, predictor=False, rom=None):
           } else {
             puts("EXEC NAME {clock} {j} {tag}")
           }
+        }
+      }
+      for j in 0..<4 {
+        const sampleV = d.trace#[(2086+j*12)..+12]
+        if sampleV#[0] != 0 {
+          const slotV = sampleV#[1..+11]
+          puts("VFEX NAME {clock} {j} {slotV}")
         }
       }
       if d.count != 0 {

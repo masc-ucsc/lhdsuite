@@ -2,6 +2,55 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Vector execution, grouped retirement and store pairing, December 26
+
+For hardware `a72deb42`, the [whole-program spans](retire-summary.csv)
+run from first through last retirement, inclusive. The [prefix comparison](retire-prefix.csv)
+and stage tables use first decode as cycle zero on each core. The counter
+and dependent loops still agree on retirement through instruction 128.
+Eight paired execute cycles differ in dependent.
+
+* [vrenameMove](retire-vrenameMove.execute.csv) spans 126 cycles on
+  XiangShan and 127 on Pyrope, down from 163. The first six
+  [vector executions](retire-vrenameMove.vfex.csv) agree in both cycle
+  and lane. Both cores retire the initial configuration at cycle 46.
+  Instruction 6 executes on VFEX0 at 49 on both, then retires at 54
+  and 51. The original `vid.v` image still has no complete stock run.
+* [vgroup](retire-vgroup.execute.csv) spans 81 and 90 cycles. All eight
+  [parts](retire-vgroup.vfex.csv) of the first LMUL8 move execute on
+  VFEX0 in cycles 49 through 56. The second move starts at 57 and 59.
+  XiangShan starts the dependent add on another lane at 58. Pyrope
+  waits for the complete group and begins at 69. The program also
+  branches over a destination write and checks LMUL4 and LMUL2 results.
+* [spair](retire-spair.execute.csv) spans 54 and 55 cycles and checks
+  32 bytes after overlapping byte, halfword, word and doubleword stores.
+  Both cores retire the first six stores in pairs on consecutive cycles.
+  The pairs retire at 14–16 and 13–15. The next two loads retire at
+  61 and 63. The first breakpoint was at 8317 in a run through 8340.
+  The replay command stops one cycle after that breakpoint.
+* [Copy](retire-copy.execute.csv) spans 78 and 84 cycles, down from 89
+  on Pyrope. Instruction 8 executes at cycle 8 on both and retires at
+  23 and 22. [specChain](retire-specChain.execute.csv) spans 87 and 102.
+  [Replay128](retire-replay128.execute.csv) moved farther apart, from
+  299 and 233 to 299 and 224. The first retirement difference is still
+  instruction 7 at cycles 61 and 63. At instruction 17 the partial-overlap
+  load takes 19 cycles since the previous retirement on XiangShan and
+  10 on Pyrope.
+
+The vector probe records each execution associated with the same ROB
+identity through retirement. Multiple enqueue lanes can share one
+instruction. The stage table leaves ambiguous executions empty and the
+parts table preserves individual events without assuming issue order.
+The earlier vrenameMove and specChain probe came from an experimental
+build directory. Repeating both with a fresh probe on unmodified
+`d42c05513` reproduced their decoded reference traces byte for byte.
+The grouped test uses only the unmodified reference.
+
+```sh
+python3 -B sim2/ipc/pipeline_probe.py "$NOOP_HOME/build/verilator-compile" "$PROBE"
+PIPELINE=1 EMU="$PROBE/emu" bash sim2/ipc/check.sh vrenameMove vgroup spair specChain copy counter dependent replay128 hot conflict
+```
+
 ## Vector rename and store dequeue, December 26
 
 Hardware `5d70d4fc` and LiveHD `ae120c54f` use the pinned stock traces

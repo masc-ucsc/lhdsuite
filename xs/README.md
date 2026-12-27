@@ -6,6 +6,43 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Vector execution and retirement, December 26
+
+Hardware `a72deb42` uses LiveHD `ae120c54f`.
+
+* [VecRename](backend/pyrope2/VecRename.prp) assigns eligible operations
+  to four issue banks with 16 reservations per bank in the wide configuration.
+  The banks select independently. Moves use VFEX0. Register reads, bypass
+  and writeback are staged. Immediate vector configuration can execute
+  while older work drains. [IntRob](backend/pyrope2/IntRob.prp) can retire
+  a ready prefix containing multiple vector writes. Register maps, dirty
+  state and floating-point flags follow the retiring prefix.
+* Selected aligned LMUL2, LMUL4 and LMUL8 integer operations execute in
+  parts and publish their registers together. Only one such group can be
+  active. Vector memory, divide and other ordered instructions still have
+  a different schedule from XiangShan. The port lacks separate speculative
+  VL and mask rename files.
+* A matching branch redirect can restart rename and buffer corrected
+  instructions before confirmation. ROB and load/store insertion still
+  wait for confirmation. Older redirects discard the buffered work.
+* Two eligible aligned integer stores to one 16-byte sector can transfer
+  together. Overlapping bytes use the younger data. Both stores can
+  forward through the registered dequeue acknowledgment. Adjacent vector
+  store fragments can share one transfer within a cache line. Protected
+  accesses retain their individual checks.
+
+The [timing traces](sim2/ipc/README.md) show where execution and
+retirement first diverge. The [component LEC results](sim2/reference/vector-retire-lec.csv)
+include 42 full proofs, 16 bounded proofs and five inconclusive timeouts
+with no refutations. The combined queue and retirement changes have
+simulation coverage only. Tests include 256 groups of six vector instructions
+with partial retirement and rollback, and backpressure, replay and faults
+between adjacent stores. All 166 block tests, 263 program tests across nine
+configurations and four privileged programs passed.
+
+Native LiveHD and Verilator agreed on 67,033 edges and 248 retirements
+across eight Pyrope programs.
+
 ## Vector rename and early recovery, December 26
 
 Hardware `5d70d4fc` uses LiveHD `ae120c54f`. LiveHD now preserves writes

@@ -53,6 +53,14 @@ def probe(header):
                 fields.extend(['0', pin('data_ctrl_ftqIdx_value', prefix), pin('data_ctrl_ftqOffset', prefix)])
             record(kind, i, pin('valid', prefix), fields)
 
+    # Track every part of an LMUL group with its native ROB identity.
+    for i in range(4):
+        unit = "issuePipes" + (f"_{i}" if i else "")
+        prefix = CORE + f"backend__DOT__inner_vecRegion__DOT__{unit}__DOT__exu__DOT__"
+        fields = [pin("ex_0_bits_ctrl_" + f, prefix)
+                  for f in ("robIdx_value", "robIdx_flag", "robIdx_isFormer", "pdest")]
+        record("VFEX", i, pin("ex_0_valid", prefix), fields + ["0", "0"])
+
     mask = ' | '.join(f'({pin(f"_rob_out_commits_commitValid_{i}")} << {i})' for i in range(8))
     head = pin('rob__DOT__deqPtrGenModule__DOT__deqPtrVec_0_value')
     lines.append(f'if ({pin("_rob_out_commits_isCommit")} && ({mask})) '

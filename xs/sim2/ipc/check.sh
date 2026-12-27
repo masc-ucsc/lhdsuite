@@ -80,6 +80,8 @@ for name in "$@"; do
   case "$name" in
     vrename) cycles=8620 ;;  # Diagnostic cutoff after the index instruction stops retiring.
     vrenameMove) cycles=8391 ;;
+    vgroup) cycles=8346 ;;
+    spair) cycles=8318 ;;
     specChain) cycles=8351 ;;
     floating) cycles=8429 ;;
     vfloat|vfmask) cycles=9600 ;;

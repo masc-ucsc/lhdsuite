@@ -27,6 +27,27 @@ EXEC 6 ALU 4 6 0 0 8 0 0
         self.assertEqual(trace.unique(events, row, 42, "port", 8), (5, "ALU1"))
         self.assertEqual(trace.unique(events, row, 42, "port", 9), (None, ""))
 
+    def test_grouped_vector(self):
+        log = """PIPE 3 E 0 80000000 6 0
+EXEC 3 E 0 6 0 0 47 5 1
+EXEC 6 VFEX 0 6 0 0 47 0 0
+EXEC 7 VFEX 0 6 0 0 48 0 0
+"""
+        image = bytes.fromhex("57000000")
+        events = trace.rtl_events(log, image)
+        row = {"xs_dispatch_tick": "2"}
+        self.assertEqual(trace.unique(events, row, trace.pipe.BASE, "xs", 6), (6, "VFEX0"))
+        self.assertEqual(trace.unique(events, row, trace.pipe.BASE, "xs", 7), (None, ""))
+
+    def test_multiple_enqueues(self):
+        shared = ((6, "0", "1"), "vector")
+        first = ((6, "47"), shared)
+        second = ((6, "48"), shared)
+        self.assertEqual(trace.vector_keys([first, second]), (shared,))
+        self.assertFalse(trace.vector_keys([first, ((6, "48"),)]))
+        self.assertFalse(trace.vector_keys([first, None]))
+        self.assertFalse(trace.vector_keys([(1,), (2,)]))
+
     def test_native_wrap_and_delay(self):
         log = "PIPE 12 C 0 80000000 0 0\n"
         with self.assertRaises(ValueError):

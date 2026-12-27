@@ -1,4 +1,4 @@
-"""Correlate integer execute inputs and native ROB retirement with pipeline_trace."""
+"""Correlate integer and vector execute inputs and native ROB retirement with pipeline_trace."""
 
 import argparse
 import csv
@@ -21,12 +21,14 @@ def rtl_events(log, image):
             if int(mask) & (1 << lane):
                 native.add((int(t), (int(head) + lane) % 160))
     for t, unit, lane, rob, epoch, half, dst, ftq, offset in re.findall(
-        r"^EXEC (\d+) (E|ALU|BJU) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)$", log, re.MULTILINE
+        r"^EXEC (\d+) (E|ALU|BJU|VFEX) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)$", log, re.MULTILINE
     ):
         t = int(t)
         row = (int(rob), epoch, half)
         if unit == "E":
             packets[t - 1, int(lane)] = (row, dst, ftq, offset)
+        elif unit == "VFEX":
+            executing[row, "vector"].append((t, unit + lane))
         else:
             key = (row, dst) if unit == "ALU" else (row, ftq, offset)
             executing[key].append((t, unit + lane))
@@ -44,6 +46,10 @@ def rtl_events(log, image):
                 dispatched[t, pc].append(())
             else:
                 keys = ((row, dst), (row, ftq, offset))
+                # One OP-V can dispatch many parts with distinct physical
+                # destinations. Their ROB identity is shared.
+                if image[pc - pipe.BASE] & 0x7f == 0x57:
+                    keys += ((row, "vector"),)
                 dispatched[t, pc].append(keys)
                 users.update((t, key) for key in keys)
     # A compressed row can contain multiple operations with the same
@@ -66,6 +72,8 @@ def port_events(log, name):
     for t, lane, slot in re.findall(rf"puts:EXEC {name} (\d+) (\d+) (\d+)", log):
         unit = f"ALU{lane}" if int(lane) < 6 else f"BJU{int(lane) - 6}"
         executing[int(slot)].append((int(t), unit))
+    for t, lane, slot in re.findall(rf"puts:VFEX {name} (\d+) (\d+) (\d+)", log):
+        executing[int(slot)].append((int(t), f"VFEX{lane}"))
     return dispatched, executing
 
 
@@ -81,6 +89,8 @@ def unique(events, row, pc, side, retire):
     if not packets[0]:
         return None, "MOVE"
     found = [(at, lane) for key in packets[0] for at, lane in executing[key] if t < at <= retire]
+    if len(found) > 1 and any(unit.startswith("VFEX") for _, unit in found):
+        return None, ""
     # A busy divider holds the same slot and lane until it finishes.
     # A gap or a change of lane is a separate attempt and stays ambiguous.
     if found and all(item == (found[0][0] + i, found[0][1]) for i, item in enumerate(found)):
@@ -121,6 +131,38 @@ def wakeups(work, name, log, rows, port):
                     writer.writerow([row["instruction"], row["pc"], slot, lane, dispatch, tick, int(canceled), execute, retire])
 
 
+def vector_keys(candidates):
+    """Multiple XiangShan enqueue lanes can describe one OP-V."""
+    if not candidates or not all(candidates):
+        return ()
+    if len(candidates) == 1:
+        return candidates[0]
+    shared = set.intersection(*(set(keys) for keys in candidates))
+    return tuple(key for key in shared if isinstance(key, tuple) and key[-1] == "vector")
+
+
+def vector_parts(work, name, rows, rtl, port, origin):
+    """Report all observed vector parts without pairing by issue order."""
+    with (work / f"{name}.vfex.csv").open("w") as out:
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow(["instruction", "pc", "core", "cycle", "lane"])
+        for row in rows:
+            pc = int(row["pc"], 16)
+            for side, (dispatch, execution), delay, start in zip(("xs", "port"), (rtl, port), (4, 0), origin):
+                tick = row[side + "_dispatch_tick"]
+                if not tick:
+                    continue
+                candidates = dispatch[int(tick), pc]
+                # Decode precedes the whole group. The dispatch probe
+                # points at its final micro-op in the reference.
+                begin = int(row[side + "_decode_tick"] or tick)
+                end = int(row[side + "_commit_tick"]) - delay
+                for key in vector_keys(candidates):
+                    for t, unit in execution[key]:
+                        if begin < t <= end and unit.startswith("VFEX"):
+                            writer.writerow([row["instruction"], row["pc"], side, t - start, unit])
+
+
 def analyze(work, name, log):
     image = (work / f"{name}.bin").read_bytes()
     rtl = rtl_events((work / f"{name}.log").read_text(), image)
@@ -129,6 +171,7 @@ def analyze(work, name, log):
         rows = list(csv.DictReader(src))
     wakeups(work, name, log, rows, port)
     origin = [int(rows[0][side + "_decode_tick"]) for side in ("xs", "port")]
+    vector_parts(work, name, rows, rtl, port, origin)
     first = ["-", "-"]
     matched = 0
     with (work / f"{name}.execute.csv").open("w") as out:
@@ -170,7 +213,7 @@ def main():
     log = (args.work / "run").read_text()
     with (args.work / "execute.csv").open("w") as out:
         writer = csv.writer(out, lineterminator="\n")
-        writer.writerow(["program", "retired", "paired_integer_execute", "first_execute", "first_retire"])
+        writer.writerow(["program", "retired", "paired_execute", "first_execute", "first_retire"])
         for name in args.names:
             writer.writerow(analyze(args.work, name, log))
 
