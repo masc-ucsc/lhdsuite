@@ -1,3 +1,4 @@
+const pf       = import("Stride.Train")
 const dispatch = import("MemoryDispatch.MemoryDispatch")
 const dtlb     = import("../../cache/pyrope2/LoadTranslation")
 const spec     = import("../../backend/pyrope2/LoadWake")
@@ -16,6 +17,7 @@ type Entry<C> = (
   slot:u.Index<C>,
   base:u.Tag<C>,
   dst:u.Tag<C>,
+  hashPc:U25,
   x:U32,
   vector:Unsigned(bits=C.opBits + 1),
   barrier:Unsigned(bits=C.opBits + 1),
@@ -90,6 +92,8 @@ pub mod LoadQueue<C=cfg.standard>(
   sample:[C.loads]line.Read@[],
   space:U1@[],
   speculative:U1@[],
+  strideL1:line.Query@[],
+  strideL2:line.Query@[],
   tags:[C.loads]u.Operand<C>@[],
   tlbRetry:U1@[],
   watch:[C.loads]order.Watch<C>@[],
@@ -241,7 +245,10 @@ pub mod LoadQueue<C=cfg.standard>(
   issued      = 0
   probes      = (tail=0, va=0, valid=0)
   tlbRetry    = 0
-  earlyInt    = (slots=0, tags=0, valid=0)
+  mut learn:U1     = 0
+  mut hashPc:U25   = 0
+  mut training:U64 = 0
+  earlyInt = (slots=0, tags=0, valid=0)
   for j in 0..<p {
     reg valid:Unsigned(bits=d):[reset_pin=reset] = 0
     reg stageIdx:[d]Unsigned(bits=b)             = nil
@@ -440,7 +447,12 @@ pub mod LoadQueue<C=cfg.standard>(
     const hold   = hazard or rarSpace#[j] == 0
     const finish = active and route.fromHead == 0 and (invalid or misaligned or fault != 0 or (retryMap == 0 and route.required == 0))
     const bad    = invalid or misaligned or fault != 0 or reply[j].bad != 0
-    const track  = finish and !bad and deps
+    if finish and !bad and lead == 0 and lastHalf == 0 and learn == 0 and f.mask == 0 {
+      learn    = 1
+      hashPc   = op.hashPc
+      training = addr
+    }
+    const track = finish and !bad and deps
     query#[j] = U1(active and retryMap == 0 and !bad and !hazard and reply[j].ready != 0)
     const complete = finish and (lead == 0 or bad)
     joinHead     = U1(active and lead != 0 and !complete and flush == 0)
@@ -541,6 +553,13 @@ pub mod LoadQueue<C=cfg.standard>(
       }
     }
   }
+  strideL1 = line.idle
+  strideL2 = line.idle
+  if C.prefetch and C.stridePrefetch {
+    const stride = pf<C>(clock, reset, clear=flush | probeLoads, valid=learn, pc=hashPc, address=training)
+    strideL1 = stride.l1
+    strideL2 = stride.l2
+  }
   const replayQ = replay<C>(
     storeWait,
     stalled=granted ^ ((1 << n) - 1),
@@ -592,6 +611,7 @@ pub mod LoadQueue<C=cfg.standard>(
           barrier=ordered,
           base=op.a,
           dst=op.dst,
+          hashPc=op.inst.pc#[0..+25],
           limit=stores,
           slot=op.slot,
           store=pred.prediction[i].store,

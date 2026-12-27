@@ -1,0 +1,157 @@
+const rc  = import("../backend/pyrope2/RegCache")
+const cfg = import("../common/pyrope2/XSConfig")
+const u   = import("../backend/pyrope2/IntUop")
+const pf  = import("../mem/pyrope2/Stride.Train")
+const dbg = import("../backend/pyrope2/Triggers")
+const trg = import("../frontend/pyrope2/FrontendTrigger")
+
+pub mod cacheTags(clock:Clock, reset:Reset, clear:U1, drop:U1, put:U1, data:U64) -> (hit:U2@[], value:U64@[]) {
+  const C = cfg.small
+  mut lookup:[2]u.Operand<C> = nil
+  lookup[0] = (slot=0, tag=7, valid=1)
+  lookup[1] = (slot=0, tag=0, valid=1)
+  const q = rc.Bank<C=C, N=8, R=2, W=1>(clock, reset, clear, lookup, data, tags=7, enable=put, invalidate=(drop | put) << 7)
+  hit   = q.hit
+  value = q.values[0]
+}
+
+test cacheTags.recycle {
+  mut d = cacheTags
+  tick 16 {
+    d.reset = clock == 0
+    d.clear = U1(clock == 13)
+    d.drop  = U1(clock == 7)
+    d.put   = U1(clock == 4 or clock == 8 or clock == 10)
+    d.data  = clock
+    step
+    assert(d.hit == U1((clock >= 4 and clock < 7) or (clock >= 8 and clock < 13)))
+    if clock >= 5 and clock <= 7 {
+      assert(d.value == 4)
+    }
+    if clock == 9 or clock == 10 {
+      assert(d.value == 8)
+    }
+    if clock >= 11 and clock <= 13 {
+      assert(d.value == 10)
+    }
+  }
+}
+
+pub mod learn(clock:Clock, reset:Reset, active:U1, addr:U64) -> (a:U1@[], b:U1@[], l1:U58@[], l2:U58@[]) {
+  const d = pf(clock, reset, clear=0, valid=active, address=addr, pc=0x148)
+  l1 = d.l1.key
+  l2 = d.l2.key
+  a  = d.l1.valid
+  b  = d.l2.valid
+}
+
+test learn.confidence {
+  mut d = learn
+  tick 22 {
+    d.reset  = clock == 0
+    d.active = U1(clock > 0 and clock <= 6)
+    d.addr   = 0x80000000 + 128*(clock - 1)
+    step
+    if clock > 0 {
+      assert(d.a == U1(clock == 14))
+      assert(d.b == U1(clock == 15))
+      if d.a != 0 {
+        assert(d.l1 == (0x80000000 >> 6) + 18)
+      }
+      if d.b != 0 {
+        assert(d.l2 == (0x80000000 >> 6) + 74)
+      }
+    }
+  }
+}
+
+pub mod fetchWatch(clock:Clock, reset:Reset, id:U12, value:U64, mode:U2) -> (action:U4@[], other:U4@[]) {
+  const C    = cfg.small
+  const bank = dbg.Bank<C>(clock, reset, guest=0, mode, id, data=value, write=U1(id != 0))
+  mut pc:[C.fetchWidth]Unsigned(bits=C.vaBits) = nil
+  for i in 0..<C.fetchWidth {
+    pc[i] = 256 + 2*i
+  }
+  const d = trg.FrontendTrigger<C>(clock, reset, pc, csr=bank.fetch)
+  action = d.actions[1]
+  other  = d.actions[0]
+}
+
+test fetchWatch.program {
+  mut d = fetchWatch
+  tick 10 {
+    d.reset = clock == 0
+    d.id    = if clock == 1 or clock == 6 { 0x7a2 } elif clock == 2 { 0x7a1 } else { 0 }
+    d.value = if clock == 1 { 258 } elif clock == 6 { 256 } else { 0x6000000000000044 }
+    d.mode  = if clock == 4 { 1 } else { 3 }
+    step
+    assert(d.action == (if clock == 3 or clock == 5 { 0 } else { 15 }))
+    assert(d.other == (if clock >= 6 { 0 } else { 15 }))
+  }
+}
+
+const shared = import("../cache/pyrope2/SharedL2.SharedL2")
+const ln     = import("../cache/pyrope2/Line")
+
+// Issue an L2-only prefetch, wait for the outer response, then request
+// the same line on the I bus. No unowned response may reach either L1.
+pub mod warmLine(clock:Clock, reset:Reset, fetch:U1, hint:U1) -> (grant:U1@[], hit:U1@[], read:U1@[], wrong:U1@[]) {
+  comptime const C = cfg.params(
+    l2Banks=1,
+    l2Sets=2,
+    l2Ways=2,
+    l2Misses=4,
+    llcSets=4,
+    llcWays=2,
+    llcClientSets=4,
+    llcClientWays=4,
+    ramCycles=20,
+    llcHitCycles=4,
+  )
+  mut none:[C.channels]ln.Query = nil
+  for j in 0..<C.channels {
+    none[j] = ln.idle
+  }
+  const key = (C.resetVector >> 6) + 1
+  const q   = shared<C>(
+    clock,
+    reset,
+    run=1,
+    load=0,
+    slot=0,
+    word=0,
+    stride=(key=key, valid=hint),
+    fetch=(key=key, valid=fetch),
+    iHint=0,
+    dHint=0,
+    iGrant=1,
+    dGrant=1,
+    data=none,
+    store=ln.empty,
+    probe=ln.idle,
+  )
+  read  = q.ramRead
+  hit   = q.hit
+  grant = q.iFill.valid
+  wrong = q.dFill.valid
+}
+test warmLine.noPhantomGrant {
+  mut d         = warmLine
+  mut reads:U8  = 0
+  mut hits:U8   = 0
+  mut grants:U8 = 0
+  tick 110 {
+    d.reset = clock == 0
+    d.hint  = U1(clock == 10)
+    d.fetch = U1(clock == 73)
+    step
+    assert(d.wrong == 0)
+    if clock <= 73 {
+      assert(d.grant == 0)
+    }
+    wrap reads += d.read
+    wrap grants += d.grant
+    wrap hits += d.hit
+  }
+  assert(reads == 1 and hits == 1 and grants == 1)
+}

@@ -36,7 +36,7 @@ pub mod Walker<C=cfg.standard>(
   table:prot.Table,
   valid:U1,
 ) -> (extent:U3@[], ppn:U52@[], refill:U1@[], request:Request@[], response:Reply<C>@[], vpn:U52@[]) {
-  // One outstanding miss per load lane. Coalesce identical VPNs at
+  // Pool the outstanding walks across load lanes. Coalesce identical VPNs at
   // allocation and broadcast each accepted PTE to every matching walk.
   // The TLB has one write port. Hold simultaneous leaves until selected.
   comptime const n = C.loads
@@ -51,7 +51,10 @@ pub mod Walker<C=cfg.standard>(
   mut next          = pending
   mut errors        = failed
   mut fetch:Request = (active=0, addr=0, level=0)
-  mut completed:U1  = 0
+  // A younger walk allocated to a lower slot cannot preempt a stalled PTE.
+  reg hold:Unsigned(bits=n):[reset_pin=reset] = 0
+  mut owner:Unsigned(bits=n) = 0
+  mut completed:U1           = 0
   wire shared:Request          = nil
   wire accept:Unsigned(bits=n) = nil
   mut taken:Unsigned(bits=n) = 0
@@ -85,7 +88,8 @@ pub mod Walker<C=cfg.standard>(
       bad=memory.bad,
     )
     taken#[i] = memory.ready & shared.active & pt.request & U1(pt.pte == shared.addr)
-    if active != 0 and pt.request != 0 and fetch.active == 0 {
+    if active != 0 and pt.request != 0 and (fetch.active == 0 or hold#[i] != 0) {
+      owner = 1 << i
       fetch = (active=1, addr=pt.pte, level=pt.pteLevel)
     }
     if !clear and active != 0 and pt.done != 0 and (pt.cause != 0 or refill == 0) {
@@ -103,6 +107,7 @@ pub mod Walker<C=cfg.standard>(
       }
     }
   }
+  hold     = if clear or memory.ready != 0 { 0 } else { owner }
   shared   = fetch
   accept   = taken
   request  = fetch
@@ -138,10 +143,14 @@ pub mod Walker<C=cfg.standard>(
     response.physical#[j*64..+64] = physical
     response.miss#[j]             = U1(missing)
     response.cause#[j*6..+6]      = if missing { 0 } else { reason }
-    if missing and !duplicate and occupied#[j] == 0 {
-      next#[j]     = 1
-      tags[j]      = va
-      occupied#[j] = 1
+    mut allocate = missing and !duplicate
+    for i in 0..<n {
+      if allocate and occupied#[i] == 0 {
+        next#[i]     = 1
+        tags[i]      = va
+        occupied#[i] = 1
+        allocate     = false
+      }
     }
   }
   address = tags

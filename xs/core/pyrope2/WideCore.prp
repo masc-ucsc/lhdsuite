@@ -1,4 +1,4 @@
-const dbg         = import("../../backend/pyrope2/Triggers")
+const trg         = import("../../frontend/pyrope2/FrontendTrigger")
 const rq          = import("../../frontend/pyrope2/ResolveQueue")
 const dtlb        = import("../../cache/pyrope2/LoadTranslation")
 const itlb        = import("../../cache/pyrope2/FetchTranslation")
@@ -69,6 +69,8 @@ pub mod WideCore<C=cfg.standard>(
   sample:[C.loads]line.Read@[],
   ahead:vec.Preview<C>@[],
   owner:u.Index<C>@[],
+  strideL1:line.Query@[],
+  strideL2:line.Query@[],
   reads:[C.loads]line.Read@[],
   memory:order.Events@[],
   pc:U64@[],
@@ -143,12 +145,23 @@ pub mod WideCore<C=cfg.standard>(
   prediction = front.events
   const control:vt.Control = (commit=0, committed=0, fromVl=0, setVl=0, toArch=0, walk=0, walked=0)
   const fault:ib.Fault     = (backend=0, crossPage=0, kind=if front.faults != 0 { 1 } else { 0 }, satpFlush=0)
-  const q                  = ib.Packed<C>(
+  // Capture actions in the IBuffer alongside the original fault and PC.
+  wire debug:trg.Control<C> = nil
+  mut pcs:[C.fetchWidth]Unsigned(bits=C.vaBits) = nil
+  mut packetIn                                  = front.entries
+  for i in 0..<C.fetchWidth {
+    pcs[i] = front.entries[i].pc
+  }
+  const cmp = trg.FrontendTrigger<C>(clock, reset, csr=debug, pc=pcs)
+  for i in 0..<C.fetchWidth {
+    packetIn[i].trigger = cmp.actions[i]
+  }
+  const q = ib.Packed<C>(
     clock,
     reset,
     accept,
     control,
-    fetch=front.entries,
+    fetch=packetIn,
     fault,
     flush=clear,
     faultMask=front.faults,
@@ -158,7 +171,6 @@ pub mod WideCore<C=cfg.standard>(
     size=front.size,
   )
   ready = q.ready
-  wire triggers:[C.triggers]dbg.Entry = nil
   mut inst:[w]u.Inst                  = nil
   mut tags:Unsigned(bits=w*C.ftqBits) = 0
   for i in 0..<w {
@@ -170,10 +182,10 @@ pub mod WideCore<C=cfg.standard>(
     const sequential = (lanePC + (if e.rvc != 0 { 2 } else { 4 }))#[0..+64]
     // Preserve the original PC, instruction length and fetch exception.
     // The normal ordered breakpoint path suppresses all side effects.
-    const stop = dbg.matches<C>(entries=triggers, address=lanePC, access=4)
+    const stop = e.trigger == trg.breakpoint
     inst[i] = (
       pc=lanePC,
-      x=if stop != 0 and q.lanes[i].fault.kind == 0 { 0x00100073 } else { x },
+      x=if stop and q.lanes[i].fault.kind == 0 { 0x00100073 } else { x },
       rvc=e.rvc,
       fault=U1(q.lanes[i].fault.kind != 0),
       offset=e.endOffset,
@@ -278,7 +290,7 @@ pub mod WideCore<C=cfg.standard>(
   setupAge    = unit.setupAge
   readySlots  = if issue.waitingForSet != 0 { 0 } else { unit.readySlots }
   vectorSpace = unit.vectorSpace
-  triggers    = unit.triggers
+  debug       = unit.fetchTriggers
   irq         = unit.interrupt
   enabled     = unit.fpEnabled
   frm         = unit.frm
@@ -427,6 +439,8 @@ pub mod WideCore<C=cfg.standard>(
   physical      = translated
   previewValid  = translated.valid & (back.flush ^ 1)
   probes        = requests
+  strideL1      = back.strideL1
+  strideL2      = back.strideL2
   sample        = back.sample
   owner         = op.slot
   reads         = back.reads

@@ -176,17 +176,17 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     space         = q.space
     retiringFlags = exceptions[q.tag%phys]
     for i in 0..<C.vecLanes {
-      const lane          = q.lanes[i]
-      const t             = lane.tags
-      const inst          = lane.x
-      const f             = inst#[26..+6]
-      const shape         = lane.shape
-      const extent        = if lane.configured != 0 { vt.maximum<C>(kind=shape#[0..+8]).vlmax } else { length }
-      const width         = shape#[3..+2]
-      const baseIndex     = ((lane.part*(C.vlen/8)) >> width)#[0..<C.vlBits]
-      const m             = regs[t.mask%phys]
-      const lhs           = regs[t.a%phys]
-      const rhs           = moves<C>(
+      const lane       = q.lanes[i]
+      const t          = lane.tags
+      const inst       = lane.x
+      const f          = inst#[26..+6]
+      const shape      = lane.shape
+      const extent     = if lane.configured != 0 { vt.maximum<C>(kind=shape#[0..+8]).vlmax } else { length }
+      const width      = shape#[3..+2]
+      const baseIndex  = ((lane.part*(C.vlen/8)) >> width)#[0..<C.vlBits]
+      const m          = regs[t.mask%phys]
+      const lhs        = regs[t.a%phys]
+      const rhs        = moves<C>(
         a=lhs,
         b=regs[t.b%phys],
         broadcast=U1(inst#[12..+3] == 3),
@@ -196,7 +196,24 @@ pub mod Vector<C=cfg.standard, buffered=false>(
         sew=width,
         vm=inst#[25],
       )
-      const packedData    = alu.vector<V=C.vlen>(a=lhs, b=rhs.operand, size=width, fn=f)
+      const packedData = alu.vector<V=C.vlen>(a=lhs, b=rhs.operand, size=width, fn=f)
+      // VMIN[U]/VMAX[U] split just like VADD. Each part reads its own
+      // VS2 and VS1 tags and uses the normal inactive-element merge.
+      mut integerResult = packedData.data
+      if f >= 4 and f <= 7 {
+        for slice in 0..<(C.vlen/64) {
+          const selectedPart = alu.fixed(
+            a=lhs#[64*slice..+64],
+            b=rhs.operand#[64*slice..+64],
+            size=width,
+            limit=0,
+            maximum=f#[1],
+            signedOp=f#[0],
+            subtract=0,
+          )
+          integerResult#[64*slice..+64] = selectedPart.data
+        }
+      }
       const fpLane        = inst#[12..+3] == 1
       const isMask        = f >= 24 and f <= 31
       const fpData        = vfp.vector<V=C.vlen>(
@@ -228,7 +245,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       )
       const merged        = indices<C>(
         vid=U1(f == 20),
-        computed=if fpLane { fpData.data } elif f == 23 { rhs.result } else { packedData.data },
+        computed=if fpLane { fpData.data } elif f == 23 { rhs.result } else { integerResult },
         index=baseIndex,
         length=extent,
         sew=width,

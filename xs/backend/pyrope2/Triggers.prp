@@ -7,12 +7,7 @@ pub const ctrl   = 0x7a1
 pub const target = 0x7a2
 pub const info   = 0x7a4
 
-pub mod Select<C=cfg.standard>(
-  clock:Clock,
-  data:U64,
-  reset:Reset,
-  write:U1,
-) -> (index:Unsigned(bits=std.clog2(C.triggers))@[]) {
+pub mod Select<C=cfg.standard>(clock:Clock, data:U64, reset:Reset, write:U1) -> (index:Unsigned(bits=std.clog2(C.triggers))@[]) {
   reg chosen:Unsigned(bits=std.clog2(C.triggers)):[reset_pin=reset] = 0
   index = chosen
   if write != 0 and data < C.triggers {
@@ -42,7 +37,7 @@ pub mod Bank<C=cfg.standard>(
   mode:U2,
   reset:Reset,
   write:U1,
-) -> (entries:[C.triggers]Entry@[], read:U64@[], watch:U1@[]) {
+) -> (entries:[C.triggers]Entry@[], fetch:cmp.Control<C>@[], read:U64@[], watch:U1@[]) {
   const index = Select<C>(clock, data, reset, write=write & U1(id == select))
   reg control:[C.triggers]U64:[reset_pin=reset] = 0xf000000000000000
   reg address:[C.triggers]U64:[reset_pin=reset] = 0
@@ -53,16 +48,31 @@ pub mod Bank<C=cfg.standard>(
   mut mem:U1 = 0
   for i in 0..<C.triggers {
     const t       = control[i]
-    const enabled = if mode == 3 { t#[6] }
-      elif guest != 0 { if mode == 1 { t#[24] } else { t#[23] } }
-      else { if mode == 1 { t#[4] } else { t#[3] } }
+    const enabled = if mode == 3 { t#[6] } elif guest != 0 { if mode == 1 { t#[24] } else { t#[23] } } else { if mode == 1 { t#[4] } else { t#[3] } }
     entries[i] = (address=address[i], control=t, enabled=enabled)
     mem        |= enabled & (t#[0] | t#[1])
   }
+  // The IFU has a separate registered copy of execution triggers.
+  // Send both halves on either write, using the newly legalized value.
+  const update    = write != 0 and (id == ctrl or id == target)
+  const value     = if write != 0 and id == ctrl { legalize(chainable=U1(chainable), data).control } else { control[index] }
+  const matchAddr = if write != 0 and id == target { data } else { address[index] }
+  mut execute:Unsigned(bits=C.triggers) = 0
+  for j in 0..<C.triggers {
+    execute#[j] = entries[j].enabled & entries[j].control#[2]
+  }
+  fetch = (
+    enable=execute,
+    update=U1(update),
+    index=index,
+    debugMode=0,
+    canRaise=1,
+    data=(action=cmp.breakpoint, address=matchAddr#[0..<C.vaBits], chain=value#[11], mode=value#[7..+4], select=0, timing=0),
+  )
   watch = mem
   if write != 0 {
     if id == ctrl {
-      control[index] = legalize(chainable=U1(chainable), data)
+      control[index] = value
     } elif id == target {
       address[index] = data
     }

@@ -1,0 +1,200 @@
+// L1StridePrefetcher.scala, StrideMetaArray. Addresses are virtual.
+// Confidence counts equal byte displacements of at least two lines.
+pub mod Stride<N=16, A=50, L1=2, L2=5>(
+  address:Unsigned(bits=A),
+  clock:Clock,
+  confidence:U1,
+  degree:U2,
+  enable:U1,
+  pc:U25,
+  reset:Reset,
+  valid:U1,
+) -> (
+  far:U1@[],
+  farMask:U16@[],
+  farRegion:Unsigned(bits=A - 10)@[],
+  high:U1@[],
+  near:U1@[],
+  nearMask:U16@[],
+  nearRegion:Unsigned(bits=A - 10)@[],
+  ready:U1@[],
+) {
+  comptime const b = std.clog2(N)
+  cassert(N >= 2 and N == 1 << b and A >= 25)
+  reg live:Unsigned(bits=N):[reset_pin=reset]     = 0
+  reg tree:Unsigned(bits=N - 1):[reset_pin=reset] = 0
+  reg tags:[N]U15                                 = nil
+  reg last:[N]U25                                 = nil
+  reg delta:[N]U25                                = nil
+  reg down:Unsigned(bits=N)                       = nil
+  reg score:[N]U3                                 = nil
+  reg pending:U1:[reset_pin=reset]                = 0
+  reg index:Unsigned(bits=b)                      = nil
+  reg tag:U15                                     = nil
+  reg hit:U1                                      = nil
+  reg va:Unsigned(bits=A)                         = nil
+  const hash = ((pc#[10..+5] ^ pc#[15..+5] ^ pc#[20..+5]) << 10) | pc#[0..+10]
+  ready = U1(pending == 0 or tag != hash)
+  const fire = valid & ready
+  mut pick:Unsigned(bits=b) = 0
+  mut found:U1              = 0
+  for level in 0..<b {
+    const node = (1 << level) - 1 + pick
+    pick = ((pick << 1) | tree#[node])#[0..<b]
+  }
+  for j in 0..<N {
+    if live#[j] != 0 and tags[j] == hash {
+      pick  = j
+      found = 1
+    }
+  }
+  if fire != 0 {
+    for level in 0..<b {
+      const node = (1 << level) - 1 + (pick >> (b - level))
+      tree#[node] = pick#[b - level - 1] ^ 1
+    }
+  }
+
+  // S1 updates even the last address of short or zero displacements.
+  const low      = va#[0..+25]
+  const old      = last[index]
+  const reverse  = U1(low < old)
+  const distance = (if reverse != 0 { old - low } else { low - old })#[0..+25]
+  const same     = delta[index] == distance and reverse == down#[index]
+  const count    = score[index]
+  const launch   = pending != 0 and hit != 0 and distance >= 128 and same and count >= 3
+  if pending != 0 {
+    last[index] = low
+    if hit == 0 {
+      live#[index] = 1
+      tags[index]  = tag
+      score[index] = 0
+      delta[index] = 0
+      down#[index] = 0
+    } elif distance >= 128 {
+      if same {
+        if count < 7 {
+          score[index] = (count + 1)#[0..+3]
+        }
+      } else {
+        if count > 0 {
+          score[index] = (count - 1)#[0..+3]
+        }
+        if count <= 1 {
+          delta[index] = distance
+          down#[index] = reverse
+        }
+      }
+    }
+  }
+  reg issue:U1:[reset_pin=reset] = 0
+  reg origin:Unsigned(bits=A)    = nil
+  reg stride:U25                 = nil
+  reg dec:U1                     = nil
+  const a       = (if dec != 0 { origin - (stride << L1) } else { origin + (stride << L1) })#[0..<A]
+  const z       = (if dec != 0 { origin - (stride << L2) } else { origin + (stride << L2) })#[0..<A]
+  const bit:U16 = 1 << z#[6..+4]
+  mut group = bit
+  for j in 1..<3 {
+    if degree > j {
+      group |= (if dec != 0 { bit >> j } else { bit << j })#[0..+16]
+    }
+  }
+  // S3 sends the L1 request. S4 sends the L2 region one edge later.
+  reg first:U1:[reset_pin=reset]    = 0
+  reg second:U1:[reset_pin=reset]   = 0
+  reg close:Unsigned(bits=A - 10)   = nil
+  reg distant:Unsigned(bits=A - 10) = nil
+  reg saved:Unsigned(bits=A - 10)   = nil
+  reg lines:U16                     = nil
+  reg savedLines:U16                = nil
+  reg lane:U16                      = nil
+  reg priority:U1                   = nil
+  near       = enable & first
+  far        = enable & second
+  high       = priority
+  nearMask   = lane
+  nearRegion = close
+  farRegion  = distant
+  farMask    = lines
+  if first != 0 {
+    lines   = savedLines
+    distant = saved
+  }
+  if issue != 0 {
+    lane       = 1 << a#[6..+4]
+    close      = a#[10..<A]
+    savedLines = group
+    saved      = z#[10..<A]
+    priority   = confidence
+  }
+  second = first
+  first  = issue
+  issue  = U1(launch)
+  origin = va
+  stride = distance
+  dec    = reverse
+
+  pending = fire
+  tag     = hash
+  hit     = found
+  index   = pick
+  va      = address
+}
+
+const line = import("../../cache/pyrope2/Line")
+const cfg  = import("../../common/pyrope2/XSConfig")
+
+// Scalar training requests can arrive on consecutive cycles from the
+// same PC. Hold a blocked sample for retry. A full queue drops training,
+// never demand loads. Only untranslated requests may directly name lines.
+pub mod Train<C=cfg.standard>(address:U64, clear:U1, clock:Clock, pc:U25, reset:Reset, valid:U1) -> (l1:line.Query@[], l2:line.Query@[]) {
+  comptime const n = C.strideFilter
+  comptime const b = std.clog2(n)
+  reg front:Unsigned(bits=b):[reset_pin=reset]                = 0
+  reg back:Unsigned(bits=b):[reset_pin=reset]                 = 0
+  reg count:Unsigned(bits=std.clog2(n + 1)):[reset_pin=reset] = 0
+  reg entries:[n]U89                                          = nil
+  const item    = entries[front%n]
+  const present = count != 0 and clear == 0
+  const pf      = Stride<A=C.vaBits, L1=C.strideL1, L2=C.strideL2, N=C.strideEntries>(
+    address=item#[0..<C.vaBits],
+    clock,
+    confidence=1,
+    degree=1,
+    enable=clear ^ 1,
+    pc=item#[64..+25],
+    reset,
+    valid=U1(present),
+  )
+  const take    = present and pf.ready != 0
+  const put     = valid != 0 and (count < n or take)
+  if put {
+    entries[back%n] = (pc << 64) | address
+  }
+  if clear != 0 {
+    count = 0
+    front = 0
+    back  = 0
+  } else {
+    if take {
+      front = if front == n - 1 { 0 } else { (front + 1)#[0..<b] }
+    }
+    if put {
+      back = if back == n - 1 { 0 } else { (back + 1)#[0..<b] }
+    }
+    count = (count + U1(put) - U1(take))#[0..<std.clog2(n + 1)]
+  }
+  mut a:U4 = 0
+  mut z:U4 = 0
+  for i in 0..<16 {
+    if pf.nearMask#[i] != 0 {
+      a = i
+    }
+    if pf.farMask#[i] != 0 {
+      z = i
+    }
+  }
+  l1 = (key=(pf.nearRegion << 4) | a, valid=pf.near)
+  l2 = (key=(pf.farRegion << 4) | z, valid=pf.far)
+}

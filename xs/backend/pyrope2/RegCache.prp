@@ -1,0 +1,112 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const u   = import("IntUop")
+
+// RegCacheAgeTimer and RegCacheAgeDetector. The four quarters rotate
+// independently of use. Unwritten rows win, then age, quarter and low index.
+pub mod Victims<N=24, W=6>(
+  clock:Clock,
+  read:Unsigned(bits=N),
+  reset:Reset,
+  valid:Unsigned(bits=N),
+  write:Unsigned(bits=N),
+) -> (index:[W]Unsigned(bits=std.clog2(N))@[]) {
+  cassert(N%4 == 0 and W <= N)
+  reg phase:U2:[reset_pin=reset] = 0
+  mut key:[N]U5 = nil
+  for i in 0..<N {
+    comptime const quarter = i/(N/4)
+    reg age:U2:[reset_pin=reset] = quarter
+    const keep = read#[i] != 0 or (age == 3 and valid#[i] != 0)
+    const next = if write#[i] != 0 { 0 } elif keep { age } else { (age + 1)#[0..+2] }
+    key[i] = ((valid#[i] ^ 1) << 4) | (next << 2) | (phase + quarter)#[0..+2]
+    age    = next
+  }
+  phase = (phase + 1)#[0..+2]
+  // Register the sorted indices instead of registering every comparison.
+  mut selected:[W]Unsigned(bits=std.clog2(N)) = 0
+  for i in 0..<N {
+    mut rank:Unsigned(bits=std.clog2(N)) = 0
+    for j in 0..<N {
+      if j != i {
+        rank = (rank + U1(key[j] > key[i] or (i > j and key[j] == key[i])))#[0..<std.clog2(N)]
+      }
+    }
+    for k in 0..<W {
+      if rank == k {
+        selected[k] = i
+      }
+    }
+  }
+  for k in 0..<W {
+    reg winner:Unsigned(bits=std.clog2(N)):[reset_pin=reset] = k
+    index[k] = winner
+    winner   = selected[k]
+  }
+}
+
+pub mod Bank<C=cfg.standard, N=24, W=6, R=25>(
+  clear:U1,
+  clock:Clock,
+  data:Unsigned(bits=W*64),
+  enable:Unsigned(bits=W),
+  invalidate:Unsigned(bits=C.intPregs),
+  lookup:[R]u.Operand<C>,
+  reset:Reset,
+  tags:Unsigned(bits=W*C.tagBits),
+) -> (hit:Unsigned(bits=R)@[], values:[R]U64@[]) {
+  comptime const bits = std.clog2(N)
+  reg live:Unsigned(bits=N):[reset_pin=reset]   = 0
+  reg filled:Unsigned(bits=N):[reset_pin=reset] = 0
+  reg names:[N]u.Tag<C>                         = nil
+  reg words:[N]U64                              = nil
+  reg reads:Unsigned(bits=N):[reset_pin=reset]  = 0
+  wire writes:Unsigned(bits=N) = nil
+  const pick = Victims<N=N, W=W>(clock, read=reads, reset, valid=filled, write=writes)
+  // Replacement addresses accompany wakeup three cycles before data.
+  mut target:[W]Unsigned(bits=bits) = nil
+  for k in 0..<W {
+    reg first:Unsigned(bits=bits):[reset_pin=reset]  = k
+    reg second:Unsigned(bits=bits):[reset_pin=reset] = k
+    reg third:Unsigned(bits=bits):[reset_pin=reset]  = k
+    target[k] = third
+    third     = second
+    second    = first
+    first     = pick.index[k]
+  }
+  mut used:Unsigned(bits=N) = 0
+  hit = 0
+  for p in 0..<R {
+    const x = lookup[p]
+    mut value:U64 = 0
+    for i in 0..<N {
+      if x.valid != 0 and x.tag != 0 and live#[i] != 0 and names[i] == x.tag {
+        used#[i] = 1
+        hit#[p]  = 1
+        value    = words[i]
+      }
+    }
+    // Capture at grant so an eviction cannot change a granted operand.
+    reg saved:U64 = nil
+    values[p] = saved
+    saved     = value
+  }
+  reads = used
+  mut next                     = live
+  mut written:Unsigned(bits=N) = 0
+  for i in 0..<N {
+    if invalidate#[names[i]] != 0 {
+      next#[i] = 0
+    }
+    for k in 0..<W {
+      if enable#[k] != 0 and target[k] == i {
+        words[i]    = data#[k*64..+64]
+        names[i]    = tags#[k*C.tagBits..+C.tagBits]
+        next#[i]    = 1
+        written#[i] = 1
+      }
+    }
+  }
+  writes = written
+  filled = filled | written
+  live   = if clear != 0 { 0 } else { next }
+}

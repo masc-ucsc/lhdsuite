@@ -1,3 +1,4 @@
+const ic      = import("ICacheMetaArray")
 const choose  = import("Refill.choose")
 const encode  = import("DataECC.encode")
 const repl    = import("RRIP")
@@ -209,6 +210,79 @@ pub mod Directory<C=cfg.standard, S=C.iSets, W=C.iWays, P=2, hashed=false, rrip=
         }
       }
     }
+  } elif instruction and C.iMetaBanks == 2 and S >= 64 {
+    // The two physical metadata banks use alternating sets. Present the
+    // first demand bank first, even if a snoop takes its read slot.
+    comptime const depth = S/2
+    comptime const group = W/2
+    const first = early[0].address#[6]
+    mut sets:[2]ic.Set<C> = nil
+    for i in 0..<2 {
+      const bank = first ^ i
+      mut row = sampleRows[P - 1]%depth
+      for j in 0..<(P - 1) {
+        if early[j].valid != 0 and sampleRows[j]/depth == bank {
+          row = sampleRows[j]%depth
+        }
+      }
+      if invalidateNext.valid != 0 and invalidateNext.key#[0] == bank {
+        row = invalidateNext.key#[1..+(s - 1)]
+      }
+      sets[i] = (row << 1) | bank
+    }
+    wire update:U2      = nil
+    wire dest:ic.Row<C> = nil
+    mut entries:[2]ic.Tags<C>  = 0
+    mut addresses:[2]ic.Row<C> = nil
+    wire tagIndices:Unsigned(bits=2*(s - 1)) = nil
+    for bank in 0..<2 {
+      reg address:ic.Row<C> = nil
+      addresses[bank] = address
+      address         = tagIndices#[bank*(s - 1)..+(s - 1)]
+      const mask = if update#[bank] != 0 { (1 << selectedWay)#[0..<W] } else { 0 }
+      for half in 0..<2 {
+        const part = TagBank<D=depth, W=group, slices=1, width=width>(
+          address=addresses[bank],
+          clock,
+          dst=dest,
+          value=encoded,
+          write=mask#[half*group..+group],
+        )
+        entries[bank]#[half*group*width..+(group*width)] = part.data
+      }
+    }
+    const port = ic.ICacheMetaArray<C>(
+      clock,
+      dest=put.key#[0..<s],
+      entries,
+      read=1,
+      readReady=3,
+      second=1,
+      sets,
+      write=put.valid & reloading,
+      writeReady=3,
+    )
+    update     = port.update
+    dest       = port.row
+    tagIndices = (port.index[1] << (s - 1)) | port.index[0]
+    reg prior:U1 = nil
+    for bank in 0..<2 {
+      const block = port.response[prior ^ bank]#[0..+W*width]
+      const snoop = drop.valid != 0 and invalidate/depth == bank
+      if dst/depth == bank {
+        writeTags = block
+      }
+      if snoop {
+        dropTags = block
+      }
+      for j in 0..<P {
+        if rows[j]/depth == bank {
+          lookupTags[j] = block
+          served#[j]    = U1(port.update#[bank] == 0 and !snoop and rows[j]%depth == addresses[bank])
+        }
+      }
+    }
+    prior = first
   } else {
     // Only L1D tracks PLRU here. L1I saves its choice at acquisition.
     if hashed {

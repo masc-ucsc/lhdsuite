@@ -1,3 +1,4 @@
+const rc         = import("RegCache")
 const spec       = import("LoadWake")
 const scoreboard = import("BusyTable")
 const pd         = import("../../frontend/pyrope2/PreDecode")
@@ -106,6 +107,33 @@ pub mod IntDatapath<C=cfg.standard>(
   const preview = vector.valid != 0 and issue[C.alus - 1].valid == 0 and (C.alus > 1 or !special)
   mut orderedOk = U1(special)
   mut vectorOk  = U1(preview)
+  // One cache lookup per independently scheduled operand. Ordered
+  // and vector reads share the same physical inputs as ordinary ALUs.
+  comptime const rcReads = C.regCacheReads
+  wire lookup:[rcReads]u.Operand<C>         = nil
+  wire invalidate:Unsigned(bits=C.intPregs) = nil
+  const clear = flush | truncate
+  const ints  = rc.Bank<C, N=C.intRegCacheSize, W=C.alus, R=rcReads>(
+    clock,
+    reset,
+    clear,
+    invalidate,
+    lookup,
+    enable=enable#[0..<C.alus],
+    tags=address#[0..<C.alus*C.tagBits],
+    data=data#[0..<64*C.alus],
+  )
+  const mem   = rc.Bank<C, N=C.memRegCacheSize, W=C.loads, R=rcReads>(
+    clock,
+    reset,
+    clear,
+    invalidate,
+    lookup,
+    enable=enable#[C.alus..+C.loads],
+    tags=address#[C.alus*C.tagBits..+C.loads*C.tagBits],
+    data=data#[C.alus*64..+64*C.loads],
+  )
+  mut queries:[rcReads]u.Operand<C> = nil
   // Default ports 0/2 and 6/8 carry STD and STA alongside ALU A.
   // 1/3/5 carry ALU B and branch A. At 7/9/11 load, ALU B,
   // branch B compete in that order before age promotion.
@@ -139,33 +167,60 @@ pub mod IntDatapath<C=cfg.standard>(
         req[k].valid = 0
       }
     }
+    comptime const extra  = if even { C.storePipes } else { C.branches }
+    comptime const offset = if even { 2*C.alus } else { 2*(C.alus + C.storePipes) }
+    comptime const other  = offset + (if second { extra } else { 0 }) + j
+    comptime const ldPort = rcReads - C.loads + j
+    mut cached:U3    = 0
+    mut value:[3]U64 = 0
+    for k in 0..<3 {
+      comptime const present = if k == source { i < C.alus } elif k == side { j < extra } else { ld }
+      if present {
+        comptime const idx = (if k == source { p } elif k == side { other } else { ldPort })%rcReads
+        queries[idx] = req[k]
+        cached#[k]   = ints.hit#[idx] | mem.hit#[idx]
+        reg useMem:U1:[reset_pin=reset] = 0
+        value[k] = if useMem != 0 { mem.values[idx] } else { ints.values[idx] }
+        useMem   = mem.hit#[idx]
+        if cached#[k] != 0 {
+          req[k].valid = 0
+        }
+      }
+    }
+    reg prior:U3:[reset_pin=reset] = 0
     const a = port<C>(clock, reset, head, request=req, words=rf.words#[p*banks*64..+banks*64])
+    for k in 0..<3 {
+      if prior#[k] == 0 {
+        value[k] = a.values[k]
+      }
+    }
+    prior                                      = cached
     rows#[p*banks*C.rowBits..+banks*C.rowBits] = a.read
     if i < C.alus {
       allow#[i%C.alus] &= a.accepted#[source]
       if even {
-        left[i%C.alus] = a.values[source]
+        left[i%C.alus] = value[source]
       } else {
-        right[i%C.alus] = a.values[source]
+        right[i%C.alus] = value[source]
       }
     }
     if i == 0 {
       orderedOk &= a.accepted#[source]
     }
     if p == 2*(C.alus - 1) {
-      vectorValue = a.values[source]
+      vectorValue = value[source]
       vectorOk    &= a.accepted#[source]
     }
     if ld {
-      bases[j%C.loads]      = a.values[0]
+      bases[j%C.loads]      = value[0]
       loadGrant#[j%C.loads] = a.accepted#[0]
     }
     if even and j < C.storePipes {
       if second {
-        stores[j%C.storePipes].base = a.values[side]
+        stores[j%C.storePipes].base = value[side]
         addrGrant#[j%C.storePipes]  = a.accepted#[side]
       } else {
-        stores[j%C.storePipes].data = a.values[side]
+        stores[j%C.storePipes].data = value[side]
         dataGrant#[j%C.storePipes]  = a.accepted#[side]
       }
     }
@@ -173,12 +228,13 @@ pub mod IntDatapath<C=cfg.standard>(
       comptime const k = C.alus + j%C.branches
       allow#[k] &= a.accepted#[side]
       if second {
-        right[k] = a.values[side]
+        right[k] = value[side]
       } else {
-        left[k] = a.values[side]
+        left[k] = value[side]
       }
     }
   }
+  lookup = queries
   // Address and data are separate issue paths. Retry only the read
   // whose producer failed and preserve the other half of the store.
   for j in 0..<C.loads {
@@ -350,6 +406,7 @@ pub mod IntDatapath<C=cfg.standard>(
       allocated#[dst] = 1
     }
   }
+  invalidate = allocated | wake | predicted.restore
   const remaining = (waiting | predicted.restore) & (wake ^ ((1 << C.intPregs) - 1))
   busy = remaining
   const next = scoreboard.update<C>(
