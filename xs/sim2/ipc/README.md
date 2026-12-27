@@ -2,6 +2,40 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Banked instruction fetch and grant tracking, December 27
+
+The [same 18 programs](integration-summary.csv) on `eb83e4d8` passed
+their program checks. The [prefix comparison](integration-prefix.csv)
+covers 1,018 instructions at up to 128 per kernel. Exact execution
+timestamps fell from 385 to 353 and retirement matches from 490
+to 393. There are 279 unpaired executions. The reference uses saved
+stock traces after a byte comparison of the input images.
+
+| Retirement span in cycles | XiangShan | Checkpoint 66 | Checkpoint 67 |
+|---|---:|---:|---:|
+| counter | 177 | 174 | 174 |
+| dependent | 271 | 282 | 282 |
+| copy | 78 | 78 | 81 |
+| partial | 83 | 83 | 73 |
+| conflict | 1,018 | 1,027 | 1,023 |
+| replay128 | 299 | 291 | 297 |
+
+* In counter, the first version of the integrated path delayed
+  the second group by two cycles. Keeping demand metadata across
+  unrelated fills restored all 128 retirement timestamps. The final
+  store at instruction 261 still has a 13-cycle gap versus 16 on XS.
+* In partial, instruction 5 retires at relative cycle 18 on both
+  cores. After the flush, instruction 6 at `0x80000014` reaches decode,
+  rename and dispatch at offsets 39 on XS and 41 in Pyrope, measured
+  from each stage's first event. It retires at 37 versus 39. The gap
+  at instruction 11 then contracts from 39 cycles to 23. A shorter
+  total span hides the initial recovery delay.
+* In copy, the first retirement gap differs at instruction 6.
+  Instruction 13 is the first paired execution mismatch. Decode and
+  rename agree at offset 19. Dispatch slips to 20 in Pyrope while
+  XiangShan dispatches at 19. Compare dispatch backpressure and load
+  replay for that group.
+
 ## Load and store issue and replay, December 27
 
 The [same 18 binaries](multireplay-summary.csv) on hardware `c5cd3520`

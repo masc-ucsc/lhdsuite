@@ -1,6 +1,6 @@
-# WideSystem structural checkpoint 66
+# WideSystem structural checkpoint 67
 
-The hardware revision is `b52fd509`. The reference is the clean
+The hardware revision is `eb83e4d8`. The reference is the clean
 `d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2` DefaultConfig RTL.
 The final Pyrope runs use LiveHD `590735d3d`. The reference graphs
 were retained from the same RTL compiled with `d973b0974`.
@@ -11,18 +11,78 @@ OpenLLC and WideSystem. OpenLLC supplies only the LLC rows. The
 multiple instances under loop wrappers. The full paths and raw names
 are in each generated instances.csv. A row marked review identifies a
 candidate for a port or transaction comparison. Several rows can refer
-to the same module. Seventeen rows lack a separate peer. Four more name
-existing Pyrope modules absent from the integrated design. A missing
-module can have logic inlined elsewhere.
+to the same module. Of the 67 rows, 51 now have an instantiated candidate.
+Sixteen lack a separate peer. The default build checks the new paths
+by instance count. This does not measure the fraction of logic translated.
 
 | Area | Observed in WideSystem | Remaining comparison |
 |---|---|---|
-| Integer | Six ALU issue queues. Two register caches have 24 and 12 entries, 25 lookups each, and six and three writers. Hits avoid RF arbitration. | Compare issue, speculative tag wakeup, canceled dependencies, bypass and writeback grants by cycle. Cache data is inserted at writeback and redirects clear cached tags conservatively. |
+| Integer | Six ALU issue queues. Two register caches have 24 and 12 entries, 25 lookups each, and six and three writers. A nine-writer forwarding path serves the 25 read positions ahead of both caches and the register file. | Compare issue, speculative tag wakeup, canceled dependencies, bypass and writeback grants by cycle. Cache data is inserted at writeback and redirects clear cached tags conservatively. |
 | LSU | A six-entry training queue feeds the 16-entry stride predictor. L1 hints share the stream queue. | Train from the first qualifying scalar completion per cycle only. Translated training, the full XS filter, SMS, Berti and contested replay remain open. |
 | Vector | Signed and unsigned VV extrema now use the renamed LMUL parts and masked merge. | Compare independent split, store issue and partial exception merge with overlapping destinations. |
-| L2 and LLC | Four L2 slices and four LLC read slices. An unowned stride hint can warm an idle L2 slice without an I/D grant. | Match MSHR transactions, CHI channels, snoops, refill queues, grants and backpressure. The LLC path itself did not change. |
+| L2 and LLC | Four L2 grant trackers feed the four SourceB probe arbiters. Four LLC read slices remain connected. | Match MSHR transactions, CHI channels, snoops, refill queues, grants and backpressure. The LLC path itself did not change. |
 | MMU and CSR | Load misses share three walkers. Identical VPNs merge and a stalled PTE holds its owner. Fetch and ordered walks are separate. Execution trigger writes update the IFU. | The five walkers share a physical read port. Compare the L2 TLB miss queue, guest and last-level walks, debug entry and trap triggers. |
-| Frontend | Fetch triggers feed the instruction buffer. The two-bank metadata controller addresses and routes the tag SRAMs for 64 or more sets. | The main, prefetch, miss and data-array standalone cuts still use different integrated logic. Smaller or differently banked configurations retain the generic directory. |
+| Frontend | Main, prefetch, miss, data, tag and replacement paths each have one controller in the default core. | Compare the FTQ-indexed way queue, paired predictions, translation faults and recovery on contested refills. |
+
+## Integrated paths
+
+* **Instruction fetch.** The banked path requires two metadata banks,
+  at least 64 sets, at least two data banks, 64-byte fetch blocks and
+  a one-cycle SRAM read. Other configurations and direct preload tests
+  retain the window implementation. Two adjacent 32-byte blocks share
+  a page translation. Crossing a page requests a new translation.
+  One FTQ hint can use spare metadata bandwidth. Reusing a demand way
+  skips the tag read but always reads SRAM data. The two saved ways
+  do not implement the full 32-entry XiangShan WayLookup queue.
+* **Refills.** The address bridge associates each L2 line with a live
+  miss source. It splits the returned line into configured beats.
+  A store before the first beat retries the acquire. A store during
+  the transfer drains the packet and suppresses installation. A
+  [16-position regression](../bankedFetch.prp) overwrites the requested
+  line and checks both fresh data and progress.
+* **Wakeup.** Slot age is checked on announcement, selection and
+  completion in the integer and FP paths. A revoked integer prediction
+  restores its busy bit. The [wrap test](../specWake.prp) preserves
+  the older lane and forwards two simultaneous results. The full
+  XiangShan bypass and wakeup topology remains unverified.
+* **Coherence.** Each slice saves the clients still waiting on each
+  queued beat. Only a D-cache grant reserves a sink. A same-line probe
+  waits until the acknowledgement, even if the MSHR has finished.
+  [The overlap test](../grantAck.prp) also stalls the I-cache while
+  the D-cache acknowledges. The model returns E one edge after the
+  final accepted D beat. It assumes an always-ready E channel. The
+  address-based L2 bridge and the LLC do not implement full CHI.
+
+## Checkpoint 67 comparisons
+
+[Eight LEC results](integration-lec.csv) cover individual dependencies.
+Cancel, BusyTable and the default ICacheReplacer proved fully. Bounded
+proofs reached four cycles for ICacheDataArray, ICacheMetaArray and
+RequestBuffer_4, six for ICacheReplacer4 and ten for SourceB. These
+proofs exclude the new integration logic.
+
+The five I-cache comparisons below used seeds 42 and 67 and compared
+32,764 cycles per module. The grant check drove both designs with
+the same accepted tasks and E events. All valid bits and live set/tag
+pairs agreed through 4,890 grants, 2,495 Gets and 4,890 returns.
+Peak outstanding occupancy was two. This checks the allocation and
+release policy only. Queue timing and E generation are outside that
+comparison.
+
+```sh
+for unit in ICacheMainPipe ICachePrefetchPipe ICacheMissUnit ICacheDataArray ICacheMetaArray
+do
+  python3 -B sim2/reference/ifu_swap.py "$RTL" "$W/$unit" --block "$unit" \
+    --livehd "$LIVEHD" --lhd "$LHD" --cycles 16384 --extra-seeds 67 -j 4
+done
+python3 -B sim2/reference/grant_status.py "$RTL" "$W/grants" --livehd "$LIVEHD" --lhd "$LHD"
+```
+
+All 204 tests in 75 top-level sim2 files passed with zero initialization,
+unknowns set to zero and VCD disabled. The default and small boot
+profiles passed 53 tests each. Four additional tests ran with speculative
+wakeup disabled. The [timing report](../ipc/README.md) records the
+retirement regression across the 18 kernels.
 
 ## Repeat the hierarchy and storage checks
 
@@ -45,7 +105,7 @@ agree on dimensions and lanes. The full memory diff remains unequal.
 XSTile excludes OpenLLC, and WideSystem includes the backing store.
 See the generated top-banks.csv and top-summary.csv for the two scopes.
 
-## Differential checks
+## Checkpoint 66 differential checks
 
 | Boundary | Requested BMC depth | Outcome | Verilator |
 |---|---:|---|---|
@@ -77,7 +137,7 @@ verilator --binary --timing -j 5 -DSYNTHESIS -Wno-fatal -I"$LIVEHD/tech/rtl" \
 "$W/obj/VStrideCheck"
 ```
 
-## Simulation
+## Checkpoint 66 simulation
 
 All 198 tests across 73 top-level sim2 Pyrope files passed with
 `sim.init_zero=true`, `compile.unknown_zero=true` and VCD disabled.

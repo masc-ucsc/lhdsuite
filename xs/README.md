@@ -6,6 +6,15 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Integrated instruction fetch and grant tracking, December 27
+
+The default wide core connects the prefetch, main, data and miss
+controllers to the instruction SRAMs. Integer and FP load wakeups
+respect the ROB redirect cut. Each L2 slice tracks outstanding grants
+through acknowledgement. The [integration report](sim2/reference/structural.md)
+records the tests, configurations and remaining protocol differences.
+[Instruction timing](sim2/ipc/README.md) still diverges on several kernels.
+
 ## Structural integration, December 27
 
 The [hierarchy comparison](sim2/reference/structural.md) tracks 67

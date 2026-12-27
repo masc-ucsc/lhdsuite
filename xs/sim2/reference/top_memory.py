@@ -12,10 +12,10 @@ XS = Path(__file__).resolve().parents[2]
 TOPS = {'stock': 'XSTile', 'top': 'WideSystem.WideSystem'}
 # Select by function first. Never choose a peer by matching only dimensions.
 PATHS = {
-    'I data': ('.inner_icache.dataArray.', '.cache.i.tags.ram.'),
+    'I data': ('.inner_icache.dataArray.', '.cache.i.core.ram.'),
     'D data': ('.inner_dcache.dcache.bankedDataArray.', '.cache.d.tags.ram.'),
     'L2 data': ('.dataStorage.arrays_', '.tags.ds.'),
-    'I tags': ('.inner_icache.metaArray.', '.cache.i.tags.part__'),
+    'I tags': ('.inner_icache.metaArray.', '.cache.i.core.meta.'),
     'D tags': ('.inner_dcache.dcache.tagArray.', '.cache.d.tags.part__'),
     'L2 tags': ('.directory.tagArray.', '.tags.directory.bankTags__'),
     'L2 replacement': ('.directory.replacer_sram_opt.', '.tags.directory.policy__'),

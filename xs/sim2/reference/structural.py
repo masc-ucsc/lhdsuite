@@ -58,6 +58,11 @@ def check_default(rows):
     """Require integrated instances, including the specialization sizes."""
     expected = {
         "IntIssueQueue.IntIssueQueue": 6,
+        "IntForward.Bypass": 1, "LoadWake.Source": 25,
+        "LoadWake.Tracker": 1, "LoadWake.FpTracker": 1,
+        "GrantBuffer.GrantBuffer": 4, "BankedFetch.Link": 1,
+        "ICacheMainPipe.ICacheMainPipe": 1, "ICachePrefetchPipe.ICachePrefetchPipe": 1,
+        "ICacheMissUnit.ICacheMissUnit": 1, "ICacheDataArray.ICacheDataArray": 1,
         "RegCache.Bank": 2, "RegCache.Victims": 2,
         "LoadQueueReplay.LoadQueueReplay": 1, "Stride.Stride": 1,
         "VecRename.VecRename": 1, "Vector.Vector": 1,
