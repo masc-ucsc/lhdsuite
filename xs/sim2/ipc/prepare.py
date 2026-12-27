@@ -1,7 +1,7 @@
 """Build byte-identical boot images and a no-stall Pyrope retirement monitor."""
 import argparse
-from pathlib import Path
 import shutil
+from pathlib import Path
 
 XS = Path(__file__).resolve().parents[2]
 IMAGES = XS / 'programs'
@@ -18,7 +18,7 @@ DEFAULT = ['dependent', 'hot', 'conflict', 'throughput', 'divide', 'integer', 'r
 def source(name):
     if name in ('privilege', 'nestedvm', 'pages', 'softirq'):
         return IMAGES / 'exceptions' / f'{name}.hex'
-    if name not in DEFAULT + TIMING + ['vfixed', 'vscale', 'floating', 'fpissue', 'bits', 'vfloat', 'vfmask', 'vfdivide']:
+    if name not in DEFAULT + TIMING + ['drain', 'vfixed', 'vscale', 'floating', 'fpissue', 'bits', 'vfloat', 'vfmask', 'vfdivide']:
         raise ValueError(f'Unsupported IPC program {name}')
     return next(p for p in [IMAGES / f'{name}.hex', IMAGES / 'ipc' / f'{name}.hex'] if p.is_file())
 
@@ -47,6 +47,7 @@ test Monitor.{name} {{
     d.run=U1(!done)
     step
     if !done {
+      if d.flags!=0 { puts("EVENT {clock} {d.flags}") }
       for i in 0..<64 {
         if i<d.count {
           const pc=d.pcs#[64*i..+64]

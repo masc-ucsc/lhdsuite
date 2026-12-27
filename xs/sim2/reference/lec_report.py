@@ -53,8 +53,13 @@ def evidence(folder, key, timeout):
 
 
 def collect(inventory, roots, timeout, rechecks=()):
-    with inventory.open() as src:
-        cases = [(r["suite"], r["case"]) for r in csv.DictReader(src) if r["ports"] == "match"]
+    if inventory is None:
+        from extension_lec import CASES
+
+        cases = [("extension_lec", name) for name in CASES]
+    else:
+        with inventory.open() as src:
+            cases = [(r["suite"], r["case"]) for r in csv.DictReader(src) if r["ports"] == "match"]
     if len(cases) != len(set(cases)) or not cases:
         raise ValueError("Expected distinct matched pairs")
     found = {}
@@ -82,7 +87,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("roots", nargs="+", type=Path)
     parser.add_argument("--recheck", type=Path, action="append", default=[], help="Reruns following a correction")
-    parser.add_argument("--inventory", type=Path, default=Path(__file__).with_name("lint-pairs.csv"))
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--inventory", type=Path, default=Path(__file__).with_name("lint-pairs.csv"))
+    scope.add_argument("--extensions", action="store_const", const=None, dest="inventory", help="Check the supplementary suite")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=600)
     args = parser.parse_args()

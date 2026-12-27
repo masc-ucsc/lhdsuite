@@ -1,11 +1,13 @@
 """Check the M/VS trap sequence including all retirements before the final breakpoint."""
 import argparse
 import csv
-from pathlib import Path
 import re
+import subprocess
 import sys
+from collections import Counter
+from pathlib import Path
 
-from compare import BASE, check_reference, instruction
+from compare import BASE, check_reference, instruction, port_events, reference_events
 from prepare import source
 
 # Offsets in privilege.S, including one successful CSR read between traps.
@@ -42,7 +44,7 @@ def reference(trace, image, probes=PROBES):
             elif interrupt:
                 raise ValueError(f'Unexpected interrupt at {pc:#x}')
             traps.append((int(cycle), pc, cause))
-            history.append((pc, cause))
+            history.append((int(cycle), pc, cause, None))
         elif op == 'PC':
             pc, bits, fused, compressed, skip = map(int, fields)
             if skip:
@@ -55,7 +57,7 @@ def reference(trace, image, probes=PROBES):
                 opcode, size = instruction(image, physical)
                 if size != 4 or compressed or (i == 0 and opcode != bits):
                     raise ValueError(f'Instruction mismatch at {pc:#x}')
-                history.append((pc, None))
+                history.append((int(cycle), pc, None, opcode))
                 if probes is PROBES and pc == BASE + 0x20:
                     reads.append((int(cycle), pc, None))
                 pc += size
@@ -65,7 +67,54 @@ def reference(trace, image, probes=PROBES):
     return actual, history
 
 
-def check(work, name):
+def disassemble(words, tool):
+    # Decode one word at a time so illegal words cannot misalign later rows.
+    result = {None: ''}
+    for word in set(words) - {None}:
+        line = ' '.join(hex(b) for b in word.to_bytes(4, 'little'))
+        proc = subprocess.run([tool, '--disassemble', '--triple=riscv64', '--mattr=+h,+zicsr,+v'],
+                              input=line + chr(10), capture_output=True, text=True, check=True)
+        result[word] = ' '.join(proc.stdout.replace('.text', '').split()) or hex(word)
+    return result
+
+
+def intervals(cycles, events):
+    # Assign a cycle to its first retirement, even for fused instructions.
+    counts = Counter()
+    pos = 0
+    for cycle, label in events:
+        while pos < len(cycles) and cycles[pos] < cycle:
+            pos += 1
+        if pos == len(cycles):
+            break
+        counts[pos, label] += 1
+    groups = [[] for _ in cycles]
+    for (i, label), n in counts.items():
+        groups[i].append(f'{label}*{n}' if n > 1 else label)
+    return ['|'.join(g) for g in groups]
+
+
+def timing(stock, port, xs_events, prp_events, tool=None):
+    if [(pc, cause) for _, pc, cause, _ in stock] != [(pc, cause) for _, pc, cause in port]:
+        raise ValueError('Mismatched retirement or trap history')
+    xs = [row[0] for row in stock]
+    prp = [row[0] for row in port]
+    if not xs or xs != sorted(xs) or prp != sorted(prp):
+        raise ValueError('Missing or nonmonotonic cycles')
+    left = intervals(xs, xs_events)
+    right = intervals(prp, prp_events)
+    decoded = disassemble((row[3] for row in stock), tool) if tool else {}
+    yield ['ordinal', 'pc', 'event', 'opcode', 'instruction', 'xs_cycle', 'port_cycle',
+           'xs_gap', 'port_gap', 'gap_delta', 'drift', 'xs_events', 'port_events']
+    for i, (cycle, pc, cause, word) in enumerate(stock):
+        a = cycle - xs[i-1] if i else 0
+        b = prp[i] - prp[i-1] if i else 0
+        yield [i+1, hex(pc), 'commit' if cause is None else f'trap {cause}',
+               hex(word) if word is not None else '', decoded.get(word, ''), cycle, prp[i],
+               a, b, b-a, (prp[i]-prp[0])-(cycle-xs[0]), left[i], right[i]]
+
+
+def check(work, name, timeline=None, tool=None):
     probes = {'privilege': PROBES, 'nestedvm': NESTED, 'pages': PAGES, 'softirq': IRQ}[name]
     image = bytes.fromhex(source(name).read_text())
     if (work / f'{name}.bin').read_bytes() != image:
@@ -81,13 +130,16 @@ def check(work, name):
     events = {}
     for op, cycle, pc, value in re.findall(r'puts:(COMMIT|FAULT) (\d+) (\d+)(?: (\d+))?', run):
         cause = int(value) if op == 'FAULT' else None
-        observed.append((int(pc), cause))
+        observed.append((int(cycle), int(pc), cause))
         events[int(pc),cause] = (int(cycle), cause if cause is not None else 'retired')
     # Compare all intervening handler instructions and returns. Ignore
     # the final stock handler spin after the VS breakpoint.
-    prefix = history[:history.index((stock[-1][1], 3)) + 1]
-    if observed != prefix:
-        raise ValueError(f'Wrong retirement/trap history, expected {prefix}, got {observed}')
+    end = next(i for i, (_, pc, cause, _) in enumerate(history) if (pc, cause) == (stock[-1][1], 3))
+    flags = [(int(t), int(v)) for t, v in re.findall(r'puts:EVENT (\d+) (\d+)', run)]
+    rows = list(timing(history[:end+1], observed, reference_events(trace), port_events(flags), tool))
+    if timeline:
+        with timeline.open('w', newline='') as dst:
+            csv.writer(dst, lineterminator='\n').writerows(rows)
     out = csv.writer(sys.stdout, lineterminator='\n')
     out.writerow(['probe', 'pc', 'xs_cycle', 'xs_result', 'port_cycle', 'port_result'])
     for (_, label, _), (cycle, pc, cause) in zip(probes, stock):
@@ -99,5 +151,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('work', type=Path)
     parser.add_argument('name', choices=['privilege', 'nestedvm', 'pages', 'softirq'], nargs='?', default='privilege')
+    parser.add_argument('--timeline', type=Path, help='Write the instruction and trap spacing CSV')
+    parser.add_argument('--llvm-mc', help='Optional LLVM disassembler for the timeline')
     args = parser.parse_args()
-    check(args.work, args.name)
+    check(args.work, args.name, args.timeline, args.llvm_mc)

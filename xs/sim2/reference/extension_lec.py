@@ -108,14 +108,14 @@ assign result={io_block_lr_last_REG,lrsc_valid,lrsc_valid & (lrsc_addr==s3_req_a
     return (
         {"line": 42, "load": 1, "store": 1, "io_invalid_resv_set": 1},
         3,
-        (68 if name == "ReservationExpiry" else 10),
+        (68 if name == "Reservation" else 10),
         ref,
         body,
     )
 
 
 CASES["Reservation"] = reservation
-CASES["ReservationExpiry"] = reservation
+CASES["Reservation10"] = reservation
 
 
 def trigger(name, rtl):
@@ -191,7 +191,43 @@ def scale(name, rtl):
 CASES.update({f"Scaling_{w}": scale for w in (8, 16, 32, 64)})
 
 
+def store_merge(name, rtl):
+    """Cut the stock MissEntry at the byte muxes for valid merge and grant transactions."""
+    import re
+
+    source = (rtl / "MissEntry.sv").read_text()
+    ref = []
+    for lane in range(32):
+        lo = lane * 16
+        if name == "MergeStore":
+            expr = re.search(
+                rf"refill_and_store_data_{lane}\s*<=\s*(\{{io_miss_req_pipe_reg_req_store_mask\[.*?\}});",
+                source, re.DOTALL,
+            )[1]
+            ref.append(f"wire [15:0] refill_and_store_data_update_{lane}=prior[{lo+15}:{lo}];")
+        else:
+            # Compose both accepted 256-bit beats in line order.
+            row = f"refill_and_store_data_update_{lane}"
+            expr = re.search(rf"wire \[15:0\]\s+{row}_full_wmask\s*=.*?;\s*wire \[15:0\]\s+(_{row}_T_\d+)\s*=.*?;", source, re.DOTALL)
+            ref.append(f"wire [15:0] refill_and_store_data_{lane}=value[{lo+15}:{lo}];")
+            ref.append(expr[0].replace("io_mem_grant_bits_data", f"beat{lane//16}"))
+            expr = expr[1]
+        ref.append(f"assign result[{lo+15}:{lo}]={expr};")
+    header = """wire [63:0] req_store_mask=mask, io_miss_req_pipe_reg_req_store_mask=mask;
+wire [511:0] io_miss_req_pipe_reg_req_store_data=value;
+wire [255:0] beat0=prior[255:0], beat1=prior[511:256];
+"""
+    body = "  result=line.overlay<64>(prior,value,lanes=mask)"
+    return {"mask": 64, "prior": 512, "value": 512}, 512, 0, header + "\n".join(ref), body
+
+
+CASES.update(MergeStore=store_merge, MergeGrant=store_merge)
+
+
+
 def run(args, name):
+    if CASES[name] is store_merge:
+        return mmu_lec.run(args, name, CASES, {"line": "cache/pyrope2/Line"}, cut=True)
     if CASES[name] is scale:
         return mmu_lec.run(args, name, CASES, {"alu": "backend/pyrope2/VectorALU"}, "Misc", dependencies=("Lzc",))
     if CASES[name] is memory_trigger:

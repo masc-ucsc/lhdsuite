@@ -6,6 +6,122 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Core integration and verification, December 26
+
+The hardware checkpoint is `ad417bc3` with LiveHD `ca408b3e6`. The
+[import inventory](sim2/reference/core-inventory.csv) follows both systems
+through relative imports. WideSystem reaches 147 of 177 XS source files
+and six shared Chipyard files. A file may contribute only a type or a
+helper. The counts give an upper bound on integration. For example, the
+core shares address comparison with FrontendTrigger, while its instruction
+breakpoints use the decode PC and ordered trap path.
+
+| Area | WideSystem imports | XS source files |
+|---|---:|---:|
+| Common | 2 | 5 |
+| Core | 3 | 6 |
+| Frontend | 28 | 37 |
+| Backend | 53 | 55 |
+| Cache | 36 | 49 |
+| Memory | 25 | 25 |
+
+* The integer datapath now uses BusyTable's update function and the L2
+  slice uses MSHRSelector. The vector path adds signed and unsigned
+  extrema, saturating add/subtract, averaging add/subtract and scaling
+  right shifts. Saturation is qualified by active bytes and committed to
+  the sticky CSR. Aligned translated vector stores enter the store
+  buffer after address, privilege and watchpoint checks. The four rounding modes use the current VXRM.
+* A shared cache backs both page walkers. The default upper levels
+  each have 16 fully associative entries. L1 has four sets and two ways,
+  L0 has 64 sets and four ways. The lower levels use eight independently
+  valid words per line. Refills install only the returned word. PMP and
+  nested permissions are still checked by the walker. Concurrent requests
+  to the same physical PTE can consume one response. Page-cache hits can overlap store drains.
+  Walk misses still use the commit port and translated loads still wait at the ROB head.
+* A physical LR/SC reservation follows the MainPipe 64-cycle counter
+  with eight cycles of backoff. The cache holds probes to the locked
+  block, and a subsequent LR observes the registered backoff. WRS.NTO
+  and WRS.STO can wait on this reservation. The configurable short
+  timeout defaults to 16 cycles, a port assumption.
+* Software can program M-mode mcontrol6 address triggers for execution,
+  scalar memory and vector memory. A data watch forces element-level
+  vector accesses so a breakpoint can resume at vstart. TINFO advertises
+  only the implemented format. Debug entry, icount and trap triggers
+  still need their own paths.
+
+Large gaps include speculative translated issue and replay, the independent
+two-block IFU and FTQ, cache refill concurrency and coherence, and the
+vector physical register, issue and bypass networks. The standalone IFU,
+FTQ and I-cache pipeline files still sit outside the WideSystem import
+tree. No whole-core equivalence or OS boot is claimed.
+
+### Verification of the integration
+
+* The 69 unit and component inputs ran 146 tests. Eight simulation
+  profiles passed 234 guest runs. QEMU matched 112 signatures across
+  the two vector lengths. The new programs exercise fixed point,
+  rounding, reservations and machine-mode triggers.
+* [Retirement diagnostics](sim2/ipc/README.md) include the independent
+  LiveHD and Verilator runs on the Pyrope core and four comparisons
+  against the pinned XiangShan simulation. The stock vector programs
+  remain open. The two simulators agreeing on Pyrope does not establish
+  IPC parity with the original core.
+* The [supplementary cases](sim2/reference/lec-extensions.csv) add
+  symbolic fixed-point lane comparisons at 8, 16, 32 and 64 bits,
+  memory trigger comparisons, trigger CSRs and the reservation counter.
+  The twelve datapath checks and both memory trigger checks proved in
+  full at their boundaries. The CSR pair and reservation proved ten
+  cycles. The 68-cycle reservation run timed out at 600 seconds. A
+  separate 80-cycle simulation exercises expiry and backoff.
+
+To run the supplementary cases from this directory, reuse the RTL
+and build paths described below with a fresh work directory.
+
+```bash
+python3 -B sim2/reference/lec_sweep.py "$WORK/extra" --extensions \
+  --livehd "$LIVEHD" --rtl "$DEFAULT_RTL" --minimal "$MINIMAL_RTL" \
+  --small "$WORK/small" --reduced "$WORK/reduced" --jobs 6 --timeout 600
+python3 -B sim2/reference/lec_report.py --extensions "$WORK/extra" \
+  --output "$WORK/extra.csv"
+```
+
+### Formal results
+
+The [558 matched pairs](sim2/reference/lec-rerun.csv) and the
+[20 supplementary cases](sim2/reference/lec-extensions.csv) use a
+600-second deadline per case. The 578 results comprise 198 full
+proofs, 243 bounded proofs, 137 timeouts and zero refutations. Timeouts
+include 125 wall deadlines and 12 work-budget limits. They remain open.
+The automatic default and minimal RenameTable_3 cases now prove six
+cycles. Both XSCore and Backend hierarchy cuts timed out in both
+configurations. The matching Frontend and MemBlock cuts proved in full.
+These are substitutions within a common parent, as described below.
+
+The runs span the compiler and hardware revisions during integration.
+After the store changes we repeated 66 translation and store control
+checks, with 12 full and 54 bounded proofs. They are already counted
+in the inventory. The two new full-width comparisons cut the stock
+MissEntry at its 32 byte-mux pairs for store merges and for the two
+accepted refill beats. Those proofs cover the masked data operations.
+Outstanding slot allocation, wakeup, forwarding and completion are
+exercised by simulation.
+
+### Store traffic
+
+A committed store that misses can transfer its mask and data into
+a pending entry keyed by physical line. The store buffer can then
+drain another line. Loads overlay pending, draining and newer active
+bytes in age order. A fence waits through the final merged write.
+Rejected allocations use the tagged replay timer. The new drain
+guest writes six cold lines, overlays one byte, fences and checks all
+six values. An inactive PMP address write no longer restarts the
+pipeline unless it supplies a writable TOR lower bound.
+
+The [memory audit](sim2/reference/memories/README.md) reports the
+extra LLC capacity separately. L2 banking and backend storage remain
+open. Source size, passing signatures and individual proofs cannot
+be used as evidence of matched microarchitectures.
+
 ## Ten-minute LEC sweep
 
 [The per-case report](sim2/reference/lec-sweep.csv) uses the same 558

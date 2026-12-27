@@ -1,6 +1,34 @@
 # DefaultConfig memory audit
 
-## Per-instance tile comparison
+## Integrated core at dcb7f803
+
+[Tile totals](integrated/top-summary.csv), [banks](integrated/top-banks.csv),
+[block summaries](integrated/block-summary.csv) and [deltas](integrated/block-delta.csv)
+use LiveHD ca408b3e6. Run the commands below with the integrated directory
+as the comparison target. The XSTile graph was reused from the same
+pinned DefaultConfig build.
+
+The two roots cover different hardware. XSTile ends at the private L2.
+WideSystem also contains the LLC and test host. The Pyrope graph reports
+1,395 inferred RAMs with 311,098,064 bits. The 32 memories under the
+four L2 slices' LlcDirectory instances account for 287,113,216 bits.
+Removing just those leaves 23,984,848 bits. Stock has 520 inferred RAMs
+with 26,906,206 bits, including DiffTest state. Neither figure measures
+physical area.
+
+The hierarchical diff counts 523 stock records and 1,404 Pyrope
+records. It groups 364 and 409 respectively, with zero direct pairs.
+The separate hierarchy-based audit finds 324 banks on each side of the
+14 named groups with the same depths, widths and write lanes.
+Matching signatures cover all 36 stock I-cache and 40 D-cache RAMs,
+eight ahead BTB banks and 128 TAGE banks. Main BTB has 32 matching
+signatures out of 48 stock banks. The L2 data and directory groups
+match 72 shapes and 16 address signatures. None of the 72 match the
+full signature, including registered addresses. The store buffer
+includes three new arrays for outstanding store data, masks and keys.
+Registers and inferred memories still differ substantially in the backend.
+
+## Previous per-instance tile comparison
 
 Use the stock DefaultConfig emulator RTL from XiangShan
 `d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2`, with one source filename

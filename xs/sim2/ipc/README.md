@@ -2,6 +2,105 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Privileged and store timing, December 26
+
+The [pages](pages-timing.csv), [nestedvm](nestedvm-timing.csv),
+[privilege](privilege-timing.csv) and [softirq](softirq-timing.csv)
+streams pair instructions by dynamic ordinal after checking every PC and
+cause against the pinned DefaultConfig DiffTest logs. There are 343
+commits and 23 traps including interrupts. Fused stock groups expand
+to individual rows at the same cycle. An interrupt has no committed
+instruction at the interrupted PC. Rows include handler visits through
+the final breakpoint. The [earlier runs](pre-store-miss/) used the same
+programs before changing PMP restarts and outstanding stores.
+
+The first guest instruction retires at 8246 on stock and 8249 in
+Pyrope. Each gap measures cycles since the preceding row. Gap delta
+is Pyrope minus stock. Drift is the cumulative gap delta after removing
+the first-cycle offset. Event columns summarize observations after the
+previous row through this row, counting simultaneous retirements once.
+These observations may include younger requests. They do not identify
+which instruction owns each event.
+
+The [gap summary](trap-gaps.csv) compares each program before and after the changes. The two error columns count cycles.
+
+| Guest | Differing gaps | Sum of absolute gap errors | Final drift |
+|---|---:|---:|---:|
+| pages | 56 → 57 | 803 → 471 | 379 → 79 |
+| nestedvm | 40 → 39 | 435 → 410 | -121 → -178 |
+| privilege | 89 → 88 | 603 → 597 | -193 → -203 |
+| softirq | 16 → 16 | 62 → 62 | -28 → -28 |
+
+Across all four streams, the sum of absolute gap errors went from
+1903 to 1540 cycles. The number of differing gaps went from
+201 to 200. A faster result can increase the distance
+from XiangShan. In nestedvm the first disagreement moved from row six
+to row eight. The final drift grew in magnitude as the store fence
+retired earlier.
+
+* At 0x800000e0 in pages, the fence.i interval was 332 cycles with
+  serial drains, 147 with tagged retries and 76 with stores merged at
+  refill. The reference interval is 91. All six line fills are still
+  required.
+* The vector store at 0x40000164 crosses a page boundary. Its interval
+  changed from 133 to 69 cycles against seven on stock. The next
+  vector load takes 71 cycles against 51. Moving a stall later can
+  improve one row while leaving the pair far apart.
+* The translated fetch at 0x40000140 and the instruction following
+  a write to hstatus at 0x80000078 in nestedvm need closer inspection. The access
+  fault at 0x80000018 in privilege takes 17 cycles versus 78 on stock.
+  The software interrupt and breakpoint also arrive early.
+
+Regenerate the totals with
+`python3 -B sim2/ipc/trap_gaps.py sim2/ipc/pre-store-miss sim2/ipc`.
+The script rejects reordered PCs, changed reference cycles and
+inconsistent deltas before computing totals.
+
+The separate [drain guest](../../programs/drain.S) has
+[29 retirements](drain.csv) and [cycle events](drain.events.csv).
+It spans 122 cycles in stock and 111 in the port. The first difference
+is at 0x8000000a, five cycles versus four. The fence gap at 0x80000032
+is 85 versus 78, followed by the first load at 0x80000036 with 24
+versus 11. The emulator stops one cycle after the breakpoint. A longer
+run enters the uninitialized trap vector and reports a double trap.
+The comparison uses a fresh run stopped at the first breakpoint.
+
+```bash
+# Run from xs. Set NOOP_HOME, EMU and LHD as for the other IPC tests.
+for guest in privilege nestedvm pages softirq drain; do
+  LLVM_MC=llvm-mc-19 bash sim2/ipc/check.sh "$guest"
+done
+```
+
+The four exception tests write both a probe summary and a timing CSV.
+Omit LLVM_MC to retain only raw instruction encodings. To replay the
+checks on saved input and output files, use the work path printed by
+the driver.
+
+```bash
+python3 -B sim2/ipc/trap_trace.py "$work" pages \
+  --timeline pages-timing.csv --llvm-mc llvm-mc-19
+```
+
+### Independent simulation checks
+
+LiveHD and Verilator agreed on the Pyrope edge traces for vfixed,
+vscale, machineReservation, machineTriggers, counter and copy at the
+first checkpoint (51,818 edges, 621 retirements). After integrating
+store misses, drain and copy agreed over 16,829 edges and 194
+retirements. Both comparisons used the same hardware on the two
+simulators.
+
+The vector arithmetic guests pass Pyrope and QEMU signatures at VLEN
+128 and 256. The stock Verilator/NEMU comparison still stops on
+vfixed after six guest instructions through 0x80000014. On vscale,
+DiffTest reports a v1 upper-half mismatch at cycle 8318 after the
+initial partial-width load. A diagnostic with VL 16 and both halves
+initialized advanced past that load and the first two shifts, then
+reported a mismatch in both halves of v5 at vssra.vx at 0x8000005a.
+The diagnostic changed the input and is excluded from IPC and signature
+counts. The reference mismatch remains unresolved.
+
 ## Executing the reset stub
 
 On `chaos`, the direct guest reset skips six firmware instructions.

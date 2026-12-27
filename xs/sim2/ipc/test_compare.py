@@ -2,19 +2,26 @@
 import unittest
 from unittest.mock import patch
 
-import pipeline_trace as pipeline
-import trap_trace
-import writeback_trace as wb
-import return_trace as response
-
-import vector_replay as vector
 import miss_trace as miss
-
+import pipeline_trace as pipeline
+import return_trace as response
+import trap_trace
+import vector_replay as vector
+import writeback_trace as wb
+from compare import (
+    BASE,
+    SIGNALS,
+    annotate,
+    check_reference,
+    extra_mask,
+    port_events,
+    reference_events,
+    upstream,
+)
+from fetch_trace import predictions
 from forward_trace import decisions
 from retirement import groups
-from fetch_trace import predictions
 from stage_trace import FIELDS, stock, windows
-from compare import BASE, SIGNALS, annotate, check_reference, extra_mask, port_events, reference_events, upstream
 
 # addi, compressed nop, ebreak
 IMAGE = bytes.fromhex('13 05 10 00 01 00 73 00 10 00')
@@ -54,6 +61,22 @@ class PipelineTests(unittest.TestCase):
 
 
 class PrivilegeTest(unittest.TestCase):
+    def test_timing_tracks_occurrences_not_pc(self):
+        # A fused pair, a trap and another iteration at the same PC.
+        stock = [(100, BASE, None, 19), (100, BASE+4, None, 19),
+                 (109, BASE+8, 2, None), (121, BASE, None, 19)]
+        port = [(103, BASE, None), (104, BASE+4, None),
+                (108, BASE+8, 2), (124, BASE, None)]
+        rows = list(trap_trace.timing(stock, port, [(100, 'refill')], [(106, 'q'), (107, 'q')]))
+        self.assertEqual([r[9:11] for r in rows[1:]], [[0, 0], [1, 1], [-5, -4], [4, 0]])
+        self.assertEqual(rows[1][-2], 'refill')
+        self.assertEqual(rows[2][-2], '')
+        self.assertEqual(rows[3][-1], 'q*2')
+        for bad in (port[:-1], port[:2] + [(108, BASE+8, 3)] + port[3:],
+                    port[:3] + [(102, BASE, None)]):
+            with self.assertRaises(ValueError):
+                list(trap_trace.timing(stock, bad, [], []))
+
     def test_traps_and_successful_hstatus(self):
         image = bytes.fromhex(trap_trace.source('privilege').read_text())
         rows = []

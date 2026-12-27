@@ -82,6 +82,7 @@ for name in "$@"; do
     fpissue) cycles=8573 ;;
     bits) cycles=8283 ;;
     counter) cycles=8445 ;;
+    drain) cycles=8386 ;;
     widealu) cycles=9035 ;;
     chaos) cycles=12147 ;;
     poison) cycles=8761 ;;
@@ -133,7 +134,9 @@ for name in "$@"; do
   "$work/read" "${traces[@]}" >"$work/$name.txt" || failed=1
 done
 if [[ $1 == privilege || $1 == nestedvm || $1 == pages || $1 == softirq ]]; then
-  python3 -B trap_trace.py "$work" "$1" | tee "$work/$1.csv" || failed=1
+  decoder=()
+  if [[ -n ${LLVM_MC:-} ]]; then decoder=(--llvm-mc "$LLVM_MC"); fi
+  python3 -B trap_trace.py "$work" "$1" --timeline "$work/$1-timing.csv" "${decoder[@]}" | tee "$work/$1.csv" || failed=1
 else
   python3 -B compare.py "$work" "$@" | tee "$work/summary.csv" || failed=1
   if [[ ${PIPELINE:-0} == 1 && $failed == 0 ]]; then
