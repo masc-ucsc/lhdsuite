@@ -1,3 +1,4 @@
+const cmd = import("../cache/pyrope2/MemoryOp")
 const cfg    = import("../common/pyrope2/XSConfig")
 const line   = import("../cache/pyrope2/Line")
 const hier   = import("../cache/pyrope2/Hierarchy")
@@ -16,10 +17,12 @@ pub mod memory(
   store:U1,
   probe:U1,
   blocked:U1=0,
+  lr:U1=0,
   pair:U1,
   parallel:U1,
 ) -> (
   accept:U1@[],
+  reserved:U1@[],
   both:U2@[],
   copy:U64@[],
   data:U64@[],
@@ -50,7 +53,7 @@ pub mod memory(
     prefetch=false,
     loadPipelineWidth=2,
   )
-  const mem:scalar.Request = (compare=0, address=address, size=3, data=word, store=store, command=if store != 0 { 1 } else { 0 })
+  const mem:scalar.Request = (compare=0, address=address, size=3, data=word, store=store, command=if lr != 0 { cmd.lr } elif store != 0 { 1 } else { 0 })
   const snoop:line.Query   = (key=address#[6..+58], valid=probe)
   mut reads:[2]line.Read = nil
   reads[0] = (covered=0, age=0, address=address, size=3, valid=pair)
@@ -81,6 +84,7 @@ pub mod memory(
   accept   = hand#[0]
   sent     = hand#[1]
   hand     = (system.probeDone << 1) | system.probeReady
+  reserved = system.reserved
   ready    = system.commit.ready
   data     = system.commit.data
   readback = system.readback
@@ -241,4 +245,37 @@ test memory.probes {
     }
     assert(d.sent == U1(clock >= 7 and clock < 12))
   }
+}
+
+test memory.lockedProbe {
+  mut d        = memory
+  mut accepted = false
+  mut issued   = false
+  tick 110 {
+    d.reset    = clock == 0
+    d.run      = U1(clock >= 2)
+    d.load     = U1(clock == 1)
+    d.slot     = 128
+    d.word     = 42
+    d.address  = 0x80000400
+    d.active   = U1(clock >= 2 and clock <= 34)
+    d.lr       = 1
+    d.store    = 0
+    d.probe    = U1(clock == 37)
+    d.pair     = 0
+    d.parallel = 0
+    step
+    if clock == 37 {
+      assert(d.reserved != 0 and d.accept != 0)
+      accepted = true
+    }
+    if d.sent != 0 {
+      assert(accepted and !issued and d.reserved == 0)
+      issued = true
+    }
+    if clock >= 38 and clock < 89 {
+      assert(d.reserved != 0 and !issued)
+    }
+  }
+  assert(issued)
 }

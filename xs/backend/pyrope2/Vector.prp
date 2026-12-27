@@ -30,11 +30,13 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   fpEnabled:U1=0,
   frm:U3=0,
   mapped:U1=0,
+  breakpoint:U1=0,
   memData:U128,
   memFault:U1,
   memReady:U1,
   reset:Reset,
   scalar:U64=0,
+  vxrm:U2=0,
   setStart:U1,
   startValue:U64,
   x:U32,
@@ -48,6 +50,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   fragment:line.Fragment@[],
   legal:U1@[],
   request:U1@[],
+  saturated:U1@[],
   setupKind:U9@[],
   setupLength:Unsigned(bits=C.vlBits)@[],
   size:U2@[],
@@ -155,7 +158,13 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const predicate   = maskF or prefix or compareMask or bitOp
   const packedF     = floating and (fn == 4 or fn == 6 or (fn >= 8 and fn <= 10) or (fn == 19 and vs1 == 16))
   const packedInt   = op == 0x57 and (form == 0 or form == 3 or form == 4) and (fn == 0 or fn == 2 or fn == 3 or (fn >= 9 and fn <= 11))
-  const parallel    = packedInt or maskF or packedF or vid or compareMask or divide or merge or reduction
+  const iv          = form == 0 or form == 3 or form == 4
+  const saturation  = iv and (fn == 32 or fn == 33 or ((fn == 34 or fn == 35) and form != 3))
+  const extreme     = iv and form != 3 and fn >= 4 and fn <= 7
+  const fixed       = op == 0x57 and (saturation or extreme)
+  const average     = op == 0x57 and mv and fn >= 8 and fn <= 11
+  const scaling = op == 0x57 and iv and (fn == 42 or fn == 43)
+  const parallel    = fixed or average or scaling or packedInt or maskF or packedF or vid or compareMask or divide or merge or reduction
   const maskBit     = regs[0]#[index#[0..<std.clog2(C.vlen)]]
   const enabled     = vm != 0 or maskBit != 0 or merge or mergeF
   const single      = fromInt or toInt or moveF
@@ -195,7 +204,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const dest       = position<C>(base=access.base, bit=predicate, idx=destIndex, size=elementSize)
   const prior      = regs[dest.row]
   const previous   = (prior >> dest.shift)#[0..+64]
-  const operand    = if reduction and index != 0 { accum } elif form == 3 { vs1#sext[0..+5]#[0..+64] } elif form == 4 or form == 6 { a } else { second }
+  const operand    = if reduction and index != 0 { accum } elif form == 3 and scaling { vs1 } elif form == 3 { vs1#sext[0..+5]#[0..+64] } elif form == 4 or form == 6 { a } else { second }
   const calc       = alu.element(a=first, b=operand, d=previous, fn, form, size=sew)
   const srcOk      = (bitOp or single or scan or vid or vt.aligned(base=vs2, scale=lmul))
     and (
@@ -225,7 +234,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     and (!foldF or index == 0 or reducing != 0)
     and (!slideF or fn != 14 or disjoint)
   const intOp      = op == 0x57
-    and (calc.legal != 0 or reduction or merge or divide or single or vid or move.active or scan or compress)
+    and (calc.legal != 0 or fixed or average or scaling or reduction or merge or divide or single or vid or move.active or scan or compress)
     and srcOk
     and dstOk
     and safe
@@ -265,14 +274,41 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     fn,
   )
   const integer  = alu.vector<V=C.vlen>(a=regs[left.row], b=moved.operand, size=sew, fn)
-  const computed = if packedInt { integer.data }
+  // One VIAlu per 64-bit slice. EX1 receives fixed-point results.
+  // A stalled or cancelled instruction cannot set the sticky CSR bit.
+  reg pending:U1:[reset_pin=reset] = 0
+  reg selected:Unsigned(bits=C.vlen) = nil
+  reg clipped:Unsigned(bits=C.vlen/8) = nil
+  mut scaled:Unsigned(bits=C.vlen) = 0
+  mut avg:Unsigned(bits=C.vlen) = 0
+  const launch = issue and body and fixed and pending == 0
+  pending = U1(launch)
+  for i in 0..<(C.vlen/64) {
+    const lhs = regs[left.row]#[64*i..+64]
+    const rhs = moved.operand#[64*i..+64]
+    const result = alu.fixed(a=lhs, b=rhs, size=sew, signedOp=fn#[0], subtract=fn#[1], limit=U1(saturation), maximum=fn#[1])
+    if launch {
+      selected#[64*i..+64] = result.data
+      clipped#[8*i..+8] = result.clamped
+    }
+    scaled#[64*i..+64] = alu.scale(a=lhs, b=rhs, size=sew, signedOp=fn#[0], vxrm)
+    avg#[64*i..+64] = alu.average(a=lhs, b=rhs, size=sew, signedOp=fn#[0], subtract=fn#[1], vxrm)
+  }
+  const computed = if fixed { selected } elif average { avg } elif scaling { scaled } elif packedInt { integer.data }
     elif packedF { packed.data }
     elif merge { moved.result }
     elif fn#[1] != 0 { unit.remainder }
     else { unit.quotient }
-  const progress = issue and (!startDiv or unit.done != 0) and (!needs or shorten or (memReady != 0 and memFault == 0))
+  const progress = issue and !launch and (!startDiv or unit.done != 0) and (!needs or shorten or (memReady != 0 and memFault == 0))
   const advance  = !needs or shorten or field == access.last
   const group    = indices<C>(vid=U1(vid), computed, index, length, sew, vm=vm | U1(merge), vta=kind#[6], vma=kind#[7], mask=regs[0], prior)
+  reg saturating:U1:[reset_pin=reset] = 0
+  const overflow = U1(body and (group.active & clipped) != 0)
+  const sticky   = overflow | saturating
+  saturated = U1(fixed and saturation and body and progress and advance and group.next >= length) & sticky
+  if fixed and progress {
+    saturating = sticky & U1(body and group.next < length)
+  }
   const cmp      = compare<C>(
     a=regs[left.row],
     b=regs[right.row],
@@ -381,7 +417,9 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     regs[dest.row] = (prior & (clear ^ ((1 << C.vlen) - 1))) | insert
   }
   // On a trap restart at the first field of the interrupted segment.
-  if issue and needs and memReady != 0 {
+  if breakpoint != 0 {
+    field = 0
+  } elif issue and needs and memReady != 0 {
     field = if advance or memFault != 0 { 0 } else { (field + 1)#[0..+3] }
   }
   if progress and advance {

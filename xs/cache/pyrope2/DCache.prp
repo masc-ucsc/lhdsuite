@@ -1,3 +1,4 @@
+const monitor = import("Reservation.Reservation")
 const banks     = import("DataBanks")
 const stream    = import("Stream.Stream")
 const mt        = import("MissTrack")
@@ -32,6 +33,8 @@ pub mod DCache<C=cfg.standard, words=512>(
 ) -> (
   bankRetry:Unsigned(bits=C.loads)@[],
   commit:line.Reply@[],
+  reserved:U1@[],
+  locked:line.Key@[],
   conflict:U1@[],
   grant:U1@[],
   handled:Unsigned(bits=C.loads)@[],
@@ -58,7 +61,10 @@ pub mod DCache<C=cfg.standard, words=512>(
   reg waiting:line.Query:[reset_pin=reset] = line.idle
   const key0    = mem.address#[6..+58]
   const parked  = waiting.valid != 0 and waiting.key == key0
-  const attempt = serial & U1(!parked)
+  // AtomicsUnit holds subsequent LRs through the registered backoff.
+  wire blocked:U1 = nil
+  const admitted = serial & U1(mem.command != cmd.lr or blocked == 0)
+  const attempt = admitted & U1(!parked)
   mut port:[p]line.Read = nil
   port[0] = (address=mem.address, age=0, covered=0, size=mem.size, valid=attempt)
   for i in 0..<C.loads {
@@ -82,7 +88,7 @@ pub mod DCache<C=cfg.standard, words=512>(
     if i == 0 {
       // Keep tracking the held address while a miss is parked. Only
       // the SRAM access stops. The returning line already paid S0-S2.
-      const stageOut = line.Lookup<cycles=C.dCycles>(clock, reset, valid=run & serial, address=addr)
+      const stageOut = line.Lookup<cycles=C.dCycles>(clock, reset, valid=run & admitted, address=addr)
       response = stageOut.ready & attempt
       // A committed write updates a full coherence line.
       if mem.store != 0 {
@@ -224,14 +230,20 @@ pub mod DCache<C=cfg.standard, words=512>(
     bankRetry#[i] = retry#[i] | (tags.displaced#[i + 1] & tags.result[i + 1].valid)
     reply[i]      = responses[i + 1]
   }
-  reg reserved:U1:[reset_pin=reset] = 0
-  reg lrAddr:U64                    = nil
-  reg lrSize:U2                     = nil
-  const sc      = mem.command == cmd.sc
-  const owns    = reserved != 0 and lrAddr == mem.address and lrSize == mem.size
+  const sc = mem.command == cmd.sc
   const done    = responses[0].ready
   const fault   = responses[0].bad
   const success = access#[0] != 0 and tags.displaced#[0] == 0 and enable != 0 and tags.result[0].valid != 0 and fault == 0
+  const finishedSC = done & U1(sc)
+  const lock = monitor<C>(
+    clock, reset, block=key0, lr=U1(done != 0 and success and mem.command == cmd.lr),
+    sc=finishedSC, invalidate=0,
+    probe=drop.valid, drop=drop.key, victim=tags.victim.key, evict=tags.victim.valid,
+  )
+  reserved = lock.active
+  locked   = lock.locked
+  blocked  = lock.blocked
+  const owns = lock.hit != 0
   const prior   = responses[0].data
   commit = (bad=fault, data=if sc { U1(!owns) } else { prior }, ready=done)
   const changed = lsu.modify(mem, prior)
@@ -242,15 +254,6 @@ pub mod DCache<C=cfg.standard, words=512>(
   const direct  = (old ^ ((old ^ (changed.value << shift)) & (mask << shift)))#[0..+512]
   const bits    = if update.valid != 0 { old ^ ((old ^ update.bits) & update.mask) } else { direct }
   write = (corrupt=0, valid=U1(modify), key=mem.address#[6..+58], bits=bits)
-  if done != 0 and success and mem.command == cmd.lr {
-    reserved = 1
-    lrAddr   = mem.address
-    lrSize   = mem.size
-  } elif (success and mem.store != 0)
-    or (drop.valid != 0 and lrAddr#[6..+58] == drop.key)
-    or (tags.victim.valid != 0 and lrAddr#[6..+58] == tags.victim.key) {
-    reserved = 0
-  }
   // The refill pipeline enqueues the victim after the returning beat.
   // Keep the incoming transfer blocked through the enqueue register too.
   reg replacing:line.Block:[reset_pin=reset] = (bits=0, corrupt=0, key=0, valid=0)

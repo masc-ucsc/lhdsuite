@@ -1,3 +1,4 @@
+const walks  = import("../../cache/pyrope2/PageCache")
 const drains = import("../../mem/pyrope2/StoreDrain.StoreDrain")
 const itlb   = import("../../cache/pyrope2/FetchTranslation")
 const vload  = import("../../mem/pyrope2/VectorLoad.VectorLoad")
@@ -68,6 +69,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   vstart:Unsigned(bits=C.vlBits)@[],
 ) {
   comptime const lanes = C.halfwords/2
+  wire reserved:U1                                     = nil
   wire packet:Unsigned(bits=32*lanes)                  = nil
   wire available:Unsigned(bits=std.clog2(4*lanes + 1)) = nil
   wire faultByte:U4                                    = nil
@@ -90,6 +92,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   reg repair:U1:[reset_pin=reset] = 0
   wire fetchWays:Unsigned(bits=2*std.clog2(C.iWays)) = nil
   const cpu        = core<C>(
+    reserved,
     interrupts,
     ticks,
     running=run,
@@ -164,10 +167,10 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   reg secondPage:U1:[reset_pin=reset] = 0
   reg originalPC:U64                  = nil
   reg prefix:Unsigned(bits=32*lanes)  = nil
-  const follow          = secondPage != 0 and originalPC == cpu.fetchPC
-  const boundary        = ((cpu.fetchPC >> 12) + 1) << 12
-  const remaining       = 4096 - cpu.fetchPC#[0..+12]
-  const page            = itlb.FetchTranslation<C>(
+  const follow    = secondPage != 0 and originalPC == cpu.fetchPC
+  const boundary  = ((cpu.fetchPC >> 12) + 1) << 12
+  const remaining = 4096 - cpu.fetchPC#[0..+12]
+  const page      = itlb.FetchTranslation<C>(
     clock,
     reset,
     run,
@@ -178,7 +181,20 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     ready=ptReply.ready,
     bad=ptReply.bad,
   )
-  const service         = sb.empty & page.request & (cpu.request ^ 1)
+  const service   = sb.empty & page.request & (cpu.request ^ 1)
+  // Only one physical request may own a commit response. If both
+  // walkers need the same PTE, broadcast the data response to both.
+  const walking    = sb.empty & (cpu.walkActive | service)
+  const pteAddress = if service != 0 { page.pte } else { cpu.mem.address }
+  const level      = if service != 0 { page.pteLevel } else { cpu.walkLevel }
+  wire memoryPte:line.Reply = nil
+  const shared          = walks.PageCache<C>(
+    clock,
+    reset,
+    clear=cpu.walkFlush | probe | (run ^ 1),
+    req=(active=walking, level=level, addr=pteAddress),
+    memory=memoryPte,
+  )
   const req:lsu.Request = if sb.empty == 0 { sb.drain }
     elif service != 0 { (address=page.pte, command=0, compare=0, data=0, size=3, store=0) }
     else { cpu.mem }
@@ -198,7 +214,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     word,
     enable=dataEnable,
     injectFault=injectFault#[0] & sb.empty & (loadVector ^ 1),
-    serial=if sb.empty != 0 { direct | service } else { sb.draining & (done ^ 1) },
+    serial=if sb.empty != 0 { (direct & (cpu.walkActive ^ 1)) | shared.miss } else { sb.draining & (done ^ 1) },
     mem=req,
     update=sb.update,
     pc=page.physical,
@@ -214,14 +230,17 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     probeEnable=sb.empty,
     probe=(key=probeKey, valid=probe),
   )
-  ptReply = (bad=cache.commit.bad, data=cache.commit.data, ready=cache.commit.ready & service)
+  memoryPte = cache.commit
+  const joined = page.request & U1(page.pte == pteAddress)
+  ptReply = (bad=shared.reply.bad, data=shared.reply.data, ready=shared.reply.ready & joined)
   // A confirmed early redirect has already restarted the I-cache.
   repair    = cpu.ifuRedirect
   cancel    = cpu.fetchRedirect
   pfReady   = cache.pfReady
   accepted  = cache.handled
   fetchWays = cache.fetchWays
-  const more   = bounded and !follow and remaining < 4*lanes and cpu.fetchValid != 0 and page.fault == 0 and cache.available >= remaining
+  const more   = bounded and !follow and remaining < 4*lanes and cpu.fetchValid != 0 and page.fault == 0 and cache.available
+      >= remaining
   const take   = page.hit & (page.fault | cache.ready)
   const count  = remaining#[0..<std.clog2(4*lanes)]
   const shift  = count*8
@@ -273,6 +292,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   // for their own turn even during a multi-element store.
   response  = if loadVector != 0 { (bad=vlane.bad, data=0, ready=vlane.ready) }
     elif cpu.plainStore != 0 { sb.accept }
+    elif walking != 0 { shared.reply }
     elif sb.empty != 0 { cache.commit }
     else { (bad=0, data=0, ready=0) }
   faultByte = if loadVector != 0 { vlane.faultByte } else { 0 }
@@ -308,4 +328,5 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   for i in 0..<C.l2Banks {
     l2Hints[i] = cache.wake[i]
   }
+  reserved = cache.reserved
 }

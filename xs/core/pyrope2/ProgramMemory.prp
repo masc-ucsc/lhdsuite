@@ -1,6 +1,7 @@
-const cmd = import("../../cache/pyrope2/MemoryOp")
-const cfg = import("../../common/pyrope2/XSConfig")
-const lsu = import("../../mem/pyrope2/ScalarAccess")
+const monitor = import("../../cache/pyrope2/Reservation.Reservation")
+const cmd     = import("../../cache/pyrope2/MemoryOp")
+const cfg     = import("../../common/pyrope2/XSConfig")
+const lsu     = import("../../mem/pyrope2/ScalarAccess")
 // Shared host SRAM adapter. The fetch window can start at any halfword.
 // Only successful accepted data transfers may alter RAM or the reservation.
 pub mod ProgramMemory<C=cfg.standard, words=512, lanes=1>(
@@ -15,7 +16,15 @@ pub mod ProgramMemory<C=cfg.standard, words=512, lanes=1>(
   mem:lsu.Request,
   dataEnable:U1,
   injectFault:U1,
-) -> (packet:Unsigned(bits=32*lanes)@[], available:Unsigned(bits=std.clog2(4*lanes + 1))@[], data:U64@[], bad:U1@[], readback:U64@[]) {
+) -> (
+  ready:U1@[],
+  reserved:U1@[],
+  packet:Unsigned(bits=32*lanes)@[],
+  available:Unsigned(bits=std.clog2(4*lanes + 1))@[],
+  data:U64@[],
+  bad:U1@[],
+  readback:U64@[],
+) {
   comptime const w = std.clog2(words)
   cassert(words >= 2 and words == 1 << w and C.resetVector%8 == 0)
   reg ram:[words]U64 = nil
@@ -35,29 +44,30 @@ pub mod ProgramMemory<C=cfg.standard, words=512, lanes=1>(
   const bytes  = 1 << mem.size
   const mask   = (((1 << (8*bytes)) - 1) << shift)#[0..+64]
   const old    = ram[row]
-  reg reserved:U1:[reset_pin=reset] = 0
-  reg reservedAddr:U64              = nil
-  reg reservedSize:U2               = nil
-  const prior   = old >> shift
-  const sc      = mem.command == cmd.sc
-  const hit     = reserved != 0 and reservedAddr == mem.address and reservedSize == mem.size
+  const prior  = old >> shift
+  const sc     = mem.command == cmd.sc
+  bad = U1(offset >= 8*words or pos + bytes > 8 or injectFault != 0)
+  wire blocked:U1 = nil
+  ready = run & dataEnable & U1(mem.command != cmd.lr or blocked == 0)
+  const accept  = request & ready & (bad ^ 1)
+  const lock    = monitor<C>(
+    clock,
+    reset,
+    block=mem.address#[6..+58],
+    lr=accept & U1(mem.command == cmd.lr),
+    sc=accept & U1(sc),
+    invalidate=load & (run ^ 1),
+    evict=0,
+    victim=0,
+  )
   const changed = lsu.modify(mem, prior)
-  data     = if sc { U1(!hit) } else { prior }
-  bad      = U1(offset >= 8*words or pos + bytes > 8 or injectFault != 0)
+  reserved = lock.active
+  blocked  = lock.blocked
+  data     = if sc { lock.hit ^ 1 } else { prior }
   readback = ram[slot]
   if run == 0 and load != 0 {
     ram[slot] = word
-    reserved  = 0
-  } elif run != 0 and request != 0 and dataEnable != 0 and bad == 0 {
-    if mem.command == cmd.lr {
-      reserved     = 1
-      reservedAddr = mem.address
-      reservedSize = mem.size
-    } elif mem.store != 0 {
-      reserved = 0
-      if (!sc or hit) and changed.allow {
-        ram[row] = (old & (mask ^ 0xffffffffffffffff)) | ((changed.value << shift) & mask)
-      }
-    }
+  } elif accept != 0 and mem.store != 0 and (!sc or lock.hit != 0) and changed.allow {
+    ram[row] = (old & (mask ^ 0xffffffffffffffff)) | ((changed.value << shift) & mask)
   }
 }

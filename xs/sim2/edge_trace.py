@@ -66,9 +66,11 @@ test Edge.{name} {{
             print(f'  d.slot={i//8}\n  d.word={word:#x}\n  step')
         print(f'''  d.load=0
   mut done=false
+  mut breaks:U3=0
   mut served=false
   const recover={str(name == 'machine').lower()}
-  tick 2048 {{
+  // The default LLC initializes 8192 sets before the first refill.
+  tick 11264 {{
     d.run=U1(!done)
     d.fetchEnable={1 if no_stalls else 'U1(clock%4!=0)'}
     d.dataEnable={1 if no_stalls else 'U1(clock%8>=3)'}
@@ -89,7 +91,10 @@ test Edge.{name} {{
       }}
       if d.trap!=0 {{
         if d.cause==5 {{assert(d.tval==0x80000408)}}
-        if d.cause==3 {{done=true}}
+        if d.cause==3 {{
+          if breaks=={4 if name == 'machineTriggers' else 0} {{done=true}}
+          wrap breaks+=1
+        }}
         else {{assert(recover and (d.cause==2 or d.cause==5))}}
       }}
     }}

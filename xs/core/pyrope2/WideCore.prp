@@ -1,3 +1,4 @@
+const dbg         = import("../../backend/pyrope2/Triggers")
 const rq          = import("../../frontend/pyrope2/ResolveQueue")
 const itlb        = import("../../cache/pyrope2/FetchTranslation")
 const vec         = import("../../mem/pyrope2/VectorAccess")
@@ -32,6 +33,7 @@ pub mod WideCore<C=cfg.standard>(
   available:Unsigned(bits=std.clog2(C.halfwords*2 + 1)),
   memData:U128,
   faultByte:U4,
+  reserved:U1=0,
   memReady:U1,
   memFault:U1,
   reply:[C.loads]line.Reply,
@@ -46,6 +48,9 @@ pub mod WideCore<C=cfg.standard>(
   ifuRedirect:U1@[],
   fetchRedirect:U1@[],
   context:itlb.Context@[],
+  walkActive:U1@[],
+  walkLevel:U2@[],
+  walkFlush:U1@[],
   direct:U1@[],
   directGrant:U1@[],
   fetchPC:U64@[],
@@ -137,6 +142,7 @@ pub mod WideCore<C=cfg.standard>(
     size=front.size,
   )
   ready = q.ready
+  wire triggers:[C.triggers]dbg.Entry = nil
   mut inst:[w]u.Inst                  = nil
   mut tags:Unsigned(bits=w*C.ftqBits) = 0
   for i in 0..<w {
@@ -146,9 +152,12 @@ pub mod WideCore<C=cfg.standard>(
     const x          = if e.rvc == 0 { e.inst } elif expanded.illegal == 0 { expanded.bits } else { e.inst#[0..+16] }
     const lanePC     = e.pc#sext[0..<C.vaBits]#[0..+64]
     const sequential = (lanePC + (if e.rvc != 0 { 2 } else { 4 }))#[0..+64]
+    // Preserve the original PC, instruction length and fetch exception.
+    // The normal ordered breakpoint path suppresses all side effects.
+    const stop = dbg.matches<C>(entries=triggers, address=lanePC, access=4)
     inst[i] = (
       pc=lanePC,
-      x=x,
+      x=if stop != 0 and q.lanes[i].fault.kind == 0 { 0x00100073 } else { x },
       rvc=e.rvc,
       fault=U1(q.lanes[i].fault.kind != 0),
       offset=e.endOffset,
@@ -204,6 +213,7 @@ pub mod WideCore<C=cfg.standard>(
     reset,
     memData,
     memReady,
+    reserved,
     memFault,
     faultByte,
     busy=issue.grant,
@@ -225,11 +235,15 @@ pub mod WideCore<C=cfg.standard>(
     code=back.cause,
     badAddr=back.tval,
   )
-  irq     = unit.interrupt
-  enabled = unit.fpEnabled
-  frm     = unit.frm
-  mapped  = unit.mapped
-  context = unit.context
+  triggers   = unit.triggers
+  irq        = unit.interrupt
+  enabled    = unit.fpEnabled
+  frm        = unit.frm
+  mapped     = unit.mapped
+  walkActive = unit.walkActive
+  walkLevel  = unit.walkLevel
+  walkFlush  = unit.walkFlush
+  context    = unit.context
   // The ROB exposes its head even when the ordered bus is idle. A load
   // in that slot must not start a drain while it waits for the D-cache.
   directGrant = issue.grant
@@ -257,7 +271,9 @@ pub mod WideCore<C=cfg.standard>(
   const kind                   = pd.decode<C>(inst=branch.x, rvc=0, valid=1)
   const resolved:btb.Update<C> = (
     valid=U1(
-      (back.flush != 0 or steer != 0) and back.trap == 0 and (steer != 0 or back.progress.valid != 0) and kind.kind != 0 and where < C.halfwords
+      (
+        back.flush != 0 or steer != 0
+      ) and back.trap == 0 and (steer != 0 or back.progress.valid != 0) and kind.kind != 0 and where < C.halfwords
     ),
     start=start,
     target=if steer != 0 { earlyPC } else { back.next },
@@ -270,7 +286,9 @@ pub mod WideCore<C=cfg.standard>(
   reg delayed:U1:[reset_pin=reset] = 0
   reg repaired:u.Index<C>          = nil
   const confirmed  = U1(
-    speculative != 0 and back.flush != 0 and resolved.valid != 0 and repaired == (back.head + back.retired + C.opSlots - 1)%C.opSlots
+    speculative != 0 and back.flush != 0 and resolved.valid != 0 and repaired == (
+          back.head + back.retired + C.opSlots - 1
+        )%C.opSlots
   )
   const waitBranch = resolved.valid & back.delay & (confirmed ^ 1) & (steer ^ 1)
   repair = (offset=branch.offset, tag=branch.ftq#[0..<C.ftqBits], taken=back.taken, valid=steer)
@@ -331,7 +349,8 @@ pub mod WideCore<C=cfg.standard>(
   fragment      = unit.fragment
   forceWrite    = back.forceWrite
   drainAll      = back.drainAll
-  plainStore    = U1((op.inst.x#[0..+7] == 0x23 or u.fpStore(x=op.inst.x)) and unit.direct == 0) | (unit.fragment.valid & unit.mem.store)
+  plainStore    = U1((op.inst.x#[0..+7] == 0x23 or u.fpStore(x=op.inst.x)) and unit.direct == 0)
+    | (unit.fragment.valid & unit.mem.store)
   mem           = unit.mem
   vl            = unit.vl
   vstart        = unit.vstart

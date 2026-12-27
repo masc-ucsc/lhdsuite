@@ -1,0 +1,116 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const tlb  = import("Translation")
+const line = import("Line")
+
+// Shared I/D physical PTE cache. A hit supplies only the original PTE.
+// The walker still performs PMP, stage-specific permission, reserved-bit
+// and superpage checks for each request, including nested walks.
+pub type Lookup = (active:U1, level:U2, addr:U64)
+
+pub mod Level<Sets, Ways, Sectors>(
+  addr:U64,
+  clear:U1,
+  clock:Clock,
+  data:U64,
+  lookup:U1,
+  refill:U1,
+  reset:Reset,
+) -> (hit:U1@[], value:U64@[]) {
+  cassert(Ways >= 2 and Sets >= 1 and Sectors >= 1)
+  comptime const w = std.clog2(Ways)
+  const sector = (addr >> 3)%Sectors
+  const block  = (addr >> 3)/Sectors
+  const row    = block%Sets
+  const slot   = row*Sectors + sector
+  const tag    = block/Sets
+  reg trees:[Sets]Unsigned(bits=Ways - 1):[reset_pin=reset] = 0
+  const tree   = trees[row]
+  const choice = tlb.replace<Ways>(tree, way=0)
+  mut way:Unsigned(bits=w)      = choice.victim
+  mut same:Unsigned(bits=Ways)  = 0
+  mut empty:Unsigned(bits=Ways) = 0
+  wire update:Unsigned(bits=w) = nil
+  hit   = 0
+  value = 0
+  for i in 0..<Ways {
+    reg tags:[Sets]U61                                        = nil
+    reg present:Unsigned(bits=Sets*Sectors):[reset_pin=reset] = 0
+    reg words:[Sets*Sectors]U64                               = nil
+    const occupied = present#[row*Sectors..+Sectors]
+    const found    = occupied != 0 and tag == tags[row]
+    empty#[i] = U1(occupied == 0)
+    same#[i]  = U1(found)
+    if found and occupied#[sector] != 0 {
+      hit   = 1
+      value = words[slot]
+    }
+    if clear != 0 {
+      present = 0
+    } elif refill != 0 and update == i {
+      tags[row]   = tag
+      words[slot] = data
+      const keep = if found { occupied } else { 0 }
+      present#[row*Sectors..+Sectors] = (keep | (1 << sector))#[0..+Sectors]
+    }
+  }
+  for i in 0..<Ways {
+    if empty#[i] != 0 {
+      way = i
+    }
+  }
+  for i in 0..<Ways {
+    if same#[i] != 0 {
+      way = i
+    }
+  }
+  update = way
+  const accessed = tlb.replace<Ways>(tree, way)
+  if clear == 0 and (refill != 0 or (lookup != 0 and hit != 0)) {
+    trees[row] = accessed.updated
+  }
+}
+
+pub mod PageCache<C=cfg.standard>(
+  clear:U1,
+  clock:Clock,
+  memory:line.Reply,
+  req:Lookup,
+  reset:Reset,
+) -> (miss:U1@[], reply:line.Reply@[]) {
+  reg pending:Lookup:[reset_pin=reset] = 0
+  reg cached:U1:[reset_pin=reset]      = 0
+  reg saved:U64                        = nil
+  const live = req.active != 0 and clear == 0
+  const same = live and pending.active != 0 and req.addr == pending.addr and req.level == pending.level
+  miss  = U1(same and cached == 0)
+  reply = (
+    bad=miss & memory.bad,
+    data=if cached != 0 { saved } else { memory.data },
+    ready=U1(same and (cached != 0 or memory.ready != 0)),
+  )
+  const fill = miss & memory.ready & (memory.bad ^ 1) & memory.data#[0]
+  // L3 and L2 hold one PTE per fully associative entry. L1 and L0
+  // allocate 64-byte sectors, filling only returned 8-byte words.
+  for i in 0..<4 {
+    comptime const sets = if i == 0 { C.ptwL0Sets } elif i == 1 { C.ptwL1Sets } else { 1 }
+    comptime const ways = if i == 0 { C.ptwL0Ways } elif i == 1 { C.ptwL1Ways } elif i == 2 { C.ptwL2Size } else { C.ptwL3Size }
+    comptime const n    = if i < 2 { 8 } else { 1 }
+    const bank = Level<Sectors=n, Sets=sets, Ways=ways>(
+      addr=req.addr,
+      clear,
+      clock,
+      data=memory.data,
+      lookup=U1(live and !same and req.level == i),
+      refill=fill & U1(req.level == i),
+      reset,
+    )
+    if live and !same and req.level == i {
+      saved  = bank.value
+      cached = bank.hit
+    }
+  }
+  pending = req
+  if clear != 0 or reply.ready != 0 {
+    pending.active = 0
+  }
+}

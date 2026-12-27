@@ -113,3 +113,81 @@ pub comb vector<V>(a:Unsigned(bits=V), b:Unsigned(bits=V), fn:U6, size:U2) -> (d
     data#[j*64..+64] = if fn == 9 { x & y } elif fn == 10 { x | y } elif fn == 11 { x ^ y } else { sum.data }
   }
 }
+
+// VIAlu EX0 carries and comparisons feed the EX1 fixed-point selector.
+// Saturation is replicated per byte for the vector merge unit.
+pub comb fixed(a:U64, b:U64, limit:U1, maximum:U1, signedOp:U1, size:U2, subtract:U1) -> (clamped:U8, data:U64) {
+  data    = 0
+  clamped = 0
+  for k in 0..<4 {
+    comptime const w    = 8 << k
+    comptime const high = 1 << (w - 1)
+    comptime const full = (1 << w) - 1
+    if size == k {
+      for j in 0..<(64/w) {
+        const x     = a#[j*w..+w]
+        const y     = b#[j*w..+w]
+        const sum   = (if subtract != 0 { x - y } else { x + y })#[0..+w]
+        const sign  = x#[w - 1]
+        const other = y#[w - 1]
+        const less  = if signedOp != 0 and sign != other { sign != 0 } else { x < y }
+        const over  = if signedOp != 0 {
+          (sign ^ other) == subtract and sum#[w - 1] != sign
+        } elif subtract != 0 {
+          x < y
+        } else {
+          sum < x
+        }
+        const bound = if signedOp != 0 { if sign != 0 { high } else { high - 1 } } elif subtract != 0 { 0 } else { full }
+        data#[j*w..+w] = if limit != 0 { if over { bound } else { sum } } elif less != (maximum != 0) { x } else { y }
+        if limit != 0 and over {
+          clamped#[j*(1 << k)..+(1 << k)] = (1 << (1 << k)) - 1
+        }
+      }
+    }
+  }
+}
+
+// Fixed-point average rounds a widened sum after discarding its low bit.
+// VXRM selects RNU, RNE, RDN or ROD. The carry out of bit 63 matters.
+pub comb average(a:U64, b:U64, signedOp:U1, size:U2, subtract:U1, vxrm:U2) -> (data:U64) {
+  data = 0
+  for k in 0..<4 {
+    comptime const w = 8 << k
+    if size == k {
+      for i in 0..<(64/w) {
+        const x     = a#[i*w..+w]
+        const y     = b#[i*w..+w]
+        const left  = ((signedOp & x#[w - 1]) << w) | x
+        const right = ((signedOp & y#[w - 1]) << w) | y
+        const sum   = (if subtract != 0 { left - right } else { left + right })#[0..+(w + 1)]
+        const inc   = sum#[0] & U1(vxrm == 0 or (vxrm == 1 and sum#[1] != 0) or (vxrm == 3 and sum#[1] == 0))
+        data#[i*w..+w] = ((sum >> 1) + inc)#[0..+w]
+      }
+    }
+  }
+}
+
+// VIAlu.Misc right-shift rounding. Shifting the appended zero exposes
+// the guard bit even for a zero shift, with no negative bit index.
+pub comb scale(a:U64, b:U64, signedOp:U1, size:U2, vxrm:U2) -> (data:U64) {
+  data = 0
+  for k in 0..<4 {
+    comptime const w = 8 << k
+    if size == k {
+      for i in 0..<(64/w) {
+        const x         = a#[i*w..+w]
+        const sh        = b#[i*w..+(3 + k)]
+        const shifted   = if signedOp != 0 { x#sext[0..+w] >> sh } else { x >> sh }
+        const guard     = ((x << 1) >> sh)#[0]
+        const discarded = (x & ((1 << sh) - 1)) != 0
+        const sticky    = ((x << 1) & ((1 << sh) - 1)) != 0
+        const inc       = if vxrm == 0 { guard }
+          elif vxrm == 1 { guard & U1(sticky or shifted#[0] != 0) }
+          elif vxrm == 3 { U1(discarded and shifted#[0] == 0) }
+          else { 0 }
+        data#[i*w..+w] = (shifted + inc)#[0..+w]
+      }
+    }
+  }
+}

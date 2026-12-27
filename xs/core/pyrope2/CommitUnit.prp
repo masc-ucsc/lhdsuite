@@ -1,3 +1,4 @@
+const dbg = import("../../backend/pyrope2/Triggers")
 const prep        = import("../../cache/pyrope2/TlbRequest")
 const splitAccess = import("../../mem/pyrope2/SplitAccess.SplitAccess")
 const irq         = import("../../backend/pyrope2/Interrupts")
@@ -21,6 +22,7 @@ const lsu         = import("../../mem/pyrope2/ScalarAccess")
 pub mod CommitUnit<C=cfg.standard, single=true>(
   clock:Clock,
   reset:Reset,
+  reserved:U1=0,
   interrupts:U64=0,
   ticks:U64=0,
   busy:U1,
@@ -44,10 +46,14 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   code:U64,
   badAddr:U64,
 ) -> (
+  triggers:[C.triggers]dbg.Entry@[],
   cause:U64@[],
   change:U1@[],
   commit:U1@[],
   context:itlb.Context@[],
+  walkActive:U1@[],
+  walkLevel:U2@[],
+  walkFlush:U1@[],
   direct:U1@[],
   finalBeat:U1@[],
   fpEnabled:U1@[],
@@ -153,7 +159,14 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   comptime const buffered = !single
   const override  = state.mode == 3 and state.status#[17] != 0
   const privilege = if override { state.status#[11..+2] } else { state.mode }
-  mapped = U1(state.mseccfg#[32..+2] != 0 or privilege != 3 or override or state.pmp.cfg != 0 or state.guest != 0)
+  wire traceData:U64 = nil
+  wire traceWrite:U1 = nil
+  const id = mach.alias(addr=x#[20..+12], state)
+  const bank = dbg.Bank<C>(clock, reset, id, mode=state.mode, guest=state.guest, write=traceWrite, data=traceData)
+  triggers = bank.entries
+  // A watched load must reach address comparison before it can complete.
+  mapped = U1(bank.watch != 0 or state.mseccfg#[32..+2] != 0 or privilege != 3 or override or state.pmp.cfg != 0 or state.guest != 0)
+  wire vectorStop:U1 = nil
   wire vectorReady:U1 = nil
   wire vectorFault:U1 = nil
   const vec = vector<C=C, buffered=buffered>(
@@ -161,6 +174,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     reset,
     active=U1(vecEnable),
     scalar=scalarFP,
+    vxrm=state.vc#[1..+2],
     fpEnabled,
     frm,
     x,
@@ -168,6 +182,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     b,
     mapped,
     memReady=vectorReady,
+    breakpoint=vectorStop,
     memFault=vectorFault,
     faultByte,
     memData=returned,
@@ -190,8 +205,8 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   kind          = vec.vtype
   vl            = vec.vl
   vstart        = vec.vstart
-  const csr                  = mach.access<C>(x, a, state, pending, ticks, kind=vec.vtype, start=vec.vstart, vl=vec.vl)
-  const id                   = mach.alias(addr=x#[20..+12], state)
+  const csr                  = mach.access<C>(triggerData=bank.read, x, a, state, pending, ticks, kind=vec.vtype, start=vec.vstart, vl=vec.vl)
+  traceData  = csr.operand
   const mret                 = x == 0x30200073
   const sret                 = x == 0x10200073
   const ret                  = mret or sret
@@ -216,7 +231,20 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   const hyp                  = hyper and encoding and (state.mode != 0 or state.hstatus#[9] != 0)
   const waitOp               = x == 0x10500073
   const wfi                  = waitOp and (state.mode == 3 or (state.mode == 1 and state.status#[21] == 0))
-  const virtual              = (waitOp and state.guest != 0 and state.status#[21] == 0 and (state.mode == 0 or state.hstatus#[21] != 0))
+  // NewCSR applies TW and VTW only to the no-timeout encoding.
+  const nto = C.hasA and C.hasZawrs and x == 0x00d00073
+  const sto = C.hasA and C.hasZawrs and x == 0x01d00073
+  const wrs = sto or (nto and (state.mode == 3 or state.status#[21] == 0))
+  reg elapsed:Unsigned(bits=std.clog2(C.wrsTimeout + 1)):[reset_pin=reset] = 0
+  const expired = elapsed + 1 >= C.wrsTimeout
+  const resume = reserved == 0 or (pending & state.mie) != 0 or (sto and expired)
+  if busy != 0 and sto and !resume {
+    wrap elapsed += 1
+  } else {
+    elapsed = 0
+  }
+  const virtual = (nto and state.guest != 0 and state.status#[21] == 0 and state.hstatus#[21] != 0)
+    or (waitOp and state.guest != 0 and state.status#[21] == 0 and (state.mode == 0 or state.hstatus#[21] != 0))
     or (hyper and encoding and state.guest != 0)
     or csr.virtual != 0
     or back.ex.virtual != 0
@@ -233,6 +261,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     or breakpoint
     or ecall
     or wfi
+    or wrs
     or (vecEnable and vec.legal != 0)
   const scalarMem            = access.legal != 0 or hyp or fpMem
   const transfer:lsu.Request = if fpMem {
@@ -290,7 +319,14 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   const assisted  = if command == 0 { C.hardwareLoadMisalign } else { C.hardwareStoreMisalign }
   const split     = assisted and (if vecMem { (address & ((1 << width) - 1)) != 0 } else { scalarMem and misaligned and op != 0x2f and !hyp })
   const unaligned = misaligned and !split
-  const valid     = good and ((scalarMem and !unaligned) or vecMem) and !virtual
+  const watchAccess = if op == 0x2f and command != 0 and x#[27..+5] != 3 { 3 } elif command != 0 { 2 } else { 1 }
+  // With a data trigger armed, mapped forces vector accesses to run
+  // one element at a time. No byte beyond the faulting element commits.
+  const mask = (((1 << (1 << width)) - 1) << address#[0..+4])#[0..+16]
+  const watched = good and (scalarMem or vecMem) and dbg.matches<C>(
+    entries=bank.entries, address, access=watchAccess, stride=U1(vecMem and x#[26..+2] == 0), mask,
+  ) != 0
+  const valid     = !watched and good and ((scalarMem and !unaligned) or vecMem) and !virtual
   wire mappedAddress:U64 = nil
   wire completeMap:U1    = nil
   wire reason:U6         = nil
@@ -344,11 +380,15 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     ready=memReady,
     bad=memFault,
   )
+  walkActive = pt.request
+  walkLevel  = pt.pteLevel
+  walkFlush  = U1(good and (fence or invalidate))
   mappedAddress = pt.physical
   completeMap   = pt.done
   reason        = pt.cause
   const denied = checking and pt.done != 0 and pt.cause != 0
-  vectorReady = U1(vecMem and (denied or (if split { parts.done != 0 } else { pt.done != 0 and memReady != 0 })))
+  vectorStop = U1(vecMem and watched)
+  vectorReady = U1(!watched and vecMem and (denied or (if split { parts.done != 0 } else { pt.done != 0 and memReady != 0 })))
   vectorFault = U1(denied or (vectorReady != 0 and memFault != 0))
   const translationFault = denied and (!vecMem or vec.done == 0)
   direct  = U1(
@@ -369,8 +409,9 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   }
   const badMem   = translationFault or (request != 0 and memReady != 0 and memFault != 0 and pt.request == 0 and !(vop and vec.done != 0))
   const badInst  = !good or !okay or virtual
-  const taken    = busy != 0 and (!retryFetch or pt.done != 0) and (badInst or unaligned or badMem or calc.misaligned != 0 or ecall or breakpoint)
+  const taken    = busy != 0 and (!retryFetch or pt.done != 0) and (badInst or unaligned or badMem or calc.misaligned != 0 or ecall or breakpoint or watched)
   const complete = if wfi { (pending & state.mie) != 0 }
+    elif wrs { resume }
     elif vop { vec.done != 0 }
     elif split { parts.done != 0 }
     elif scalarMem { pt.done != 0 and memReady != 0 }
@@ -378,9 +419,11 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     else { true }
   const retire   = busy != 0 and !retryFetch and !taken and complete
   commit = U1(retire)
+  traceWrite = csr.write & commit
   trap   = U1(taken)
   cause  = if retryFetch and pt.cause != 0 { pt.cause }
     elif fault != 0 { 1 }
+    elif watched { 3 }
     elif virtual { 22 }
     elif badInst { 2 }
     elif calc.misaligned != 0 { 0 }
@@ -390,6 +433,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     elif mem.store != 0 { if unaligned { 6 } else { 7 } }
     else { if unaligned { 4 } else { 5 } }
   tval   = if fault != 0 { faultPC }
+    elif watched { address }
     elif badInst { if short { raw#[0..+16] } else { raw } }
     elif calc.misaligned != 0 { calc.next }
     elif breakpoint { current }
@@ -409,7 +453,8 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   rd = if retire and writes { dst } else { 0 }
 
   change     = mach.changeMode<C>(id, old=csr.value, data=csr.operand, write=csr.write)
-  restart    = U1((change != 0 and retire) or (split and retire and !vop) or ret or fence or invalidate or (op == 0x0f and x#[12..+3] == 1))
+  const triggerChange = retire and csr.write != 0 and (id == dbg.ctrl or id == dbg.target)
+  restart    = U1(triggerChange or (change != 0 and retire) or (split and retire and !vop) or ret or fence or invalidate or (op == 0x0f and x#[12..+3] == 1))
   setStart   = U1(retire and csr.write != 0 and id == mach.vstart)
   startValue = csr.operand
   const dirty  = (vecEnable and vec.legal != 0) or (retire and csr.write != 0 and id >= 8 and id <= 15)
@@ -452,6 +497,9 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
       updated.vsstatus#[13..+2] = 3
       updated.vsstatus#[63]     = 1
     }
+  }
+  if retire and vop and vec.saturated != 0 {
+    updated.vc#[0] = 1
   }
   state = updated
 }

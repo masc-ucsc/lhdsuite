@@ -61,10 +61,11 @@ print('''module Bench;
   task step;
     begin #3 clock=1; #2 clock=0; #1; end
   endtask
-  task execute(input string name, input recover);
+  task execute(input string name, input recover, input integer skip);
     begin
       load=0; run=1; served=0; finished=0;
-      for (i=0; i<2048 && !finished; i=i+1) begin
+      // Include the 8192-cycle LLC directory sweep.
+      for (i=0; i<11264 && !finished; i=i+1) begin
         ENABLES
         #1;
         if (PRESENT && pc=='h80000100) served=1;
@@ -73,7 +74,10 @@ print('''module Bench;
 TRACE
         if (trap) begin
           if (cause==5 && tval!==64'h80000408) $fatal(1,"wrong fault byte %h",tval);
-          if (cause==3) finished=1;
+          if (cause==3) begin
+            if (skip == 0) finished=1;
+            else skip=skip-1;
+          end
           else if (!recover || (cause!=2 && cause!=5))
             $fatal(1,"unexpected trap pc=%h cause=%h tval=%h",pc,cause,tval);
         end
@@ -98,7 +102,7 @@ for path in images:
     for i in range(0, len(data), 8):
         value = int.from_bytes(data[i:i+8], 'little')
         print(f"    slot={i//8}; word=64'h{value:x}; step;")
-    print(f"    execute(\"{name}\",{int(name == 'machine')});")
+    print(f"    execute(\"{name}\",{int(name == 'machine')}, {4 if name == 'machineTriggers' else 0});")
     for i, word in enumerate(path.with_suffix('.sig').read_text().split()):
         expected = 16 if word == 'VLENB' else int(word, 16)
         print(f"    slot={128+i}; #2; if (readback !== 64'h{expected:x})")

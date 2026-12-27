@@ -1,3 +1,4 @@
+const select = import("MSHRSelector.MSHRSelector")
 const storage     = import("LlcDirectory.LlcDirectory")
 const arb         = import("L2Request")
 const source      = import("SourceB")
@@ -94,17 +95,18 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
   mut next                      = busy
   mut available                 = ready
   mut duplicate                 = false
-  mut free:Unsigned(bits=b + 1) = m
+  const idleSlots = busy ^ ((1 << m) - 1)
+  const slot      = select<C>(idle=idleSlots)
+  mut free:Unsigned(bits=b) = 0
   mut outer:Unsigned(bits=b)    = 0
   mut pending                   = false
   mut selected:Unsigned(bits=b) = 0
   mut rank:Unsigned(bits=b + 1) = m
   for i in 0..<m {
-    if busy#[i] == 0 {
-      if free == m {
-        free = i
-      }
-    } elif keys[i] == request.key {
+    if slot.chosen#[i] != 0 {
+      free = i
+    }
+    if busy#[i] != 0 and keys[i] == request.key {
       const independent = linked and dest[i] == 2 and clients == 1 and released#[i] != 0
       duplicate = duplicate or !independent
     }
@@ -157,7 +159,7 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
     const candidate = replacement.Retry(
       clock,
       reset,
-      alloc=U1(allocated != 0 and free == i),
+      alloc=U1(allocated != 0 and slot.chosen#[i] != 0),
       pending=buffered#[i],
       retry=U1(retry != 0 and f3 == i),
     )
@@ -436,7 +438,7 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
   // S3 replacement state) block reads of their own local set bank.
   wire hold:U1   = nil
   wire launch:U1 = nil
-  const idx = free#[0..<b]
+  const idx = free
   mut queued:U1 = 0
   mut idle:U1   = 1
   mut room:U1   = 0
@@ -456,7 +458,7 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
   const bank      = row%C.dirSetSplit
   const hazard    = prev.valid != 0 and (prev.key/C.l2Banks)%C.dataSetSplit == row%C.dataSetSplit
   const writeBusy = (put.valid != 0 and (put.key/C.l2Banks)%C.dirSetSplit == bank) or (hit != 0 and (tagKey/C.l2Banks)%C.dirSetSplit == bank)
-  const want      = request.valid != 0 and !duplicate and free < m
+  const want      = request.valid != 0 and !duplicate and idleSlots != 0
   const access    = inspect == 0 and probe.valid == 0 and start == 0
   const permit    = access and enabled != 0 and !hazard and !writeBusy
   const flow      = idle != 0 and permit

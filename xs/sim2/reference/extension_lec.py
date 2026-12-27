@@ -1,0 +1,203 @@
+"""Additional XiangShan datapath checks for lec_sweep --extensions."""
+
+import mmu_lec
+
+
+def fixed(name, rtl):
+    """Compose the stock EX0 and EX1 cones for one valid VIAlu transaction."""
+    size = int(name.split("_")[-1])
+    _, inputs, _ = mmu_lec.interface((rtl / "Adder.sv").read_text(), "Adder")
+    shared = {"in_data_vs2": "a", "in_data_vs1": "b", "in_ctrl_isSigned": "sign"}
+    for bits in (8, 16, 32, 64):
+        shared[f"in_ctrl_sel{bits}"] = f"1'b{int(bits == size)}"
+    adder = {pin: "1'b0" for pin in inputs}
+    adder.update(shared, in_ctrl_isSub="sub|~satOp", in_ctrl_vm="1'b1")
+    fix = dict(
+        shared,
+        in_ctrl_isSat="satOp",
+        in_ctrl_isMaxMin="~satOp",
+        in_ctrl_isMax="maxOp",
+        out_res_vd="result[63:0]",
+        out_res_vxsat="result[71:64]",
+    )
+    nets = ["adder", "lt", "vxsatAdder", "upOverflowUnSign", "downOverflowSign"]
+    for pin in nets:
+        adder["out_mid_" + pin] = pin
+        fix["in_adderData_" + pin] = pin
+
+    def instance(cell, pins):
+        return cell + " dut" + cell + "(" + ",".join(f".{k}({v})" for k, v in pins.items()) + ");\n"
+
+    ref = (
+        "wire [63:0] adder;\nwire [7:0] "
+        + ",".join(nets[1:])
+        + ";\n"
+        + instance("Adder", adder)
+        + instance("FixPoint", fix)
+    )
+    body = f"""  const lane = alu.fixed(a,b,size={size.bit_length() - 4},signedOp=sign,subtract=sub,limit=satOp,maximum=maxOp)
+  result = (lane.clamped << 64) | lane.data"""
+    return {"a": 64, "b": 64, "sign": 1, "sub": 1, "satOp": 1, "maxOp": 1}, 72, 0, ref, body
+
+
+CASES = {f"FixPoint_{w}": fixed for w in (8, 16, 32, 64)}
+
+
+def average(name, rtl):
+    size = int(name.split("_")[-1])
+    _, inputs, _ = mmu_lec.interface((rtl / "Adder.sv").read_text(), "Adder")
+    pins = {key: "1'b0" for key in inputs}
+    pins.update(
+        in_data_vs2="a",
+        in_data_vs1="b",
+        in_ctrl_isSigned="sign",
+        in_ctrl_isSub="sub",
+        in_ctrl_vm="1'b1",
+        in_vxrm_bits="mode",
+        out_res_avg="result",
+    )
+    pins["in_ctrl_sel" + str(size)] = "1'b1"
+    ref = "Adder dut(" + ",".join(f".{k}({v})" for k, v in pins.items()) + ");"
+    body = f"  result=alu.average(a,b,size={size.bit_length() - 4},signedOp=sign,subtract=sub,vxrm=mode)"
+    return {"a": 64, "b": 64, "sign": 1, "sub": 1, "mode": 2}, 64, 0, ref, body
+
+
+CASES.update({f"Average_{w}": average for w in (8, 16, 32, 64)})
+
+
+def reservation(name, rtl):
+    """Cut MainPipe at the accepted S3 command and physical invalidate inputs."""
+    import re
+
+    stock = (rtl / "MainPipe.sv").read_text()
+
+    def extract(pattern):
+        return re.search(pattern, stock, re.DOTALL)[0]
+
+    ref = (
+        """
+wire s3_lr=load, s3_sc=store & ~load, s3_valid=1'b1, s3_can_do_amo=1'b1;
+wire [47:0] s3_req_addr={line,6'h0};
+"""
+        + extract(r"reg  \[5:0\]\s+lrsc_count;.*?reg  \[47:0\]\s+lrsc_addr;")
+        + """
+reg io_block_lr_last_REG;
+"""
+        + extract(r"wire\s+_GEN_5 = s3_valid.*?;")
+        + extract(r"wire\s+_GEN_6 = s3_can_do_amo.*?;")
+        + """
+always @(posedge clock) begin
+  if (reset) begin
+    lrsc_count <= 6'h0;
+    io_block_lr_last_REG <= 1'h0;
+  end else begin
+"""
+        + extract(r"if \(_GEN_5\)\s+lrsc_count <=.*?lrsc_count - 6'h1\);")
+        + extract(r"io_block_lr_last_REG <= \|lrsc_count;")
+        + """
+  end
+"""
+        + extract(r"if \(_GEN_5 & _GEN_6\)\s+lrsc_addr <= .*?;")
+        + """
+end
+assign result={io_block_lr_last_REG,lrsc_valid,lrsc_valid & (lrsc_addr==s3_req_addr)};
+"""
+    )
+    body = """  const lock=monitor.Reservation(clock,reset,block=line,lr=load,sc=store,invalidate=io_invalid_resv_set,victim=0,evict=0)
+  result=(lock.blocked << 2) | (lock.active << 1) | lock.hit"""
+    return (
+        {"line": 42, "load": 1, "store": 1, "io_invalid_resv_set": 1},
+        3,
+        (68 if name == "ReservationExpiry" else 10),
+        ref,
+        body,
+    )
+
+
+CASES["Reservation"] = reservation
+CASES["ReservationExpiry"] = reservation
+
+
+def trigger(name, rtl):
+    if name == "TselectModule":
+        ref = "TselectModule dut(.clock(clock),.reset(reset),.w_wen(wr),.w_wdata(data),.rdata(result));"
+        return {"wr": 1, "data": 64}, 2, 10, ref, "  result=dbg.Select(clock,reset,write=wr,data)"
+    # mcontrol6 in M-mode. The other formats and debug-mode writes are
+    # separate functions and outside this check.
+    ref = """Trigger1_Tdata1Module dut(.clock(clock),.reset(reset),.w_wen(wr),
+        .w_wdata({4'h6,data}),.canWriteDmode(1'b0),.chainable(chainable),
+        .dmodeNextTrigger(1'b0),.rdata(result));"""
+    body = """  reg control:U64:[reset_pin=reset]=0xf000000000000000
+  result=control
+  if wr != 0 {
+    control=dbg.legalize(data=0x6000000000000000 | data,chainable)
+  }"""
+    return {"wr": 1, "data": 60, "chainable": 1}, 64, 10, ref, body
+
+
+CASES.update({"TselectModule": trigger, "Trigger1_Tdata1Module": trigger})
+
+
+def memory_trigger(name, rtl):
+    store = name.endswith("_3")
+    _, ins, _ = mmu_lec.interface((rtl / (name + ".sv")).read_text(), name)
+    pins = {key: "1'b0" for key in ins}
+    fields = {"addr": 50, "enabled": 4, "matchType": 8, "chain": 4, "access": 4, "stride": 1, "mask": 16}
+    body = ["  mut entries:[4]dbg.Entry=nil"]
+    csr = "tdataVec_io_fromCsrTrigger_"
+    for i in range(4):
+        prefix = csr + f"tdataVec_{i}_"
+        fields[f"target{i}"] = 64
+        pins[prefix + "matchType"] = f"matchType[{2 * i + 1}:{2 * i}]"
+        pins[prefix + "chain"] = f"chain[{i}]"
+        pins[prefix + ("store" if store else "load")] = f"access[{i}]"
+        pins[prefix + "tdata2"] = f"target{i}"
+        pins[csr + f"tEnableVec_{i}"] = f"enabled[{i}]"
+        body.append(
+            f"  entries[{i}]=(address=target{i},enabled=enabled#[{i}],control=(chain#[{i}] << 11) | (matchType#[{2 * i}..+2] << 7) | (access#[{i}] << {int(store)}))"
+        )
+    pins[csr + "triggerCanRaiseBpExp"] = "1'b1"
+    pins["tdataVec_io_fromLoadStore_vaddr"] = "addr"
+    pins["tdataVec_io_fromLoadStore_isVectorUnitStride"] = "stride"
+    pins["tdataVec_io_fromLoadStore_mask"] = "mask"
+    pins["tdataVec_io_toLoadStore_triggerAction"] = "action"
+    ref = (
+        "wire [3:0] action; "
+        + name
+        + " dut("
+        + ",".join(f".{k}({v})" for k, v in pins.items())
+        + "); assign result=action==4'ha;"
+    )
+    body.append(f"  result=dbg.matches<cfg.standard>(entries,address=addr,access={2 if store else 1},stride,mask)")
+    return fields, 1, 0, ref, "\n".join(body)
+
+
+CASES.update({"MemTrigger": memory_trigger, "MemTrigger_3": memory_trigger})
+
+
+def scale(name, rtl):
+    size = int(name.split("_")[-1])
+    _, inputs, _ = mmu_lec.interface((rtl / "Misc.sv").read_text(), "Misc")
+    pins = {key: "1'b0" for key in inputs}
+    pins.update(
+        in_data_vs2="a", in_data_vs1="b", in_ctrl_isSigned="sign", in_vxrm_bits="mode", out_res_scal="result"
+    )
+    pins["in_ctrl_sel" + str(size)] = "1'b1"
+    ref = "Misc dut(" + ",".join(f".{k}({v})" for k, v in pins.items()) + ");"
+    body = f"  result=alu.scale(a,b,size={size.bit_length() - 4},signedOp=sign,vxrm=mode)"
+    return {"a": 64, "b": 64, "sign": 1, "mode": 2}, 64, 0, ref, body
+
+
+CASES.update({f"Scaling_{w}": scale for w in (8, 16, 32, 64)})
+
+
+def run(args, name):
+    if CASES[name] is scale:
+        return mmu_lec.run(args, name, CASES, {"alu": "backend/pyrope2/VectorALU"}, "Misc", dependencies=("Lzc",))
+    if CASES[name] is memory_trigger:
+        return mmu_lec.run(args, name, CASES, {"dbg": "backend/pyrope2/Triggers", "cfg": "common/pyrope2/XSConfig"})
+    if CASES[name] is trigger:
+        return mmu_lec.run(args, name, CASES, {"dbg": "backend/pyrope2/Triggers"})
+    if CASES[name] is reservation:
+        return mmu_lec.run(args, name, CASES, {"monitor": "cache/pyrope2/Reservation"}, cut=True)
+    return mmu_lec.run(args, name, CASES, {"alu": "backend/pyrope2/VectorALU"}, "FixPoint", dependencies=("Adder",))

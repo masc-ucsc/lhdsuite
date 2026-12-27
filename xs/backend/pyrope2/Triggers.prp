@@ -1,0 +1,86 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const cmp = import("../../frontend/pyrope2/FrontendTrigger")
+
+pub type Entry = (address:U64, control:U64, enabled:U1)
+pub const select = 0x7a0
+pub const ctrl   = 0x7a1
+pub const target = 0x7a2
+pub const info   = 0x7a4
+
+pub mod Select<C=cfg.standard>(
+  clock:Clock,
+  data:U64,
+  reset:Reset,
+  write:U1,
+) -> (index:Unsigned(bits=std.clog2(C.triggers))@[]) {
+  reg chosen:Unsigned(bits=std.clog2(C.triggers)):[reset_pin=reset] = 0
+  index = chosen
+  if write != 0 and data < C.triggers {
+    chosen = data#[0..<std.clog2(C.triggers)]
+  }
+}
+
+// Mcontrol6, machine CSR access. DMODE is locked out of software.
+// A trigger in the middle of a chain cannot begin a second chain.
+pub comb legalize(chainable:U1, data:U64) -> (control:U64) {
+  const kind    = data#[60..+4]
+  const mode    = data#[7..+4]
+  const compare = if mode == 2 or mode == 3 { mode } else { 0 }
+  const mask    = 0x600000000180005f
+  control = if kind == 6 {
+    (data & mask) | (compare << 7) | ((data#[11] & chainable) << 11)
+  } else {
+    0xf000000000000000
+  }
+}
+
+pub mod Bank<C=cfg.standard>(
+  clock:Clock,
+  data:U64,
+  guest:U1,
+  id:U12,
+  mode:U2,
+  reset:Reset,
+  write:U1,
+) -> (entries:[C.triggers]Entry@[], read:U64@[], watch:U1@[]) {
+  const index = Select<C>(clock, data, reset, write=write & U1(id == select))
+  reg control:[C.triggers]U64:[reset_pin=reset] = 0xf000000000000000
+  reg address:[C.triggers]U64:[reset_pin=reset] = 0
+  const before    = (index + C.triggers - 1)%C.triggers
+  const after     = (index + 1)%C.triggers
+  const chainable = index + 1 < C.triggers and (index == 0 or control[before]#[11] == 0) and control[after]#[11] == 0
+  read = if id == select { index } elif id == ctrl { control[index] } elif id == target { address[index] } else { 0x01000040 }
+  mut mem:U1 = 0
+  for i in 0..<C.triggers {
+    const t       = control[i]
+    const enabled = if mode == 3 { t#[6] }
+      elif guest != 0 { if mode == 1 { t#[24] } else { t#[23] } }
+      else { if mode == 1 { t#[4] } else { t#[3] } }
+    entries[i] = (address=address[i], control=t, enabled=enabled)
+    mem        |= enabled & (t#[0] | t#[1])
+  }
+  watch = mem
+  if write != 0 {
+    if id == ctrl {
+      control[index] = legalize(chainable=U1(chainable), data)
+    } elif id == target {
+      address[index] = data
+    }
+  }
+}
+
+pub comb matches<C>(access:U3, address:U64, entries:[C.triggers]Entry, mask:U16=0, stride:U1=0) -> (hit:U1) {
+  mut permit = true
+  mut found  = false
+  for i in 0..<C.triggers {
+    const e     = entries[i]
+    const t     = e.control
+    const equal = cmp.addressMatch<C>(value=address#[0..<C.vaBits], target=e.address#[0..<C.vaBits], mode=t#[7..+4])
+    // Unit-stride accesses match the precise active byte in the beat.
+    const lane   = address#[4..<C.vaBits] == e.address#[4..<64] and mask#[e.address#[0..+4]] != 0
+    const active = e.enabled != 0 and (access & t#[0..+3]) != 0 and (if stride != 0 { lane } else { equal })
+    found  = found or (active and permit and t#[11] == 0)
+    permit = t#[11] == 0 or active
+  }
+  hit = U1(found)
+}

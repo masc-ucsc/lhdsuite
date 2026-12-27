@@ -1,0 +1,55 @@
+const p   = import("../cache/pyrope2/PageCache")
+const cfg = import("../common/pyrope2/XSConfig")
+
+pub mod pageCache(
+  clock:Clock,
+  reset:Reset,
+  level:U2,
+  addr:U64,
+  data:U64,
+  clear:U1,
+  bad:U1,
+  ready:U1,
+) -> (fault:U1@[], miss:U1@[], valid:U1@[], value:U64@[]) {
+  const cache = p.PageCache<C=cfg.standard>(
+    clock,
+    reset,
+    clear,
+    req=(active=1, level=level, addr=addr),
+    memory=(ready=ready, data=data, bad=bad),
+  )
+  reg sample:U67 = nil
+  miss   = sample#[0]
+  valid  = sample#[1]
+  fault  = sample#[2]
+  value  = sample#[3..+64]
+  sample = (cache.reply.data << 3) | (cache.reply.bad << 2) | (cache.reply.ready << 1) | cache.miss
+}
+
+// Two PTEs in one sector and a different tag in the same set. Re-read
+// both after a fill, then fence, stall and inject a failed memory read.
+test pageCache.refill {
+  mut d = pageCache
+  tick 33 {
+    d.reset = clock == 0
+    d.clear = U1(clock == 0 or clock == 11)
+    d.level = if clock < 19 { 0 } elif clock < 23 { 1 } elif clock < 27 { 2 } else { 3 }
+    d.addr  = if clock == 3 or clock == 4 or clock == 9 or clock == 10 { 8 } elif clock == 5 or clock == 6 { 4096 } else { 0 }
+    d.data  = (clock << 1) | 1
+    d.ready = U1(clock != 13)
+    d.bad   = U1(clock == 14)
+    step
+    if clock > 0 {
+      const hit  = clock == 8 or clock == 10 or clock == 18 or clock == 22 or clock == 26 or clock == 30 or clock == 32
+      const fill = clock == 2 or clock == 4 or clock == 6 or clock == 14 or clock == 16 or clock == 20 or clock == 24 or clock
+          == 28
+      assert(d.miss == U1(fill or clock == 13))
+      assert(d.valid == U1(fill or hit))
+      assert(d.fault == U1(clock == 14))
+      if hit {
+        const prior = if clock == 8 { 2 } elif clock == 10 { 4 } elif clock == 32 { 28 } else { clock - 2 }
+        assert(d.value == (prior << 1) + 1)
+      }
+    }
+  }
+}

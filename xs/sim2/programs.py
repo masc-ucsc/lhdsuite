@@ -40,6 +40,7 @@ test Boot.{name}{'Training' if training else 'Long' if long else ''} {{
     inject = '(256 >> (4*d.vstart#[0..+2]))#[0..+16]' if ooo else 'U1(d.vstart==2)'
     print('''  mut served=false
   mut finished=false
+  mut breaks:U3=0
   mut count:U32=0
   mut lineAllocations:U16=0
   mut peak:U16=0
@@ -64,7 +65,10 @@ test Boot.{name}{'Training' if training else 'Long' if long else ''} {{
     if !finished and d.trap!=0 {
       puts("trap at {d.pc} cause {d.cause} tval {d.tval} after {count} retired")
       if d.cause==5 {assert(d.tval==0x80000408,"fault address inside load beat")}
-      if d.cause==3 {finished=true}
+      if d.cause==3 {
+        if breaks==''' + ('4' if name == 'machineTriggers' else '0') + ''' {finished=true}
+        wrap breaks+=1
+      }
       else {assert(recover and (d.cause==2 or d.cause==5))}
     }
   }

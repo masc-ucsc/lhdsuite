@@ -282,11 +282,12 @@ CASES = {
 }
 
 
-def run(args, name, cases=CASES, imports=None, cell=None, *, cut=False):
+def run(args, name, cases=CASES, imports=None, cell=None, *, cut=False, dependencies=()):
     root = args.work / name
     root.mkdir()
     cell = cell or ("PMPEntryHandleModule" if name.startswith("PMPEntryHandleModule_") else name)
     stock = "" if cut else (args.rtl / (cell + ".sv")).read_text()
+    stock += "".join("\n" + (args.rtl / (module + ".sv")).read_text() for module in dependencies)
     fields, width, bound, ref, body = cases[name](name, args.rtl)
     if isinstance(ref, dict):
         _, ins, outs = interface(stock, cell)

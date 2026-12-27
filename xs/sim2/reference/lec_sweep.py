@@ -14,6 +14,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import extension_lec
 import lint_pairs as pairs
 from lec_report import PROOFS, TIMEOUTS, evidence
 
@@ -21,6 +22,8 @@ from lec_report import PROOFS, TIMEOUTS, evidence
 def prepare(args, suite, name):
     """Reuse the adapters and test depths of the individual formal drivers."""
     bound = None
+    if suite == "extension_lec":
+        return extension_lec.run(args, name), extension_lec.CASES[name](name, args.rtl)[2]
     if suite == "blocks":
         if name not in pairs.check_lec.lsu_swap.STAGES:
             args.directory.mkdir()
@@ -129,6 +132,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--lhd", default=os.getenv("LHD", "lhd"))
     parser.add_argument("--select", default=".", help="regex on suite/name")
+    parser.add_argument("--extensions", action="store_true", help="Run the supplementary extension cases alone")
     args = parser.parse_args()
     if min(args.timeout, args.jobs) < 1:
         parser.error("Timeout and job count must be positive")
@@ -138,7 +142,8 @@ def main():
     args.prepare_only = True
     os.environ["LIVEHD"] = str(args.livehd)
     args.sim = args.mutate = False
-    cases = [job for job in pairs.jobs(args) if re.search(args.select, "/".join(job))]
+    inventory = (("extension_lec", name) for name in extension_lec.CASES) if args.extensions else pairs.jobs(args)
+    cases = [job for job in inventory if re.search(args.select, "/".join(job))]
     if not cases:
         parser.error("No matching cases")
     args.work.mkdir(parents=True)
