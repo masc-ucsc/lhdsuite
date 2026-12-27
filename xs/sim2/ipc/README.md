@@ -2,6 +2,62 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Vector rename and store dequeue, December 26
+
+Hardware `5d70d4fc` and LiveHD `ae120c54f` use the pinned stock traces
+for the same seven kernels as the split-load run. The [span table](rename-span.csv)
+counts cycles from the first guest retirement through the last, inclusive. The
+[prefix table](rename-prefix.csv) and [per-instruction stages](rename-instructions.csv)
+use the same origin on each core. Missing execution observations stay
+unpaired.
+
+* Counter and dependent agree on relative retirement cycles through
+  instruction 128. Eight paired execution cycles differ in dependent.
+* In copy, instruction 8 at `0x8000001c` executes on ALU0 at relative
+  cycle 8 on both cores. It retires at cycle 23 on stock and cycle 22
+  on the port. The whole loop spans 78 and 89 cycles.
+* [Replay128](rename-replay128.csv) still differs at instruction 7. The
+  first partial-overlap load at instruction 17 has a retirement gap of
+  19 cycles on stock and 10 on the port. The span changes from 225 to
+  233 cycles on the port. Stock spans 299. [Execution](rename-replay128.execute.csv)
+  and [wakeups](rename-replay128.wakeup.csv) show the replay attempts.
+* In [pages](rename-pages.csv) the load at event 97 now retires in
+  the same cycle as its preceding store on both cores. The preceding
+  vector load at event 86 still waits 51 cycles on stock and 27 on the
+  port. Of 124 events, 55 gaps differ and the port ends 29 cycles earlier
+  relative to the first event.
+
+### Vector dependency chain
+
+The stock trace for [vrename](vrename-cutoff.csv) stops after five guest
+instructions. It retires `vsetivli` at cycle 8284. The next instruction
+is `vid.v v1` at `0x80000014`. No later guest instruction retires
+through cycle 8620. Pyrope retires 55. This is an incomplete comparison
+and contributes no IPC measurement.
+
+[The second image](../../programs/ipc/vrenameMove.S) replaces only that
+index operation with `vmv.v.i v1, 0` and has its own expected result.
+Both systems retire the same [55 guest instructions](vrenameMove.csv)
+and produce the expected 64 bytes across four stores. Stock takes 126
+cycles and Pyrope takes 163. The first unequal gap is at `vsetivli`,
+19 cycles on stock and 20 on Pyrope. The first six instructions after
+setup retire together on stock at 8292. They retire between 8295 and
+8304 on Pyrope. The four stores retire at 8370, 8371, 8371 and 8372 on
+stock and at 8400, 8406, 8409 and 8412 on Pyrope.
+
+The [pipeline trace](vrenameMove.execute.csv) uses first decode as
+cycle zero. Both cores decode instructions 5 through 11 at cycle 38,
+rename them at 39 and dispatch them at 40. The cycle difference in
+that group therefore arises after dispatch. The integer instruction
+at position 8 executes on ALU3 at 45 on stock and 44 on Pyrope, then
+retires at 54 and 57 respectively. The integer probes leave 32 execution
+pairs unobserved, including vector operations.
+
+Run `PIPELINE=1 EMU="$PROBE/emu" bash sim2/ipc/check.sh vrenameMove`
+with the pinned stock pipeline probe.
+The stop limit is one cycle past the first breakpoint. Running the
+same command with `vrename` intentionally reports an incomplete trace.
+
 ## Split access and translation timing, December 26
 
 Hardware `8d4741d6` uses the same seven images and archived stock traces

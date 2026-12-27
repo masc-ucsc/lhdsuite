@@ -8,7 +8,11 @@ li t0, 0x600
 csrs mstatus, t0
 .endif
 vsetivli zero, 16, e8, m1, tu, mu
+.ifdef UNIFORM
+vmv.v.i v1, 0
+.else
 vid.v v1
+.endif
 vmv.v.i v2, 1
 li t0, 6
 1:

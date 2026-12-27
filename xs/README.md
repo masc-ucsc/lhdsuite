@@ -6,6 +6,66 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Vector rename and early recovery, December 26
+
+Hardware `5d70d4fc` uses LiveHD `ae120c54f`. LiveHD now preserves writes
+to dynamically selected output records and drops an old tuple alias
+when a sibling scope declares a scalar with the same name.
+
+* [VecRename](backend/pyrope2/VecRename.prp) takes ROB slots from dispatch.
+  It renames VS2, VS1, the prior destination and v0, including dependencies
+  within a group. Ready instructions can issue past a blocked older one.
+  [Vector](backend/pyrope2/Vector.prp) writes physical results before
+  retirement. Only retirement publishes a tag and its FP flags. A branch
+  cancels younger issue by ROB age. A flush restores the speculative map
+  and releases uncommitted tags.
+* [XSConfig](common/pyrope2/XSConfig.prp) sets `vfPregs`, `vecEntries`
+  and `vecLanes` to 128, 16 and 4 in the wide core and 48, 6 and 2 in
+  the small core. These are port parameters. The shared issue queue
+  does not reproduce XiangShan's split execution clusters, v0 or VL
+  physical register files. The independent prefix covers single-register
+  add, subtract, logic, moves, indices, comparisons, FP min/max, sign
+  injection and classification. Scalar operands, grouped destinations,
+  other FP operations, memory and configuration changes still serialize.
+* [IntRename](backend/pyrope2/IntRename.prp) starts a saved RAT, free-list
+  and rename-buffer restore on a matching execution redirect. Confirmation
+  skips the second restore. An older redirect or trap can supersede it.
+  Correct-path dispatch still waits for the retiring redirect.
+* [SplitAccess](mem/pyrope2/SplitAccess.prp) checks both translations before
+  a protected store can write bytes. It forwards the second physical line
+  separately for noncontiguous pages. [StoreQueue](mem/pyrope2/StoreQueue.prp)
+  retains the store through the registered buffer credit, including
+  backpressure on a second line. Multi-match replay uses the extended
+  dequeue pointer. This path still transfers one scalar store per cycle.
+
+[Directed and randomized tests](sim2/vectorRename.prp) compare the renamed
+path with serial execution using the same arithmetic. Across 256 groups
+of six operations the test varies which prefix survives, compares flags
+at retirement and reads all eight targeted 128-bit registers after each
+flush. [vrename](programs/vrename.S) checks a dependency chain and a taken
+branch over wrong-path writes. The [stock timing comparison](sim2/ipc/README.md#vector-dependency-chain)
+stops before the first index operation retires. A second image using a
+uniform initial vector matches all 55 guest PCs and the 64-byte result
+but takes 37 more cycles in Pyrope. [Store tests](sim2/buffered.prp) include a
+second-page fault, an invalid physical suffix and a stalled suffix.
+
+The nine program profiles passed 253 tests. Four privileged programs
+also passed. The 71 block simulation inputs passed 163 tests including
+the generated ALU harness. Reassembly checked 69 images. QEMU matched
+118 user-mode signatures across VLEN 128 and 256. See the
+[instruction timing report](sim2/ipc/README.md) and
+[formal results](sim2/reference/vector-rename-lec.csv).
+
+
+The six-image native and Verilator comparison on the same Pyrope
+hardware matched all 50,433 clock edges and 213 retirements. The 63 LEC
+cases compare selected expressions, reduced modules and interfaces
+against generated XiangShan RTL. There were 42 full proofs, 16 bounded
+proofs and no counterexamples. RAT recovery, the two-port rename
+table and both Rename interfaces reached the 600-second limit.
+LoadQueueReplay exhausted its solver work budget. These results leave
+the integrated queue and complete core unproved.
+
 ## Speculative memory execution, December 26
 
 Hardware `8d4741d6` uses LiveHD `1834603db`. The compiler preserves
@@ -49,7 +109,7 @@ timeouts without a counterexample. The connected DCache and NewLoadUnit
 hit the wall deadline. LoadQueueReplay and the reduced FP queue exhausted
 their work budgets.
 
-Open differences include the retirement boundary for branch repair,
+At that checkpoint the differences included the retirement boundary for branch repair,
 vector register renaming and independent issue, protected split stores
 and replay timing. A vector preview still covers only the first beat
 at zero vstart. The scalar load datapath uses eight-byte words where
