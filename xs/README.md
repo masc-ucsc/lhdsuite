@@ -6,6 +6,15 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Structural integration, December 27
+
+The [hierarchy comparison](sim2/reference/structural.md) tracks 67
+selected resources under XSTile, OpenLLC and WideSystem. It includes
+the register cache, stride prefetcher, pooled load walks, renamed
+vector extrema and the fetch trigger and metadata paths. The
+[instance counts](sim2/reference/structural.csv) are an integration
+check. The timing comparison still has divergent instruction events.
+
 ## Load and store issue and replay, December 27
 
 [Timing traces and test coverage](sim2/ipc/README.md) for `c5cd3520`
