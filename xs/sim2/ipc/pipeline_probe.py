@@ -69,6 +69,13 @@ def probe(header):
     for i in range(16):
         field = ENDPOINT + str(2 + 2*i) + '_'
         emit('C', i, pin('valid', field), pin('pc', field), pin('robIdx', field), pin('nFused', field))
+    # Keep physical SQ eligibility, read and dequeue separate from ROB
+    # retirement. A multi-match load sleeps until the last pointer passes.
+    from forward_probe import PREFIX
+    sq = PREFIX + 'inner_lsq__DOT__storeQueue__DOT__physicalQueue__DOT__'
+    ptrs = [pin(f'{name}PtrExt_0_value', sq) for name in ('commit', 'rdata', 'deq')]
+    lines.append('fprintf(stderr, "SQPTR %u %u %u %u\\n", tick, ' +
+                 ', '.join(f'unsigned({ptr})' for ptr in ptrs) + ');')
     from replay_probe import probe as loads
     lines.append("}")
     lines.append("{" + loads(header))

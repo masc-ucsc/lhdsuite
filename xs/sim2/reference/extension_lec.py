@@ -284,7 +284,36 @@ def store_forward(name, rtl):
 CASES["StoreForwardSafe"] = store_forward
 
 
+def store_sector(name, rtl):
+    """S1 lane 0, scalar sizes in the same sector or the following one."""
+    import re
+
+    src = (rtl / "ForwardModule.sv").read_text()
+    wires = [re.search(rf"wire\s+\[\d+:0\]\s+_GEN_{i}\s*=[^;]+;", src)[0] for i in range(63, 67)]
+    overlap = re.search(r"(_GEN_65 <= \(s1Next16BMatchVec_0 [^;]+)\};", src)[1]
+    fields = {"s1LoadStart": 4, "ldSize": 2, "pos": 4, "stSize": 2, "s1Next16BMatchVec_0": 1}
+    # A crossing load presents its head up to byte 15. A crossing
+    # store keeps both fragments and can match the next sector.
+    ref = """
+wire [4:0] last = {1'b0,s1LoadStart} + ((5'd1 << ldSize) - 5'd1);
+wire [4:0] s1LoadEnd = last[4] ? 5'd15 : last;
+wire [3:0] io_dataEntriesIn_0_vaddr = pos;
+wire [2:0] io_dataEntriesIn_0_size = {1'b0,stSize};
+""" + "\n".join(wires) + "\nassign result = " + overlap + ";"
+    body = """  const va = (s1Next16BMatchVec_0 << 4) | s1LoadStart
+  const request = order.bytes(address=va,size=ldSize).mask
+  const ld:order.Match<cfg.small> = (slot=1,word=va >> 3,mask=if s1LoadStart#[3]!=0 {request#[0..+8]} else {request})
+  const st:order.Match<cfg.small> = (slot=0,word=pos >> 3,mask=order.bytes(address=pos,size=stSize).mask)
+  result=U1(order.intersects<C=cfg.small>(ld,st).hit)"""
+    return fields, 1, 0, ref, body
+
+
+CASES["StoreSectorOverlap"] = store_sector
+
+
 def run(args, name):
+    if CASES[name] is store_sector:
+        return mmu_lec.run(args, name, CASES, {"order": "mem/pyrope2/Order", "cfg": "common/pyrope2/XSConfig"}, cut=True)
     if CASES[name] is store_forward:
         return mmu_lec.run(args, name, CASES, {"order": "mem/pyrope2/Order"}, cut=True)
     if CASES[name] is load_cancel:

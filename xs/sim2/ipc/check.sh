@@ -150,6 +150,7 @@ else
     python3 -B pipeline_trace.py "$work" "$work" "$@"
     cat "$work/pipeline.csv"
     python3 -B execution_trace.py "$work" "$@"
+    python3 -B sq_trace.py "$work" "$@"
     cat "$work/execute.csv"
     if [[ ${PREDICTOR:-0} == 1 ]]; then
       python3 -B predictor_trace.py "$work" "$@"

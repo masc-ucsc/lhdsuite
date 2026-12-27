@@ -6,6 +6,36 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Overlapping vector groups and store queue replay, December 26
+
+Hardware `f9c4ebbf` uses LiveHD `ae120c54f`.
+
+* [VecRename](backend/pyrope2/VecRename.prp) tracks a separate entry for
+  each physical destination. Ready parts of an LMUL2, LMUL4 or LMUL8
+  integer instruction can issue alongside older groups. Each instruction
+  becomes ready after all its parts have completed writeback. The
+  speculative map can forward an individual result earlier. The tests
+  check overlapping move and add, partial retirement, recovery and
+  repeated recycling in the narrow configuration.
+* [StoreQueue](mem/pyrope2/StoreQueue.prp) checks the whole requested
+  byte range within a 16-byte sector when choosing the youngest
+  matching store. Multiple matches replay unless the youngest covers
+  every requested byte. Retired entries continue to participate in
+  forwarding until the physical queue releases their credits. Two
+  transfers can share a cycle. A crossing store uses both ports.
+  The port reserves buffer space at retirement and models the release
+  stages separately. It still lacks XiangShan's complete virtual store
+  queue, precommit path and independent transfer FIFO.
+
+The [diagnostics](sim2/ipc/README.md) compare 18 images. LiveHD and
+Verilator agreed across six Pyrope images on 50,474 edges and 296
+retirements. All 263 program tests, four privilege tests and 171 block
+tests passed. The [36 LEC cases](sim2/reference/overlap-lec.csv)
+yielded 20 full proofs, 14 bounded proofs and two inconclusive timeouts.
+The new sector comparison uses the lane-zero S1 expression extracted
+from stock ForwardModule. The integrated queues have simulation
+coverage only.
+
 ## Vector execution and retirement, December 26
 
 Hardware `a72deb42` uses LiveHD `ae120c54f`.

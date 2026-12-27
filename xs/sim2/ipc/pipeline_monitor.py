@@ -55,7 +55,7 @@ def inserter(root):
 
 def instrument(directory, reference=None, predictor=False, rom=None):
     root = Path(directory) / 'xs'
-    bundle = 'trace:U2134@[], '
+    bundle = 'trace:U2526@[], '
 
     edit = inserter(root)
     backend = 'backend/pyrope2/IntBackend'
@@ -71,8 +71,16 @@ def instrument(directory, reference=None, predictor=False, rom=None):
         edit(path, 'sample:[', bundle)
     edit(system, 'stages:U8@[]', bundle)
     edit(monitor, 'cause:U64@[]', bundle)
+    load = 'mem/pyrope2/LoadQueue'
+    edit(load, '  again:U1@[]', '  attempts:U392@[],\n')
+    edit(load, '  comptime const n = C.loadQueue', '  cassert(C.loads == 3 and C.storeQueue <= 128)\n  attempts = 0\n')
+    edit(load, '  mut drain ', '  attempts#[384..+8] = dequeued\n')
+    edit(load, '    const hazard =', """    attempts#[128*j..+128] = U1(active) | (addr << 1) | (entry.mask#[0..+8] << 65)
+      | (f.mask << 73) | (cause.causes << 81) | (why << 94) | (op.limit << 107) | (dequeued << 115)
+      | (route.direct << 123) | (handled#[j] << 124)
+""")
     edit(backend, '  fire       = issue', '''  cassert(C.renameWidth == 8 and C.decodeWidth == 8 and C.opSlots == 1280)
-  mut lanes:U2134 = ring.head << 1944
+  mut lanes:U2526 = ring.head << 1944
   for j in 0..<8 {
     if take#[j] != 0 and rat.accept != 0 {
       lanes |= ((batch[j].pc << 1) | 1) << (81*j)
@@ -85,7 +93,7 @@ def instrument(directory, reference=None, predictor=False, rom=None):
     }
   }
   reg predicted:U9 = nil
-  trace = lanes | (dp.executing << 1960) | (dp.revoke << 2068) | (predicted << 2077)
+  trace = lanes | (dp.executing << 1960) | (dp.revoke << 2068) | (predicted << 2077) | (lq.attempts << 2134)
   predicted = dp.tentative
 ''')
     vector = 'backend/pyrope2/Vector'
@@ -97,7 +105,7 @@ def instrument(directory, reference=None, predictor=False, rom=None):
     edit(unit, '  readySlots = if vectorEnabled', '  vfex = vec.vfex\n')
     edit(core, '  sample     = back.sample', '  trace = back.trace | (unit.vfex << 2086)\n')
     edit(system, '  stages      = cpu.stages', '  trace = cpu.trace\n')
-    edit(monitor, '  reg n:U7', '''  reg sampled:U2134 = nil
+    edit(monitor, '  reg n:U7', '''  reg sampled:U2526 = nil
   trace = sampled
   sampled = core.trace
 ''')
@@ -140,6 +148,23 @@ def instrument(directory, reference=None, predictor=False, rom=None):
         if sampleV#[0] != 0 {
           const slotV = sampleV#[1..+11]
           puts("VFEX NAME {clock} {j} {slotV}")
+        }
+      }
+      const sqPtr = d.trace#[2518..+8]
+      if sqPtr != 0 { puts("SQPTR NAME {clock} {sqPtr}") }
+      for j in 0..<3 {
+        const attempt = d.trace#[(2134+j*128)..+128]
+        if attempt#[0] != 0 {
+          const address = attempt#[1..+64]
+          const need = attempt#[65..+8]
+          const sq = attempt#[73..+8]
+          const causes = attempt#[81..+13]
+          const selected = attempt#[94..+13]
+          const limit = attempt#[107..+8]
+          const drained = attempt#[115..+8]
+          const direct = attempt#[123]
+          const mshr = attempt#[124]
+          puts("LSU NAME {clock} {j} {address} {need} {sq} {causes} {selected} {limit} {drained} {direct} {mshr}")
         }
       }
       if d.count != 0 {

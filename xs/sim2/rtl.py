@@ -2,7 +2,7 @@
 import argparse
 from pathlib import Path
 
-from ipc.prepare import BRANCH, FORWARD, REGULAR, source
+from ipc.prepare import BRANCH, FORWARD, REGULAR, TIMING, source
 
 ROOT = Path(__file__).resolve().parents[1] / 'programs'
 
@@ -19,6 +19,7 @@ if args.program:
     if len(set(args.program)) != len(args.program):
         parser.error("each program may be selected only once")
     available = {path.stem: path for path in images}
+    available.update((name, source(name)) for name in TIMING if name in args.program)
     for name in args.program:
         if name not in available:
             parser.error(f'unknown image {name}')

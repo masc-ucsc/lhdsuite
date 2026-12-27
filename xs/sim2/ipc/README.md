@@ -2,6 +2,61 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## LMUL overlap and partial forwarding, December 26
+
+Hardware `f9c4ebbf` uses LiveHD `ae120c54f`. All 18 images in the
+[span table](overlap-summary.csv) agree on expanded guest PCs and
+signature bytes through the first breakpoint. The [prefix comparison](overlap-prefix.csv)
+checks up to 128 instructions per program. The stage tables count from
+first decode. The span table counts first through last retirement, inclusive.
+
+* [vgroup](overlap-vgroup.execute.csv) spans 81 cycles on stock and 87
+  on Pyrope, previously 90. Both LMUL8 moves use VFEX0 in cycles 49–64.
+  The [dependent add](overlap-vgroup.vfex.csv) starts on VFEX1 at 58
+  instead of 69. Both cores issue its final two parts at 65. Three
+  parts issue in cycles 62–64 on stock and 61–63 on Pyrope. Stock
+  expands the groups before ROB enqueue. Pyrope dispatches one
+  instruction and expands it in the vector queue.
+* [Replay128](overlap-replay128.execute.csv) spans 299 and 276 cycles,
+  previously 299 and 224. The first unequal retirement is instruction
+  7 at 61 and 63. At instruction 17 the [load of 0x80000410](overlap-replay128.sq.csv)
+  requests mask 0xf. Both queues select 0xc and reject a partial
+  youngest match among multiple stores. The reference reaches SQ
+  pointer 6 at 75, retries in S2 at 79 and retires at 82. The port
+  reaches those points at 77, 81 and 84. Both now take 19 cycles
+  after instruction 16. Later recoveries still differ. Instructions
+  102–103 dispatch together at 218 on stock and at 186 and 229 on
+  the port. Their retirement gap is 2 and 19 cycles respectively.
+* [spair](overlap-spair.execute.csv) still spans 54 and 55 cycles.
+  Its [pointer history](overlap-spair.sq.csv) separates physical
+  dequeue from ROB retirement. The [lowpart](overlap-lowpart.sq.csv)
+  and [partial](overlap-partial.execute.csv) images check an older
+  halfword store alongside scalar and vector loads.
+* [warm](overlap-warm.execute.csv) spans 106 and 80 cycles. Instruction
+  11 is a fence. It dispatches at 73 and 41, and retires at 86 and
+  72. The following store dispatches at 98 and 41. In the [load trace](overlap-warm.sq.csv)
+  the later scalar load takes bytes 0 and 1 from that store on both
+  cores, after different retry sequences.
+
+Each `.sq.csv` contains pointer transitions and individual S2 attempts.
+The reference includes scalar and vector load units. The port probe
+covers scalar loads. The port reports the logical dequeue count since
+the last flush. Stock reports the physical pointer index. Epochs can
+differ after redirects. Masks are relative to a 16-byte sector. Cause
+is the selected replay bit, including 0x2 for an unsafe multiple match.
+A missing reference S3 queue write leaves the cause blank. Do not align
+attempts by ordinal, or use memory observations as proof of retirement.
+
+Rebuild the probe and run from the xs directory with the pinned clean
+checkout. The two invocations use the same hardware.
+
+```sh
+python3 -B sim2/ipc/pipeline_probe.py "$NOOP_HOME/build/verilator-compile" "$PROBE"
+export EMU="$PROBE/emu" PIPELINE=1
+bash sim2/ipc/check.sh vrenameMove copy counter dependent replay128 specChain hot conflict spair vgroup
+bash sim2/ipc/check.sh s2s s2v v2s v2v mixed lowpart partial warm
+```
+
 ## Vector execution, grouped retirement and store pairing, December 26
 
 For hardware `a72deb42`, the [whole-program spans](retire-summary.csv)
