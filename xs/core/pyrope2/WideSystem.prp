@@ -1,14 +1,15 @@
-const walks  = import("../../cache/pyrope2/PageCache")
-const drains = import("../../mem/pyrope2/StoreDrain.StoreDrain")
-const itlb   = import("../../cache/pyrope2/FetchTranslation")
-const vload  = import("../../mem/pyrope2/VectorLoad.VectorLoad")
-const buffer = import("../../mem/pyrope2/StoreBuffer.StoreBuffer")
-const lsu    = import("../../mem/pyrope2/ScalarAccess")
-const order  = import("../../mem/pyrope2/Order")
-const cfg    = import("../../common/pyrope2/XSConfig")
-const memory = import("../../cache/pyrope2/Hierarchy")
-const line   = import("../../cache/pyrope2/Line")
-const core   = import("WideCore.WideCore")
+const walks   = import("../../cache/pyrope2/PageCache")
+const drains  = import("../../mem/pyrope2/StoreDrain.StoreDrain")
+const itlb    = import("../../cache/pyrope2/FetchTranslation")
+const vload   = import("../../mem/pyrope2/VectorLoad.VectorLoad")
+const staging = import("../../mem/pyrope2/StoreTransfer.StoreTransfer")
+const buffer  = import("../../mem/pyrope2/StoreBuffer.StoreBuffer")
+const lsu     = import("../../mem/pyrope2/ScalarAccess")
+const order   = import("../../mem/pyrope2/Order")
+const cfg     = import("../../common/pyrope2/XSConfig")
+const memory  = import("../../cache/pyrope2/Hierarchy")
+const line    = import("../../cache/pyrope2/Line")
+const core    = import("WideCore.WideCore")
 
 // Bare-metal host adapter. Split L1s and inclusive banked L2 over the host SRAM.
 // Load words before asserting run. Permit independent stalls on both ports.
@@ -81,8 +82,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   wire bankRetry:Unsigned(bits=C.loads)                = nil
   wire handled:Unsigned(bits=C.loads)                  = nil
   wire wake:[C.l2Banks + 1]line.Query                  = nil
-  wire sharedBeat:U1                                   = nil
-  wire tailBusy:U1                                     = nil
+  wire released:U2                                     = nil
   wire drained:U1                                      = nil
   reg done:U1:[reset_pin=reset]       = 0
   reg retryStore:U1:[reset_pin=reset] = 0
@@ -106,8 +106,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     ticks,
     running=run,
     pfReady,
-    sharedBeat,
-    tailBusy,
+    released,
     drained,
     wake,
     bankRetry,
@@ -162,19 +161,37 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     granted=cpu.directGrant | cpu.loadWalk.active,
     probe,
   ).flush
-  const sb       = buffer<C=C, tagged=true, words=words>(
+  wire readyStore:U1 = nil
+  const transfers = staging<C=C, words=words>(
+    clock,
+    reset,
+    flush=cpu.flush,
+    valid=cpu.request & cpu.plainStore,
+    enable=run & dataEnable,
+    fault=injectFault#[0],
+    scalar=cpu.scalarStore,
+    mem=cpu.mem,
+    fragment=cpu.fragment,
+    second=cpu.secondStore,
+    tailLine=cpu.tailLine,
+    lookup=vlane.lookup,
+    ready=readyStore,
+  )
+  const sb        = buffer<C=C, tagged=true, words=words>(
     clock,
     reset,
     run,
     enable=dataEnable,
-    fault=injectFault#[0],
+    fault=0,
     drainAll,
     forceWrite=cpu.forceWrite,
-    valid=cpu.request & cpu.plainStore,
-    secondStore=cpu.secondStore,
-    tailLine=cpu.tailLine,
-    mem=cpu.mem,
-    fragment=cpu.fragment,
+    valid=transfers.send,
+    secondStore=transfers.secondary,
+    secondSector=transfers.sector,
+    bypass=transfers.bypass,
+    lanesIn=transfers.lanes,
+    mem=(address=transfers.address, command=1, compare=0, data=0, size=3, store=1),
+    fragment=transfers.primary,
     done,
     transfer,
     refill=storeFill,
@@ -187,9 +204,10 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     reads=vlane.reads,
     reply=fromCache,
   )
-  tailBusy = sb.tailBusy
-  drained  = sb.empty
-  combined = sb.merged
+  readyStore = sb.accept.ready
+  released   = transfers.released
+  drained    = sb.empty & transfers.empty
+  combined   = sb.merged
   const direct = cpu.request & (cpu.plainStore ^ 1) & (loadVector ^ 1)
   // Instruction walks share the commit port with data walks, AMOs
   // and stores. An outstanding data operation always has priority.
@@ -213,12 +231,12 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     ready=ptReply.ready,
     bad=ptReply.bad,
   )
-  const service   = sb.empty & page.request & (cpu.request ^ 1)
+  const service   = drained & page.request & (cpu.request ^ 1)
   // Only one physical request may own a commit response. If both
   // walkers need the same PTE, broadcast the data response to both.
   // Grant the remaining page cache slot to an outstanding load miss.
   // Broadcast only an accepted walk response for exactly the same PTE.
-  const speculative = sb.empty & cpu.loadWalk.active & (cpu.request ^ 1) & (service ^ 1)
+  const speculative = drained & cpu.loadWalk.active & (cpu.request ^ 1) & (service ^ 1)
   const walking     = cpu.walkActive | service | speculative
   const pteAddress  = if service != 0 { page.pte } elif speculative != 0 { cpu.loadWalk.addr } else { cpu.mem.address }
   const level       = if service != 0 { page.pteLevel } elif speculative != 0 { cpu.loadWalk.level } else { cpu.walkLevel }
@@ -230,7 +248,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     req=(active=walking, level=level, addr=pteAddress),
     memory=memoryPte,
   )
-  const req:lsu.Request = if sb.empty == 0 { sb.drain }
+  const req:lsu.Request = if drained == 0 { sb.drain }
     elif service != 0 or speculative != 0 { (address=pteAddress, command=0, compare=0, data=0, size=3, store=0) }
     else { cpu.mem }
   const bounded         = page.enabled != 0 or cpu.context.pmp.cfg != 0 or cpu.context.mode != 3
@@ -248,8 +266,8 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     slot,
     word,
     enable=dataEnable,
-    injectFault=injectFault#[0] & sb.empty & (loadVector ^ 1),
-    serial=if sb.empty != 0 { (direct & (cpu.walkActive ^ 1)) | shared.miss } else { sb.draining & (responseValid ^ 1) },
+    injectFault=injectFault#[0] & drained & (loadVector ^ 1),
+    serial=if drained != 0 { (direct & (cpu.walkActive ^ 1)) | shared.miss } else { sb.draining & (responseValid ^ 1) },
     mem=req,
     update=sb.update,
     install=sb.install,
@@ -261,13 +279,14 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     pageBounded=U1(bounded),
     predicted=hints,
     cancel=cancel | repair,
+    fenceI=cpu.fenceI,
     reads=sb.request,
     sample=vlane.sampleRead,
-    probeEnable=sb.empty,
+    probeEnable=drained,
     probe=(key=probeKey, valid=probe),
   )
   walkMiss  = shared.miss
-  memoryPte = (bad=cache.commit.bad, data=cache.commit.data, ready=cache.commit.ready & sb.empty)
+  memoryPte = (bad=cache.commit.bad, data=cache.commit.data, ready=cache.commit.ready & drained)
   const sharedLoad = walking & cpu.loadWalk.active & U1(cpu.loadWalk.addr == pteAddress)
   walkReply = (bad=shared.reply.bad, data=shared.reply.data, ready=shared.reply.ready & sharedLoad)
   const joined = page.request & U1(page.pte == pteAddress)
@@ -306,10 +325,9 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   covered        = sb.request
   merged         = sb.result
   reply          = vlane.reply
-  sharedBeat     = vlane.paired & cpu.finalBeat
   vectorChecked  = vlane.checked
   vectorMask     = vlane.forwarded
-  storeAccepted  = cpu.request & cpu.plainStore & sb.accept.ready & (sb.accept.bad ^ 1)
+  storeAccepted  = sb.accept.ready & (sb.accept.bad ^ 1)
   vectorFull     = vlane.full
   vectorPartial  = vlane.partial
   vectorIssue    = vlane.launched
@@ -335,9 +353,9 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   // A drain response belongs to the buffer. Direct requests wait
   // for their own turn even during a multi-element store.
   response  = if loadVector != 0 { (bad=vlane.bad, data=0, ready=vlane.ready) }
-    elif cpu.plainStore != 0 { sb.accept }
+    elif cpu.plainStore != 0 { transfers.accept }
     elif walking != 0 { shared.reply }
-    elif sb.empty != 0 { cache.commit }
+    elif drained != 0 { cache.commit }
     else { (bad=0, data=0, ready=0) }
   faultByte = if loadVector != 0 { vlane.faultByte } else { 0 }
   payload   = if loadVector != 0 { vlane.data } else { response.data }

@@ -9,10 +9,11 @@ type Pending<C> = (slot:u.Index<C>, a:u.Tag<C>, b:u.Tag<C>, x:U32)
 
 // Track the two retirement lanes through VirtualStoreQueue, the
 // physical commit pointer, read pointer, EnterSbufferQueue and its
-// credit register. The data path already reserves buffer space at
-// acceptance. A split store waits for its second transfer first.
+// credit register. Backpressure holds the read pointer and both lanes.
 pub mod StoreRelease<N, W>(
   split:Unsigned(bits=N),
+  adjacent:Unsigned(bits=N)=(1 << N) - 1,
+  ready:U1=1,
   first:Unsigned(bits=std.clog2(N)),
   clock:Clock,
   flush:U1,
@@ -20,7 +21,7 @@ pub mod StoreRelease<N, W>(
   reset:Reset,
   retire:U1,
   tailBusy:U1,
-) -> (retained:Unsigned(bits=std.clog2(N + 1))@[], released:U2@[]) {
+) -> (offered:U2@[], retained:Unsigned(bits=std.clog2(N + 1))@[], released:U2@[]) {
   reg pending:Unsigned(bits=std.clog2(N + 1)):[reset_pin=reset] = 0
   // VirtualStoreQueue captures the ROB head, then registers the
   // retiring prefix and its request count before exporting the pointer.
@@ -35,6 +36,7 @@ pub mod StoreRelease<N, W>(
   reg committed:Unsigned(bits=b):[reset_pin=reset] = 0
   reg entering:U2:[reset_pin=reset]                = 0
   reg accepted:U2:[reset_pin=reset]                = 0
+  offered  = entering
   retained = pending
   released = accepted
   const count = retire + paired
@@ -44,12 +46,13 @@ pub mod StoreRelease<N, W>(
   const prefix    = if carry != 0 { 0 } elif available > W { W } else { available }
   // A store crossing 16 bytes consumes both ports and returns one
   // credit. Do not pair another store with either fragment.
-  const read = (first + accepted + entering)%N
-  const pair = committed >= 2 and split#[read] == 0 and split#[(read + 1)%N] == 0
-  const sent = if pair { 2 } else { U1(committed != 0) }
+  const read    = (first + accepted + entering)%N
+  const pair    = committed >= 2 and adjacent#[read] != 0 and split#[read] == 0 and split#[(read + 1)%N] == 0
+  const stalled = entering != 0 and ready == 0
+  const sent    = if stalled { 0 } elif pair { 2 } else { U1(committed != 0) }
   pending   = if flush != 0 { 0 } else { (pending + count - accepted)#[0..<b] }
-  accepted  = if flush != 0 { 0 } else { entering }
-  entering  = if flush != 0 { 0 } else { sent }
+  accepted  = if flush != 0 or stalled { 0 } else { entering }
+  entering  = if flush != 0 { 0 } elif stalled { entering } else { sent }
   committed = if flush != 0 { 0 } else { (committed + physical - sent)#[0..<b] }
   physical  = if flush != 0 { 0 } else { requests }
   requests  = if flush != 0 { 0 } else { carry }
@@ -77,9 +80,9 @@ pub mod StoreQueue<C=cfg.standard>(
   loads:[C.loads]order.Match<C>,
   ops:[C.renameWidth]u.Op<C>,
   paired:U1=0,
+  released:U2=0,
   reset:Reset,
   retire:U1,
-  tailBusy:U1=0,
   values:[C.storePipes]order.Data,
 ) -> (
   forward:[C.loads]order.Forward<C>@[],
@@ -133,13 +136,8 @@ pub mod StoreQueue<C=cfg.standard>(
   // ROB retirement and SQ dequeue are different events. A committed
   // transfer still participates in S1 address selection until the
   // registered buffer acknowledgement releases its physical entry.
-  mut split:Unsigned(bits=n) = 0
-  for i in 0..<n {
-    split#[i] = addr[i].word#[0] & U1(addr[i].mask#[8..+8] != 0)
-  }
-  const release = StoreRelease<N=n, W=C.commitWidth>(clock, first, flush, paired, reset, retire, split, tailBusy)
-  const credit  = release.retained
-  dequeued = release.released
+  reg credit:Unsigned(bits=std.clog2(n + 1)):[reset_pin=reset] = 0
+  dequeued = released
   const committing = (first + credit)#[0..<b]
   headAddress = (addr[committing].word << 3) | pos[committing]
   headData    = data[committing]
@@ -290,7 +288,9 @@ pub mod StoreQueue<C=cfg.standard>(
         found    = 1
       }
     }
-    const lanes   = if found != 0 { order.lanes<C>(st=addr[youngest], ld) } else { 0 }
+    // Committed bytes come from the physical transfer queue, which
+    // also sees intervening vector stores and translated addresses.
+    const lanes   = if found != 0 and (youngest + n - first)%n >= credit { order.lanes<C>(st=addr[youngest], ld) } else { 0 }
     const shifted = (data[youngest] << (pos[youngest] << 3))#[0..+128]
     const bytes   = if addr[youngest].word == ld.word { shifted#[0..+64] } else { shifted#[64..+64] }
     mut firstByte:U3 = 0
@@ -369,6 +369,7 @@ pub mod StoreQueue<C=cfg.standard>(
   filled   = nextFilled
   live     = if flush != 0 { 0 } else { nextLive }
   tail     = if flush != 0 { 0 } else { end }
+  credit   = if flush != 0 { 0 } else { (credit + retire + paired - released)#[0..+std.clog2(n + 1)] }
   first    = if flush != 0 { 0 } else { (first + dequeued)%n }
   used     = if flush != 0 { 0 } else { (count - dequeued)#[0..+(b + 1)] }
 }

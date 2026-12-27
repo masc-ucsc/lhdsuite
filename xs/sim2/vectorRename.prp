@@ -332,3 +332,69 @@ test vectorOverlap.recycle {
     }
   }
 }
+
+// Two physical results, one destination-free VSETIVLI and four results.
+// Publish the setup in the same prefix as the move. A simultaneous
+// redirect must retain that prefix and discard all four younger tags.
+pub mod vectorMixed(clock:Clock, reset:Reset, phase:U4, cancel:U1) -> (installed:U1@[], issued:U4@[], prior:U6@[], tailTag:U6@[], wrong:U1@[]) {
+  comptime const c = cfg.small
+  const batch = if phase == 12 { 2 } elif phase == 14 and cancel == 0 { 1 } else { 0 }
+  const q     = vr.VecRename<C=c>(
+    clock,
+    reset,
+    kind=0x19,
+    start=0,
+    owner=0,
+    retire=0,
+    flush=cancel & U1(phase == 12),
+    batch,
+    full=1,
+    nonempty=1,
+    vectors=(
+      slots=if phase == 1 { 1 << c.opBits } else { 2 },
+      valid=if phase == 1 { 3 } elif phase == 2 { 1 } else { 0 },
+      xs=if phase == 1 { (0xc1a47057 << 32) | 0x5e01b457 } else { 0x02880457 },
+    ),
+  )
+  reg seen:U4:[reset_pin=reset]      = 0
+  reg published:U1:[reset_pin=reset] = 0
+  mut parts = seen
+  wrong = 0
+  for i in 0..<c.vecLanes {
+    const lane = q.lanes[i]
+    if lane.valid != 0 and lane.slot == 2 {
+      wrong               |= U1(lane.shape != 0x1a or lane.configured == 0 or lane.part >= 4 or parts#[lane.part%4] != 0)
+      parts#[lane.part%4] = 1
+    }
+  }
+  issued    = seen
+  seen      = parts
+  installed = published
+  published = q.installed & U1(q.newType == 0x1a)
+  prior     = q.arch[8]
+  tailTag   = q.arch[11]
+}
+
+test vectorMixed.precise {
+  mut d = vectorMixed
+  tick 32 {
+    d.phase  = clock%16
+    d.reset  = d.phase == 0
+    d.cancel = clock#[4]
+    step
+    if d.phase > 0 {
+      assert(d.wrong == 0)
+      assert(d.installed == U1(d.phase == 12))
+    }
+    if d.phase == 11 {
+      assert(d.issued == 15)
+    }
+    if d.phase == 12 {
+      assert(d.prior == 32 and d.tailTag == 11)
+    }
+    if d.phase == 15 {
+      assert(d.prior == (if d.cancel != 0 { 32 } else { 34 }))
+      assert(d.tailTag == (if d.cancel != 0 { 11 } else { 37 }))
+    }
+  }
+}

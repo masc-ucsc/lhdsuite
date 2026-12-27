@@ -1,3 +1,4 @@
+const vt  = import("VTypeGen")
 const cfg = import("../../common/pyrope2/XSConfig")
 const u   = import("IntUop")
 
@@ -6,7 +7,7 @@ pub type Count<C> = Unsigned(bits=std.clog2(C.commitWidth + 1))
 pub type Ready<C> = Unsigned(bits=C.retireWidth)
 pub type Tag<C>   = Unsigned(bits=C.vfBits)
 pub type Tags<C>  = (a:Tag<C>, b:Tag<C>, mask:Tag<C>, prior:Tag<C>, dst:Tag<C>)
-pub type Issue<C> = (slot:u.Index<C>, part:U3, valid:U1, x:U32, tags:Tags<C>)
+pub type Issue<C> = (slot:u.Index<C>, part:U3, shape:U9, configured:U1, valid:U1, x:U32, tags:Tags<C>)
 
 // Speculate only when the operation can execute from the vector
 // register file alone. Check reserved encodings before bypassing the
@@ -28,7 +29,7 @@ comb eligible(kind:U9, start:U1, x:U32) -> (ok:U1) {
   )
 }
 
-comb grouped(kind:U9, low:U4, start:U1, x:U32) -> (ok:U1) {
+pub comb grouped(kind:U9, low:U4, start:U1, x:U32) -> (ok:U1) {
   const form = x#[12..+3]
   ok = U1(
     low != 0 and form != 1 and x#[26..+6] < 24 and (
@@ -55,7 +56,9 @@ pub mod VecRename<C=cfg.standard>(
   arch:[32]Tag<C>@[],
   destinations:Unsigned(bits=C.vfBits*C.commitWidth)@[],
   handled:U1@[],
+  installed:U1@[],
   lanes:[C.vecLanes]Issue<C>@[],
+  newType:U9@[],
   published:Unsigned(bits=C.commitWidth)@[],
   readySlots:Ready<C>@[],
   setupAge:U2@[],
@@ -82,14 +85,27 @@ pub mod VecRename<C=cfg.standard>(
   reg parent:[q]Unsigned(bits=std.clog2(n))               = nil
   reg parts:[q]U3                                         = nil
   reg cursor:Unsigned(bits=bankBits):[reset_pin=reset]    = 0
-  reg inst:[n]U32                                         = nil
-  reg slots:[n]u.Index<C>                                 = nil
-  reg tags:[q]Tags<C>                                     = nil
-  reg busy:Unsigned(bits=C.vfPregs):[reset_pin=reset]     = 0
-  reg waiting:Unsigned(bits=q):[reset_pin=reset]          = 0
-  reg committed:[32]Tag<C>:[reset_pin=reset]              = 0
-  reg speculative:[32]Tag<C>:[reset_pin=reset]            = 0
-  reg free:[m]Tag<C>:[reset_pin=reset]                    = 0
+  // Each row retains its own number of physical destinations. A
+  // speculative immediate setup has no destination in the vector file.
+  reg widths:[n]U4                 = nil
+  reg shapes:[q]U9                 = nil
+  reg configured:Unsigned(bits=q)  = nil
+  reg partial:U3:[reset_pin=reset] = 0
+  reg ahead:U1:[reset_pin=reset]   = 0
+  reg latest:U9                    = nil
+  comptime const delayBits = std.clog2(C.vecReadStages + n + 5)
+  reg delays:[n]Unsigned(bits=delayBits):[reset_pin=reset]                   = 0
+  reg queued:Unsigned(bits=delayBits):[reset_pin=reset]                      = 0
+  reg origins:[n]Unsigned(bits=std.clog2(C.renameWidth + 1))                 = nil
+  reg laneBase:Unsigned(bits=std.clog2(C.renameWidth + 1)):[reset_pin=reset] = 0
+  reg inst:[n]U32                                                            = nil
+  reg slots:[n]u.Index<C>                                                    = nil
+  reg tags:[q]Tags<C>                                                        = nil
+  reg busy:Unsigned(bits=C.vfPregs):[reset_pin=reset]                        = 0
+  reg waiting:Unsigned(bits=q):[reset_pin=reset]                             = 0
+  reg committed:[32]Tag<C>:[reset_pin=reset]                                 = 0
+  reg speculative:[32]Tag<C>:[reset_pin=reset]                               = 0
+  reg free:[m]Tag<C>:[reset_pin=reset]                                       = 0
   // XOR encoding gives both maps and the free list identity reset values.
   mut rat:[32]Tag<C> = nil
   for i in 0..<32 {
@@ -131,17 +147,21 @@ pub mod VecRename<C=cfg.standard>(
   mut executed:Unsigned(bits=n) = 0
   const first = inst[head%n]
   reg setupWake:U2:[reset_pin=reset] = 0
-  const waking = setupWake != 0
-  // VSET and ordered operations stop rename, so all reservations share
-  // the current LMUL. Fractional groups occupy one physical register.
-  const shift     = if kind#[2] != 0 { 0 } else { kind#[0..+2] }
-  const size      = (1 << shift)#[0..+4]
-  const low       = size - 1
+  const waking    = setupWake != 0
+  const format    = if ahead != 0 { latest } else { kind }
+  const shift     = if format#[2] != 0 { 0 } else { format#[0..+2] }
+  const low       = ((1 << shift) - 1)#[0..+4]
+  const firstMask = if kind#[2] != 0 { 0 } else { ((1 << kind#[0..+2]) - 1)#[0..+4] }
   const firstForm = first#[12..+3]
   mut unfinished = writing
   for i in 0..<q {
     if waiting#[i] != 0 {
       unfinished#[parent[i]%n] = 1
+    }
+  }
+  for i in 0..<n {
+    if delays[i] != 0 and widths[i] == 0 {
+      unfinished#[i] = 1
     }
   }
   const matches   = used != 0 and slots[head%n] == owner
@@ -150,8 +170,8 @@ pub mod VecRename<C=cfg.standard>(
   handled  = U1(matches and renamed != 0)
   tag      = tags[front%q].dst
   stall    = if !matches { 0 }
-    elif allocated != 0 { U1(renamed == 0 or unfinished#[head%n] != 0) }
-    else { eligible(kind, start, x=first).ok | grouped(kind, low, start, x=first).ok }
+    elif allocated != 0 or renamed != 0 { U1(renamed == 0 or unfinished#[head%n] != 0) }
+    else { eligible(kind, start, x=first).ok | grouped(kind, low=firstMask, start, x=first).ok }
   space    = U1(used + C.renameWidth <= n)
   const serial  = U1(matches and retire != 0 and stall == 0)
   const pop     = if batch != 0 { batch } else { serial }
@@ -159,11 +179,21 @@ pub mod VecRename<C=cfg.standard>(
   // A vector instruction owns a whole ROB entry. Track readiness by
   // distance from the current ROB head, including intervening scalar slots.
   readySlots = 0
+  installed  = 0
+  newType    = kind
+  mut released:Unsigned(bits=qb) = 0
   for i in 0..<C.commitWidth {
-    const row       = (head + i)%n
-    const distance  = (slots[row] + C.opSlots - cut.head)%C.opSlots
-    const fp        = inst[row]#[12..+3] == 1
-    const tagId     = tags[(front + i)%q].dst
+    const row      = (head + i)%n
+    const distance = (slots[row] + C.opSlots - cut.head)%C.opSlots
+    const fp       = inst[row]#[12..+3] == 1
+    const tagId    = tags[(front + released)%q].dst
+    if i < publish {
+      if widths[row] == 0 {
+        installed = 1
+        newType   = inst[row]#[20..+8]
+      }
+      released = (released + widths[row])#[0..<qb]
+    }
     const available = i < renamed and unfinished#[row] == 0 and (!fp or fpAllowed != 0)
     if distance < C.retireWidth and available and u.squash<C>(cut, slot=slots[row]).kill == 0 {
       readySlots#[distance%C.retireWidth] = 1
@@ -186,7 +216,7 @@ pub mod VecRename<C=cfg.standard>(
   mut retained:[w]Unsigned(bits=fillBits) = 0
   mut issued:Unsigned(bits=w)             = 0
   for i in 0..<w {
-    lanes[i] = (part=0, slot=0, tags=(a=0, b=0, dst=0, mask=0, prior=0), valid=0, x=0)
+    lanes[i] = (configured=0, part=0, shape=0, slot=0, tags=(a=0, b=0, dst=0, mask=0, prior=0), valid=0, x=0)
   }
   for i in 0..<q {
     const id   = (front + i)%q
@@ -196,7 +226,9 @@ pub mod VecRename<C=cfg.standard>(
     const x    = inst[row]
     // Dispatch can drop old VD only if neither inactive nor tail
     // elements can preserve it. A zero VL always preserves VD.
-    const replace = nonempty != 0 and (full != 0 or kind#[6] != 0) and (x#[25] != 0 or kind#[7] != 0) and x#[26..+6] < 24
+    const replace = (configured#[id] != 0 or (nonempty != 0 and (full != 0 or shapes[id]#[6] != 0)))
+      and (x#[25] != 0 or shapes[id]#[7] != 0)
+      and x#[26..+6] < 24
     const useA    = x#[12..+3] != 2 and !(x#[26..+6] == 23 and x#[25] != 0)
     const useB    = x#[12..+3] < 2
     const ready   = (!useA or busy#[t.a%C.vfPregs] == 0)
@@ -206,8 +238,8 @@ pub mod VecRename<C=cfg.standard>(
     if waiting#[id] != 0 and u.squash<C>(cut, slot=slots[row]).kill != 0 {
       pending#[id]              = 0
       blocked#[t.dst%C.vfPregs] = 0
-    } elif waiting#[id] != 0 and !waking and reading#[row] == 0 and issued#[port] == 0 and ready {
-      lanes[port]               = (slot=slots[row], part=parts[id], valid=1, x=x, tags=t)
+    } elif waiting#[id] != 0 and !waking and (configured#[id] == 0 or delays[row] == 0) and reading#[row] == 0 and issued#[port] == 0 and ready {
+      lanes[port]               = (slot=slots[row], part=parts[id], shape=shapes[id], configured=configured#[id], valid=1, x=x, tags=t)
       issued#[port]             = 1
       executed#[row]            = 1
       pending#[id]              = 0
@@ -232,11 +264,26 @@ pub mod VecRename<C=cfg.standard>(
   mut added:Unsigned(bits=std.clog2(enq + 1))    = 0
   mut turn                                       = cursor
   mut accepted:[w]U2                             = 0
+  // Only full-length, legal VSETIVLI x0 can cross an older group.
+  // Other configurations still need the ordered ALU result or a trap.
+  const setupRow    = (head + renamed)%n
+  const instruction = inst[setupRow]
+  const requested   = instruction#[20..+8]
+  const limit       = vt.maximum<C>(kind=requested).vlmax
+  const speculate   = renamed != 0
+    and renamed < used
+    and start == 0
+    and partial == 0
+    and (instruction & 0xf0007fff) == 0xc0007057
+    and requested#[2] == 0
+    and limit != 0
+    and limit == instruction#[15..+5]
+    and u.squash<C>(cut, slot=slots[setupRow]).kill == 0
   for i in 0..<enq {
     const index  = allocated + i
     const id     = (front + index)%q
-    const offset = index >> shift
-    const part   = (index & low)#[0..+3]
+    const offset = renamed + ((partial + i) >> shift)
+    const part   = ((partial + i) & low)#[0..+3]
     const row    = (head + offset)%n
     const x      = inst[row]
     const vd     = (x#[7..+5] + part)%32
@@ -245,20 +292,24 @@ pub mod VecRename<C=cfg.standard>(
     const move   = x#[26..+6] == 23 and x#[25] != 0
     const bank   = if move { 0 } elif shift != 0 { rank[flexible%w]%w } else { (turn + 1)%w }
     if added == i
+      and (shift == 0 or laneBase + i < C.renameWidth)
       and accepted[bank] < 2
       and accepted[bank] + retained[bank] < depth
       and index < q
       and offset < used
       and u.squash<C>(cut, slot=slots[row]).kill == 0
-      and (eligible(kind, start, x).ok != 0 or grouped(kind, low, start, x).ok != 0) {
+      and (eligible(kind=format, start, x).ok != 0 or grouped(kind=format, low, start, x).ok != 0) {
       // Group alignment prevents an earlier part clobbering the source
       // of a later part. An unmasked move has no VS2 dependency.
       const a = if x#[12..+3] == 2 or move { rat[vd] } else { rat[(x#[20..+5] + part)%32] }
       const b = if x#[12..+3] >= 2 { rat[vd] } else { rat[(x#[15..+5] + part)%32] }
-      banks[id]      = bank
-      parts[id]      = part
-      parent[id]     = row
-      accepted[bank] = (accepted[bank] + 1)#[0..+2]
+      shapes[id]      = format
+      configured#[id] = ahead
+      widths[row]     = (low + 1)#[0..+4]
+      banks[id]       = bank
+      parts[id]       = part
+      parent[id]      = row
+      accepted[bank]  = (accepted[bank] + 1)#[0..+2]
       if !move {
         flexible = (flexible + 1)#[0..<std.clog2(enq + 1)]
         turn     = bank
@@ -270,22 +321,58 @@ pub mod VecRename<C=cfg.standard>(
       added         += 1
     }
   }
+  if speculate {
+    widths[setupRow] = 0
+    latest           = requested
+  }
+  ahead = if flush != 0 or (serial != 0 and handled == 0) { 0 } else { ahead | U1(speculate) }
+  // The first group after a VSET shares its rename packet. A long
+  // run of VFEX0 moves can take several grants to finish that packet.
+  if flush != 0 {
+    laneBase = 0
+  } elif serial != 0 and handled == 0 {
+    laneBase = (origins[head%n] + 1)%C.renameWidth
+  } elif speculate {
+    laneBase = (origins[setupRow] + 1)%C.renameWidth
+  } elif added != 0 {
+    laneBase = (laneBase + added)%C.renameWidth
+  }
   cursor = if flush != 0 { 0 } else { turn }
+  // One ALU3 setup per cycle. Its consumers cross into VFEX after
+  // the ALU and wakeup stages, independent of older vector retirement.
+  for i in 0..<n {
+    if delays[i] != 0 {
+      delays[i] = (delays[i] - 1)#[0..<delayBits]
+    }
+  }
+  reg wakeDelay:Unsigned(bits=delayBits):[reset_pin=reset] = 0
+  mut delay                                              = if wakeDelay == 0 { 0 } else { (wakeDelay - 1)#[0..<delayBits] }
+  mut queueAge                                           = if queued == 0 { 0 } else { (queued - 1)#[0..<delayBits] }
   mut pushed:Unsigned(bits=std.clog2(C.renameWidth + 1)) = 0
   for i in 0..<C.renameWidth {
     if vectors.valid#[i] != 0 {
-      const row = (head + used + pushed)%n
+      const row      = (head + used + pushed)%n
+      const incoming = vectors.xs#[32*i..+32]
+      const setup    = (incoming & 0xc000707f) == 0xc0007057
+      delays[row] = if setup { (C.vecReadStages + 1 + queueAge)#[0..<delayBits] } else { delay }
+      if setup {
+        delay    = (C.vecReadStages + 4 + queueAge)#[0..<delayBits]
+        queueAge = (queueAge + 1)#[0..<delayBits]
+      }
+      origins[row]   = i
       enqueued#[row] = 1
       inst[row]      = vectors.xs#[32*i..+32]
       slots[row]     = vectors.slots#[C.opBits*i..+C.opBits]
       pushed         += 1
     }
   }
+  wakeDelay = if flush != 0 { 0 } else { delay }
+  queued    = if flush != 0 { 0 } else { queueAge }
   inserted  = enqueued
   completed = executed
   // Return each predecessor tag in order, including any destination
   // overwritten again in this batch. A partial group stays speculative.
-  const released = publish << shift
+
   mut surviving = arch
   for i in 0..<q {
     const id    = (front + i)%q
@@ -304,9 +391,11 @@ pub mod VecRename<C=cfg.standard>(
     committed[i]   = surviving[i] ^ i
     speculative[i] = (if flush != 0 { surviving[i] } else { rat[i] }) ^ i
   }
-  head    = if flush != 0 { 0 } else { (head + pop)%n }
-  used    = if flush != 0 { 0 } else { (used + pushed - pop)#[0..<std.clog2(n + 1)] }
-  renamed = if flush != 0 { 0 } else { (remaining >> shift)#[0..<std.clog2(n + 1)] }
+  head = if flush != 0 { 0 } else { (head + pop)%n }
+  used = if flush != 0 { 0 } else { (used + pushed - pop)#[0..<std.clog2(n + 1)] }
+  const newly = (partial + added) >> shift
+  partial = if flush != 0 { 0 } else { ((partial + added) & low)#[0..+3] }
+  renamed = if flush != 0 { 0 } else { (renamed + newly + U1(speculate) - publish)#[0..<std.clog2(n + 1)] }
   waiting = if flush != 0 { 0 } else { pending }
   busy    = if flush != 0 { 0 } else { blocked }
 }

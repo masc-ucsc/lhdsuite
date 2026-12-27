@@ -22,6 +22,7 @@ const rob         = import("IntRob.IntRob")
 // effects. Stores transfer only within a retiring prefix.
 pub mod IntBackend<C=cfg.standard>(
   allowPair:U1=0,
+  archKind:U9=0,
   bankRetry:Unsigned(bits=C.loads),
   clock:Clock,
   drained:U1,
@@ -34,12 +35,11 @@ pub mod IntBackend<C=cfg.standard>(
   probeLoads:U1=0,
   readySlots:vr.Ready<C>=0,
   release:[2]line.Query,
+  released:U2=0,
   reply:[C.loads]line.Reply,
   reset:Reset,
   restarted:U1=0,
   serial:u.Result<C>,
-  sharedBeat:U1,
-  tailBusy:U1=0,
   translation:dtlb.Reply<C>=(busy=0, cause=0, miss=0, physical=0, va=0),
   valid:Unsigned(bits=C.renameWidth),
   vectorSpace:U1=1,
@@ -161,7 +161,7 @@ pub mod IntBackend<C=cfg.standard>(
   // Vector loads use the forwarding ports and can also overlap a drain.
   const vec = u.vectorMemory(x=ring.ordered.op.inst.x) or opcode == 0x57
   // FP CSR accesses need completed arithmetic, not a store buffer fence.
-  const needsDrain = !st and !vec and !u.fpCsr(x=ring.ordered.op.inst.x)
+  const needsDrain = !st and !vec and !u.isFence(x=ring.ordered.op.inst.x) and !u.fpCsr(x=ring.ordered.op.inst.x)
   const canOrder   = drained != 0 or !needsDrain
   mut granted:Unsigned(bits=C.storePipes) = 0
   mut storeValues                         = dp.storeValues
@@ -187,7 +187,7 @@ pub mod IntBackend<C=cfg.standard>(
     values=storeValues,
     head=ring.head,
     flush=ring.flush,
-    tailBusy,
+    released,
     loads=lookup,
     paired=ring.pairedStore,
     retire=U1(st and ring.ordered.valid != 0 and serial.valid != 0 and serial.trap == 0),
@@ -209,7 +209,6 @@ pub mod IntBackend<C=cfg.standard>(
     storeDone=U1(st and ring.ordered.valid != 0 and serial.valid != 0 and serial.trap == 0),
     cut,
     fpEnabled=enabled,
-    sharedBeat,
     decode,
     wake,
     bankRetry,
@@ -356,7 +355,7 @@ pub mod IntBackend<C=cfg.standard>(
   // CtrlBlock.renamePipeDispatch holds a complete renamed group until
   // all destination queues can accept it. Replay and redirect discard it.
   reg pending:Unsigned(bits=C.renameWidth):[reset_pin=reset] = 0
-  // Dispatch.waitForward admits a CSR write only into an empty ROB.
+  // Dispatch.waitForward admits a fence or CSR write only into an empty ROB.
   // Rob.hasBlockBackward holds younger operations until it drains again.
   reg blocking:U1:[reset_pin=reset] = 0
   mut dispatch:[C.renameWidth]u.Op<C> = nil
@@ -376,19 +375,53 @@ pub mod IntBackend<C=cfg.standard>(
   // free list still agree. Keep the unconsumed suffix in the IBuffer.
   comptime const w = C.renameWidth
   reg skip:Unsigned(bits=std.clog2(w)):[reset_pin=reset] = 0
-  mut batch:[w]u.Inst                      = nil
-  mut take:Unsigned(bits=w)                = 0
+  // Count expanded physical destinations before advancing scalar
+  // rename. Only the last part allocates the architectural ROB slot.
+  reg predictedType:U9:[reset_pin=reset]                         = 0
+  reg remainingParts:U4:[reset_pin=reset]                        = 0
+  reg position:Unsigned(bits=std.clog2(w + 1)):[reset_pin=reset] = 0
+  mut format = if ring.occupancy == 0 and pending == 0 and skip == 0 and remainingParts == 0 and serializing == 0 { archKind } else { predictedType }
+  mut occupied = position
+  mut remainder:U4 = 0
+  mut fixedPorts:U2 = 2
+  mut ports:Unsigned(bits=std.clog2(2*C.vecLanes + 1)) = 2*C.vecLanes
+  mut batch:[w]u.Inst = nil
+  mut take:Unsigned(bits=w) = 0
   mut used:Unsigned(bits=std.clog2(w + 1)) = 0
-  mut stop                                 = false
+  mut stop = false
   for i in 0..<w {
     batch[i] = inst[(skip + i)%w]
-    const wait = u.csrWait(x=batch[i].x)
+    const wait = u.csrWait(x=batch[i].x) or u.isFence(x=batch[i].x)
     if !stop and (valid >> skip)#[i] != 0 {
+      stop = wait
       if i == 0 or !wait {
-        take#[i] = 1
-        used     += 1
+        const x            = batch[i].x
+        const groupSize    = if format#[2] != 0 { 1 } else { (1 << format#[0..+2])#[0..+4] }
+        const grouped      = C.hasVPU and vr.grouped(kind=format, low=groupSize - 1, start=0, x).ok != 0
+        const move         = grouped and x#[26..+6] == 23 and x#[25] != 0
+        const need         = if i == 0 and remainingParts != 0 { remainingParts } elif grouped { groupSize } else { 1 }
+        const available    = if move and fixedPorts < ports { fixedPorts } else { ports }
+        const allowedParts = if grouped and available < need { available } else { need }
+        const countParts   = if occupied + allowedParts > w { w - occupied } else { allowedParts }
+        occupied = (occupied + countParts)#[0..+std.clog2(w + 1)]
+        if grouped {
+          ports = (ports - countParts)#[0..+std.clog2(2*C.vecLanes + 1)]
+          if move {
+            fixedPorts = (fixedPorts - countParts)#[0..+2]
+          }
+        }
+        if countParts == need {
+          take#[i] = 1
+          used     += 1
+          if x#[0..+7] == 0x57 and x#[12..+3] == 7 and x#[30..+2] != 2 {
+            format = x#[20..+8]
+          }
+          stop = occupied == w or u.csrWrite(x) or u.isFence(x)
+        } else {
+          remainder = (need - countParts)#[0..+4]
+          stop      = true
+        }
       }
-      stop = if i == 0 { u.csrWrite(x=batch[i].x) } else { wait }
     }
   }
   const done = take == (valid >> skip)
@@ -418,20 +451,26 @@ pub mod IntBackend<C=cfg.standard>(
     }
   }
   if discard {
-    skip        = 0
-    blocking    = 0
-    serializing = 0
+    predictedType  = archKind
+    remainingParts = 0
+    position       = 0
+    skip           = 0
+    blocking       = 0
+    serializing    = 0
   } else {
     if rat.accept != 0 {
-      skip = if done { 0 } else { (skip + used)%w }
+      predictedType  = format
+      remainingParts = remainder
+      position       = if done or remainder == 0 or occupied == w { 0 } else { occupied }
+      skip           = if done { 0 } else { (skip + used)%w }
     }
-    if issue != 0 and u.csrWrite(x=dispatch[0].inst.x) {
+    if issue != 0 and (u.csrWrite(x=dispatch[0].inst.x) or u.isFence(x=dispatch[0].inst.x)) {
       blocking = 1
     } elif ring.occupancy == 0 {
       blocking = 0
     }
     if advance != 0 {
-      serializing = rat.fire#[0] & U1(u.csrWait(x=rat.ops[0].inst.x))
+      serializing = rat.fire#[0] & U1((u.csrWait(x=rat.ops[0].inst.x) or u.isFence(x=rat.ops[0].inst.x)))
     }
   }
   vectors = (slots=0, valid=0, xs=0)

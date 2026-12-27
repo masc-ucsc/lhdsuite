@@ -55,7 +55,6 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   batchFp:U1@[],
   data:U64@[],
   done:U1@[],
-  finalBeat:U1@[],
   flags:U5@[],
   fpWrite:U1@[],
   fragment:line.Fragment@[],
@@ -101,6 +100,8 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   batchFlags = 0
   batchFp    = 0
   space      = 1
+  mut install:U1  = 0
+  mut nextType:U9 = 0
   if rename {
     const q = vr.VecRename<C>(
       clock,
@@ -117,6 +118,8 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       fpAllowed=U1(fpEnabled != 0 and frm <= 4 and kind#[3..+2] != 0),
       start=U1(index != 0),
     )
+    install    = q.installed
+    nextType   = q.newType
     setupAge   = q.setupAge
     readySlots = q.readySlots
     batchFp    = U1(q.published != 0)
@@ -136,7 +139,9 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       const t             = lane.tags
       const inst          = lane.x
       const f             = inst#[26..+6]
-      const width         = kind#[3..+2]
+      const shape         = lane.shape
+      const extent        = if lane.configured != 0 { vt.maximum<C>(kind=shape#[0..+8]).vlmax } else { length }
+      const width         = shape#[3..+2]
       const baseIndex     = ((lane.part*(C.vlen/8)) >> width)#[0..<C.vlBits]
       const m             = regs[t.mask%phys]
       const lhs           = regs[t.a%phys]
@@ -160,7 +165,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
         scalar=0,
         fn=f,
         index=baseIndex,
-        length,
+        length=extent,
         sew=width,
         mask=m,
         vm=inst#[25],
@@ -173,29 +178,29 @@ pub mod Vector<C=cfg.standard, buffered=false>(
         floating=U1(fpLane),
         fn=f#[0..+3],
         index=baseIndex,
-        length,
+        length=extent,
         mask=m,
         prior=regs[t.prior%phys],
         sew=width,
         vm=inst#[25],
-        vma=kind#[7],
+        vma=shape#[7],
       )
       const merged        = indices<C>(
         vid=U1(f == 20),
         computed=if fpLane { fpData.data } elif f == 23 { rhs.result } else { packedData.data },
         index=baseIndex,
-        length,
+        length=extent,
         sew=width,
         vm=inst#[25] | U1(f == 23),
-        vta=kind#[6],
-        vma=kind#[7],
+        vta=shape#[6],
+        vma=shape#[7],
         mask=m,
         prior=regs[t.prior%phys],
       )
       writeFlags[i] = if isMask { predicateData.flags } else { fpData.flags }
       writeTags[i]  = t.dst
       writeMask#[i] = lane.valid
-      results[i]    = if length == 0 { regs[t.prior%phys] } elif isMask { predicateData.result } else { merged.result }
+      results[i]    = if extent == 0 { regs[t.prior%phys] } elif isMask { predicateData.result } else { merged.result }
     }
   } else {
     for i in 0..<32 {
@@ -516,15 +521,14 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   secondStore = more.fragment
   const following = if parallel { group.next } elif more.fragment.valid != 0 { more.next } elif fragment.valid != 0 { chunk.next } else { index + 1 }
   const last      = advance and (handled != 0 or shorten or set or single or following >= limit or (parallel and !body))
-  data      = previous & alu.mask(size=elementSize)
-  write     = U1(set or toInt or count)
-  value     = if moveF and !vf { first | (alu.mask(size=sew) ^ 0xffffffffffffffff) }
+  data   = previous & alu.mask(size=elementSize)
+  write  = U1(set or toInt or count)
+  value  = if moveF and !vf { first | (alu.mask(size=sew) ^ 0xffffffffffffffff) }
     elif set { config.length }
     elif count { seq.after }
     else { alu.extend(x=first, size=sew) }
-  finalBeat = U1(fragment.valid != 0 and following >= limit)
-  done      = U1(progress and last)
-  retire    = done
+  done   = U1(progress and last)
+  retire = done
 
   const reduced = reduce<C>(data=leftData, seed=operand, fn=fn#[0..+3], index, length, mask=regs[arch[0]%phys], prior, sew, vm, vta=kind#[6])
   // Element-serial operations leave masked and tail lanes undisturbed.
@@ -597,7 +601,11 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       }
     }
   }
-  if progress and advance {
+  if install != 0 {
+    length = vt.maximum<C>(kind=nextType#[0..+8]).vlmax
+    kind   = nextType
+    index  = 0
+  } elif progress and advance {
     reducing = U1((fold or foldF) and !last)
     if shorten {
       length = index

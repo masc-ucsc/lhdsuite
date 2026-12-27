@@ -1,0 +1,195 @@
+const cfg      = import("../common/pyrope2/XSConfig")
+const line     = import("../cache/pyrope2/Line")
+const transfer = import("../mem/pyrope2/StoreTransfer.StoreTransfer")
+
+pub mod storeTransfer(
+  clock:Clock,
+  reset:Reset,
+  flush:U1,
+  accept:U1,
+  push:U1,
+  address:U64,
+  value:U64,
+  size:U2,
+  vector:U1=0,
+  pair:U1=0,
+  query:U64=0x80000400,
+  tail:U64=0,
+) -> (
+  accepted:U1@[],
+  bad:U1@[],
+  bytes:U16@[],
+  empty:U1@[],
+  front:U64@[],
+  mask:U8@[],
+  next:U64@[],
+  ready:U1@[],
+  released:U2@[],
+  sample:U64@[],
+  second:U1@[],
+  send:U1@[],
+  sent:U2@[],
+  target:U64@[],
+) {
+  mut lookup:[2]U61 = nil
+  lookup[0] = query#[3..+61]
+  lookup[1] = 0
+  const t = transfer<C=cfg.small>(
+    clock,
+    reset,
+    flush,
+    ready=accept,
+    lookup,
+    enable=1,
+    valid=push,
+    mem=(address=address, data=value, command=1, compare=0, size=size, store=1),
+    fragment=(bits=value, mask=5, valid=vector),
+    second=(bits=0x7766, mask=3, valid=pair),
+    tailLine=(key=tail#[6..+58], valid=U1(tail != 0)),
+    fault=0,
+    scalar=vector ^ 1,
+  )
+  reg wrote:U1      = nil
+  reg count:U2      = nil
+  reg oldest:U64    = nil
+  reg following:U64 = nil
+  accepted  = wrote
+  sent      = count
+  front     = oldest
+  next      = following
+  wrote     = t.accept.ready & (t.accept.bad ^ 1)
+  count     = if accept != 0 { t.send + t.secondary.valid } else { 0 }
+  oldest    = t.primary.bits#[0..+64]
+  following = t.secondary.bits#[0..+64]
+  bad       = t.accept.bad
+  ready     = t.accept.ready
+  empty     = t.empty
+  send      = t.send
+  second    = t.secondary.valid
+  target    = t.address
+  bytes     = t.primary.mask
+  sample    = t.bypass[0]
+  mask      = t.lanes[0]
+  released  = t.released
+}
+
+test storeTransfer.stall {
+  mut d = storeTransfer
+  tick 17 {
+    d.reset   = clock == 0
+    d.accept  = U1(clock >= 12)
+    d.flush   = 0
+    d.push    = U1(clock == 1)
+    d.address = 0x80000400
+    d.query   = 0x80000400
+    d.value   = 0x11223344
+    d.pair    = 1
+    d.size    = 2
+    step
+    if clock >= 1 and clock <= 12 {
+      assert(d.sample == 0x11227766 and d.mask == 15)
+    }
+    if clock >= 9 and clock <= 11 {
+      assert(d.send != 0 and d.second != 0 and d.target == 0x80000400)
+    }
+    assert(d.released == (if clock == 12 { 2 } else { 0 }))
+    if clock >= 13 {
+      assert(d.empty != 0)
+    }
+  }
+}
+
+test storeTransfer.redirect {
+  mut d = storeTransfer
+  tick 19 {
+    d.reset   = clock == 0
+    d.accept  = U1(clock >= 12)
+    d.flush   = U1(clock == 3)
+    d.push    = U1(clock == 1 or clock == 4)
+    d.address = 0x80000400
+    d.query   = 0x80000400
+    d.value   = if clock == 1 { 0x11223344 } else { 0xaabbccdd }
+    d.vector  = U1(clock == 4)
+    d.size    = 2
+    step
+    if clock >= 4 and clock < 12 {
+      assert(d.sample == 0x11bb33dd and d.mask == 15)
+    }
+    assert(d.released == 0)
+    if clock >= 16 {
+      assert(d.empty != 0)
+    }
+  }
+}
+
+test storeTransfer.remap {
+  mut d = storeTransfer
+  tick 18 {
+    d.reset   = clock == 0
+    d.accept  = 1
+    d.flush   = 0
+    d.push    = U1(clock == 1 or clock == 12)
+    d.address = if clock == 12 { 0x80000ffe } else { 0x8000043e }
+    d.tail    = if clock == 12 { 0 } else { 0x80000800 }
+    d.query   = 0x80000800
+    d.value   = 0x11223344
+    d.size    = 2
+    step
+    if clock >= 1 and clock <= 9 {
+      assert(d.sample == 0x1122 and d.mask == 3)
+    }
+    if d.send != 0 {
+      assert(d.second == 0)
+      if d.target == 0x80000430 {
+        assert(d.bytes == 0xc000)
+      } else {
+        assert(d.target == 0x80000800 and d.bytes == 3)
+      }
+    }
+    assert(d.released == U1(clock == 10))
+    if clock == 12 {
+      assert(d.bad != 0 and d.ready != 0 and d.empty != 0)
+    }
+  }
+}
+
+// The youngest byte owner wraps past entry zero many times while the
+// read side stalls. Compare each outgoing sector with its enqueue rank.
+test storeTransfer.wraparound {
+  mut d          = storeTransfer
+  mut seed:U32   = 0x76433a01
+  mut pushed:U16 = 0
+  mut popped:U16 = 0
+  tick 2065 {
+    d.reset   = clock == 0
+    d.flush   = 0
+    d.accept  = U1(clock >= 2048 or seed#[0..+2] == 3)
+    d.push    = U1(clock != 0 and clock < 2048 and seed#[8] != 0)
+    d.address = 0x80000400
+    d.query   = 0x80000400
+    d.value   = pushed + 1
+    d.size    = 3
+    seed      ^= (seed << 13)#[0..+32]
+    seed      ^= seed >> 17
+    seed      ^= (seed << 5)#[0..+32]
+    step
+    if clock != 0 {
+      wrap pushed += d.accepted
+      if d.sent != 0 {
+        assert(d.front == popped + 1)
+      }
+      if d.sent == 2 {
+        assert(d.next == popped + 2)
+      }
+      assert(d.sent == d.released)
+      wrap popped += d.sent
+      assert(popped <= pushed)
+      if pushed > popped {
+        assert(d.sample == pushed and d.mask == 255)
+      }
+      if clock == 2064 {
+        assert(d.empty != 0 and pushed == popped and popped > 256)
+      }
+    }
+  }
+}

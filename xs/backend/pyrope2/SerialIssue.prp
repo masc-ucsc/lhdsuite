@@ -1,3 +1,4 @@
+const fenceUnit = import("Fence.Fence")
 const u         = import("IntUop")
 const cfg       = import("../../common/pyrope2/XSConfig")
 const access    = import("CsrAccess.CsrAccess")
@@ -8,12 +9,13 @@ const writeback = import("CsrWriteback")
 pub mod SerialIssue<C=cfg.standard>(
   change:U1,
   clock:Clock,
+  drained:U1=1,
   reset:Reset,
   setupAge:U2=0,
   slot:Unsigned(bits=C.opBits),
   valid:U1,
   x:U32,
-) -> (forwarding:U1@[], grant:U1@[], waitingForSet:U1@[]) {
+) -> (fenceI:U1@[], flushSb:U1@[], forwarding:U1@[], grant:U1@[], waitingForSet:U1@[]) {
   const op        = x#[0..+7]
   const csr       = op == 0x73 and x#[12..+2] != 0
   const setup     = C.hasVPU and op == 0x57 and x#[12..+3] == 7
@@ -26,9 +28,14 @@ pub mod SerialIssue<C=cfg.standard>(
   reg issue:U5:[reset_pin=reset]  = 0
   const launch  = valid & (active ^ 1)
   const request = issue#[4]
-  const offset  = if u.csrWait(x) { 2 } else { 0 }
-  issue = (issue#[0..+4] << 1) | ((launch & U1(csr)) << offset)
-  const reply                          = access(clock, reset, valid=request, external=0, arrived=0, killed=0, ready=1)
+  const fence   = u.isFence(x)
+  const offset  = if fence or u.csrWait(x) { 2 } else { 0 }
+  issue = (issue#[0..+4] << 1) | ((launch & U1(csr or fence)) << offset)
+  const reply   = access(clock, reset, valid=request & U1(csr), external=0, arrived=0, killed=0, ready=1)
+  const kind    = if op == 0x0f { if x#[12] != 0 { 0x12 } else { 0x10 } } elif x#[30] != 0 { 0x14 } elif x#[29] != 0 { 0x13 } else { 0x11 }
+  const barrier = fenceUnit(clock, reset, request=request & U1(fence), kind, empty=drained)
+  flushSb = barrier.flushSb
+  fenceI  = barrier.fenceI
   const position:writeback.Position<C> = (flag=0, former=0, row=slot#[0..<C.robBits])
   const wb                             = writeback.CsrWriteback<C>(clock, reset, position, boundary=position, valid=reply.reply, flush=0, inclusive=0, xret=0)
   // NewCSR responds four cycles after issue. The ROB can commit two
@@ -37,9 +44,9 @@ pub mod SerialIssue<C=cfg.standard>(
   reg drain:U6:[reset_pin=reset]      = 0
   const complete = completion#[1]
   const flushed  = drain#[5]
-  completion = (completion#[0] << 1) | wb.done
-  drain      = (drain#[0..+5] << 1) | (complete & change)
-  const responded = if change != 0 { flushed } else { complete }
+  completion = (completion#[0] << 1) | wb.done | barrier.done
+  drain      = (drain#[0..+5] << 1) | (complete & (change | U1(fence)))
+  const responded = if change != 0 or fence { flushed } else { complete }
 
   // VSET issues on the integer side. Wakeup crosses into vector issue
   // and execution. Intervening scalar work overlaps this dependency.
@@ -54,6 +61,6 @@ pub mod SerialIssue<C=cfg.standard>(
   waitingForSet = U1(waiting)
   vset          = (vset#[0..+4] << 1) | (launch & U1(setup and setupAge == 0))
   wake          = (wake#[0..+3] << 1) | (configured & U1(setupAge != 3))
-  grant         = valid & (if csr { responded } elif setup { configured } else { U1(!dependent or !waiting) })
-  active        = valid & U1(csr or setup) & (grant ^ 1)
+  grant         = valid & (if csr or fence { responded } elif setup { configured } else { U1(!dependent or !waiting) })
+  active        = valid & U1(csr or setup or fence) & (grant ^ 1)
 }

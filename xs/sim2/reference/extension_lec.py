@@ -311,7 +311,24 @@ wire [2:0] io_dataEntriesIn_0_size = {1'b0,stSize};
 CASES["StoreSectorOverlap"] = store_sector
 
 
+def fence(name, rtl):
+    """Unconstrained operation, request and drain stalls, always-ready writeback."""
+    ref = """Fence dut(.clock(clock),.reset(reset),.io_in_valid(request),
+.io_in_bits_ctrl_fuOpType(kind),.io_fenceio_sbuffer_sbIsEmpty(empty),
+.io_out_ready(1'b1),.io_in_ready(result[0]),.io_out_valid(result[1]),
+.io_fenceio_sbuffer_flushSb(result[2]),.io_fenceio_fencei(result[3]),
+.io_fenceio_sfence_valid(result[4]));"""
+    body = """  const f=barrier.Fence(clock,reset,request,kind,empty)
+  result=(f.sfence << 4) | (f.fenceI << 3) | (f.flushSb << 2) | (f.done << 1) | f.ready"""
+    return {"kind": 12, "request": 1, "empty": 1}, 5, 12, ref, body
+
+
+CASES["Fence"] = fence
+
+
 def run(args, name):
+    if CASES[name] is fence:
+        return mmu_lec.run(args, name, CASES, {"barrier": "backend/pyrope2/Fence"})
     if CASES[name] is store_sector:
         return mmu_lec.run(args, name, CASES, {"order": "mem/pyrope2/Order", "cfg": "common/pyrope2/XSConfig"}, cut=True)
     if CASES[name] is store_forward:

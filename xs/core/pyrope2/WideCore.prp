@@ -39,9 +39,8 @@ pub mod WideCore<C=cfg.standard>(
   walkReply:line.Reply=(bad=0, data=0, ready=0),
   memFault:U1,
   reply:[C.loads]line.Reply,
-  sharedBeat:U1,
   drained:U1,
-  tailBusy:U1=0,
+  released:U2=0,
   allowPair:U1=0,
   release:[2]line.Query,
   bankRetry:Unsigned(bits=C.loads),
@@ -72,11 +71,12 @@ pub mod WideCore<C=cfg.standard>(
   pc:U64@[],
   request:U1@[],
   plainStore:U1@[],
+  scalarStore:U1@[],
   secondStore:line.Fragment@[],
   tailLine:line.Query@[],
   drainAll:U1@[],
+  fenceI:U1@[],
   forceWrite:U1@[],
-  finalBeat:U1@[],
   fragment:line.Fragment@[],
   mem:lsu.Request@[],
   arch:[C.retireWidth]u.Retire<C>@[],
@@ -190,6 +190,7 @@ pub mod WideCore<C=cfg.standard>(
   wire translation:dtlb.Reply<C>               = nil
   wire vectorSpace:U1                          = nil
   wire readySlots:Unsigned(bits=C.retireWidth) = nil
+  wire archKind:U9                             = nil
   const back = engine<C>(
     readySlots,
     vectorSpace,
@@ -200,9 +201,9 @@ pub mod WideCore<C=cfg.standard>(
     frm,
     mapped,
     irq,
-    sharedBeat,
-    tailBusy,
+    released,
     drained,
+    archKind,
     release,
     wake,
     handled,
@@ -222,7 +223,7 @@ pub mod WideCore<C=cfg.standard>(
   const op = back.ordered.op
   wire change:U1   = nil
   wire setupAge:U2 = nil
-  const issue = serialIssue<C>(setupAge, clock, reset, valid=back.ordered.valid, x=op.inst.x, slot=op.slot, change)
+  const issue = serialIssue<C>(setupAge, drained, clock, reset, valid=back.ordered.valid, x=op.inst.x, slot=op.slot, change)
   wire probes:dtlb.Probe<C> = nil
   const unit = commitUnit<C=C, single=false>(
     probes,
@@ -260,6 +261,7 @@ pub mod WideCore<C=cfg.standard>(
     code=back.cause,
     badAddr=back.tval,
   )
+  archKind    = unit.kind
   setupAge    = unit.setupAge
   readySlots  = if issue.waitingForSet != 0 { 0 } else { unit.readySlots }
   vectorSpace = unit.vectorSpace
@@ -337,7 +339,7 @@ pub mod WideCore<C=cfg.standard>(
   // traverses the backend and FTQ registers before restarting prediction.
   reg recovery:U2:[reset_pin=reset] = 0
   reg resumePC:U64                  = nil
-  const modeChange = back.flush & unit.change & unit.commit
+  const modeChange = back.flush & (unit.change | U1(u.isFence(x=op.inst.x))) & unit.commit
   const pending    = recovery
   const target     = resumePC
   clear    = (back.flush & (confirmed ^ 1)) | U1(pending != 0) | delayed | provisional
@@ -403,14 +405,14 @@ pub mod WideCore<C=cfg.standard>(
   reads         = back.reads
   memory        = back.memory
   request       = unit.request
-  finalBeat     = unit.finalBeat
   fragment      = unit.fragment
   secondStore   = if unit.fragment.valid != 0 { unit.secondStore } else { back.secondStore }
   tailLine      = unit.tailLine
   forceWrite    = back.forceWrite
-  drainAll      = back.drainAll
-  plainStore    = U1((op.inst.x#[0..+7] == 0x23 or u.fpStore(x=op.inst.x)) and unit.direct == 0)
-    | (unit.mem.store & U1(u.vectorMemory(x=op.inst.x) and unit.direct == 0))
+  drainAll      = back.drainAll | issue.flushSb
+  fenceI        = issue.fenceI
+  scalarStore   = U1((op.inst.x#[0..+7] == 0x23 or u.fpStore(x=op.inst.x)) and unit.direct == 0)
+  plainStore    = scalarStore | (unit.mem.store & U1(u.vectorMemory(x=op.inst.x) and unit.direct == 0))
   mem           = unit.mem
   vl            = unit.vl
   vstart        = unit.vstart

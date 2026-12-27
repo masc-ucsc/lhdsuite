@@ -1,0 +1,132 @@
+const cfg     = import("../../common/pyrope2/XSConfig")
+const line    = import("../../cache/pyrope2/Line")
+const lsu     = import("ScalarAccess")
+const release = import("StoreQueue.StoreRelease")
+
+type Sector = (key:U60, mask:U16, bits:U128)
+
+// Retired stores survive a redirect. Only their ownership of entries in
+// the speculative SQ expires. A split store returns its single credit
+// with the last sector, paired stores return one credit each.
+pub mod StoreTransfer<C=cfg.standard, words=512>(
+  clock:Clock,
+  enable:U1,
+  fault:U1,
+  flush:U1,
+  fragment:line.Fragment,
+  lookup:[C.loads]U61,
+  mem:lsu.Request,
+  ready:U1,
+  reset:Reset,
+  scalar:U1,
+  second:line.Fragment,
+  tailLine:line.Query,
+  valid:U1,
+) -> (
+  accept:line.Reply@[],
+  address:U64@[],
+  bypass:[C.loads]U64@[],
+  empty:U1@[],
+  lanes:[C.loads]U8@[],
+  primary:line.Fragment@[],
+  released:U2@[],
+  secondary:line.Fragment@[],
+  sector:U2@[],
+  send:U1@[],
+) {
+  comptime const n = C.storeQueue
+  comptime const b = std.clog2(n)
+  cassert(n >= 2 and n == 1 << b)
+  reg rows:[n]Sector                           = nil
+  reg owns:Unsigned(bits=n):[reset_pin=reset]  = 0
+  reg first:Unsigned(bits=b):[reset_pin=reset] = 0
+  reg write:Unsigned(bits=b):[reset_pin=reset] = 0
+  reg credit:U2:[reset_pin=reset]              = 0
+  const offset    = mem.address#[0..+4]
+  const length    = 1 << mem.size
+  const packed    = fragment.valid != 0
+  const value     = if packed { fragment.bits } else { mem.data }
+  const mask      = if packed { fragment.mask } else { ((1 << length) - 1)#[0..+16] }
+  const data      = (value << (offset << 3))#[0..+256]
+  const bytes     = (mask << offset)#[0..+32]
+  const key       = mem.address#[4..+60]
+  const crossing  = bytes#[16..+16] != 0
+  const following = if key#[0..+2] == 3 and tailLine.valid != 0 { tailLine.key << 2 } else { (key + 1)#[0..+60] }
+  const next      = if second.valid != 0 and !packed { key } else { following }
+  const pair      = crossing or second.valid != 0
+  const low       = if packed { 1 } elif crossing { 16 - offset } else { length }
+  const invalid   = (mem.address - C.resetVector)#[0..+64] + low > words*8 or (
+      crossing and ((following << 4) - C.resetVector)#[0..+64] + (length - low) > words*8
+    )
+  const bad       = U1(invalid) | fault
+  wire take:U1 = nil
+  mut adjacent:Unsigned(bits=n) = 0
+  for i in 0..<n {
+    adjacent#[i] = U1(rows[i].key#[2..+58] == rows[(i + 1)%n].key#[2..+58])
+  }
+  const window = release<N=n, W=C.commitWidth>(
+    clock,
+    reset,
+    flush=0,
+    first,
+    split=0,
+    adjacent,
+    ready,
+    retire=take,
+    paired=take & U1(pair),
+    tailBusy=0,
+  )
+  // Reserve both lanes before acknowledging the ROB. Its second lane
+  // depends on that acknowledgement and cannot participate in ready.
+  accept = (bad=bad, data=0, ready=valid & enable & U1(bad != 0 or window.retained <= n - 2))
+  take   = accept.ready & (bad ^ 1)
+  empty  = U1(window.retained == 0)
+  const index = (first + window.released)%n
+  const other = (index + 1)%n
+  const a     = rows[index]
+  const z     = rows[other]
+  send      = U1(window.offered != 0)
+  address   = a.key << 4
+  primary   = (bits=a.bits, mask=a.mask, valid=send)
+  secondary = (bits=z.bits, mask=z.mask, valid=U1(window.offered == 2))
+  sector    = z.key#[0..+2]
+  released  = credit
+  credit    = if flush != 0 or ready == 0 or send == 0 { 0 } else { owns#[index] + (owns#[other] & secondary.valid) }
+  // S1 forwarding uses both sides of the ring. The wrapped prefix is
+  // younger. Preserve unrelated bytes from older sectors and the L1.
+  for j in 0..<C.loads {
+    const word = lookup[j]
+    mut older:U64    = 0
+    mut younger:U64  = 0
+    mut coverage:U8  = 0
+    mut overwrite:U8 = 0
+    for i in 0..<n {
+      const row     = rows[i]
+      const hit     = (i + n - first)%n < window.retained and row.key == word#[1..+60]
+      const enabled = if hit { (row.mask >> (word#[0] << 3))#[0..+8] } else { 0 }
+      const payload = (row.bits >> (word#[0] << 6))#[0..+64]
+      if i < first {
+        younger   = line.overlay(prior=younger, value=payload, lanes=enabled)
+        overwrite |= enabled
+      } else {
+        older    = line.overlay(prior=older, value=payload, lanes=enabled)
+        coverage |= enabled
+      }
+    }
+    bypass[j] = line.overlay(prior=older, value=younger, lanes=overwrite)
+    lanes[j]  = coverage | overwrite
+  }
+  first = index
+  mut owners = owns
+  if take != 0 {
+    const successor = (write + 1)%n
+    rows[write]    = (key=key, bits=data#[0..+128], mask=bytes#[0..+16])
+    owners#[write] = scalar & U1(!crossing)
+    if pair {
+      rows[successor]    = (bits=if crossing { data#[128..+128] } else { second.bits }, key=next, mask=if crossing { bytes#[16..+16] } else { second.mask })
+      owners#[successor] = scalar
+    }
+    write = (write + 1 + U1(pair))%n
+  }
+  owns = if flush != 0 { 0 } else { owners }
+}
