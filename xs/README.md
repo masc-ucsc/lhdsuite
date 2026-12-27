@@ -6,6 +6,46 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Speculative load execution, December 26
+
+Hardware `d5ee6450` adds [load wakeup](backend/pyrope2/LoadWake.prp)
+and [speculative translation](cache/pyrope2/LoadTranslation.prp).
+Both are active in the default wide core. Set `specWake=false` to wait for
+load writeback or `specTlb=false` to send protected loads to the ordered
+path. The existing `loadSpeculation` setting controls store ordering and
+vector overlap independently.
+
+* S1 reports the load pipe, ROB slot and destination. S2 selects dependent
+  instructions and bypasses their register reads. In S3 a matching
+  response supplies the data. Replay, fault or missing data cancels only
+  the affected consumers. The integer queue keeps each canceled row and
+  its age. A canceled branch cannot redirect fetch. The load and store
+  queues retry a failed base or data read independently.
+* FP physical zero is a valid destination. FP issue tracks both the
+  normal bypass and an earlier fused addend. A cancellation clears the
+  corresponding issue stage and port reservation even during a stall.
+* Each load pipe probes the existing configurable load TLB. A separate
+  walker uses the shared page cache after ordered requests and fetch.
+  A mapped load can start translation before older stores retire. It waits
+  for their physical addresses to reach the store buffer before sampling
+  data. PMP is checked again on a hit. Translation faults retain the
+  virtual address until the ROB handles the exception.
+
+[Timing and retry traces](sim2/ipc/README.md) describe the two switches.
+The [67 formal checks](sim2/reference/speculation-lec.csv) include
+four new cancellation expressions extracted from the pinned RTL.
+There are 26 full proofs, 38 bounded proofs and three inconclusive
+timeouts. NewLoadUnit reached the 600-second wall deadline. The load
+replay substitution and reduced FP queue exhausted their work budgets.
+The hierarchy checks retain surrounding Chisel logic. They do not prove
+the full issue queues or core equivalent.
+
+The remaining differences include guest and masked address translation,
+debug triggers and split accesses on the ordered path, a single outstanding
+speculative walk, and vector issue without XiangShan's physical vector
+register network. Repeated speculative attempts and recovery timing
+still differ from the reference.
+
 ## Core integration and verification, December 26
 
 The hardware checkpoint is `ad417bc3` with LiveHD `ca408b3e6`. The
@@ -37,7 +77,7 @@ breakpoints use the decode PC and ordered trap path.
   valid words per line. Refills install only the returned word. PMP and
   nested permissions are still checked by the walker. Concurrent requests
   to the same physical PTE can consume one response. Page-cache hits can overlap store drains.
-  Walk misses still use the commit port and translated loads still wait at the ROB head.
+  At this checkpoint walk misses used the commit port and translated loads waited at the ROB head.
 * A physical LR/SC reservation follows the MainPipe 64-cycle counter
   with eight cycles of backoff. The cache holds probes to the locked
   block, and a subsequent LR observes the registered backoff. WRS.NTO
@@ -49,7 +89,7 @@ breakpoints use the decode PC and ordered trap path.
   only the implemented format. Debug entry, icount and trap triggers
   still need their own paths.
 
-Large gaps include speculative translated issue and replay, the independent
+Gaps at this checkpoint included speculative translated issue and replay, the independent
 two-block IFU and FTQ, cache refill concurrency and coherence, and the
 vector physical register, issue and bypass networks. The standalone IFU,
 FTQ and I-cache pipeline files still sit outside the WideSystem import
@@ -683,8 +723,8 @@ paths. A busy iterative unit leaves the other operations selectable.
 The arithmetic uses combinational functions with scheduled result stages.
 The internal multiplier and divider stages, wakeup cancellation and
 cross-domain stalls still need cycle-by-cycle comparison. FP stores
-use the SQ and remain head-only at retirement. Translated loads still
-use the ordered walk path. [Floating](backend/pyrope2/Floating.prp)
+use the SQ and remain head-only at retirement. Eligible FP loads share the
+speculative scalar translation ports. [Floating](backend/pyrope2/Floating.prp)
 adds Zfa to the shared Rocket arithmetic. Select `fLen`, `minFLen`,
 `divSqrt` and `hasZfa` in XSConfig.
 

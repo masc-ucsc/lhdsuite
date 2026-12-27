@@ -4,16 +4,13 @@ import re
 import sys
 from pathlib import Path
 
+from pipeline_monitor import inserter
+
 
 def instrument(directory):
     root = Path(directory) / "xs"
 
-    def insert(path, anchor, addition):
-        path = root / (path + ".prp")
-        text = path.read_text()
-        if text.count(anchor) != 1:
-            raise ValueError(f"{path}: expected one {anchor}")
-        path.write_text(text.replace(anchor, addition + anchor))
+    insert = inserter(root)
 
     backend = "backend/pyrope2/IntBackend"
     core = "core/pyrope2/WideCore"

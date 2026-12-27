@@ -1,0 +1,229 @@
+const cfg   = import("../common/pyrope2/XSConfig")
+const u     = import("../backend/pyrope2/IntUop")
+const queue = import("../backend/pyrope2/IntIssueQueue.IntIssueQueue")
+const dp    = import("../backend/pyrope2/IntDatapath.IntDatapath")
+
+// Drive the real read arbiter, busy table and two issue ports. The ALU
+// needs both results, the branch only pipe 0. A younger load and the
+// store address use pipe 1, while store data uses pipe 0.
+pub mod specWake(
+  clock:Clock,
+  reset:Reset,
+  flush:U1,
+  allocate:U1,
+  early:U2,
+  returns:U2,
+  fault:U2,
+  stale:U2,
+  request:U1,
+) -> (
+  actions:U2@[],
+  addr:U64@[],
+  base:U64@[],
+  busy:U2@[],
+  data:U64@[],
+  killed:U2@[],
+  memory:U3@[],
+  result:U64@[],
+  selected:U2@[],
+  waiting:U2@[],
+) {
+  const C                = cfg.small
+  const inst:u.Inst      = (fault=0, ftq=0, offset=0, pc=0, predTaken=0, predicted=4, rvc=0, x=0x002081b3)
+  const op:u.Op<C>       = (inst=inst, unit=u.alu, a=1, b=2, dst=3, rd=3, compare=0, slot=3)
+  const idle:u.Result<C> = (cause=0, dst=0, next=0, redirect=0, slot=0, taken=0, trap=0, tval=0, valid=0, value=0)
+  mut ops:[C.renameWidth]u.Op<C>        = nil
+  mut loads:[C.loads]u.Result<C>        = nil
+  mut issue:[C.exus]u.Issue<C>          = nil
+  mut ld:[C.loads]u.Operand<C>          = nil
+  mut sta:[C.storePipes]u.Operand<C>    = nil
+  mut stdReq:[C.storePipes]u.Operand<C> = nil
+  mut pair:[2]u.Issue<C>                = nil
+  for i in 0..<2 {
+    ops[i]         = op
+    ops[i].dst     = i + 1
+    loads[i]       = idle
+    loads[i].dst   = i + 1
+    loads[i].valid = returns#[i]
+    loads[i].trap  = fault#[i]
+    loads[i].slot  = i + stale#[i]
+    loads[i].value = 31 + i
+    pair[i]        = (op=op, valid=allocate)
+    ld[i]          = (slot=5, tag=2, valid=request & U1(i == 0))
+  }
+  pair[1].op.b      = 0
+  pair[1].op.dst    = 0
+  pair[1].op.unit   = u.branch
+  pair[1].op.inst.x = 0x08663
+  pair[1].op.slot   = 4
+  for i in 0..<C.storePipes {
+    sta[i]    = (slot=6, tag=2, valid=request & U1(i == 0))
+    stdReq[i] = (slot=6, tag=1, valid=request & U1(i == 0))
+  }
+  wire block:Unsigned(bits=C.intPregs) = nil
+  wire grant:U2                        = nil
+  wire revoke:U2                       = nil
+  wire tentative:U2                    = nil
+  const q = queue<C=C, N=4>(clock, reset, flush, grant, revoke, tentative, block=0, reserve=0, busy=block, enq=pair)
+  issue[0] = q.issue[0]
+  issue[1] = (op=op, valid=0)
+  issue[2] = q.issue[1]
+  const d = dp<C>(
+    clock,
+    reset,
+    flush,
+    issue,
+    ops,
+    loads,
+    head=0,
+    fire=allocate*3,
+    earlyInt=(slots=1 << C.opBits, tags=1 | (2 << C.tagBits), valid=early),
+    loadTags=ld,
+    ordered=(op=op, valid=0),
+    serial=idle,
+    storeAddr=sta,
+    storeData=stdReq,
+    vector=(slot=0, tag=0, valid=0),
+  )
+  block     = d.busy
+  grant     = d.granted#[0] | (d.granted#[2] << 1)
+  revoke    = d.revoke#[0] | (d.revoke#[2] << 1)
+  tentative = d.tentative#[0] | (d.tentative#[2] << 1)
+  reg sample:U13 = nil
+  reg words:U256 = nil
+  selected = sample#[0..+2]
+  killed   = sample#[2..+2]
+  actions  = sample#[4..+2]
+  busy     = sample#[6..+2]
+  memory   = sample#[8..+3]
+  waiting  = sample#[11..+2]
+  result   = words#[0..+64]
+  base     = words#[64..+64]
+  addr     = words#[128..+64]
+  data     = words#[192..+64]
+  const send = grant & (issue[0].valid | (issue[2].valid << 1))
+  sample = send
+    | (revoke << 2)
+    | (d.wb[0].valid << 4)
+    | (d.resolutions[0].valid << 5)
+    | (d.busy#[1..+2] << 6)
+    | (d.loadCancel#[0] << 8)
+    | (d.addrCancel#[0] << 9)
+    | (d.dataCancel#[0] << 10)
+    | (d.pending#[1..+2] << 11)
+  words  = d.wb[0].value | (d.loadValues[0] << 64) | (d.storeValues[0].base << 128) | (d.storeValues[0].data << 192)
+}
+
+test specWake.split {
+  mut d = specWake
+  d.flush    = 0
+  d.allocate = 0
+  d.request  = 0
+  d.early    = 0
+  d.returns  = 0
+  d.stale    = 0
+  d.fault    = 0
+  d.reset    = true
+  step
+  d.reset    = false
+  d.allocate = 1
+  step
+  d.allocate = 0
+  d.early    = 3
+  step
+  assert(d.busy == 3 and d.selected == 0)
+  d.early   = 0
+  d.request = 1
+  step
+  assert(d.selected == 3 and d.waiting == 3 and d.busy == 0)
+  d.request = 0
+  d.returns = 1
+  step
+  assert(d.killed == 1 and d.actions == 2 and d.busy == 2)
+  assert(d.memory == 3 and d.data == 31)
+  d.returns = 0
+  d.early   = 2
+  step
+  assert(d.selected == 0)
+  d.early   = 0
+  d.request = 1
+  step
+  assert(d.selected == 1)
+  d.request = 0
+  d.returns = 2
+  step
+  assert(d.killed == 0 and d.actions == 1 and d.result == 63)
+  assert(d.memory == 0 and d.base == 32 and d.addr == 32)
+  d.returns = 0
+  step
+  assert(d.selected == 0 and d.busy == 0 and d.actions == 0)
+}
+
+test specWake.reject {
+  mut d = specWake
+  d.reset    = true
+  d.flush    = 0
+  d.allocate = 0
+  d.request  = 0
+  d.early    = 0
+  d.returns  = 0
+  d.fault    = 0
+  d.stale    = 0
+  step
+  d.reset    = false
+  d.allocate = 1
+  step
+  d.allocate = 0
+  d.early    = 3
+  step
+  d.early   = 0
+  d.request = 1
+  step
+  assert(d.selected == 3)
+  d.request = 0
+  d.returns = 3
+  d.fault   = 1
+  d.stale   = 2
+  step
+  assert(d.killed == 3 and d.actions == 0 and d.memory == 7 and d.busy == 3)
+  d.fault   = 0
+  d.stale   = 0
+  d.returns = 0
+  d.flush   = 1
+  step
+  d.flush = 0
+  step
+  assert(d.selected == 0 and d.busy == 0 and d.actions == 0)
+}
+
+test specWake.flush {
+  mut d = specWake
+  d.reset    = true
+  d.flush    = 0
+  d.allocate = 0
+  d.request  = 0
+  d.early    = 0
+  d.returns  = 0
+  d.fault    = 0
+  d.stale    = 0
+  step
+  d.reset    = false
+  d.allocate = 1
+  step
+  d.allocate = 0
+  d.early    = 3
+  step
+  d.early   = 0
+  d.request = 1
+  step
+  assert(d.selected == 3)
+  d.flush   = 1
+  d.request = 0
+  d.returns = 3
+  step
+  assert(d.actions == 0 and d.memory == 7 and d.busy == 3)
+  d.flush   = 0
+  d.returns = 0
+  step
+  assert(d.selected == 0 and d.busy == 0 and d.waiting == 0)
+}

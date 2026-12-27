@@ -203,3 +203,110 @@ test cached.tags {
   d.flush = 0
   assert(d.read == 0 and d.done == 0 and d.hit == 0)
 }
+
+pub mod probe(
+  clock:Clock,
+  reset:Reset,
+  flush:U1,
+  squash:U1,
+  valid:U2,
+  ready:U1,
+  pte:U64,
+  a:U64,
+  b:U64,
+  block:U1,
+) -> (addr:U64@[], fault:U12@[], hit:U1@[], miss:U2@[], pa:U64@[], pb:U64@[], read:U1@[]) {
+  const d = tlb<C=cfg.small, speculative=true>(
+    clock,
+    reset,
+    flush,
+    squash,
+    allow=1,
+    active=0,
+    addr=a,
+    cmd=0,
+    data=0,
+    bad=0,
+    ready=0,
+    probesIn=(valid=valid, va=a | (b << 64)),
+    memory=(data=pte, bad=0, ready=ready),
+    satp=0x8000000000080008,
+    hgatp=0,
+    mode=1,
+    guestMxr=0,
+    mxr=0,
+    sum=0,
+    hlvx=0,
+    table=(
+      addr=0x3fffffffffff,
+      cfg=if block != 0 {
+        0x18
+      } else {
+        0x1f
+      },
+    ),
+  )
+  read  = d.speculativeRequest.active
+  addr  = d.speculativeRequest.addr
+  pa    = d.translated.physical#[0..+64]
+  pb    = d.translated.physical#[64..+64]
+  miss  = d.translated.miss
+  fault = d.translated.cause
+  hit   = d.hit
+}
+
+test probe.refill {
+  mut d = probe
+  d.reset  = true
+  d.flush  = 0
+  d.squash = 0
+  d.a      = 0x40006300
+  d.b      = 0x7fffe110
+  d.block  = 0
+  d.valid  = 0
+  d.ready  = 0
+  d.pte    = 0x2000004b
+  step
+  d.reset = false
+  d.valid = 3
+  step
+  assert(d.miss == 3)
+  step
+  assert(d.read == 1 and d.addr == 0x80008008)
+  d.ready = 1
+  step
+  d.ready = 0
+  step
+  assert(d.miss == 0 and d.fault == 0 and d.read == 0)
+  assert(d.pa == 0x80006300 and d.pb == 0xbfffe110)
+  assert(d.hit == 1, "ordered port shares the same leaf")
+  d.block = 1
+  step
+  assert(d.fault == 325, "PMP applies independently to both TLB hits")
+  d.block = 0
+  d.b     = 0x8000000000
+  step
+  assert(d.fault == 832 and d.miss == 0, "noncanonical address cannot start a walk")
+  d.flush = 1
+  step
+  d.flush = 0
+  d.valid = 1
+  step
+  step
+  assert(d.read == 1)
+  d.squash = 1
+  d.ready  = 1
+  step
+  d.squash = 0
+  d.ready  = 0
+  step
+  assert(d.miss == 1 and d.hit == 0, "squashed response cannot refill")
+  step
+  assert(d.read == 1)
+  d.ready = 1
+  d.pte   = 0
+  step
+  d.ready = 0
+  step
+  assert(d.miss == 0 and d.fault == 13 and d.hit == 0)
+}

@@ -51,6 +51,8 @@ if [[ " $* " =~ " "(privilege|nestedvm|pages|softirq)" " && $# -ne 1 ]]; then
   exit 1
 fi
 options=()
+if [[ ${LOAD_WAKE:-1} == 0 ]]; then options+=(--no-load-wake); fi
+if [[ ${LOAD_TLB:-1} == 0 ]]; then options+=(--no-load-tlb); fi
 if [[ ${RAS:-1} == 0 ]]; then options+=(--no-ras); fi
 if [[ ${ABTB:-1} == 0 ]]; then options+=(--no-abtb); fi
 if [[ ${TAGE:-1} == 0 ]]; then options+=(--no-tage); fi
@@ -76,6 +78,7 @@ if [[ ! -f "$headers/difftest-state.h" ]]; then headers="$NOOP_HOME/build/genera
 failed=0
 for name in "$@"; do
   case "$name" in
+    specChain) cycles=8351 ;;
     floating) cycles=8429 ;;
     vfloat|vfmask) cycles=9600 ;;
     vfdivide) cycles=8402 ;;

@@ -2,6 +2,46 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Load cancellation and replay, December 26
+
+[Wakeup comparisons](wakeup.csv) use the same guest image and stock
+DiffTest stream in each pair. The cycle spans exclude boot and run from
+the first through the last guest retirement. Counts include only
+speculative integer execution attempts tied to a committed dispatch.
+FP and memory cancellations have separate event flags.
+
+Run with the instrumented stock emulator described below. Repeat with
+`LOAD_WAKE=0` to wait for scalar load writeback. For the privileged
+`pages` test use `LOAD_TLB=0` to disable speculative translation.
+
+```sh
+PIPELINE=1 EMU="$PROBE/emu" bash sim2/ipc/check.sh specChain copy dependent hot conflict counter replay128
+python3 -B sim2/ipc/wakeup.py "$ENABLED_RUN" "$DISABLED_RUN"
+```
+
+Each `*.wakeup.csv` records the consumer's PC, physical slot, issue lane
+and cycles for dispatch, the attempt at the execution input, successful
+execution and retirement. The monitor reports canceled attempts separately
+from EXEC. For example, [instruction 12](specChain.wakeup.csv) at
+`0x80000024` reached the branch pipe at 8284 and 8288 without a usable
+operand. It executed at 8299 and retired at 8301. An attempt with no
+matching committed dispatch is excluded. Blank execution fields in the
+[comparison](specChain.execute.csv) indicate that no unique execution was
+identified. Instruction 9 is the first paired integer execution difference,
+55 cycles after first decode in stock and 53 in Pyrope.
+
+On the translated [page test](spec-pages.csv), the scalar load following
+the vector store now waits for visibility after starting translation. An
+intermediate version canceled 14 redundant attempts during the older
+vector load. The final trace has none in that interval. The first
+divergence attributable to speculative translation occurs at event 86,
+where the gap changes from 71 to 64 cycles against 51 in stock. The
+cross-page scalar load at event 97 still passes through the ordered
+split-access pipeline. Its gap is 40 cycles against zero in stock.
+Across all 124 events, the final drift increases from 79 cycles with
+ordered translation to 99 cycles with speculation. The other three
+privileged programs have unchanged aggregate timing.
+
 ## Privileged and store timing, December 26
 
 The [pages](pages-timing.csv), [nestedvm](nestedvm-timing.csv),

@@ -88,12 +88,46 @@ def unique(events, row, pc, side, retire):
     return None, ""
 
 
+def wakeups(work, name, log, rows, port):
+    """Attribute speculative integer attempts to the matching committed dispatch only."""
+    signals = defaultdict(set)
+    for kind, tick, lane, slot in re.findall(rf"puts:(SPEC|CANCEL|EXEC) {name} (\d+) (\d+) (\d+)", log):
+        signals[int(tick), int(lane), int(slot)].add(kind)
+    attempts = defaultdict(list)
+    for (tick, lane, slot), events in sorted(signals.items()):
+        if "CANCEL" in events and ("SPEC" not in events or "EXEC" in events):
+            raise ValueError(f"{name} slot {slot} has inconsistent cancellation on cycle {tick}")
+        if "SPEC" in events:
+            if not events & {"CANCEL", "EXEC"}:
+                raise ValueError(f"{name} slot {slot} is missing its response on cycle {tick}")
+            attempts[slot].append((tick, lane, "CANCEL" in events))
+
+    dispatched, executing = port
+    with (work / f"{name}.wakeup.csv").open("w") as out:
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow(["instruction", "pc", "slot", "lane", "dispatch", "attempt", "canceled", "execute", "retire"])
+        for row in rows:
+            if not row["port_dispatch_tick"]:
+                continue
+            dispatch = int(row["port_dispatch_tick"])
+            retire = int(row["port_commit_tick"])
+            packets = dispatched[dispatch, int(row["pc"], 16)]
+            if len(packets) != 1 or not packets[0]:
+                continue
+            slot, = packets[0]
+            for tick, lane, canceled in attempts[slot]:
+                if dispatch < tick <= retire:
+                    execute = next((t for t, _ in executing[slot] if tick <= t <= retire), "")
+                    writer.writerow([row["instruction"], row["pc"], slot, lane, dispatch, tick, int(canceled), execute, retire])
+
+
 def analyze(work, name, log):
     image = (work / f"{name}.bin").read_bytes()
     rtl = rtl_events((work / f"{name}.log").read_text(), image)
     port = port_events(log, name)
     with (work / f"{name}.pipeline.csv").open() as src:
         rows = list(csv.DictReader(src))
+    wakeups(work, name, log, rows, port)
     origin = [int(rows[0][side + "_decode_tick"]) for side in ("xs", "port")]
     first = ["-", "-"]
     matched = 0

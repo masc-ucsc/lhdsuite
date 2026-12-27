@@ -225,7 +225,53 @@ CASES.update(MergeStore=store_merge, MergeGrant=store_merge)
 
 
 
+def load_cancel(name, rtl):
+    """Check scalar S3, integer mask and FP bypass cancellation at their RTL boundaries."""
+    import re
+
+    if name == "LoadUnitS3Cancel":
+        src = (rtl / "LoadUnitS3.sv").read_text()
+        ref = re.search(r"wire\s+_cancel_T\s*=[^;]+;", src)[0]
+        ref += "\n" + re.search(r"assign io_cancel\s*=[^;]+;", src)[0].replace("io_cancel", "result")
+        fields = dict(io_pipeIn_valid=1, io_pipeIn_bits_unalignHead=1, io_unalignTailValid=1,
+                      io_pipeIn_bits_accessType_instrType=2, shouldWakeup=1)
+        body = """  result=wake.reject(valid=io_pipeIn_valid,head=io_pipeIn_bits_unalignHead,
+    tail=io_unalignTailValid,scalar=io_pipeIn_bits_accessType_instrType#[0],wake=shouldWakeup)"""
+    elif name == "BusyTableCancel":
+        src = (rtl / "BusyTable.sv").read_text()
+        ref = re.search(r"wire\s+ldCancelMask_ld2Cancel_1\s*=[^;]+;", src)[0]
+        ref += "\nassign result=ldCancelMask_ld2Cancel_1;"
+        fields = {f"io_ldCancel_{i}_ld2Cancel": 1 for i in range(3)}
+        fields.update({f"loadDependency_1_{i}": 2 for i in range(3)})
+        body = """  result=wake.cancel<3>(first=0,ld1=0,
+    second=loadDependency_1_0#[1] | (loadDependency_1_1#[1] << 1) | (loadDependency_1_2#[1] << 2),
+    ld2=io_ldCancel_0_ld2Cancel | (io_ldCancel_1_ld2Cancel << 1) | (io_ldCancel_2_ld2Cancel << 2))"""
+    else:
+        src = (rtl / "IssuePipeFaluFmul.sv").read_text()
+        stage = "ex0" if name.endswith("0") else "ex1"
+        prefix = stage + "Deq_bits_"
+        idx = prefix + "bypassSource_2_idx"
+        fields = {f"in_ldCancel_{i}_ld2Cancel": 1 for i in range(3)}
+        fields.update({stage + "Deq_valid": 1, prefix + "fmaSrc3LoadM4": 1, prefix + "fmaSrc3Wait": 2, idx: 4})
+        ref = re.search(r"assign " + stage + r"LoadM4Cancel\s*=[^;]+;", src)[0].replace(stage + "LoadM4Cancel", "result")
+        if stage == "ex1":
+            ref = re.search(r"wire\s+_ex1LoadM4_T\s*=[^;]+;", src)[0] + "\n" + ref
+        body = f"""  mut deps:U3=0
+  for i in 0..<3 {{
+    deps#[i]=U1({idx} == 4+i)
+  }}
+  const use={stage}Deq_valid & {prefix}fmaSrc3LoadM4 & U1({prefix}fmaSrc3Wait == {1 if stage == 'ex0' else 2})
+  result=use & wake.cancel<3>(first=0,ld1=0,second=deps,
+    ld2=in_ldCancel_0_ld2Cancel | (in_ldCancel_1_ld2Cancel << 1) | (in_ldCancel_2_ld2Cancel << 2))"""
+    return fields, 1, 0, ref, body
+
+
+CASES.update({k: load_cancel for k in ("LoadUnitS3Cancel", "BusyTableCancel", "FmaCancel0", "FmaCancel1")})
+
+
 def run(args, name):
+    if CASES[name] is load_cancel:
+        return mmu_lec.run(args, name, CASES, {"wake": "backend/pyrope2/LoadWake"}, cut=True)
     if CASES[name] is store_merge:
         return mmu_lec.run(args, name, CASES, {"line": "cache/pyrope2/Line"}, cut=True)
     if CASES[name] is scale:

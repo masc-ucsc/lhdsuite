@@ -161,6 +161,10 @@ def port_events(events):
         for bit, label in enumerate(('wbEnqueue', 'wbRelease', 'wbAck', 'wbBlock'), 128):
             if flags >> bit & 1:
                 yield cycle, label
+        for bit, label in enumerate(('predicted', 'canceled', 'rejected', 'baseCancel', 'addrCancel',
+                                     'dataCancel', 'fpPredicted', 'fpCanceled', 'tlbRetry'), 144):
+            if flags >> bit & 1:
+                yield cycle, label
         if flags >> 143 & 1:
             yield cycle, 'provisional'
         if flags >> 128 & 1:

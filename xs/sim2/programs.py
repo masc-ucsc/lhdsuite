@@ -44,7 +44,7 @@ test Boot.{name}{'Training' if training else 'Long' if long else ''} {{
   mut count:U32=0
   mut lineAllocations:U16=0
   mut peak:U16=0
-  mut seen:U8=0
+  mut seen:U16=0
   mut retries:U16=0
   tick 10240 {
     d.run=U1(!finished)
@@ -73,6 +73,15 @@ test Boot.{name}{'Training' if training else 'Long' if long else ''} {{
     }
   }
   assert(finished and count!=0)''')
+    if name in ('specChain', 'machineSpec') and ooo:
+        print('  puts("Wakeup events {seen}")')
+    if ooo and name == 'specChain':
+        if profile == 'oooNoWake':
+            print('  assert((seen & 0x7f80)==0,"no early consumer when disabled")')
+        else:
+            print('  assert((seen & 0x7f80)==0x7f80,"integer, branch, FP and LSQ wake/cancel paths")')
+    if ooo and name == 'machineSpec':
+        print('  assert(seen#[15]!=0,"speculative TLB miss and replay")')
     if name == 'replay' and ooo:
         print('  puts("LSQ events {seen} retries {retries}")')
         if training:
@@ -108,6 +117,7 @@ if __name__ == '__main__':
     config = {
         'ooo': 'cfg.standard',
         'oooWait': 'cfg.params(storeSets=false)',
+        'oooNoWake': 'cfg.params(specWake=false)',
         'oooSmall': 'cfg.small',
         'ooo256': ('cfg.params(vlen=256,loadSpeculation=false,storeSets=false,decodeWidth=4,renameWidth=4,commitWidth=4,rabWidth=4,'
                    'alus=4,branches=2,muls=1,intPregs=80,robSize=40,branchEntries=6,issueEntries=8)'),
@@ -117,15 +127,19 @@ if __name__ == '__main__':
         'base': 'cfg.params(hasH=false,fLen=0,hasB=false,hasZbc=false,hasZbkb=false,hasZbkx=false,hasZicond=false,hasZimop=false,hasM=false,hasVPU=false,hasC=false,hasA=false)',
     }[profile]
     ooo = profile.startswith('ooo')
+    events = ('lsq.forwarded', 'lsq.speculative', 'lsq.violation', 'lsq.replay', 'vectorFull', 'vectorPartial',
+              'storeAccepted & (cpu.combined ^ 1)', 'lsq.predicted', 'lsq.canceled', 'lsq.rejected', 'lsq.baseCancel',
+              'lsq.addrCancel', 'lsq.dataCancel', 'lsq.fpPredicted', 'lsq.fpCanceled', 'lsq.tlbRetry')
+    event_mask = ' | '.join(f'((cpu.{signal}) << {bit})' for bit, signal in enumerate(events))
     module = 'WideSystem' if ooo else 'XSSystem'
     print('const cfg=import("../common/pyrope2/XSConfig")')
     print(f'const system=import("../core/pyrope2/{module}.{module}")')
     print('''
 pub mod Boot(clock:Clock,reset:Reset,run:U1,load:U1,slot:U9,word:U64,fetchEnable:U1,dataEnable:U1,injectFault:FAULTWIDTH)
- -> (events:U8@[],present:U1@[],retired:U16@[],pc:U64@[],trap:U1@[],cause:U64@[],tval:U64@[],vstart:U17@[],request:U1@[],store:U1@[],readback:U64@[]) {
+ -> (events:U16@[],present:U1@[],retired:U16@[],pc:U64@[],trap:U1@[],cause:U64@[],tval:U64@[],vstart:U17@[],request:U1@[],store:U1@[],readback:U64@[]) {
   const profile=CONFIG
   const cpu=system<C=profile>(clock,reset,run,load,slot,word,fetchEnable,dataEnable,injectFaultPROBE)
-  reg sampled:U8:[reset_pin=reset]=0
+  reg sampled:U16:[reset_pin=reset]=0
   events=sampled
   sampled=EVENTS
   present=PRESENT
@@ -144,13 +158,15 @@ pub mod Boot(clock:Clock,reset:Reset,run:U1,load:U1,slot:U9,word:U64,fetchEnable
   readback=cpu.readback
 }'''.replace('CONFIG', config).replace('FAULTWIDTH', 'U16' if ooo else 'U1')
        .replace('PROBE', ',probe=0,probeKey=0' if ooo else '')
-       .replace('EVENTS', '((cpu.storeAccepted & (cpu.combined ^ 1))<<6)|(cpu.vectorPartial<<5)|(cpu.vectorFull<<4)|(cpu.lsq.replay<<3)|(cpu.lsq.violation<<2)|(cpu.lsq.speculative<<1)|cpu.lsq.forwarded' if ooo else '0')
+       .replace('EVENTS', event_mask if ooo else '0')
        .replace('PRESENT', 'U1(cpu.occupancy!=0)' if ooo else '1')
        .replace('RETIRED', 'cpu.retired' if ooo else 'cpu.commit'))
     images = sorted(ROOT.glob('*.hex'))
     if profile not in ('base', 'oooBase', 'oooWait'):
         images.extend(source(name) for name in (*FORWARD, *BRANCH, *REGULAR))
     for path in images:
+        if profile == 'oooNoWake' and path.stem not in ('specChain', 'machineSpec', 'copy', 'fpports'):
+            continue
         if (path.stem == 'machineBase') != (profile in ('base', 'oooBase')):
             continue
         vlen = 256 if profile in ('wide', 'ooo256') else 128

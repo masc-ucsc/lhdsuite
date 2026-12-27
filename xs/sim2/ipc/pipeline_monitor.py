@@ -38,10 +38,7 @@ def match_boot(root, reference, names):
     print(f"Starting the empty physical ROB at firmware slot {slot}")
 
 
-def instrument(directory, reference=None, predictor=False, rom=None):
-    root = Path(directory) / 'xs'
-    bundle = 'trace:U2068@[], '
-
+def inserter(root):
     def edit(path, anchor, before):
         path = root / (path + '.prp')
         text = path.read_text()
@@ -53,6 +50,14 @@ def instrument(directory, reference=None, predictor=False, rom=None):
         offset = matches[0].start()
         path.write_text(text[:offset] + before + text[offset:])
 
+    return edit
+
+
+def instrument(directory, reference=None, predictor=False, rom=None):
+    root = Path(directory) / 'xs'
+    bundle = 'trace:U2086@[], '
+
+    edit = inserter(root)
     backend = 'backend/pyrope2/IntBackend'
     core = 'core/pyrope2/WideCore'
     system = 'core/pyrope2/WideSystem'
@@ -60,14 +65,14 @@ def instrument(directory, reference=None, predictor=False, rom=None):
     dp = 'backend/pyrope2/IntDatapath'
     edit(dp, '  wb:[C.exus]u.Result<C>@[]', '  executing:U108@[],\n')
     edit(dp, '  mut capture:', '  cassert(C.exus == 9)\n  executing = 0\n')
-    edit(dp, '    const op    = pipeOps[i]', '''    executing#[12*i..+12] = (pipeOps[i].slot << 1) | valid
+    edit(dp, '    const a = ra.value', '''    executing#[12*i..+12] = (pipeOps[i].slot << 1) | valid
 ''')
     for path in (backend, core):
         edit(path, 'sample:[', bundle)
     edit(system, 'stages:U8@[]', bundle)
     edit(monitor, 'cause:U64@[]', bundle)
     edit(backend, '  fire       = issue', '''  cassert(C.renameWidth == 8 and C.decodeWidth == 8 and C.opSlots == 1280)
-  mut lanes:U2068 = ring.head << 1944
+  mut lanes:U2086 = ring.head << 1944
   for j in 0..<8 {
     if take#[j] != 0 and rat.accept != 0 {
       lanes |= ((batch[j].pc << 1) | 1) << (81*j)
@@ -79,11 +84,13 @@ def instrument(directory, reference=None, predictor=False, rom=None):
       lanes |= ((U1(u.move(inst=dispatch[j].inst)) << 80) | (dispatch[j].slot << 65) | (dispatch[j].inst.pc << 1) | 1) << (81*(16+j))
     }
   }
-  trace = lanes | (dp.executing << 1960)
+  reg predicted:U9 = nil
+  trace = lanes | (dp.executing << 1960) | (dp.revoke << 2068) | (predicted << 2077)
+  predicted = dp.tentative
 ''')
     edit(core, '  sample     = back.sample', '  trace = back.trace\n')
     edit(system, '  stages      = cpu.stages', '  trace = cpu.trace\n')
-    edit(monitor, '  reg n:U7', '''  reg sampled:U2068 = nil
+    edit(monitor, '  reg n:U7', '''  reg sampled:U2086 = nil
   trace = sampled
   sampled = core.trace
 ''')
@@ -113,7 +120,12 @@ def instrument(directory, reference=None, predictor=False, rom=None):
         const ex = d.trace#[(1960+j*12)..+12]
         if ex#[0] != 0 {
           const tag = ex#[1..+11]
-          puts("EXEC NAME {clock} {j} {tag}")
+          if d.trace#[2077+j] != 0 { puts("SPEC NAME {clock} {j} {tag}") }
+          if d.trace#[2068+j] != 0 {
+            puts("CANCEL NAME {clock} {j} {tag}")
+          } else {
+            puts("EXEC NAME {clock} {j} {tag}")
+          }
         }
       }
       if d.count != 0 {

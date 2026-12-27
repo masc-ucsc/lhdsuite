@@ -170,3 +170,105 @@ test Collision.promote {
   }
   assert(d.ready == 1, "return to FEX0")
 }
+
+const lane = import("../backend/pyrope2/FpLane")
+
+// Exercise IS1 and EX0 recovery on a single FEX. A canceled FMA must
+// not reserve its output port, even if the return arbiter is stalled.
+pub mod fpRetry(
+  clock:Clock,
+  reset:Reset,
+  accept:U1,
+  fire:U1,
+  addend:U1,
+  failed:U2,
+  ready:U1,
+  announce:U1,
+) -> (cancel:U1@[], count:U3@[], early:U1@[], issue:U1@[], value:U64@[], write:U1@[]) {
+  mut jobs:[2]lane.Packet<cfg.small> = nil
+  mut values:[3]U64                  = nil
+  for i in 0..<2 {
+    jobs[i] = (op=(a=1, b=2, c=3, d=4, dst=0, inst=0x1a208243, slot=1, ticket=0), valid=fire & U1(i == 0))
+  }
+  for i in 0..<3 {
+    values[i] = 0x3ff0000000000000
+  }
+  const block = if ready != 0 or announce != 0 { 0 } elif addend != 0 { 8 } else { 2 }
+  const d     = lane.FpLane<C=cfg.small>(
+    clock,
+    reset,
+    flush=0,
+    enq=jobs,
+    accept,
+    values,
+    busy=block,
+    late=block,
+    enabled=1,
+    head=0,
+    frm=0,
+    sampled=0,
+    retired=0,
+    forecast=(m2=announce & (addend ^ 1), tags2=1, m4=addend & announce, tags4=3, failed=failed),
+  )
+  reg trace:U4 = nil
+  issue  = trace#[0]
+  early  = trace#[1]
+  cancel = trace#[2]
+  write  = trace#[3]
+  reg data:U64 = nil
+  value = data
+  count = d.used
+  data  = d.result.data
+  trace = d.launched | (d.predicted << 1) | (d.revoked << 2) | (d.result.valid << 3)
+}
+
+test fpRetry.cancel {
+  mut d = fpRetry
+  d.fire     = 0
+  d.ready    = 0
+  d.accept   = 1
+  d.announce = 0
+  d.failed   = 0
+  d.addend   = 0
+  d.reset    = true
+  step
+  d.reset = false
+  for i in 0..<4 {
+    d.addend = i#[0]
+    d.fire   = 1
+    step
+    d.fire     = 0
+    d.announce = 1
+    step
+    assert(d.issue == 1 and d.early == 1)
+    d.announce = 0
+    d.accept   = i#[1] ^ 1
+    if i#[0] != 0 {
+      step
+      assert(d.cancel == 0)
+    }
+    d.failed = 1
+    step
+    assert(d.cancel == 1 and d.count == 1)
+    d.failed = 0
+    d.accept = 1
+    for k in 0..<6 {
+      step
+      assert(d.write == 0 and d.issue == 0)
+    }
+    d.announce = 1
+    step
+    assert(d.issue == 1)
+    d.announce = 0
+    d.failed   = 2
+    step
+    assert(d.cancel == 0)
+    step
+    assert(d.cancel == 0)
+    d.failed = 0
+    step
+    step
+    step
+    assert(d.write == 1 and d.value == 0x4000000000000000 and d.count == 0)
+  }
+}

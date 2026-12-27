@@ -18,7 +18,7 @@ DEFAULT = ['dependent', 'hot', 'conflict', 'throughput', 'divide', 'integer', 'r
 def source(name):
     if name in ('privilege', 'nestedvm', 'pages', 'softirq'):
         return IMAGES / 'exceptions' / f'{name}.hex'
-    if name not in DEFAULT + TIMING + ['drain', 'vfixed', 'vscale', 'floating', 'fpissue', 'bits', 'vfloat', 'vfmask', 'vfdivide']:
+    if name not in DEFAULT + TIMING + ['specChain', 'drain', 'vfixed', 'vscale', 'floating', 'fpissue', 'bits', 'vfloat', 'vfmask', 'vfdivide']:
         raise ValueError(f'Unsupported IPC program {name}')
     return next(p for p in [IMAGES / f'{name}.hex', IMAGES / 'ipc' / f'{name}.hex'] if p.is_file())
 
@@ -95,6 +95,8 @@ test Monitor.{name} {{
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--no-load-wake', action='store_true', help='wait for scalar load writeback')
+    p.add_argument("--no-load-tlb", action="store_true", help="serialize protected and translated loads")
     p.add_argument('--no-ras', action='store_true', help='disable both Pyrope return predictors')
     p.add_argument('--no-abtb', action='store_true', help='use the micro BTB alone at S1')
     p.add_argument('--no-tage', action='store_true', help='use main BTB base direction counters')
@@ -113,6 +115,10 @@ def main():
     with monitor.open('w') as out:
         driver = Path(__file__).with_name('Monitor.prp').read_text()
         disabled = [name + '=false' for name in ('ras', 'abtb', 'tage') if getattr(args, 'no_' + name)]
+        if args.no_load_wake:
+            disabled.append('specWake=false')
+        if args.no_load_tlb:
+            disabled.append('specTlb=false')
         if disabled:
             if driver.count('cfg.standard') != 1:
                 raise ValueError('Unexpected Monitor system instantiation')
