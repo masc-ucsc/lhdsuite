@@ -24,6 +24,7 @@ pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
   fault:U1,
   forceWrite:U1=0,
   fragment:line.Fragment,
+  tailLine:line.Query=line.idle,
   lookup:[C.loads]U61,
   mem:lsu.Request,
   reads:[C.loads]line.Read,
@@ -38,6 +39,7 @@ pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
   victim:Unsigned(bits=std.clog2(C.storeBuffer))@[],
   outstanding:Unsigned(bits=C.storeBuffer)@[],
   empty:U1@[],
+  tailBusy:U1@[],
   forwarded:U1@[],
   merged:U1@[],
   request:[C.loads]line.Read@[],
@@ -104,6 +106,7 @@ pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
   reg high:line.Key                = nil
   reg suffix:U64                   = nil
   reg keep:U8                      = nil
+  tailBusy = pending
   const extra = pending != 0
   const key   = if extra { high } else { mem.address#[6..+58] }
   // Sbuffer selects replacement on pressure, a coherence timeout or a
@@ -220,11 +223,16 @@ pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
     const previousWord = line.overlay(prior=miss.words[j], value=prior, lanes=drainingMask)
     saved = line.overlay(prior=previousWord, value=bits, lanes)
   }
-  const count   = 1 << mem.size
-  const crosses = fragment.valid == 0 and mem.address#[0..+6] + count > 64
-  const bad     = !extra and (fault != 0 or (mem.address - C.resetVector)#[0..+64] + (if fragment.valid != 0 { 1 } else { count }) > words*8)
-  const room    = hit or live#[tail] == 0
-  const take    = (extra or valid != 0) and run != 0 and enable != 0 and (room or bad)
+  const count       = 1 << mem.size
+  const crosses     = fragment.valid == 0 and mem.address#[0..+6] + count > 64
+  const successor   = if tailLine.valid != 0 { tailLine.key } else { (key + 1)#[0..+58] }
+  const length      = if fragment.valid != 0 { 1 } else { count }
+  const low         = if crosses { 64 - mem.address#[0..+6] } else { length }
+  const invalidHead = (mem.address - C.resetVector)#[0..+64] + low > words*8
+  const invalidTail = crosses and ((successor << 6) - C.resetVector)#[0..+64] + (length - low) > words*8
+  const bad         = !extra and (fault != 0 or invalidHead or invalidTail)
+  const room        = hit or live#[tail] == 0
+  const take        = (extra or valid != 0) and run != 0 and enable != 0 and (room or bad)
   accept   = (bad=U1(bad), ready=U1(take and !extra), data=0)
   merged   = U1(take and !bad and hit)
   allocate = U1(take and !bad and !hit) << pos
@@ -237,7 +245,7 @@ pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
     pending = U1(!extra and crosses)
     if !extra and crosses {
       const bytes = (64 - mem.address#[0..+6])#[0..+7]
-      high   = (key + 1)#[0..+58]
+      high   = successor
       suffix = mem.data >> (bytes << 3)
       keep   = (enabled >> bytes)#[0..+8]
     }

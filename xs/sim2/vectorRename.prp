@@ -1,0 +1,241 @@
+const vr  = import("../backend/pyrope2/VecRename")
+const cfg = import("../common/pyrope2/XSConfig")
+
+pub mod vectorRename(
+  clock:Clock,
+  reset:Reset,
+  first:U32,
+  second:U32,
+  owner:U4,
+  cut:U1,
+  retire:U1,
+  flush:U1,
+  slot:U4,
+) -> (a:U6@[], dst:U6@[], issue:U2@[], old:U6@[], space:U1@[], stall:U1@[], v1:U6@[], v2:U6@[]) {
+  comptime const c = cfg.small
+  const q = vr.VecRename<C=c>(
+    clock,
+    reset,
+    cut=(head=0, slot=3, valid=cut),
+    kind=0,
+    start=0,
+    owner,
+    retire,
+    flush,
+    vectors=(slots=((slot + 1)#[0..+4] << c.opBits) | slot, valid=(U1(second != 0) << 1) | U1(first != 0), xs=(second << 32) | first),
+  )
+  stall = q.stall
+  space = q.space
+  issue = (q.lanes[1].valid << 1) | q.lanes[0].valid
+  a     = q.lanes[0].tags.a
+  old   = q.lanes[0].tags.prior
+  dst   = q.lanes[0].tags.dst
+  v1    = q.arch[1]
+  v2    = q.arch[2]
+}
+
+test vectorRename.recover {
+  mut d = vectorRename
+  d.cut = 0
+  tick 10 {
+    d.reset  = clock == 0
+    d.first  = if clock == 1 or clock == 5 { 0x021080d7 } else { 0 }
+    d.second = if clock == 1 { 0x02108157 } else { 0 }
+    d.slot   = 3
+    d.owner  = 3
+    d.retire = U1(clock == 4 or clock == 8)
+    d.flush  = U1(clock == 4)
+    step
+    if clock == 1 {
+      assert(d.stall == 1 and d.v1 == 1)
+    } elif clock == 2 {
+      assert(d.issue == 1 and d.a == 1 and d.dst == 32 and d.stall == 1)
+    } elif clock == 3 {
+      assert(d.issue == 1)
+      assert(d.a == 32)
+      assert(d.dst == 33)
+      assert(d.stall == 0)
+    } elif clock == 4 {
+      assert(d.issue == 0 and d.v1 == 32 and d.v2 == 2)
+    } elif clock == 6 {
+      assert(d.issue == 1 and d.a == 32 and d.old == 32 and d.dst == 33)
+    } elif clock == 9 {
+      assert(d.v1 == 33 and d.v2 == 2)
+    }
+  }
+}
+
+test vectorRename.recycle {
+  mut d = vectorRename
+  d.cut = 0
+  tick 82 {
+    d.reset  = clock == 0
+    d.first  = if clock%4 == 1 { 0x021080d7 } else { 0 }
+    d.second = 0
+    d.slot   = 3
+    d.owner  = 3
+    d.retire = U1(clock%4 == 0 and clock != 0)
+    d.flush  = 0
+    step
+    if clock%4 == 2 {
+      assert(d.issue == 1 and d.a == d.v1 and d.old == d.a and d.dst != d.a)
+    }
+    if clock == 68 {
+      assert(d.v1 == 1)
+    }
+  }
+}
+
+test vectorRename.redirect {
+  mut d = vectorRename
+  tick 7 {
+    d.reset  = clock == 0
+    d.first  = if clock == 1 { 0x021080d7 } else { 0 }
+    d.second = if clock == 1 { 0x02210157 } else { 0 }
+    d.slot   = 3
+    d.owner  = 3
+    d.cut    = U1(clock >= 2)
+    d.retire = U1(clock == 4)
+    d.flush  = U1(clock == 5)
+    step
+    if clock == 2 {
+      assert(d.issue == 1 and d.dst == 32)
+    }
+    if clock >= 4 {
+      assert(d.issue == 0 and d.v1 == 32 and d.v2 == 2)
+    }
+  }
+}
+
+test vectorRename.parallel {
+  mut d = vectorRename
+  tick 5 {
+    d.reset  = clock == 0
+    d.first  = if clock == 1 { 0x021080d7 } else { 0 }
+    d.second = if clock == 1 { 0x02210157 } else { 0 }
+    d.slot   = 3
+    d.owner  = 3
+    d.cut    = 0
+    d.retire = 0
+    d.flush  = 0
+    step
+    if clock == 2 {
+      assert(d.issue == 3)
+    }
+    if clock == 3 {
+      assert(d.issue == 0 and d.stall == 0 and d.v1 == 1 and d.v2 == 2)
+    }
+  }
+}
+
+const vector = import("../backend/pyrope2/Vector.Vector")
+
+// Generate two-lane groups with a deliberately small set of source and
+// destination names. Use the same ops in a serial architectural reference.
+comb instruction(bits:U16) -> (x:U32) {
+  const vd   = bits#[0..+3]
+  const vs   = bits#[3..+3]
+  const vt   = bits#[6..+3]
+  const vm   = bits#[9] | U1(vd == 0)
+  const ctrl = match bits#[10..+3] {
+    == 0 { 0 }
+    == 1 { 3 }
+    == 2 { 11 << 3 }
+    == 3 { (23 << 3) | 3 }
+    == 4 { (24 << 3) | 3 }
+    == 5 { (4 << 3) | 1 }
+    == 6 { (24 << 3) | 1 }
+    else { (20 << 3) | 2 }
+  }
+  const fn   = ctrl >> 3
+  const src  = if fn == 20 or (vm != 0 and fn == 23) { 0 } else { vs }
+  const rhs  = if fn == 20 { 17 } elif ctrl#[0..+3] == 3 { bits#[11..+5] } else { vt }
+  x = (fn << 26) | (vm << 25) | (src << 20) | (rhs << 15) | (ctrl#[0..+3] << 12) | (vd << 7) | 0x57
+}
+
+pub mod vectorPair(clock:Clock, reset:Reset, phase:U5, seed:U32, keep:U3) -> (mismatch:U1@[]) {
+  comptime const C = cfg.small
+  reg pending:[6]U32 = nil
+  const first             = instruction(bits=seed#[0..+16])
+  const second            = instruction(bits=seed#[16..+16])
+  const send              = phase < 3
+  const commit            = phase >= 9 and phase < 15 and phase < 9 + keep
+  const scan              = phase >= 16 and phase < 24
+  const slot              = (phase - 9)#[0..+3]
+  const start             = phase == 31
+  const x                 = if start { 0xc1027057 } elif scan { 0x02006027 | (phase#[0..+3] << 7) } else { pending[slot%6] }
+  const active            = U1(commit or scan or start)
+  const batch:vr.Batch<C> = (
+    slots=(((phase#[0..+2] << 1) | 1) << C.opBits) | (phase#[0..+2] << 1),
+    valid=if send { 3 } else { 0 },
+    xs=(second.x << 32) | first.x,
+  )
+  const spec              = vector<C=C, buffered=true>(
+    clock,
+    reset,
+    x,
+    active,
+    owner=slot,
+    vectors=batch,
+    flush=U1(phase == 15),
+    a=0,
+    b=0,
+    faultByte=0,
+    fpEnabled=1,
+    memData=0,
+    memFault=0,
+    memReady=0,
+    setStart=0,
+    startValue=0,
+  )
+  const serial            = vector<C=C, buffered=true>(
+    clock,
+    reset,
+    x,
+    active,
+    a=0,
+    b=0,
+    faultByte=0,
+    fpEnabled=1,
+    memData=0,
+    memFault=0,
+    memReady=0,
+    setStart=0,
+    startValue=0,
+  )
+  reg failed:U1 = nil
+  mismatch = failed
+  failed   = U1(
+    (
+      send and spec.space == 0
+    ) or (
+        (commit or start) and (spec.done == 0 or serial.done == 0 or spec.flags != serial.flags)
+      ) or (scan and (spec.fragment.valid == 0 or serial.fragment.valid == 0 or spec.fragment.bits != serial.fragment.bits))
+  )
+  if send {
+    pending[(phase*2)%6]     = first.x
+    pending[(phase*2 + 1)%6] = second.x
+  }
+}
+
+test vectorPair.differential {
+  mut d         = vectorPair
+  mut state:U32 = 0x73ab9102
+  mut keep:U3   = 0
+  tick 6146 {
+    d.reset = clock == 0
+    d.phase = if clock < 2 { 31 } else { (clock - 2)%24 }
+    if d.phase == 0 {
+      keep = state#[0..+3]
+    }
+    d.keep = keep
+    d.seed = state
+    state  ^= (state << 13)#[0..+32]
+    state  ^= state >> 17
+    state  ^= (state << 5)#[0..+32]
+    step
+    if clock > 0 {
+      assert(d.mismatch == 0)
+    }
+  }
+}

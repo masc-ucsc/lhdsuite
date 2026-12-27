@@ -1,3 +1,5 @@
+const vr       = import("VecRename")
+const u        = import("IntUop")
 const vfp      = import("VectorFloat")
 const setUnit  = import("VSetFuncUnit.VSetFuncUnit")
 const reduce   = import("VectorReduce.VectorReduce")
@@ -27,18 +29,22 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   b:U64,
   breakpoint:U1=0,
   clock:Clock,
+  cut:u.Cut<C>=(head=0, slot=0, valid=0),
   faultByte:U4,
+  flush:U1=0,
   fpEnabled:U1=0,
   frm:U3=0,
   mapped:U1=0,
   memData:U128,
   memFault:U1,
   memReady:U1,
+  owner:u.Index<C>=0,
   previewRow:U5=0,
   reset:Reset,
   scalar:U64=0,
   setStart:U1,
   startValue:U64,
+  vectors:vr.Batch<C>=(slots=0, valid=0, xs=0),
   vxrm:U2=0,
   x:U32,
 ) -> (
@@ -57,6 +63,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   setupKind:U9@[],
   setupLength:Unsigned(bits=C.vlBits)@[],
   size:U2@[],
+  space:U1@[],
   store:U1@[],
   value:U64@[],
   vl:Unsigned(bits=C.vlBits)@[],
@@ -64,12 +71,102 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   vtype:U9@[],
   write:U1@[],
 ) {
-  reg regs:[32]Unsigned(bits=C.vlen):[reset_pin=reset] = 0
-  reg length:Unsigned(bits=C.vlBits):[reset_pin=reset] = 0
-  reg kind:U9:[reset_pin=reset]                        = 256
-  reg index:Unsigned(bits=C.vlBits):[reset_pin=reset]  = 0
-  reg reducing:U1:[reset_pin=reset]                    = 0
-  reg accum:U64                                        = nil
+  comptime const rename = buffered and C.hasVPU
+  comptime const phys   = if rename { C.vfPregs } else { 32 }
+  reg regs:[phys]Unsigned(bits=C.vlen):[reset_pin=reset] = 0
+  reg length:Unsigned(bits=C.vlBits):[reset_pin=reset]   = 0
+  reg kind:U9:[reset_pin=reset]                          = 256
+  reg index:Unsigned(bits=C.vlBits):[reset_pin=reset]    = 0
+  reg reducing:U1:[reset_pin=reset]                      = 0
+  reg accum:U64                                          = nil
+  mut arch:[32]vr.Tag<C>                        = nil
+  mut handled:U1                                = 0
+  mut stall:U1                                  = 0
+  mut results:[C.vecLanes]Unsigned(bits=C.vlen) = nil
+  reg exceptions:[phys]U5 = nil
+  mut writeFlags:[C.vecLanes]U5           = nil
+  mut retiringFlags:U5                    = 0
+  mut writeTags:[C.vecLanes]vr.Tag<C>     = nil
+  mut writeMask:Unsigned(bits=C.vecLanes) = 0
+  wire retire:U1 = nil
+  space = 1
+  if rename {
+    const q = vr.VecRename<C>(clock, reset, vectors, owner, cut, flush, retire, kind, start=U1(index != 0))
+    arch          = q.arch
+    handled       = q.handled
+    stall         = q.stall
+    space         = q.space
+    retiringFlags = exceptions[q.tag%phys]
+    for i in 0..<C.vecLanes {
+      const lane          = q.lanes[i]
+      const t             = lane.tags
+      const inst          = lane.x
+      const f             = inst#[26..+6]
+      const width         = kind#[3..+2]
+      const m             = regs[t.mask%phys]
+      const lhs           = regs[t.a%phys]
+      const rhs           = moves<C>(
+        a=lhs,
+        b=regs[t.b%phys],
+        broadcast=U1(inst#[12..+3] == 3),
+        scalar=inst#sext[15..+5]#[0..+64],
+        index=0,
+        mask=m,
+        sew=width,
+        vm=inst#[25],
+      )
+      const packedData    = alu.vector<V=C.vlen>(a=lhs, b=rhs.operand, size=width, fn=f)
+      const fpLane        = inst#[12..+3] == 1
+      const isMask        = f >= 24 and f <= 31
+      const fpData        = vfp.vector<V=C.vlen>(
+        a=lhs,
+        b=regs[t.b%phys],
+        broadcast=0,
+        scalar=0,
+        fn=f,
+        index=0,
+        length,
+        sew=width,
+        mask=m,
+        vm=inst#[25],
+      )
+      const predicateData = compare<C>(
+        a=lhs,
+        b=rhs.operand,
+        scalar=0,
+        broadcast=0,
+        floating=U1(fpLane),
+        fn=f#[0..+3],
+        index=0,
+        length,
+        mask=m,
+        prior=regs[t.prior%phys],
+        sew=width,
+        vm=inst#[25],
+        vma=kind#[7],
+      )
+      const merged        = indices<C>(
+        vid=U1(f == 20),
+        computed=if fpLane { fpData.data } elif f == 23 { rhs.result } else { packedData.data },
+        index=0,
+        length,
+        sew=width,
+        vm=inst#[25] | U1(f == 23),
+        vta=kind#[6],
+        vma=kind#[7],
+        mask=m,
+        prior=regs[t.prior%phys],
+      )
+      writeFlags[i] = if isMask { predicateData.flags } else { fpData.flags }
+      writeTags[i]  = t.dst
+      writeMask#[i] = lane.valid
+      results[i]    = if length == 0 { regs[t.prior%phys] } elif isMask { predicateData.result } else { merged.result }
+    }
+  } else {
+    for i in 0..<32 {
+      arch[i] = i
+    }
+  }
   vl     = length
   vtype  = kind
   vstart = index
@@ -168,7 +265,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const average     = op == 0x57 and mv and fn >= 8 and fn <= 11
   const scaling     = op == 0x57 and iv and (fn == 42 or fn == 43)
   const parallel    = fixed or average or scaling or packedInt or maskF or packedF or vid or compareMask or divide or merge or reduction
-  const maskBit     = regs[0]#[index#[0..<std.clog2(C.vlen)]]
+  const maskBit     = regs[arch[0]%phys]#[index#[0..<std.clog2(C.vlen)]]
   const enabled     = vm != 0 or maskBit != 0 or merge or mergeF
   const single      = fromInt or toInt or moveF
   const elementSize = if widen { wideSize } else { access.size }
@@ -177,7 +274,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const rightSize  = if foldF { elementSize } elif ei16 { 1 } else { sew }
   const rightScale = if ei16 { lmul + 1 - sew } else { lmul }
   const right      = position<C>(base=vs1, bit=bitOp or compress, idx=if reduction or foldF { 0 } else { index }, size=rightSize)
-  const second     = (regs[right.row] >> right.shift)#[0..+64]
+  const second     = (regs[arch[right.row]%phys] >> right.shift)#[0..+64]
   const move       = perm.source<C>(
     a,
     fn,
@@ -196,9 +293,9 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   )
   // Borrow the VS2 read port for a following indexed load only when
   // this instruction is not using it. The mask port already reads v0.
-  const leftData = regs[if active == 0 and buffered { previewRow } else { left.row }]
+  const leftData = regs[arch[if active == 0 and buffered { previewRow } else { left.row }]%phys]
   previewOffset = leftData#[0..+64]
-  previewMask   = regs[0]#[0..+16]
+  previewMask   = regs[arch[0]%phys]#[0..+16]
   const first     = (leftData >> left.shift)#[0..+64]
   const seq       = perm.prefix(
     accum,
@@ -210,7 +307,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   )
   const destIndex = if reduction or foldF or single { 0 } elif compress { seq.before#[0..<C.vlBits] } else { index }
   const dest      = position<C>(base=access.base, bit=predicate, idx=destIndex, size=elementSize)
-  const prior     = regs[dest.row]
+  const prior     = regs[arch[dest.row]%phys]
   const previous  = (prior >> dest.shift)#[0..+64]
   const operand   = if reduction and index != 0 { accum }
     elif form == 3 and scaling { vs1 }
@@ -255,21 +352,30 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const arith     = if floating { floatOp } else { intOp }
   const okay      = C.hasVPU and (set or (access.legal and (access.whole or (kind#[8] == 0 and goodMask))) or (kind#[8] == 0 and goodMask and arith))
   const body      = index < limit and (!fromInt or index == 0)
-  const issue     = active != 0 and okay
+  const issue     = active != 0 and okay and stall == 0
   const needs     = memory and body and enabled
   const shorten   = access.faultFirst and index != 0 and needs and memReady != 0 and memFault != 0
   // All lanes run, including inactive lanes. The mask is applied at
   // writeback. A scalar divisor broadcasts its low SEW bits.
   const startDiv = issue and divide and body
-  const moved    = moves<C>(a=leftData, b=regs[right.row], broadcast=U1(form != 0 and form != 2), scalar=operand, index, mask=regs[0], sew, vm)
+  const moved    = moves<C>(
+    a=leftData,
+    b=regs[arch[right.row]%phys],
+    broadcast=U1(form != 0 and form != 2),
+    scalar=operand,
+    index,
+    mask=regs[arch[0]%phys],
+    sew,
+    vm,
+  )
   const unit     = division<V=C.vlen>(clock, reset, sew, active=U1(startDiv), sign=fn#[0], flush=U1(!startDiv), a=leftData, b=moved.operand)
   const boxed    = vfp.scalar(raw=scalar, sew)
   const packed   = vfp.vector<V=C.vlen>(
     a=leftData,
-    b=regs[right.row],
+    b=regs[arch[right.row]%phys],
     broadcast=U1(vf),
     scalar=boxed,
-    mask=regs[0],
+    mask=regs[arch[0]%phys],
     vm,
     index=index,
     length=length,
@@ -307,7 +413,18 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     else { unit.quotient }
   const progress = issue and !launch and (!startDiv or unit.done != 0) and (!needs or shorten or (memReady != 0 and memFault == 0))
   const advance  = !needs or shorten or field == access.last
-  const group    = indices<C>(vid=U1(vid), computed, index, length, sew, vm=vm | U1(merge), vta=kind#[6], vma=kind#[7], mask=regs[0], prior)
+  const group    = indices<C>(
+    vid=U1(vid),
+    computed,
+    index,
+    length,
+    sew,
+    vm=vm | U1(merge),
+    vta=kind#[6],
+    vma=kind#[7],
+    mask=regs[arch[0]%phys],
+    prior,
+  )
   reg saturating:U1:[reset_pin=reset] = 0
   const overflow = U1(body and (group.active & clipped) != 0)
   const sticky   = overflow | saturating
@@ -317,14 +434,14 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   }
   const cmp = compare<C>(
     a=leftData,
-    b=regs[right.row],
+    b=regs[arch[right.row]%phys],
     scalar=if maskF { boxed } else { operand },
     floating=U1(maskF),
     broadcast=U1(if maskF { vf } else { form != 0 }),
     fn=fn#[0..+3],
     index,
     length,
-    mask=regs[0],
+    mask=regs[arch[0]%phys],
     prior,
     sew,
     vm,
@@ -350,7 +467,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     data=prior,
     index,
     limit,
-    mask=regs[0],
+    mask=regs[arch[0]%phys],
     size=elementSize,
     vm,
     valid=U1(buffered and mapped == 0 and issue and needs and memory and access.unit and access.last == 0 and !access.faultFirst),
@@ -366,8 +483,9 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     else { alu.extend(x=first, size=sew) }
   finalBeat = U1(fragment.valid != 0 and following >= limit)
   done      = U1(progress and last)
+  retire    = done
 
-  const reduced = reduce<C>(data=leftData, seed=operand, fn=fn#[0..+3], index, length, mask=regs[0], prior, sew, vm, vta=kind#[6])
+  const reduced = reduce<C>(data=leftData, seed=operand, fn=fn#[0..+3], index, length, mask=regs[arch[0]%phys], prior, sew, vm, vta=kind#[6])
   // Element-serial operations leave masked and tail lanes undisturbed.
   const operandF = if foldF and index != 0 { accum } elif vf { boxed } else { second }
   const fl       = vfp.execute(first, second=operandF, previous, sew, fn, sub=vs1, frm)
@@ -380,7 +498,9 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const raise  = progress and floating and enabled and body and !mergeF and !moveF and !slideF
   const status = (if index == 0 { 0 } else { accrued })
     | (if maskF and progress and body { cmp.flags } elif packedF and progress and body { packed.flags } elif raise { fl.flags } else { 0 })
-  flags   = if done != 0 and floating { status } else { 0 }
+  // A killed instruction can leave bits in a spare register, but only
+  // the instruction publishing that tag may update fflags.
+  flags   = if done == 0 or !floating { 0 } elif handled != 0 { retiringFlags } else { status }
   fpWrite = U1(moveF and !vf)
   if progress and floating {
     accrued = status
@@ -409,24 +529,32 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     }
     const replace  = (lanes << dest.shift)#[0..<C.vlen]
     const incoming = (memData << dest.shift)#[0..<C.vlen]
-    regs[dest.row] = prior ^ ((prior ^ incoming) & replace)
+    regs[arch[dest.row]%phys] = prior ^ ((prior ^ incoming) & replace)
   } elif progress and body and reduction {
     // A reduction destination may overlap either source.
     if last {
-      regs[dest.row] = reduced
+      regs[arch[dest.row]%phys] = reduced
     }
-  } elif progress and !shorten and body and parallel {
-    regs[dest.row] = if compareMask or maskF { cmp.result } else { group.result }
-  } elif progress and !shorten and body and change and !set and !toInt and op != 39 {
+  } elif progress and !shorten and body and parallel and handled == 0 {
+    regs[arch[dest.row]%phys] = if compareMask or maskF { cmp.result } else { group.result }
+  } elif progress and !shorten and body and handled == 0 and change and !set and !toInt and op != 39 {
     const clear  = (bits << dest.shift)#[0..<C.vlen]
     const insert = ((output & bits) << dest.shift)#[0..<C.vlen]
-    regs[dest.row] = (prior & (clear ^ ((1 << C.vlen) - 1))) | insert
+    regs[arch[dest.row]%phys] = (prior & (clear ^ ((1 << C.vlen) - 1))) | insert
   }
   // On a trap restart at the first field of the interrupted segment.
   if breakpoint != 0 {
     field = 0
   } elif issue and needs and memReady != 0 {
     field = if advance or memFault != 0 { 0 } else { (field + 1)#[0..+3] }
+  }
+  if rename {
+    for i in 0..<C.vecLanes {
+      if writeMask#[i] != 0 and flush == 0 {
+        regs[writeTags[i]%phys]       = results[i]
+        exceptions[writeTags[i]%phys] = writeFlags[i]
+      }
+    }
   }
   if progress and advance {
     reducing = U1((fold or foldF) and !last)

@@ -13,6 +13,7 @@ const line        = import("../../cache/pyrope2/Line")
 const srt         = import("../../backend/pyrope2/SRT16.SRT16")
 const cfg         = import("../../common/pyrope2/XSConfig")
 const scalar      = import("../../backend/pyrope2/Scalar.Scalar")
+const vr          = import("../../backend/pyrope2/VecRename")
 const vector      = import("../../backend/pyrope2/Vector.Vector")
 const permit      = import("../../backend/pyrope2/CsrPermit")
 const mach        = import("../../backend/pyrope2/Machine")
@@ -43,6 +44,9 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   walkReply:line.Reply=(bad=0, data=0, ready=0),
   previewRow:U5=0,
   probes:dtlb.Probe<C>=(tail=0, va=0, valid=0),
+  vectors:vr.Batch<C>=(slots=0, valid=0, xs=0),
+  owner:u.Index<C>=0,
+  cut:u.Cut<C>=(head=0, slot=0, valid=0),
   squash:U1=0,
   memFault:U1,
   memReady:U1,
@@ -77,11 +81,13 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   result:U64@[],
   setupKind:U9@[],
   setupLength:Unsigned(bits=C.vlBits)@[],
+  tailLine:line.Query@[],
   translation:dtlb.Reply<C>@[],
   trap:U1@[],
   triggers:[C.triggers]dbg.Entry@[],
   tval:U64@[],
   vectorEnabled:U1@[],
+  vectorSpace:U1@[],
   vl:Unsigned(bits=C.vlBits)@[],
   vstart:Unsigned(bits=C.vlBits)@[],
   walkActive:U1@[],
@@ -189,6 +195,10 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   const vec = vector<C=C, buffered=buffered>(
     clock,
     reset,
+    vectors,
+    owner,
+    cut,
+    flush=squash,
     active=U1(vecEnable),
     previewRow,
     scalar=scalarFP,
@@ -219,6 +229,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   previewMask   = vec.previewMask
   previewOffset = vec.previewOffset
   indexReady    = U1(!vecEnable)
+  vectorSpace   = vec.space
   vectorEnabled = U1(C.hasVPU and state.status#[9..+2] != 0)
   setupLength   = vec.setupLength
   setupKind     = vec.setupKind
@@ -346,7 +357,8 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   const assisted = if command == 0 { C.hardwareLoadMisalign } else { C.hardwareStoreMisalign }
   // The committed buffer can retain a second physical line while the
   // SQ retires. Protected stores still check both translations first.
-  const bufferedStore = buffered and mapped == 0 and !vop and (op == 0x23 or (fpMem and d.store)) and C.hardwareStoreMisalign
+  const queuedStore   = buffered and !vop and (op == 0x23 or (fpMem and d.store))
+  const bufferedStore = queuedStore and mapped == 0 and C.hardwareStoreMisalign
   const split         = assisted
     and !bufferedStore
     and (if vecMem { (address & ((1 << width) - 1)) != 0 } else { scalarMem and misaligned and op != 0x2f and !hyp })
@@ -366,6 +378,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     clock,
     reset,
     active=U1(valid and split),
+    buffered=U1(queuedStore or (buffered and vecMem and command != 0)),
     address,
     size=width,
     data=if vecMem { vec.data } else { transfer.data },
@@ -376,6 +389,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     fault=memFault,
     read=memData#[0..+64],
   )
+  tailLine = parts.tailLine
   returned = if split { parts.result } else { memData }
   const checking   = valid and (!split or parts.probe != 0)
   const invalidate = csr.write != 0
@@ -473,12 +487,15 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   vectorReady = U1(!watched and vecMem and (denied or (if split { parts.done != 0 } else { pt.done != 0 and memReady != 0 })))
   vectorFault = U1(denied or (vectorReady != 0 and memFault != 0))
   const translationFault = denied and (!vecMem or vec.done == 0)
-  // A translated vector store can retire into the physical store buffer
-  // after the walker and trigger checks. Keep PTEs and split beats direct.
+  // A store can enter the buffer after all translations complete.
+  // PTE reads and serialized split loads retain the direct port.
+  const bufferedSplit = split and (queuedStore or (buffered and vecMem and command != 0))
   direct  = U1(
-    split or retryFetch or pt.request != 0 or (
+    (
+      split and !bufferedSplit
+    ) or retryFetch or pt.request != 0 or (
         vecMem and mapped != 0 and vec.store == 0 and !useTlb
-      ) or (!vop and ((fpMem and (single or d.load)) or hyp or translated or op == 3))
+      ) or (!vop and ((fpMem and (single or d.load)) or hyp or (translated and !queuedStore) or op == 3))
   )
   request = pt.request | parts.issue | U1(!split and valid and pt.done != 0 and !denied)
   mut physical = transfer
@@ -541,7 +558,9 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   change = mach.changeMode<C>(id, old=csr.value, data=csr.operand, write=csr.write)
   const triggerChange = retire and csr.write != 0 and (id == dbg.ctrl or id == dbg.target)
   restart    = U1(
-    triggerChange or (change != 0 and retire) or (split and retire and !vop) or ret or fence or invalidate or (op == 0x0f and x#[12..+3] == 1)
+    triggerChange or (
+        change != 0 and retire
+      ) or (split and !bufferedSplit and retire and !vop) or ret or fence or invalidate or (op == 0x0f and x#[12..+3] == 1)
   )
   setStart   = U1(retire and csr.write != 0 and id == mach.vstart)
   startValue = csr.operand

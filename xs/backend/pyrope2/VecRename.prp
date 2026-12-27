@@ -1,0 +1,136 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const u   = import("IntUop")
+
+pub type Batch<C> = (valid:Unsigned(bits=C.renameWidth), xs:Unsigned(bits=32*C.renameWidth), slots:Unsigned(bits=C.opBits*C.renameWidth))
+pub type Tag<C>   = Unsigned(bits=C.vfBits)
+pub type Tags<C>  = (a:Tag<C>, b:Tag<C>, mask:Tag<C>, prior:Tag<C>, dst:Tag<C>)
+pub type Issue<C> = (valid:U1, x:U32, tags:Tags<C>)
+
+// Keep configuration changes, grouped destinations and restartable
+// instructions in program order. A prefix of single-register operations
+// can execute independently of the scalar retirement port.
+comb eligible(kind:U9, start:U1, x:U32) -> (ok:U1) {
+  const fn      = x#[26..+6]
+  const form    = x#[12..+3]
+  const vid     = form == 2 and fn == 20 and x#[15..+10] == 17
+  const alu     = (form == 0 or form == 3) and (fn == 0 or (fn == 2 and form == 0) or (fn == 3 and form == 3) or (fn >= 9 and fn <= 11) or fn == 23)
+  const compare = fn >= 24 and fn <= 31 and (form == 0 or form == 3 or (form == 1 and (fn == 24 or fn == 25 or fn == 27 or fn == 28)))
+  const fp      = form == 1 and (fn == 4 or fn == 6 or (fn >= 8 and fn <= 10) or (fn == 19 and x#[15..+5] == 16))
+  const single  = kind#[0..+3] == 0 or kind#[2] != 0
+  ok = U1(
+    start == 0 and kind#[8] == 0 and single and x#[0..+7] == 0x57 and (
+        vid or alu or compare or fp
+      ) and (compare or x#[25] != 0 or x#[7..+5] != 0) and (fn != 23 or x#[25] == 0 or x#[20..+5] == 0)
+  )
+}
+
+pub mod VecRename<C=cfg.standard>(
+  clock:Clock,
+  cut:u.Cut<C>=(head=0, slot=0, valid=0),
+  flush:U1,
+  kind:U9,
+  owner:u.Index<C>,
+  reset:Reset,
+  retire:U1,
+  start:U1,
+  vectors:Batch<C>,
+) -> (arch:[32]Tag<C>@[], handled:U1@[], lanes:[C.vecLanes]Issue<C>@[], space:U1@[], stall:U1@[], tag:Tag<C>@[]) {
+  comptime const n = C.vecEntries
+  comptime const m = C.vfPregs - 32
+  comptime const w = C.vecLanes
+  reg head:Unsigned(bits=std.clog2(n)):[reset_pin=reset]        = 0
+  reg base:Unsigned(bits=std.clog2(m)):[reset_pin=reset]        = 0
+  reg used:Unsigned(bits=std.clog2(n + 1)):[reset_pin=reset]    = 0
+  reg renamed:Unsigned(bits=std.clog2(n + 1)):[reset_pin=reset] = 0
+  reg inst:[n]U32                                               = nil
+  reg slots:[n]u.Index<C>                                       = nil
+  reg tags:[n]Tags<C>                                           = nil
+  reg busy:Unsigned(bits=C.vfPregs):[reset_pin=reset]           = 0
+  reg waiting:Unsigned(bits=n):[reset_pin=reset]                = 0
+  reg committed:[32]Tag<C>:[reset_pin=reset]                    = 0
+  reg speculative:[32]Tag<C>:[reset_pin=reset]                  = 0
+  reg free:[m]Tag<C>:[reset_pin=reset]                          = 0
+  // XOR encoding gives both maps and the free list identity reset values.
+  mut rat:[32]Tag<C> = nil
+  for i in 0..<32 {
+    arch[i] = committed[i] ^ i
+    rat[i]  = speculative[i] ^ i
+  }
+  const first   = inst[head%n]
+  const matches = used != 0 and slots[head%n] == owner
+  handled = U1(matches and renamed != 0)
+  tag     = tags[head%n].dst
+  stall   = if !matches { 0 } elif renamed != 0 { busy#[tags[head%n].dst] } else { eligible(kind, start, x=first).ok }
+  space   = U1(used + C.renameWidth <= n)
+  const pop     = U1(matches and retire != 0 and stall == 0)
+  const publish = pop & handled
+  mut pending = waiting
+  mut blocked = busy
+  // Oldest ready selection. A dependent lane observes the producer's
+  // register write on the cycle after it leaves the issue queue.
+  mut issued:Unsigned(bits=std.clog2(w + 1)) = 0
+  for i in 0..<w {
+    lanes[i] = (tags=(a=0, b=0, dst=0, mask=0, prior=0), valid=0, x=0)
+  }
+  for i in 0..<n {
+    const row   = (head + i)%n
+    const t     = tags[row]
+    const x     = inst[row]
+    const ready = busy#[t.a%C.vfPregs] == 0
+      and busy#[t.b%C.vfPregs] == 0
+      and busy#[t.prior%C.vfPregs] == 0
+      and (x#[25] != 0 or busy#[t.mask%C.vfPregs] == 0)
+    if waiting#[row] != 0 and u.squash<C>(cut, slot=slots[row]).kill != 0 {
+      pending#[row]             = 0
+      blocked#[t.dst%C.vfPregs] = 0
+    } elif waiting#[row] != 0 and issued < w and ready {
+      lanes[issued%w]           = (valid=1, x=x, tags=t)
+      issued                    = (issued + 1)#[0..<std.clog2(w + 1)]
+      pending#[row]             = 0
+      blocked#[t.dst%C.vfPregs] = 0
+    }
+  }
+  mut added:Unsigned(bits=std.clog2(w + 1)) = 0
+  for i in 0..<w {
+    const row   = (head + renamed + i)%n
+    const x     = inst[row]
+    const vd    = x#[7..+5]
+    const which = (base + renamed + i)%m
+    const dst   = free[which] ^ (32 + which)
+    if added == i and renamed + i < used and u.squash<C>(cut, slot=slots[row]).kill == 0 and eligible(kind, start, x).ok != 0 {
+      const a = if x#[12..+3] == 2 { rat[vd] } else { rat[x#[20..+5]] }
+      const b = if x#[12..+3] >= 2 { rat[vd] } else { rat[x#[15..+5]] }
+      tags[row]     = (a=a, b=b, prior=rat[vd], mask=rat[0], dst=dst)
+      blocked#[dst] = 1
+      pending#[row] = 1
+      rat[vd]       = dst
+      added         += 1
+    }
+  }
+  mut pushed:Unsigned(bits=std.clog2(C.renameWidth + 1)) = 0
+  for i in 0..<C.renameWidth {
+    if vectors.valid#[i] != 0 {
+      const row = (head + used + pushed)%n
+      inst[row]  = vectors.xs#[32*i..+32]
+      slots[row] = vectors.slots#[C.opBits*i..+C.opBits]
+      pushed     += 1
+    }
+  }
+  // Reserve tags in program order. Only retirement advances the free
+  // head, so a redirect can release the entire speculative prefix at once.
+  if publish != 0 {
+    const vd = first#[7..+5]
+    free[base%m]  = arch[vd] ^ (32 + base)#[0..<C.vfBits]
+    committed[vd] = tags[head%n].dst ^ vd
+    base          = (base + 1)%m
+  }
+  for i in 0..<32 {
+    const surviving = if publish != 0 and first#[7..+5] == i { tags[head%n].dst } else { arch[i] }
+    speculative[i] = (if flush != 0 { surviving } else { rat[i] }) ^ i
+  }
+  head    = if flush != 0 { 0 } else { (head + pop)%n }
+  used    = if flush != 0 { 0 } else { (used + pushed - pop)#[0..<std.clog2(n + 1)] }
+  renamed = if flush != 0 { 0 } else { (renamed + added - publish)#[0..<std.clog2(n + 1)] }
+  waiting = if flush != 0 { 0 } else { pending }
+  busy    = if flush != 0 { 0 } else { blocked }
+}

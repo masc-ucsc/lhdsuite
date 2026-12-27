@@ -10,6 +10,7 @@ const line        = import("../../cache/pyrope2/Line")
 const stores      = import("../../mem/pyrope2/StoreQueue.StoreQueue")
 const loads       = import("../../mem/pyrope2/LoadQueue.LoadQueue")
 const track       = import("../../mem/pyrope2/LoadQueueRAW.LoadQueueRAW")
+const vr          = import("VecRename")
 const cfg         = import("../../common/pyrope2/XSConfig")
 const u           = import("IntUop")
 const rename      = import("IntRename.IntRename")
@@ -35,8 +36,10 @@ pub mod IntBackend<C=cfg.standard>(
   reset:Reset,
   serial:u.Result<C>,
   sharedBeat:U1,
+  tailBusy:U1=0,
   translation:dtlb.Reply<C>=(busy=0, cause=0, miss=0, physical=0, va=0),
   valid:Unsigned(bits=C.renameWidth),
+  vectorSpace:U1=1,
   wake:[C.l2Banks + 1]line.Query,
 ) -> (
   resolutions:[C.branches]rq.Resolve<C>@[],
@@ -46,6 +49,8 @@ pub mod IntBackend<C=cfg.standard>(
   sample:[C.loads]line.Read@[],
   ahead:u.Issue<C>@[],
   vectorBase:U64@[],
+  vectors:vr.Batch<C>@[],
+  vectorCut:u.Cut<C>@[],
   reads:[C.loads]line.Read@[],
   memory:order.Events@[],
   accept:U1@[],
@@ -174,6 +179,7 @@ pub mod IntBackend<C=cfg.standard>(
     values=storeValues,
     head=ring.head,
     flush=ring.flush,
+    tailBusy,
     loads=lookup,
     retire=U1(st and ring.ordered.valid != 0 and serial.valid != 0 and serial.trap == 0),
   )
@@ -187,6 +193,7 @@ pub mod IntBackend<C=cfg.standard>(
   const lq = loads<C>(
     probeLoads,
     translation,
+    storeDequeue=sq.dequeued,
     storeDone=U1(st and ring.ordered.valid != 0 and serial.valid != 0 and serial.trap == 0),
     cut,
     fpEnabled=enabled,
@@ -310,11 +317,12 @@ pub mod IntBackend<C=cfg.standard>(
   }
   wb = delivered
   const recovery = redirectGen.RedirectGenerator<C>(clock, reset, head=ring.head, wb=complete, clear=ring.flush)
-  taken   = recovery.frontend.taken
-  cut     = recovery.cut
-  early   = recovery.frontend
-  probe   = recovery.frontend.slot
-  recover = recovery.frontend.valid
+  taken     = recovery.frontend.taken
+  vectorCut = recovery.cut
+  cut       = recovery.cut
+  early     = recovery.frontend
+  probe     = recovery.frontend.slot
+  recover   = recovery.frontend.valid
   // If a branch retires immediately after writeback, its redirect still
   // has to cross the second register on the way to the FTQ.
   delay = U1(recovery.exu.valid != 0 and ring.count != 0 and (ring.head + ring.count)%C.opSlots == (recovery.exu.slot + 1)%C.opSlots)
@@ -341,8 +349,8 @@ pub mod IntBackend<C=cfg.standard>(
   mut dispatch:[C.renameWidth]u.Op<C> = nil
   reg serializing:U1:[reset_pin=reset] = 0
   const allowed = blocking == 0 and (serializing == 0 or ring.occupancy == 0)
-  const space   = ring.space & flt.accept & queues.accept & sq.space & lq.space & U1(allowed)
-  const advance = U1(pending == 0 or space != 0)
+  const space   = ring.space & vectorSpace & flt.accept & queues.accept & sq.space & lq.space & U1(allowed)
+  const advance = U1(cut.valid == 0 and (pending == 0 or space != 0))
   const issue   = if space != 0 and ring.flush == 0 and cut.valid == 0 { pending } else { 0 }
   mut count:Unsigned(bits=std.clog2(C.renameWidth + 1)) = 0
   for i in 0..<C.renameWidth {
@@ -372,6 +380,7 @@ pub mod IntBackend<C=cfg.standard>(
     clock,
     reset,
     inst=batch,
+    early=cut,
     head=ring.head,
     retired=ring.count,
     redirect=ring.flush & (ring.retry ^ 1) & (ring.trap ^ 1),
@@ -406,10 +415,17 @@ pub mod IntBackend<C=cfg.standard>(
       serializing = rat.fire#[0] & U1(u.csrWait(x=rat.ops[0].inst.x))
     }
   }
+  vectors = (slots=0, valid=0, xs=0)
+  for i in 0..<w {
+    const x = dispatch[i].inst.x
+    vectors.valid#[i]                     = issue#[i] & U1(x#[0..+7] == 0x57 or u.vectorMemory(x))
+    vectors.xs#[32*i..+32]                = x
+    vectors.slots#[C.opBits*i..+C.opBits] = dispatch[i].slot
+  }
   fire       = issue
   dispatched = issue#[0]
   ops        = dispatch
-  if ring.flush != 0 {
+  if ring.flush != 0 or cut.valid != 0 {
     pending = 0
   } elif advance != 0 {
     pending = rat.fire
@@ -421,7 +437,7 @@ pub mod IntBackend<C=cfg.standard>(
   }
   grant       = queues.issue
   renamed     = rat.fire#[0]
-  accept      = rat.accept & U1(done)
+  accept      = rat.accept & U1(done and cut.valid == 0)
   enable      = rat.fire
   resolutions = dp.resolutions
   arch        = ring.arch

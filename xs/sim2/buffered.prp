@@ -7,12 +7,14 @@ pub mod buffered(
   clock:Clock,
   reset:Reset,
   push:U1,
+  tail:U64,
+  pause:U1,
   done:U1,
   draining:U1,
   address:U64,
   value:U64,
   size:U2,
-) -> (bad:U1@[], empty:U1@[], mask:U64@[], oldest:U64@[], ready:U1@[], result:U64@[]) {
+) -> (bad:U1@[], busy:U1@[], empty:U1@[], mask:U64@[], oldest:U64@[], ready:U1@[], result:U64@[]) {
   const mem:scalar.Request = (compare=0, address=address, store=1, size=size, data=value, command=1)
   mut reads:[2]line.Read  = nil
   mut reply:[2]line.Reply = nil
@@ -26,7 +28,8 @@ pub mod buffered(
     clock,
     reset,
     run=1,
-    enable=1,
+    tailLine=(key=tail#[6..+58], valid=U1(tail != 0)),
+    enable=pause ^ 1,
     fault=0,
     drainAll=done | draining,
     valid=push,
@@ -37,6 +40,7 @@ pub mod buffered(
     reads,
     reply,
   )
+  busy   = sb.tailBusy
   bad    = sb.accept.bad
   ready  = sb.accept.ready
   empty  = sb.empty
@@ -46,6 +50,8 @@ pub mod buffered(
 }
 test buffered.masked {
   mut d = buffered
+  d.tail  = 0
+  d.pause = 0
   tick 10 {
     d.reset    = clock == 0
     d.draining = 0
@@ -79,6 +85,8 @@ test buffered.masked {
 // The lookup samples both masks, including on the acknowledgement edge.
 test buffered.inflight {
   mut d = buffered
+  d.tail  = 0
+  d.pause = 0
   tick 8 {
     d.reset    = clock == 0
     d.push     = U1(clock == 1 or clock == 3)
@@ -203,6 +211,8 @@ test taggedStores.missReplay {
 // Probe only the second line while changing the external request.
 test buffered.split {
   mut d = buffered
+  d.tail  = 0
+  d.pause = 0
   tick 6 {
     d.reset    = clock == 0
     d.push     = U1(clock >= 1 and clock <= 3)
@@ -219,6 +229,84 @@ test buffered.split {
     }
     if clock >= 2 {
       assert(d.result == 0x8877665544, "suffix remains forwardable through second-line allocation")
+    }
+  }
+}
+
+const splitAccess = import("../mem/pyrope2/SplitAccess.SplitAccess")
+pub mod protectedStore(
+  clock:Clock,
+  reset:Reset,
+  active:U1,
+  cause:U6,
+  ready:U1,
+  physical:U64,
+) -> (addr:U64@[], issue:U1@[], next:U58@[], second:U1@[], virtual:U64@[], width:U2@[]) {
+  const p = splitAccess(
+    clock,
+    reset,
+    active,
+    cause,
+    ready,
+    physical,
+    buffered=1,
+    address=0x2ffc,
+    size=3,
+    data=0x1122334455667788,
+    fault=0,
+    translated=1,
+    read=0,
+  )
+  addr    = p.addr
+  next    = p.tailLine.key
+  second  = p.tailLine.valid
+  width   = p.width
+  issue   = p.issue
+  virtual = p.virtual
+}
+test protectedStore.crossing {
+  mut d = protectedStore
+  tick 8 {
+    d.reset    = clock == 0
+    d.active   = U1(clock >= 1)
+    d.physical = if clock == 1 or clock == 3 { 0x80009ffc } else { 0x80002000 }
+    d.cause    = if clock == 2 { 15 } else { 0 }
+    d.ready    = U1(clock >= 6)
+    step
+    if clock == 1 or clock == 3 {
+      assert(d.virtual == 0x3000 and d.issue == 0)
+    } elif clock == 2 {
+      assert(d.issue == 0 and d.second == 0 and d.virtual == 0x2ffc)
+    } elif clock == 4 or clock == 5 {
+      assert(d.issue == 1 and d.second == 1 and d.width == 3)
+      assert(d.addr == 0x80009ffc and d.next == 0x80002000 >> 6)
+    } elif clock == 6 {
+      assert(d.issue == 0 and d.second == 0)
+    }
+  }
+}
+
+// The physical page following the split need not be adjacent. Reject an
+// invalid suffix before writing the prefix, then stall a valid second beat.
+test buffered.translated {
+  mut d = buffered
+  tick 7 {
+    d.reset    = clock == 0
+    d.done     = 0
+    d.draining = 0
+    d.push     = U1(clock == 1 or clock == 2)
+    d.pause    = U1(clock == 3)
+    d.address  = 0x80000ffc
+    d.size     = 3
+    d.value    = 0x1122334455667788
+    d.tail     = if clock == 1 { 0x80001000 } elif clock == 2 { 0x80000400 } else { 0 }
+    step
+    if clock == 1 {
+      assert(d.bad == 1 and d.empty == 1 and d.busy == 0)
+    } elif clock == 2 or clock == 3 {
+      assert(d.busy == 1 and d.ready == 0)
+    } elif clock >= 5 {
+      assert(d.busy == 0 and d.result == 0x11223344)
     }
   }
 }

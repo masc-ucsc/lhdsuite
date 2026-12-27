@@ -13,6 +13,7 @@ pub mod IntRename<C=cfg.standard>(
   clock:Clock,
   flush:U1,
   redirect:U1=0,
+  early:u.Cut<C>=(head=0, slot=0, valid=0),
   head:u.Index<C>=0,
   retired:Unsigned(bits=std.clog2(C.retireWidth + 1))=0,
   inst:[C.renameWidth]u.Inst,
@@ -32,9 +33,21 @@ pub mod IntRename<C=cfg.standard>(
   mut nextReads:[2*w]rat.Read<32> = nil
   wire aliases:Unsigned(bits=w) = nil
   wire spec:[w]rat.Write<32,b>  = nil
-  const cp      = checkpoint<C>(clock, reset, flush, redirect, head, tail, retired, branches, aliases, add=spec)
-  const ctrl    = cp.control
-  const rab     = buffer<C>(clock, reset, flush, arch, aliases, add=spec, control=ctrl, walk=cp.walk)
+  // An EXU redirect can restore the saved group while older ROB rows
+  // drain. A superseding branch, replay or trap still rewinds at commit.
+  reg armed:U1:[reset_pin=reset] = 0
+  reg selected:u.Index<C>        = nil
+  const confirmed = armed != 0 and redirect != 0 and retired != 0 and (head + retired - 1)%C.opSlots == selected
+  const rewind    = flush & U1(!confirmed)
+  const cp        = checkpoint<C>(clock, reset, flush=rewind, early, redirect, head, tail, retired, branches, aliases, add=spec)
+  const ctrl      = cp.control
+  const rab       = buffer<C>(clock, reset, flush=rewind | ctrl.useSaved, arch, aliases, add=spec, control=ctrl, walk=cp.walk)
+  if flush != 0 {
+    armed = 0
+  } elif ctrl.useSaved != 0 {
+    armed    = 1
+    selected = early.slot
+  }
   const restore = ctrl.useSaved | rab.restore
   mut updates:[w]rat.Write<32,b> = nil
   for i in 0..<w {
@@ -87,7 +100,7 @@ pub mod IntRename<C=cfg.standard>(
     walkReq=cp.request,
   )
   available = tags.available
-  const running = flush == 0 and recovery == 0 and rab.recovering == 0
+  const running = flush == 0 and early.valid == 0 and armed == 0 and recovery == 0 and rab.recovering == 0
   const send    = running and space != 0 and tags.canAllocate != 0 and rab.room != 0
   // The RAT read addresses can enter on the restore edge. The held
   // group cannot allocate until both recovery pipelines have released.
@@ -95,7 +108,7 @@ pub mod IntRename<C=cfg.standard>(
   allocate = U1(send or recovery#[1] != 0)
   fire     = if send { held } else { 0 }
   recovery = (recovery#[0] << 1) | restore
-  if flush != 0 {
+  if flush != 0 or early.valid != 0 {
     held = 0
   } elif accept != 0 {
     held = valid
