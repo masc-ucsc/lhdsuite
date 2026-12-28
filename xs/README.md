@@ -6,6 +6,16 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Vector arithmetic and memory issue, December 28
+
+[Checkpoint 74](sim2/reference/vectorlane.md) adds widening, narrowing,
+carry, borrow, multiply-accumulate, clipping and Zvbb operations.
+A widening add can reserve two destinations on the load wakeup edge.
+The load, add and store in vaddWide retire on the stock cycles.
+The first load of dualGroup and the store of groupForward still retire
+one cycle early. Nine programs match the checked architectural state.
+Four further stock runs are incomplete and excluded.
+
 ## Dual vector load returns and coherence ordering, December 27
 
 [Checkpoint 73](sim2/reference/ordered.md) adds paired load returns,

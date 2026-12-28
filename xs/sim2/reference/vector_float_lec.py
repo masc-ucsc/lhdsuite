@@ -1,4 +1,4 @@
-"""Compare each packed VectorFloatMisc format, including per-element exception flags."""
+"""Compare packed vector floating-point results and flags, and integer lane arithmetic."""
 
 import mmu_lec
 
