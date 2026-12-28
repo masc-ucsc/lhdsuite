@@ -18,12 +18,16 @@ DEFAULT = ['dependent', 'hot', 'conflict', 'throughput', 'divide', 'integer', 'r
 def source(name):
     if name in ('privilege', 'nestedvm', 'pages', 'softirq'):
         return IMAGES / 'exceptions' / f'{name}.hex'
-    if name not in DEFAULT + TIMING + ['multiReplay', 'multiStore', 'specChain', 'drain', 'spair', 'vrename', 'vgroup', 'vrenameMove', 'vfixed', 'vscale', 'floating', 'fpissue', 'bits', 'vfloat', 'vfmask', 'vfdivide']:
+    if name not in DEFAULT + TIMING + ['groupForward', 'vectorGroupLoad', 'vectorSplit', 'multiReplay', 'multiStore', 'specChain', 'drain', 'spair', 'vrename', 'vgroup', 'vrenameMove', 'vfixed', 'vscale', 'floating', 'fpissue', 'bits', 'vfloat', 'vfmask', 'vfdivide']:
         raise ValueError(f'Unsupported IPC program {name}')
     return next(p for p in [IMAGES / f'{name}.hex', IMAGES / 'ipc' / f'{name}.hex'] if p.is_file())
 
 
-def emit(out, name, image, signature):
+def emit(out, name, image, signature, arch=False):
+    final = '''for j in 0..<32 {
+          puts("STATE NAME {j} {d.fImage#[j*64..+64]} {d.vImage#[j*128..+128]}")
+        }'''.replace("NAME", name) if arch else ""
+    observe = ('puts("RETIRE ' + name + ' {clock} {pc} {d.dest#[5*i..+5]} {d.values#[64*i..+64]}")') if arch else ""
     print(f'''
 test Monitor.{name} {{
   mut d = Monitor
@@ -75,11 +79,13 @@ test Monitor.{name} {{
         if i<d.count {{
           const pc=d.pcs#[64*i..+64]
           puts("PC {name} {{clock}} {{pc}}")
+          {observe}
         }}
       }}
       if d.trap!=0 {{
         puts("BREAK {name} {{clock}} {{d.trapPC}}")
         puts("END {name} {{clock}} {{d.cause}}")
+        {final}
         assert(d.cause==3)
         done=true
       }}
@@ -100,6 +106,7 @@ def main():
     p.add_argument('--no-ras', action='store_true', help='disable both Pyrope return predictors')
     p.add_argument('--no-abtb', action='store_true', help='use the micro BTB alone at S1')
     p.add_argument('--no-tage', action='store_true', help='use main BTB base direction counters')
+    p.add_argument('--arch', action='store_true', help='compare integer retirement groups and final FP and vector images')
     p.add_argument('work', type=Path)
     p.add_argument('names', nargs='*')
     args = p.parse_args()
@@ -128,7 +135,10 @@ def main():
             path = source(name)
             image = bytes.fromhex(path.read_text())
             (args.work / f'{name}.bin').write_bytes(image)
-            emit(out, name, image, [] if name in ('privilege', 'nestedvm', 'pages', 'softirq') else path.with_suffix('.sig').read_text().split())
+            emit(out, name, image, [] if name in ('privilege', 'nestedvm', 'pages', 'softirq') else path.with_suffix('.sig').read_text().split(), arch=args.arch)
+    if args.arch:
+        import arch_monitor
+        arch_monitor.instrument(dest)
 
 
 if __name__ == '__main__':

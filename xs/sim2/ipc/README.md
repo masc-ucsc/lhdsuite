@@ -2,6 +2,39 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Comparing architectural state
+
+Set `NOOP_HOME` to the pinned stock build and `LHD` to LiveHD
+`d295b9da6` or a compatible binary. Run from this directory.
+
+```sh
+ARCH=1 bash check.sh counter dependent copy v2v fpissue groupForward vgroup
+```
+
+The usual image, PC, NEMU, exception and signature checks run first.
+`architectural.csv` additionally reports the number of integer values
+checked against stock retirement groups, and the number of changed
+floating-point and vector registers checked at the breakpoint.
+The extra physical register probes are inserted into a private build.
+They do not add read ports to the hardware in the source inventory.
+
+* DiffTest reports one destination per occupied commit slot. A slot can
+  represent multiple instructions. Compare the group's visible writes,
+  require all changed GPRs and allow at most one extra destination per
+  hidden instruction. Replay Pyrope writes in order, checking each
+  guest-written register after every stock group. Intermediate writes
+  overwritten within the same group are unobservable.
+* Stock starts with randomized FP and vector data. Select every register
+  that differs from its boot value in at least one stock snapshot.
+  Compare all bits of those registers at the breakpoint, including
+  ones restored to their original values. Programs with unspecified
+  tail bytes need additional care when interpreting a mismatch.
+* This check does not cover untouched registers, every memory write,
+  intermediate FP/vector values, CSRs or timing. The separate
+  `PIPELINE=1` mode checks timing. Privileged tests use the trap driver.
+
+See [checkpoint 71](../reference/fabric.md) for the program results.
+
 ## Overlapping transactions, December 27
 
 [Checkpoint 70](../reference/parallel.md) reproduced the checkpoint 69

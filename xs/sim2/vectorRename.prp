@@ -732,3 +732,55 @@ test vfBypass.groupFloat {
     }
   }
 }
+
+// VLSEG2E32 interleaves v2 and v3. The dependent VADD must wait
+// for both fields, even when the last element of v2 was a hit.
+pub mod segmentForward(clock:Clock, reset:Reset, phase:U5) -> (data:U128@[], done:U1@[], predicted:U1@[]) {
+  comptime const C = cfg.small
+  const ld:U32  = 0x22006107
+  const add:U32 = 0x02218257
+  const loading = phase >= 3 and phase <= 18
+  const vec     = vector<C=C, buffered=true>(
+    clock,
+    reset,
+    owner=U1(phase > 18),
+    active=U1(phase == 1 or loading or phase == 23 or phase == 25),
+    x=if phase == 1 { 0xc1027057 } elif phase == 23 { add } elif phase == 25 { 0x02006227 } else { ld },
+    vectors=(slots=1 << C.opBits, valid=if phase == 2 { 3 } else { 0 }, xs=(add << 32) | ld),
+    a=0,
+    b=0,
+    fpEnabled=1,
+    faultByte=0,
+    setStart=0,
+    startValue=0,
+    loadNotice=U1(loading and phase#[0] != 0),
+    memReady=U1((loading and phase#[0] == 0) or phase == 25),
+    memFault=0,
+    memData=phase,
+  )
+  reg issued:U1:[reset_pin=reset]  = 0
+  reg retired:U1:[reset_pin=reset] = 0
+  reg bits:U128                    = nil
+  predicted = issued
+  done      = retired
+  data      = bits
+  issued    = vec.loadPredicted
+  retired   = vec.done
+  bits      = vec.fragment.bits
+}
+
+test segmentForward.twoFields {
+  mut d = segmentForward
+  tick 26 {
+    d.phase = clock
+    d.reset = clock == 0
+    step
+    if clock > 0 {
+      assert(d.predicted == U1(clock == 17))
+      assert(d.done == U1(clock == 1 or clock == 18 or clock == 23 or clock == 25))
+    }
+    if clock == 25 {
+      assert(d.data == 0x000000220000001a000000120000000a)
+    }
+  }
+}

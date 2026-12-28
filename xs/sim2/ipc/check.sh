@@ -51,6 +51,8 @@ if [[ " $* " =~ " "(privilege|nestedvm|pages|softirq)" " && $# -ne 1 ]]; then
   exit 1
 fi
 options=()
+read_options=()
+if [[ ${ARCH:-0} == 1 ]]; then options+=(--arch); read_options+=(--arch); fi
 if [[ ${LOAD_WAKE:-1} == 0 ]]; then options+=(--no-load-wake); fi
 if [[ ${LOAD_TLB:-1} == 0 ]]; then options+=(--no-load-tlb); fi
 if [[ ${RAS:-1} == 0 ]]; then options+=(--no-ras); fi
@@ -81,6 +83,7 @@ for name in "$@"; do
     vrename) cycles=8620 ;;  # Diagnostic cutoff after the index instruction stops retiring.
     vrenameMove) cycles=8391 ;;
     vgroup) cycles=8346 ;;
+    groupForward) cycles=8398 ;;
     spair) cycles=8318 ;;
     specChain) cycles=8351 ;;
     floating) cycles=8429 ;;
@@ -138,7 +141,7 @@ for name in "$@"; do
   # Append stdout after capture so it cannot split a FETCH record on stderr.
   cat "$work/$name.out" >>"$work/$name.log"
   mapfile -t traces < <(find "$work/$name" -name '*.bin' | sort -V)
-  "$work/read" "${traces[@]}" >"$work/$name.txt" || failed=1
+  "$work/read" "${read_options[@]}" "${traces[@]}" >"$work/$name.txt" || failed=1
 done
 if [[ $1 == privilege || $1 == nestedvm || $1 == pages || $1 == softirq ]]; then
   decoder=()
@@ -146,6 +149,9 @@ if [[ $1 == privilege || $1 == nestedvm || $1 == pages || $1 == softirq ]]; then
   python3 -B trap_trace.py "$work" "$1" --timeline "$work/$1-timing.csv" "${decoder[@]}" | tee "$work/$1.csv" || failed=1
 else
   python3 -B compare.py "$work" "$@" | tee "$work/summary.csv" || failed=1
+  if [[ ${ARCH:-0} == 1 ]]; then
+    python3 -B architectural.py "$work" "$@" | tee "$work/architectural.csv" || failed=1
+  fi
   if [[ ${PIPELINE:-0} == 1 && $failed == 0 ]]; then
     python3 -B pipeline_trace.py "$work" "$work" "$@"
     cat "$work/pipeline.csv"

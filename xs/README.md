@@ -6,6 +6,14 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## CHI channels and multi-register vector forwarding, December 27
+
+[Checkpoint 71](sim2/reference/fabric.md) covers dirty L2 releases,
+home recalls, credit retries, grouped vector forwarding and
+[architectural comparisons](sim2/ipc/README.md#comparing-architectural-state).
+All seven paired programs agreed on the checked results. The LMUL8
+load still took 24 cycles from setup versus eight in stock.
+
 ## Overlapping transactions, December 27
 
 [Checkpoint 70](sim2/reference/parallel.md) adds simultaneous same-bank

@@ -291,7 +291,66 @@ endmodule
     return cut
 
 
+def channel(rtl):
+    """Stock active and credit controllers driving an independent 3-entry FIFO.
+
+    There is no stock NoC in the one-hart elaboration. Model the external
+    two-cycle data route with a shift queue and an immature tail bit.
+    """
+    controllers = []
+    for name in ('tx', 'rx', 'credit', 'receive'):
+        sv, _, _ = CASES[name](rtl)
+        if name in ('credit', 'receive'):
+            # Drive the monitors' state inputs from the same active
+            # manager as each endpoint, including STOP and ACTIVATE.
+            fields = ['stop', 'activate', 'run', 'deactivate'] if name == 'credit' else ['stop', 'activate']
+            pins = ''.join(f'.io_linkState_{field}(state[{i}]),' for i, field in enumerate(fields))
+            sv = sv.replace('module Ref(', 'module Ref(input [3:0] state,')
+            sv = sv.replace('dut(.clock', 'dut(' + pins + '.clock')
+        controllers.append(sv.replace('module Ref(', f'module Ref_{name}('))
+    return '\n'.join(controllers) + """
+module Ref(input clock,reset,offer,input [3:0] payload,input take,output present,ready,output [3:0] value);
+wire request,ack,available,lcrdv,accept,full;
+wire [3:0] ts,rs;
+reg [1:0] freeSlots,used;
+reg recent;
+reg [3:0] first,second,third;
+wire send=offer && ready, pop=present && take;
+wire provide=(freeSlots!=0)||pop;
+Ref_tx tx(clock,reset,ack,request,ts);
+Ref_rx rx(clock,reset,request,ack,rs);
+Ref_credit credit(ts,clock,reset,send,1'b0,lcrdv,available);
+Ref_receive give(rs,clock,reset,rs[2],rs[3],provide,pop,1'b0,accept,full,lcrdv);
+assign ready=ts[2] && available;
+assign present=used>{1'b0,recent};
+assign value=present?first:4'b0;
+always @(posedge clock) begin
+  if (reset) begin
+    freeSlots<=3;
+    used<=0;
+    recent<=0;
+    first<=0;
+    second<=0;
+    third<=0;
+  end else begin
+    freeSlots<=freeSlots+pop-(provide && accept);
+    used<=used+send-pop;
+    recent<=send;
+    if (pop) begin first<=second; second<=third; end
+    if (send) case (used-pop)
+      0: first<=payload;
+      1: second<=payload;
+      2: third<=payload;
+      default: ;
+    endcase
+  end
+end
+endmodule
+""", HERE/'ChiControl.prp', 'ChiControl.Channel'
+
+
 CASES = {
+    'channel': channel,
     "response_grant": response_grant,
     'response': response, 'stage2': credit_stage(78), 'stage3': credit_stage(2),
     "home_decode": home_decode,
@@ -317,6 +376,6 @@ if __name__ == '__main__':
     args = p.parse_args()
     if args.induction and (args.case != 'way_trim' or not args.yosys):
         p.error('--induction requires --case way_trim and --yosys')
-    if args.yosys and args.case not in ('way_trim', 'stage2', 'stage3'):
-        p.error('--yosys requires --case way_trim, stage2 or stage3')
+    if args.yosys and args.case not in ('channel', 'way_trim', 'stage2', 'stage3'):
+        p.error('--yosys requires --case channel, way_trim, stage2 or stage3')
     raise SystemExit(int(any([run(args, n, fn) for n,fn in CASES.items() if args.case in (None,n)])))
