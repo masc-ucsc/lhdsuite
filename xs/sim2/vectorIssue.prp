@@ -7,6 +7,7 @@ pub mod vectorIssue(
   clock:Clock,
   reset:Reset,
   ahead:U1,
+  nextLoad:U1=0,
   head:U1,
   store:U1,
   address:U64,
@@ -27,6 +28,7 @@ pub mod vectorIssue(
     release[i] = line.idle
   }
   const v = load<C=cfg.small>(
+    nextLoad,
     clock,
     reset,
     scalar,
@@ -233,18 +235,7 @@ pub mod preview(x:U32, mask:U16, mapped:U1, free:U1) -> (addr:U64@[], lanes:U16@
   candidate.valid     = 1
   candidate.op.slot   = 1
   candidate.op.inst.x = x
-  const d = vec.preview<C=cfg.small>(
-    base=0x80000400,
-    candidate,
-    enabled=1,
-    mapped,
-    mask,
-    indexReady=free,
-    offset=0x123408,
-    length=8,
-    kind=0,
-    start=0,
-  )
+  const d = vec.preview<C=cfg.small>(base=0x80000400, candidate, enabled=1, mapped, mask, indexReady=free, offset=0x123408, length=8, kind=0, start=0)
   addr   = d.address
   lanes  = d.mask
   valid  = d.valid
@@ -272,4 +263,38 @@ test preview.sources {
   d.mapped = 1
   step
   assert(d.valid == 1 and d.packed == 0 and d.lanes == 1, "mapped beat checks one element at a time")
+}
+
+// Four aligned sectors use the S3 return cycle for the next S1
+// sample. A fault prevents the following sample and survives to S3.
+test vectorIssue.stream {
+  mut d = vectorIssue
+  tick 22 {
+    const phase = clock%11
+    d.reset    = phase == 0
+    d.ahead    = 0
+    d.head     = U1(phase > 0 and (clock < 11 or phase <= 6))
+    d.nextLoad = U1(phase < 9)
+    d.address  = if phase <= 4 { 64 } elif phase <= 6 { 80 } elif phase <= 8 { 96 } else { 112 }
+    d.store    = 0
+    d.flush    = 0
+    d.hit      = 1
+    d.data     = clock*2
+    d.inject   = if clock >= 16 { 1 } else { 0 }
+    d.wakeKey  = 0
+    step
+    if phase > 0 {
+      const result = phase >= 4 and phase%2 == 0 and (clock < 11 or phase <= 6)
+      assert(d.consumed == U1(result))
+      if result {
+        assert(d.low == (clock - 1)*2 and d.high == (clock - 1)*2 + 1)
+        assert(d.failed == U1(clock >= 16))
+        if phase < 10 and d.failed == 0 {
+          assert(d.word == 6 + phase)
+        } else {
+          assert(d.word == 0)
+        }
+      }
+    }
+  }
 }
