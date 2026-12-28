@@ -1,3 +1,4 @@
+const snp    = import("ChiSnoop.RXSNP")
 const source = import("SourceB")
 const cfg    = import("../../common/pyrope2/XSConfig")
 const line   = import("Line")
@@ -37,6 +38,7 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
   lookahead:U1=0,
   fetchValid:U1=1,
   pageBounded:U1=0,
+  cursor:line.Cursor<C>=(fetch=0, pc=0, pf=0, rewind=0, second=0, valid=0),
   predicted:[2]line.Query,
   cancel:U1=0,
   fenceI:U1=0,
@@ -86,27 +88,56 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
   wire grants:[C.l2Banks*C.l2Misses]source.Grant<C> = nil
   wire recall:line.Query                            = nil
   const incoming:line.Query = if recall.valid != 0 { recall } else { probe }
-  const local               = incoming.key#[0..+(C.paBits - C.offsetBits)]/C.l2Banks
+
   comptime const tagBits = C.paBits - C.offsetBits - std.clog2(C.l2Banks) - std.clog2(C.l2Sets)
-  const request:source.Probe<C> = (alias=recall.valid, index=local%C.l2Sets, opcode=6, param=2, tag=(local/C.l2Sets)#[0..+tagBits])
-  wire locked:line.Query               = nil
-  wire allows:Unsigned(bits=C.l2Banks) = nil
+  wire active:[C.l2Banks*C.l2Misses]line.Query = nil
+  wire copying:Unsigned(bits=C.l2Banks)        = nil
+  wire storeRoom:U1                            = nil
+  mut checking:[C.l2Banks]line.Key = nil
+  wire locked:line.Query                = nil
+  wire allows:Unsigned(bits=C.l2Banks)  = nil
+  wire consume:Unsigned(bits=C.l2Banks) = nil
+  mut consumed:Unsigned(bits=C.l2Banks) = 0
   mut eligible:Unsigned(bits=C.l2Banks) = 0
   mut issued:line.Query                 = line.idle
   mut accepted:U1                       = 0
   probeDone = 0
   for bank in 0..<C.l2Banks {
     mut grantTable:[C.l2Misses]source.Grant<C> = nil
+    mut transactions:[C.l2Misses]line.Query    = nil
     for i in 0..<C.l2Misses {
-      grantTable[i] = grants[bank*C.l2Misses + i]
+      transactions[i] = active[bank*C.l2Misses + i]
+      grantTable[i]   = grants[bank*C.l2Misses + i]
     }
     const selected = incoming.key#[0..+(C.paBits - C.offsetBits)]%C.l2Banks == bank
-    const b        = source.SourceB<C>(clock, reset, grant=grantTable, ready=allows#[bank], req=request, valid=incoming.valid & U1(selected))
+    const rx       = snp<C>(
+      clock,
+      reset,
+      request=(key=incoming.key, valid=incoming.valid & U1(selected)),
+      recall=recall.valid,
+      accept=consume#[bank],
+      grants=transactions,
+      replacing=copying#[bank],
+    )
+    checking[bank] = rx.key
+    const local                   = rx.key#[0..+(C.paBits - C.offsetBits)]/C.l2Banks
+    const request:source.Probe<C> = (alias=rx.internal, index=local%C.l2Sets, opcode=6, param=2, tag=(local/C.l2Sets)#[0..+tagBits])
+    const b                       = source.SourceB<C>(clock, reset, grant=grantTable, ready=allows#[bank], req=request, valid=rx.send)
+    consumed#[bank] = b.accept
     // Keep probes of the locked block pending. Other banks can issue.
     const key = (((b.address >> C.offsetBits)*C.l2Banks) + bank)#[0..+58]
-    eligible#[bank] = probeEnable & (issued.valid ^ 1) & U1(locked.valid == 0 or locked.key != key)
+    // A snoop may have entered SourceB before the first CompData
+    // beat and waited for an unrelated lock. Recheck on issue.
+    mut inFlight = false
+    for i in 0..<C.l2Misses {
+      const g           = grantTable[i]
+      const transaction = transactions[i]
+      const held        = ((g.tag*C.l2Sets + g.index)*C.l2Banks) + bank
+      inFlight = inFlight or (transaction.valid != 0 and key == transaction.key) or (g.valid != 0 and held == key)
+    }
+    eligible#[bank] = U1(!inFlight) & probeEnable & (issued.valid ^ 1) & U1(locked.valid == 0 or locked.key != key)
     if selected {
-      accepted = b.accept
+      accepted = rx.ready
     }
     if eligible#[bank] != 0 and b.issue != 0 {
       probeDone = b.data#[1] ^ 1
@@ -114,13 +145,15 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
     }
   }
   allows     = eligible
+  consume    = consumed
   probeReady = accepted & (recall.valid ^ 1)
   const d               = dCache<C=C, words=words>(
     dAccepted,
     clock,
     reset,
     run,
-    enable,
+    enable=enable & (storeRoom | (mem.store ^ 1)),
+    storeRoom,
     injectFault,
     serial,
     mem,
@@ -143,6 +176,7 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
     fetchValid,
     pageBounded,
     pc,
+    cursor,
     predicted,
     preview,
     lookahead,
@@ -155,6 +189,7 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
   pfReady = i.pfReady
   const l2 = shared<C=C, banked=C.bankedFetch, words=words>(
     recallReady=accepted,
+    checking,
     run,
     clock,
     reset,
@@ -172,6 +207,9 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
     store=d.write,
     probe=issued,
   )
+  active    = l2.transactions
+  copying   = l2.copyPending
+  storeRoom = l2.storeRoom
   grants    = l2.grants
   dAccepted = l2.dAccepted
   iAccepted = l2.iAccepted

@@ -1,5 +1,7 @@
-const cfg = import("../../common/pyrope2/XSConfig")
-const arb = import("LlcRequestBuffer")
+const chi   = import("ChiCredit")
+const retry = import("ChiRetry.Retry")
+const cfg   = import("../../common/pyrope2/XSConfig")
+const arb   = import("LlcRequestBuffer")
 
 pub type Id<C> = Unsigned(bits=std.clog2(C.l2Misses))
 
@@ -10,34 +12,26 @@ mod readSlice<C>(
   enable:U1,
   hit:U1,
   id:Id<C>,
+  matched:U1,
+  occupied:Unsigned(bits=C.l2Misses),
   request:U1,
+  reserve:U1,
   reset:Reset,
   sent:U1,
-) -> (localHit:U1@[], lookup:U1@[], row:Id<C>@[], selected:Id<C>@[], valid:U1@[]) {
+) -> (credit:U1@[], localHit:U1@[], lookup:U1@[], row:Id<C>@[], selected:Id<C>@[], valid:U1@[]) {
   comptime const w = std.clog2(C.l2Misses)
-  reg waiting:Unsigned(bits=C.l2Misses):[reset_pin=reset] = 0
-  mut pending = waiting
-  if request != 0 {
-    pending#[id] = 1
-  }
-  mut index:Id<C> = 0
-  for j in 0..<C.l2Misses {
-    comptime const i = C.l2Misses - 1 - j
-    if pending#[i] != 0 {
-      index = i
-    }
-  }
+  wire room:U1 = nil
+  const port = retry<C>(clock, reset, valid=request, id, space=room, reserve, matched)
+  credit = port.credit
 
   // Stage 3 writes the directory. Its SRAM port is shared with S1.
   reg active:U3:[reset_pin=reset]                                       = 0
   reg stages:[3]Unsigned(bits=w + 1)                                    = nil
   reg count:Unsigned(bits=std.clog2(C.llcMemory + 1)):[reset_pin=reset] = 0
-  const accept = enable & (active#[1] ^ 1) & U1(count < C.llcMemory)
-  const queue  = arb.LlcRequestBuffer<N=C.llcQueue, W=w>(clock, reset, enq=U1(pending != 0), data=index, accept)
-  if queue.ready != 0 {
-    pending#[index] = 0
-  }
-  waiting = pending
+  wire accept:U1 = nil
+  const queue = arb.LlcRequestBuffer<N=C.llcQueue, W=w>(clock, reset, enq=port.offer, data=port.row, accept)
+  accept = enable & (active#[1] ^ 1) & U1(count < C.llcMemory and occupied#[queue.out] == 0)
+  room   = queue.ready
   const launch = queue.valid & accept
   lookup = launch
   row    = queue.out
@@ -83,10 +77,12 @@ mod responses<B, W, D>(clock:Clock, item:Unsigned(bits=W), pop:U1, push:U1, rese
 // Read arbitration from OpenLLC RequestBuffer through SNXbar.
 // One slice per L2 bank. The timed RAM backend retains CHI issue
 // order while the response port transfers a line over several beats.
-pub mod LlcReadPath<C=cfg.standard>(
+pub mod LlcReadPath<C=cfg.standard, stream=false>(
   accept:U1,
+  ack:Unsigned(bits=C.l2Banks)=0,
   blocked:Unsigned(bits=C.l2Banks)=0,
   clock:Clock,
+  dbids:[C.l2Banks]Id<C>=0,
   hits:Unsigned(bits=C.l2Banks)=0,
   ids:[C.l2Banks]Id<C>,
   request:Unsigned(bits=C.l2Banks),
@@ -113,11 +109,62 @@ pub mod LlcReadPath<C=cfg.standard>(
     wrap sweep += 1
   }
   wire sent:Unsigned(bits=n) = nil
+  // One home per bank. All cached reads use protocol credit type zero.
+  // The default port reserves sixteen positions for the MMIO bridge.
+  wire queries:Unsigned(bits=n) = nil
+  reg heldCredits:Unsigned(bits=n):[reset_pin=reset] = 0
+  const pendingCredits = heldCredits
+  wire accepted:U1 = nil
+  const chooser = arb.select<n>(clock, reset, valid=queries, advance=accepted)
+  mut keys:[n]U15 = nil
+  mut source:U11  = 0
+  for i in 0..<n {
+    keys[i] = i
+    if chooser.grant#[i] != 0 {
+      source = i
+    }
+  }
+  const response = chi.RXRSP(valid=U1(queries != 0), src=source, txn=0, opcode=7, err=0, resp=0, dbid=0, kind=0, trace=0)
+  const credits  = chi.Pool<Depth=(C.l2Misses*n + C.mmioMisses), N=n>(
+    clock,
+    reset,
+    valid=response.notify & U1(response.op == 7),
+    src=response.node,
+    kind=response.creditType,
+    queries=pendingCredits,
+    keys,
+  )
+  accepted    = credits.ready
+  heldCredits = (pendingCredits & ~credits.grant) | (if accepted != 0 { chooser.grant } else { 0 })
+  mut need:Unsigned(bits=n)            = 0
   mut localHits:Unsigned(bits=n)       = 0
   mut offers:Unsigned(bits=n)          = 0
   mut sending:Unsigned(bits=width + n) = 0
   for i in 0..<n {
-    const part = readSlice<C>(clock, enable=enabled & (blocked#[i] ^ 1), hit=hits#[i], id=ids[i], request=request#[i], reset, sent=sent#[i])
+    // A home transaction owns its ID until the RN returns CompAck.
+    // A recycled MSHR can be queued but cannot start a second lookup.
+    reg live:Unsigned(bits=C.l2Misses):[reset_pin=reset] = 0
+    const part = readSlice<C>(
+      clock,
+      enable=enabled & (blocked#[i] ^ 1),
+      hit=hits#[i],
+      id=ids[i],
+      matched=credits.grant#[i],
+      occupied=if stream { live } else { 0 },
+      request=request#[i],
+      reserve=chooser.grant#[i] & accepted,
+      reset,
+      sent=sent#[i],
+    )
+    need#[i] = part.credit
+    mut next = live
+    if ack#[i] != 0 {
+      next#[dbids[i]] = 0
+    }
+    if part.lookup != 0 {
+      next#[part.row] = 1
+    }
+    live          = next
     localHits#[i] = part.localHit
     offers#[i]    = part.valid
     lookups#[i]   = part.lookup
@@ -126,6 +173,7 @@ pub mod LlcReadPath<C=cfg.standard>(
       sending = ((1 << i) << width) | part.selected
     }
   }
+  queries = need
   const pick = arb.select<n>(clock, reset, valid=offers, advance=1)
   sent     = pick.grant
   dispatch = pick.grant & ~localHits
@@ -136,8 +184,13 @@ pub mod LlcReadPath<C=cfg.standard>(
   reg busy:Unsigned(bits=std.clog2(beats + 1)):[reset_pin=reset] = 0
   reg preferHit:U1:[reset_pin=reset]                             = 1
   wire take:U2 = nil
-  const hot     = responses<B=size, D=C.llcHitCycles, W=packet>(clock, item=sending, pop=take#[1], push=U1((sent & localHits) != 0), reset)
-  const cold    = responses<B=size, D=C.ramCycles, W=packet>(clock, item=sending, pop=take#[0], push=U1((sent & ~localHits) != 0), reset)
+  // Configured read latencies end at the assembled line. In the
+  // integrated path RXDAT receives the first beat before that edge.
+  comptime const tail      = if stream { 64/C.beatBytes - 1 } else { 0 }
+  comptime const hitDelay  = if C.llcHitCycles > tail { C.llcHitCycles - tail } else { 1 }
+  comptime const missDelay = if C.ramCycles > tail { C.ramCycles - tail } else { 1 }
+  const hot     = responses<B=size, D=hitDelay, W=packet>(clock, item=sending, pop=take#[1], push=U1((sent & localHits) != 0), reset)
+  const cold    = responses<B=size, D=missDelay, W=packet>(clock, item=sending, pop=take#[0], push=U1((sent & ~localHits) != 0), reset)
   const choose  = hot.ready != 0 and (preferHit != 0 or cold.ready == 0)
   const result  = if choose { hot.out } else { cold.out }
   const present = (hot.ready | cold.ready) != 0 and busy == 0

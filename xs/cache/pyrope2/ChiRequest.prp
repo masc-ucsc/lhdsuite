@@ -1,0 +1,45 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const path = import("LlcReadPath")
+
+// CoupledL2 TXREQ. Reserve the four pipe stages, including a
+// just-returned S2 credit. A pipe task takes priority over MSHR traffic.
+pub comb capacity<N=16>(count:Unsigned(bits=std.clog2(N + 1)), valid:U4, requests:U4, pipeTask:U1) -> (blocked:U1, ready:U1) {
+  mut used:U3 = U3(1 - (valid#[0] & (requests#[0] ^ 1)))
+  for i in 0..<4 {
+    used += valid#[i] & requests#[i]
+  }
+  blocked = U1((count + used)#[0..+std.clog2(N + 1)] >= N)
+  ready   = (pipeTask | blocked) ^ 1
+}
+
+pub mod TXREQ<C=cfg.standard>(
+  clock:Clock,
+  id:path.Id<C>,
+  offer:U1,
+  pipeId:path.Id<C>=0,
+  pipeTask:U1=0,
+  requests:U4=0,
+  reset:Reset,
+  take:U1,
+  valid:U4=0,
+) -> (out:path.Id<C>@[], present:U1@[], ready:U1@[]) {
+  comptime const n = C.l2Misses
+  comptime const w = std.clog2(n)
+  reg entries:[n]path.Id<C>                                   = nil
+  reg head:Unsigned(bits=w):[reset_pin=reset]                 = 0
+  reg tail:Unsigned(bits=w):[reset_pin=reset]                 = 0
+  reg count:Unsigned(bits=std.clog2(n + 1)):[reset_pin=reset] = 0
+  const slots = capacity<N=n>(count, pipeTask, requests, valid)
+  ready   = slots.ready
+  present = U1(count != 0)
+  out     = entries[head%n]
+  const push = (offer & ready) | (pipeTask & U1(count < n))
+  if push != 0 {
+    entries[tail%n] = if pipeTask != 0 { pipeId } else { id }
+    tail            = (tail + 1)%n
+  }
+  if take != 0 and present != 0 {
+    head = (head + 1)%n
+  }
+  count = (count + push - (take & present))#[0..+std.clog2(n + 1)]
+}

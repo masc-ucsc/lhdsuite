@@ -1,0 +1,54 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const line = import("Line")
+
+// CoupledL2 RXSNP request-side interlock. A matching snoop may nest
+// before GrantFirst. Thereafter the refill or alias probe owns the line.
+pub comb conflict(alias:U1, first:U1, freeing:U1, probeAck:U1, refill:U1, releaseAck:U1, sameSet:U1, sameTag:U1, valid:U1) -> (hold:U1) {
+  hold = valid & sameSet & sameTag & (first | (alias & (probeAck ^ 1))) & (refill | releaseAck) & (freeing ^ 1)
+}
+
+// RXSNP queues two requests before SourceB. Do not let another slice
+// or a stalled request change the returned source of the head entry.
+pub mod RXSNP<C=cfg.standard>(
+  accept:U1,
+  clock:Clock,
+  grants:[C.l2Misses]line.Query,
+  recall:U1,
+  replacing:U1,
+  request:line.Query,
+  reset:Reset,
+) -> (internal:U1@[], key:line.Key@[], ready:U1@[], send:U1@[]) {
+  reg rows:[2]line.Key           = nil
+  reg origins:U2                 = nil
+  reg head:U1:[reset_pin=reset]  = 0
+  reg count:U2:[reset_pin=reset] = 0
+  const front = rows[head]
+  key      = front
+  internal = origins#[head]
+  mut blocked = replacing
+  for i in 0..<C.l2Misses {
+    const g = grants[i]
+    blocked |= conflict(
+      alias=0,
+      first=g.valid,
+      freeing=0,
+      probeAck=1,
+      refill=1,
+      releaseAck=0,
+      sameSet=U1(g.key%C.l2Sets == front%C.l2Sets),
+      sameTag=U1(g.key/C.l2Sets == front/C.l2Sets),
+      valid=g.valid,
+    )
+  }
+  ready = U1(count < 2)
+  send  = U1(count != 0 and blocked == 0)
+  const push = request.valid & ready
+  const pop  = send & accept
+  if push != 0 {
+    const tail = head ^ count#[0]
+    rows[tail]     = request.key
+    origins#[tail] = recall
+  }
+  head  = head ^ pop
+  count = (count + push - pop)#[0..+2]
+}

@@ -1,0 +1,169 @@
+const flit = import("ChiReceive")
+const cfg  = import("../../common/pyrope2/XSConfig")
+const line = import("Line")
+const path = import("LlcReadPath")
+
+// The home has selected a complete line. RXDAT owns the MSHR from the
+// first beat to the final beat, even across a local directory conflict.
+// The receiver may stall delivery independently of the CompAck channel.
+pub mod RXDAT<C=cfg.standard>(
+  accept:U1,
+  ackReady:U1,
+  block:line.Block,
+  clock:Clock,
+  id:path.Id<C>,
+  reset:Reset,
+  start:U1,
+) -> (compAck:U1@[], complete:U1@[], dbid:path.Id<C>@[], ready:U1@[], txn:path.Id<C>@[], value:line.Block@[]) {
+  comptime const beats = 64/C.beatBytes
+  comptime const w     = C.beatBytes*8
+  reg active:U1:[reset_pin=reset]                                 = 0
+  reg index:Unsigned(bits=std.clog2(beats + 1)):[reset_pin=reset] = 0
+  reg tag:path.Id<C>                                              = nil
+  reg saved:line.Block                                            = nil
+  reg data:U512                                                   = nil
+  reg pending:U1:[reset_pin=reset]                                = 0
+  reg returned:path.Id<C>                                         = nil
+  compAck = pending
+  dbid    = returned
+  ready   = (active ^ 1) & ((pending ^ 1) | ackReady)
+  const send    = start & ready
+  const current = if active != 0 { saved } else { block }
+  const owner   = if active != 0 { tag } else { id }
+  const valid   = active | send
+  mut last    = U1(index == beats - 1)
+  mut corrupt = current.corrupt
+
+  mut assembled = data
+  if C.beatBytes == 32 {
+    const half     = current.bits#[index*256..+256]
+    const response = flit.Receive(
+      clock,
+      reset,
+      valid,
+      txn=owner,
+      home=0,
+      opcode=4,
+      err=0,
+      resp=0,
+      dbid=owner,
+      dataId=index#[0] << 1,
+      trace=0,
+      data=half,
+      checkBits=flit.check(data=half),
+      poison=current.corrupt,
+    )
+    for k in 0..<2 {
+      if response.write != 0 and response.mask#[k] != 0 {
+        assembled#[256*k..+256] = response.bits#[256*k..+256]
+      }
+    }
+    last    = response.last
+    corrupt = response.corrupt
+  } else {
+    assembled#[index*w..+w] = current.bits#[index*w..+w]
+  }
+  const finish = valid & last & accept
+  complete = finish
+  value    = (bits=assembled, corrupt=corrupt, key=current.key, valid=finish)
+  txn      = owner
+  // CHI issue C and later permit CompAck from GrantFirst. Hold
+  // the DBID until TXRSP wins, independently of the final data beat.
+  pending = send | (pending & (ackReady ^ 1))
+  if send != 0 {
+    returned = owner
+  }
+  if send != 0 {
+    saved = block
+    tag   = id
+  }
+  active = valid & (finish ^ 1)
+  if valid != 0 {
+    data = assembled
+    if finish != 0 {
+      index = 0
+    } elif last == 0 {
+      wrap index += 1
+    }
+  }
+}
+
+// A DBID reserves a victim snapshot through its last CopyBackWrData
+// beat. Requests can arrive while an earlier response is stalled.
+// Both clean and dirty releases transfer data to the exclusive LLC.
+pub mod CopyBack<C=cfg.standard>(
+  accept:U1,
+  clock:Clock,
+  dbidReady:U1,
+  dirty:U1,
+  probe:line.Key,
+  read:line.Key,
+  reset:Reset,
+  victim:line.Block,
+) -> (
+  beat:U1@[],
+  blocked:U1@[],
+  conflict:U1@[],
+  dbid:path.Id<C>@[],
+  modified:U1@[],
+  opcode:U7@[],
+  ready:U1@[],
+  release:line.Block@[],
+  request:U1@[],
+  sending:U1@[],
+  space:U1@[],
+) {
+  comptime const n     = C.l2Misses
+  comptime const beats = 64/C.beatBytes
+  comptime const w     = C.beatBytes*8
+  reg live:Unsigned(bits=n):[reset_pin=reset]                     = 0
+  reg head:path.Id<C>:[reset_pin=reset]                           = 0
+  reg tail:path.Id<C>:[reset_pin=reset]                           = 0
+  reg lines:[n]line.Block                                         = nil
+  reg changed:Unsigned(bits=n)                                    = nil
+  reg granted:U1:[reset_pin=reset]                                = 0
+  reg index:Unsigned(bits=std.clog2(beats + 1)):[reset_pin=reset] = 0
+  reg data:U512                                                   = nil
+  const row  = lines[head%n]
+  const full = live#[tail] != 0
+  ready    = U1(!full)
+  space    = U1(!full and live#[(tail + 1)%n] == 0)
+  blocked  = 0
+  conflict = 0
+  for i in 0..<n {
+    blocked  |= live#[i] & U1(lines[i].key == probe)
+    conflict |= live#[i] & U1(lines[i].key == read)
+  }
+  request  = live#[head] & (granted ^ 1)
+  modified = changed#[head]
+  opcode   = if modified != 0 { 0x1b } else { 0x42 }
+  dbid     = head
+  sending  = granted
+  beat     = granted & accept
+  const last = beat & U1(index == beats - 1)
+  mut assembled = data
+  assembled#[index*w..+w] = row.bits#[index*w..+w]
+  release                 = (bits=assembled, corrupt=row.corrupt, key=row.key, valid=last & row.valid)
+  mut next = live
+  if request != 0 and dbidReady != 0 {
+    granted = 1
+  }
+  if beat != 0 {
+    data = assembled
+    if last != 0 {
+      next#[head] = 0
+      granted     = 0
+      head        = (head + 1)%n
+      index       = 0
+    } else {
+      wrap index += 1
+    }
+  }
+  if victim.valid != 0 and !full {
+    next#[tail]    = 1
+    lines[tail%n]  = victim
+    changed#[tail] = dirty
+    tail           = (tail + 1)%n
+  }
+  live = next
+}

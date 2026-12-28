@@ -1,0 +1,60 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const arb = import("LlcRequestBuffer")
+
+// Two independent events are required before a rejected request
+// can be resent. A fresh allocation clears the previous generation.
+pub mod Entry(ack:U1, allocate:U1, clock:Clock, fire:U1, grant:U1, original:U1, reset:Reset) -> (query:U1@[], reissue:U1@[]) {
+  reg retried:U1:[reset_pin=reset]  = 0
+  reg credited:U1:[reset_pin=reset] = 0
+  query   = retried & (credited ^ 1)
+  reissue = retried & credited
+  const clear = allocate | (fire & (original ^ 1))
+  retried  = ack | (retried & (clear ^ 1))
+  credited = grant | (credited & (clear ^ 1))
+}
+
+// Single home and credit type per slice. A free RequestBuffer slot
+// grants exactly one waiting MSHR a protocol credit. Reserve the slot
+// through reissue. A new request arriving on that edge receives RetryAck.
+pub mod Retry<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  valid:U1,
+  id:Unsigned(bits=std.clog2(C.l2Misses)),
+  space:U1,
+  reserve:U1,
+  matched:U1,
+) -> (offer:U1@[], row:Unsigned(bits=std.clog2(C.l2Misses))@[], retry:U1@[], credit:U1@[], resend:U1@[]) {
+  comptime const n = C.l2Misses
+  wire ack:U1                   = nil
+  wire issued:Unsigned(bits=n)  = nil
+  wire credits:Unsigned(bits=n) = nil
+  mut waiting:Unsigned(bits=n)  = 0
+  mut eligible:Unsigned(bits=n) = 0
+  for i in 0..<n {
+    const arrived = valid & U1(id == i)
+    const slot    = Entry(ack=arrived & ack, allocate=arrived, clock, fire=issued#[i], grant=credits#[i], original=0, reset)
+    waiting#[i]  = slot.query
+    eligible#[i] = slot.reissue
+  }
+  // Only one reservation can be live. Avoid granting another credit
+  // until the previous transfer actually consumed its slot.
+  reg reserved:U1:[reset_pin=reset] = 0
+  const canGrant = space & U1(eligible == 0 and reserved == 0)
+  reserved = (reserve | reserved) & (matched ^ 1)
+  const selection = arb.select<n>(clock, reset, valid=waiting, advance=matched)
+  credits = if matched != 0 { selection.grant } else { 0 }
+  credit  = canGrant & U1(waiting != 0)
+  resend  = U1(eligible != 0)
+  row     = id
+  for i in 0..<n {
+    if eligible#[i] != 0 {
+      row = i
+    }
+  }
+  const busy = reserve | reserved
+  offer  = resend | (valid & (busy ^ 1))
+  retry  = valid & ((space ^ 1) | resend | busy)
+  ack    = retry
+  issued = if space != 0 { eligible } else { 0 }
+}

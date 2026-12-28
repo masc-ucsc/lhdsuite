@@ -1,0 +1,84 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const spec = import("LoadWake")
+const u    = import("IntUop")
+
+// BusyTable stores two ages for each load lane. A direct load starts
+// age zero. Issue wakeups inherit the union of both operand masks and
+// advance one age. A successful write discharges the speculative tag.
+pub comb advance<P=3, W=6>(
+  direct:Unsigned(bits=P),
+  hit:Unsigned(bits=W),
+  prior:Unsigned(bits=2*P),
+  sources:Unsigned(bits=2*P*W),
+) -> (ages:Unsigned(bits=2*P)) {
+  mut dependency:Unsigned(bits=2*P) = if hit == 0 and direct == 0 { prior } else { 0 }
+  for i in 0..<W {
+    if hit#[i] != 0 {
+      dependency |= sources#[2*P*i..+(2*P)]
+    }
+  }
+  ages = 0
+  for j in 0..<P {
+    ages#[2*j]     = direct#[j]
+    ages#[2*j + 1] = dependency#[2*j]
+  }
+}
+
+pub mod LoadDependencies<C=cfg.standard>(
+  clock:Clock,
+  cut:u.Cut<C>,
+  failed:Unsigned(bits=C.loads),
+  flush:U1,
+  issue:[C.exus]u.Issue<C>,
+  issued:Unsigned(bits=C.alus),
+  notice:spec.Notice<C>,
+  reset:Reset,
+) -> (
+  announce:Unsigned(bits=C.intPregs)@[],
+  dependencies:Unsigned(bits=C.alus*C.loads)@[],
+  pending:Unsigned(bits=C.intPregs)@[],
+  restore:Unsigned(bits=C.intPregs)@[],
+) {
+  // Sparse storage for the current issue group. At most one incoming
+  // load per lane and one destination per ALU can carry that lane.
+  reg tags:Unsigned(bits=C.alus*C.tagBits)                  = nil
+  reg masks:Unsigned(bits=C.alus*C.loads):[reset_pin=reset] = 0
+  reg slots:Unsigned(bits=C.alus*C.opBits)                  = nil
+  const oldTags  = tags
+  const oldSlots = slots
+  mut next:Unsigned(bits=C.alus*C.loads) = 0
+  announce     = 0
+  restore      = 0
+  pending      = 0
+  dependencies = 0
+  for i in 0..<C.alus {
+    const dst  = oldTags#[i*C.tagBits..+C.tagBits]
+    const slot = oldSlots#[i*C.opBits..+C.opBits]
+    const held = masks#[i*C.loads..+C.loads]
+    if held != 0 {
+      pending#[dst] = 1
+      if spec.cancel<C.loads>(first=0, ld1=0, second=held, ld2=failed) != 0 or u.squash<C>(cut, slot).kill != 0 {
+        restore#[dst] = 1
+      }
+    }
+    const op = issue[i].op
+    const a  = spec.matchTag<C>(notice, tag=op.a)
+    const b  = spec.matchTag<C>(notice, tag=op.b)
+    mut parents:Unsigned(bits=2*C.loads) = 0
+    for j in 0..<C.loads {
+      parents#[2*j] = a#[j] | b#[j]
+    }
+    const aged  = advance<P=C.loads, W=1>(direct=0, hit=1, prior=0, sources=parents)
+    const fixed = op.unit == u.alu or op.unit == u.branch or op.unit >= u.upper
+    if issued#[i] != 0 and fixed and op.dst != 0 and flush == 0 and u.squash<C>(cut, slot=op.slot).kill == 0 and aged != 0 {
+      announce#[op.dst] = 1
+      for j in 0..<C.loads {
+        next#[i*C.loads + j] = aged#[2*j + 1]
+      }
+    }
+    tags#[i*C.tagBits..+C.tagBits] = op.dst
+    slots#[i*C.opBits..+C.opBits]  = op.slot
+  }
+  dependencies = next
+  masks        = next
+}

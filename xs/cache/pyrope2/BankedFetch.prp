@@ -1,3 +1,4 @@
+const ring    = import("ICacheWayLookup.ICacheWayLookup")
 const cfg     = import("../../common/pyrope2/XSConfig")
 const line    = import("Line")
 const tags    = import("ICacheMetaArray")
@@ -236,6 +237,7 @@ mod Link<C>(
 pub mod BankedFetch<C=cfg.standard, words=512>(
   cancel:U1=0,
   clock:Clock,
+  cursor:line.Cursor<C>=(fetch=0, pc=0, pf=0, rewind=0, second=0, valid=0),
   drop:line.Query,
   fenceI:U1=0,
   fetchValid:U1=1,
@@ -336,25 +338,48 @@ pub mod BankedFetch<C=cfg.standard, words=512>(
       fast = false
     }
   }
-  const filling   = m.write != 0 and (m.refill.index == requestKey#[0..<s] or (crossLine and m.refill.index == (requestKey + 1)#[0..<s]))
-  const warm      = fast and !filling and target >= C.resetVector and target < limit*64
-  const steer     = (!occupied or ahead) and !warm
+  const filling = m.write != 0 and (m.refill.index == requestKey#[0..<s] or (crossLine and m.refill.index == (requestKey + 1)#[0..<s]))
+  const warm    = fast and !filling and target >= C.resetVector and target < limit*64
+  // Keep the FTQ's prefetch and demand generations distinct on wrap.
+  // The hint path is disabled by WideSystem when translation is needed.
+  wire queued:[2]pf.Lookup<C> = nil
+  wire push:U1                = nil
+  wire pop:U1                 = nil
+  wire exception:U3           = nil
+  const fifo      = ring<C>(
+    clock,
+    reset,
+    flush=flush | cursor.rewind,
+    redirect=0,
+    cut=0,
+    offer=push,
+    pair=0,
+    entries=queued,
+    fault=(fault=exception, guest=0, nonLeaf=0),
+    take=pop,
+    both=0,
+    refill,
+  )
+  const front     = fifo.out[0]
+  const older     = front.ptr != cursor.fetch and pf.killed<C>(cut=front.ptr, ptr=cursor.fetch).yes != 0
+  const same      = front.ptr == cursor.fetch and front.tag == target#[12..<C.paBits] and front.first == target#[6..+s]
+  const usable    = fifo.valid != 0 and same and (!crossLine or front.pc#[4] != 0) and !filling
+  const steer     = (!occupied or ahead) and !warm and !usable
   const issue     = U1(steer and present and demand != 0)
   const candidate = predicted[0].key
   const enable    = U1(C.prefetch and C.iPrefetch > 0)
-  const predict   = predicted[0].valid & enable & U1(candidate >= base and candidate < limit)
-  const physical  = if issue != 0 { target } else { candidate << 6 }
+  const skip      = cursor.valid & cursor.second
+  const predict   = predicted[0].valid & enable & (skip ^ 1) & U1(candidate >= base and candidate < limit)
+  const physical  = if issue != 0 { target } elif cursor.valid != 0 { cursor.pc } else { candidate << 6 }
   const next      = ((physical >> 6) + 1)#[0..+58]
-  const crosses   = U1(
-    issue != 0 and (physical#[0..+6] + width) - physical%C.halfwords > 64 and next < limit and (pageBounded == 0 or physical#[6..+6] != 63)
-  )
+  const crosses   = U1((physical#[0..+6] + width) - physical%C.halfwords > 64 and next < limit and (pageBounded == 0 or physical#[6..+6] != 63))
   mut probes:[2]pf.Fetch<C> = nil
   probes[0] = (
     cross=crosses,
     first=physical#[6..+s],
     nextLine=(next << 5)#[0..+C.vaBits],
     pc=physical#[1..+C.vaBits],
-    ptr=0,
+    ptr=if issue != 0 { cursor.fetch } else { cursor.pf },
     second=next#[0..<s],
     soft=0,
   )
@@ -379,7 +404,7 @@ pub mod BankedFetch<C=cfg.standard, words=512>(
     metaReady=1,
     entries=meta.entries,
     missReady=m.prefetchReady,
-    wayReady=1,
+    wayReady=(speculative ^ 1) | fifo.ready | (cursor.valid ^ 1),
     refill,
     pa=prior#[0..<C.paBits],
     af=0,
@@ -397,17 +422,20 @@ pub mod BankedFetch<C=cfg.standard, words=512>(
     override2=0,
     override3=0,
   )
-  lookup   = ways.read
-  pair     = ways.both
-  indices  = (ways.second << s) | ways.first
-  hint     = ways.line
-  hintMiss = ways.request & (flush ^ 1)
-  pfReady  = if enable == 0 { 1 } else { ways.ready & (issue ^ 1) }
-  const launch  = (run & U1(warm)) | (demand & ways.enqueue & (speculative ^ 1) & U1(prior == target))
-  const startPC = if warm { target } else { prior }
+  lookup    = ways.read
+  pair      = ways.both
+  indices   = (ways.second << s) | ways.first
+  queued    = ways.lookup
+  exception = ways.fault
+  push      = ways.enqueue & speculative & cursor.valid & ((cursor.rewind | flush) ^ 1)
+  hint      = ways.line
+  hintMiss  = ways.request & (flush ^ 1)
+  pfReady   = if enable == 0 or skip != 0 or candidate < base or candidate >= limit { 1 } else { ways.ready & (issue ^ 1) }
+  const launch  = (run & U1(warm or usable)) | (demand & ways.enqueue & (speculative ^ 1) & U1(prior == target))
+  const startPC = if warm or usable { target } else { prior }
   mut selected:[2]pf.Meta<C> = nil
   for j in 0..<2 {
-    selected[j] = if warm { remembered[j] } else { ways.lookup[0].lines[j] }
+    selected[j] = if usable { front.lines[j] } elif warm { remembered[j] } else { ways.lookup[0].lines[j] }
   }
   // Split the contiguous fetch window at the next 32-byte boundary.
   // Both blocks share one translation. A new page takes a new lookup.
@@ -420,7 +448,16 @@ pub mod BankedFetch<C=cfg.standard, words=512>(
   for j in 0..<2 {
     const at = if j == 0 { startPC } else { secondPC }
     comptime const stop = 15
-    blocks[j] = (endPos=stop, fault=0, guest=0, nextLine=(((at >> 6) + 1) << 5)#[0..+C.vaBits], pc=at#[1..+C.vaBits], pte=0, ptr=0, taken=0)
+    blocks[j] = (
+      endPos=stop,
+      fault=0,
+      guest=0,
+      nextLine=(((at >> 6) + 1) << 5)#[0..+C.vaBits],
+      pc=at#[1..+C.vaBits],
+      pte=0,
+      ptr=cursor.fetch,
+      taken=0,
+    )
     const tail = at#[6] != startPC#[6]
     sets[2*j]     = at#[6..+s]
     sets[2*j + 1] = (sets[2*j] + 1)#[0..<s]
@@ -475,6 +512,7 @@ pub mod BankedFetch<C=cfg.standard, words=512>(
     cut3=0,
   )
   stalled = stageOut.pending
+  pop     = U1(older or (usable and stageOut.read != 0))
   const ram = Data<C>(
     banks=stageOut.readBanks,
     bits=m.data,

@@ -1,0 +1,156 @@
+const cfg = import("../../common/pyrope2/XSConfig")
+const pf  = import("ICachePrefetchPipe")
+
+pub type Exception = (fault:U3, guest:U55, nonLeaf:U1)
+
+// Reserve two slots even on a single insertion. There is one fault
+// payload for the entire ring. A fault stays pinned until recovery.
+pub mod Pointers<N=32, W=7>(
+  both:U1,
+  clock:Clock,
+  cut:Unsigned(bits=W),
+  fault:U1,
+  first:Unsigned(bits=W),
+  flush:U1,
+  offer:U1,
+  pair:U1,
+  redirect:U1,
+  reset:Reset,
+  second:Unsigned(bits=W),
+  stall:U2,
+  take:U1,
+) -> (
+  ready:U1@[],
+  valid:U1@[],
+  dual:U1@[],
+  exception:U2@[],
+  read:Unsigned(bits=std.clog2(N))@[],
+  write:Unsigned(bits=std.clog2(N))@[],
+  occupancy:Unsigned(bits=std.clog2(N) + 1)@[],
+) {
+  cassert(N >= 2)
+  comptime const bits = std.clog2(N)
+  reg head:Unsigned(bits=bits + 1):[reset_pin=reset]  = 0
+  reg tail:Unsigned(bits=bits + 1):[reset_pin=reset]  = 0
+  reg last:Unsigned(bits=W):[reset_pin=reset]         = 0
+  reg saved:Unsigned(bits=bits + 1):[reset_pin=reset] = 0
+  reg blocked:U1:[reset_pin=reset]                    = 0
+  const before = tail
+  const back   = (tail + 2*N - 1)%(2*N)
+  const drop   = redirect & (last#[W - 1] ^ cut#[W - 1] ^ U1(cut#[0..<(W - 1)] <= last#[0..<(W - 1)]))
+  // CircularQueuePtr computes same-generation distance at index
+  // width and free space at pointer width, including on rollback.
+  const distance = N + tail%N - head%N
+  const count    = if head/N == tail/N { distance%N } else { distance }
+  const free     = (3*N - count)%(2*N)
+  read      = head%N
+  write     = tail%N
+  occupancy = count
+  ready     = U1(free >= 2 and blocked == 0)
+  valid     = U1(head != tail and stall#[0] == 0 and flush == 0)
+  dual      = U1(count > 1 and stall == 0)
+  for i in 0..<2 {
+    exception#[i] = blocked & U1(saved == (head + i)%(2*N))
+  }
+  const push = ready & offer
+  if flush != 0 {
+    tail = 0
+    head = 0
+    last = 0
+  } else {
+    if drop != 0 and head != tail {
+      tail = back
+    } elif push != 0 {
+      tail = (tail + 1 + pair)%(2*N)
+    }
+    if push != 0 {
+      last = if pair != 0 { second } else { first }
+    }
+    if valid != 0 and take != 0 {
+      head = (head + 1 + both)%(2*N)
+    }
+  }
+  if flush != 0 or (drop != 0 and saved == back) {
+    blocked = 0
+  }
+  if push != 0 and fault != 0 {
+    saved   = before
+    blocked = 1
+  }
+}
+
+pub mod ICacheWayLookup<C=cfg.standard>(
+  both:U1,
+  clock:Clock,
+  cut:pf.Ptr<C>,
+  entries:[2]pf.Lookup<C>,
+  fault:Exception,
+  flush:U1,
+  offer:U1,
+  pair:U1,
+  redirect:U1,
+  refill:pf.Refill<C>,
+  reset:Reset,
+  take:U1,
+) -> (
+  ready:U1@[],
+  valid:U1@[],
+  dual:U1@[],
+  out:[2]pf.Lookup<C>@[],
+  errors:[2]Exception@[],
+  occupancy:Unsigned(bits=std.clog2(C.ftqPrefetchDepth) + 1)@[],
+) {
+  comptime const n = C.ftqPrefetchDepth
+  wire stall:U2 = nil
+  const ctrl = Pointers<N=n, W=C.ftqBits>(
+    both,
+    clock,
+    cut,
+    fault=U1(fault.fault != 0),
+    first=entries[0].ptr,
+    flush,
+    offer,
+    pair,
+    redirect,
+    reset,
+    second=entries[1].ptr,
+    stall,
+    take,
+  )
+  ready     = ctrl.ready
+  valid     = ctrl.valid
+  dual      = ctrl.dual
+  occupancy = ctrl.occupancy
+  reg saved:Exception                         = nil
+  reg queue:[n]pf.Lookup<C>:[reset_pin=reset] = 0
+  mut changed:Unsigned(bits=n) = 0
+  const fire = offer & ctrl.ready
+  for i in 0..<2 {
+    out[i]    = queue[(ctrl.read + i)%n]
+    errors[i] = if ctrl.exception#[i] != 0 { saved } else { (fault=0, guest=0, nonLeaf=0) }
+  }
+  // All resident lines snoop the refill. Also clear a displaced way.
+  // A simultaneous enqueue wins over a refill to the previous occupant.
+  for i in 0..<n {
+    const row = queue[i]
+    mut lines:[2]pf.Meta<C> = nil
+    for k in 0..<2 {
+      const index = if k == 0 { row.first } else { row.second }
+      const old   = row.lines[k]
+      const same  = (refill.block >> (12 - C.offsetBits)) == row.tag
+      changed#[i] |= U1(refill.valid != 0 and refill.corrupt == 0 and refill.index == index and (same or refill.ways == old.ways))
+      lines[k]    = pf.update<C>(index, old, refill, tag=row.tag)
+    }
+    if fire != 0 and ctrl.write == i {
+      queue[i] = entries[0]
+    } elif fire != 0 and pair != 0 and (ctrl.write + 1)%n == i {
+      queue[i] = entries[1]
+    } else {
+      queue[i] = (first=row.first, second=row.second, lines=lines, tag=row.tag, mmio=row.mmio, pbmt=row.pbmt, ptr=row.ptr, pc=row.pc)
+    }
+  }
+  stall = (changed#[(ctrl.read + 1)%n] << 1) | changed#[ctrl.read]
+  if fire != 0 and fault.fault != 0 {
+    saved = fault
+  }
+}

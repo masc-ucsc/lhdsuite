@@ -1,0 +1,66 @@
+// Upstream CHI link activation and L-credit accounting. Credits are
+// independent of protocol retry credits and of TileLink grant sinks.
+pub mod Transmitter(ack:U1, clock:Clock, reset:Reset) -> (request:U1@[], state:U4@[]) {
+  reg req:U1:[reset_pin=reset]  = 0
+  reg seen:U1:[reset_pin=reset] = 0
+  request = req
+  state   = 1 << ((seen << 1) | (req ^ seen))
+  req     = req | (seen ^ 1)
+  seen    = ack
+}
+pub mod Receiver(clock:Clock, request:U1, reset:Reset) -> (ack:U1@[], state:U4@[]) {
+  reg req:U1:[reset_pin=reset]  = 0
+  reg seen:U1:[reset_pin=reset] = 0
+  ack   = seen
+  state = 1 << ((seen << 1) | (req ^ seen))
+  seen  = req
+  req   = request
+}
+
+pub mod TxCredit<Limit=15>(clock:Clock, consume:U1, giveBack:U1, lcrdv:U1, reset:Reset) -> (available:U1@[]) {
+  reg credit:U1:[reset_pin=reset]                                 = 0
+  reg count:Unsigned(bits=std.clog2(Limit + 1)):[reset_pin=reset] = 0
+  available = U1(count != 0)
+  count     = (count + credit - (consume | giveBack))#[0..+std.clog2(Limit + 1)]
+  credit    = lcrdv
+}
+pub mod RxCredit<Initial=0>(
+  clock:Clock,
+  consume:U1,
+  deactivate:U1,
+  giveBack:U1,
+  provide:U1,
+  reset:Reset,
+  run:U1,
+) -> (full:U1@[], lcrdv:U1@[], ready:U1@[]) {
+  reg init:U4:[reset_pin=reset]   = 0
+  reg count:U4:[reset_pin=reset]  = 0
+  reg credit:U1:[reset_pin=reset] = 0
+  const sending = run & U1(init != Initial or provide != 0)
+  ready  = run & U1(init == Initial)
+  full   = U1(count == 15)
+  lcrdv  = credit
+  credit = sending
+  count  = (count + sending - (consume | giveBack))#[0..+4]
+  if run != 0 and init != Initial {
+    wrap init += 1
+  } elif deactivate != 0 {
+    init = 0
+  }
+}
+
+pub mod Link<Credits=4>(clock:Clock, consume:U1, reset:Reset, retire:U1) -> (ready:U1@[]) {
+  wire ack:U1 = nil
+  const tx = Transmitter(ack, clock, reset)
+  const rx = Receiver(clock, request=tx.request, reset)
+  ack = rx.ack
+  // The receiver grants one initial credit per free entry. Returns
+  // during startup stay pending until they too have crossed the link.
+  comptime const w = std.clog2(Credits + 1)
+  reg free:Unsigned(bits=w):[reset_pin=reset] = Credits
+  const provide  = U1(free != 0 or retire != 0)
+  const returned = RxCredit(clock, consume=retire, deactivate=rx.state#[3], giveBack=0, provide, reset, run=rx.state#[2])
+  const sent     = TxCredit<Limit=Credits>(clock, consume, giveBack=0, lcrdv=returned.lcrdv, reset)
+  ready = tx.state#[2] & sent.available
+  free  = (free + retire - (provide & returned.ready))#[0..+w]
+}

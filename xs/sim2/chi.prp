@@ -1,0 +1,208 @@
+const lines   = import("../cache/pyrope2/Line")
+const cfg     = import("../common/pyrope2/XSConfig")
+const data    = import("../cache/pyrope2/ChiData")
+const receive = import("../cache/pyrope2/ChiReceive")
+
+pub mod transfer(
+  clock:Clock,
+  reset:Reset,
+  start:U1,
+  id:U1,
+  accept:U1,
+  ackReady:U1,
+  enqueue:U1,
+  dirty:U1,
+  allocate:U1,
+  probe:U8,
+  key:U8,
+) -> (
+  ack:U1@[],
+  beat:U1@[],
+  blocked:U1@[],
+  line:U512@[],
+  opcode:U7@[],
+  owner:U1@[],
+  readReady:U1@[],
+  reply:U1@[],
+  request:U1@[],
+  sink:U1@[],
+  storeReady:U1@[],
+  tag:U1@[],
+  victim:U512@[],
+  write:U1@[],
+) {
+  comptime const C = cfg.params(l2Misses=2, beatBytes=16)
+  const pattern           = (key << 504) | (key << 256) | (key << 146) | key
+  const block:lines.Block = (valid=enqueue, key=key, bits=pattern, corrupt=dirty)
+  const r                 = data.RXDAT<C>(clock, reset, start, id, block, accept, ackReady)
+  readReady = r.ready
+  ack       = r.compAck
+  sink      = r.dbid
+  reg delivered:U1:[reset_pin=reset] = 0
+  reg snap:U512                      = nil
+  reg source:U1                      = nil
+  reply     = delivered
+  line      = snap
+  tag       = source
+  delivered = r.complete
+  snap      = r.value.bits
+  source    = r.txn
+  const w = data.CopyBack<C>(clock, reset, accept, dbidReady=allocate, dirty, victim=block, probe, read=key)
+  storeReady = w.ready
+  request    = w.request
+  blocked    = w.blocked
+  write      = w.release.valid
+  opcode     = w.opcode
+  victim     = w.release.bits
+  beat       = w.beat
+  owner      = w.dbid
+}
+
+// Change the source while DAT is in flight, withhold final acceptance,
+// then hold CompAck while another transaction tries to take the port.
+test transfer.ack {
+  mut d = transfer
+  tick 15 {
+    d.reset    = clock == 0
+    d.start    = U1(clock == 1 or (clock >= 6 and clock <= 8))
+    d.id       = U1(clock == 1)
+    d.key      = if clock == 1 { 67 } else { 92 }
+    d.accept   = U1(clock >= 6)
+    d.ackReady = U1(clock >= 8)
+    d.dirty    = 0
+    d.enqueue  = 0
+    d.allocate = 0
+    d.probe    = 0
+    step
+    if clock >= 1 and clock < 8 {
+      assert(d.ack == 1 and d.sink == 1 and d.readReady == 0)
+    }
+    if clock == 6 {
+      assert(d.reply == 1 and d.tag == 1 and d.line == ((67 << 504) | (67 << 256) | (67 << 146) | 67))
+    }
+    if clock == 5 {
+      assert(d.reply == 0)
+    }
+    if clock == 7 {
+      assert(d.reply == 0)
+    }
+    if clock == 8 {
+      assert(d.ack == 1 and d.sink == 0)
+    }
+    if clock == 11 {
+      assert(d.reply == 1 and d.tag == 0 and d.line == ((92 << 504) | (92 << 256) | (92 << 146) | 92))
+    }
+  }
+}
+
+test transfer.copyBack {
+  mut d = transfer
+  tick 17 {
+    d.reset    = clock == 0
+    d.start    = 0
+    d.id       = 0
+    d.key      = if clock == 1 { 67 } else { 92 }
+    d.accept   = U1(clock >= 4 and clock != 6)
+    d.ackReady = 1
+    d.dirty    = U1(clock == 1)
+    d.enqueue  = U1(clock == 1 or clock == 2)
+    d.allocate = U1(clock >= 4)
+    d.probe    = 67
+    step
+    if clock == 2 or clock == 3 {
+      assert(d.storeReady == 0 and d.request == 1 and d.owner == 0 and d.opcode == 0x1b)
+    }
+    if clock >= 1 and clock < 9 {
+      assert(d.blocked == 1)
+    }
+    if clock == 8 {
+      assert(d.write == 1 and d.victim == ((67 << 504) | (67 << 256) | (67 << 146) | 67))
+    }
+    if clock == 9 {
+      assert(d.request == 1 and d.opcode == 0x42 and d.blocked == 0 and d.owner == 1)
+    }
+    if clock == 13 {
+      assert(d.write == 1 and d.victim == ((92 << 504) | (92 << 256) | (92 << 146) | 92))
+    }
+    if clock == 16 {
+      assert(d.storeReady == 1 and d.request == 0 and d.beat == 0)
+    }
+  }
+}
+
+const retries = import("../cache/pyrope2/ChiRetry")
+
+pub mod competing(clock:Clock, reset:Reset, valid:U1, id:U2, space:U1) -> (credit:U1@[], resent:U4@[], retry:U1@[]) {
+  comptime const C = cfg.params(l2Misses=4)
+  wire grant:U1 = nil
+  const r = retries.Retry<C>(clock, reset, valid, id, space, reserve=grant, matched=grant)
+  grant = r.credit
+  reg sent:U4:[reset_pin=reset]     = 0
+  reg granted:U1:[reset_pin=reset]  = 0
+  reg rejected:U1:[reset_pin=reset] = 0
+  resent   = sent
+  credit   = granted
+  retry    = rejected
+  sent     = if (r.offer & r.resend & space) != 0 { 1 << r.row } else { 0 }
+  granted  = r.credit
+  rejected = r.retry
+}
+
+test competing.reissue {
+  mut d = competing
+  tick 11 {
+    d.reset = clock == 0
+    d.space = U1(clock >= 4 and clock != 5)
+    d.valid = U1(clock == 1 or clock == 2 or clock == 6)
+    d.id    = if clock == 6 { 3 } else { if clock == 2 { 2 } else { 1 } }
+    step
+    if clock >= 1 {
+      assert(d.retry == U1(clock == 1 or clock == 2 or clock == 6))
+      assert(d.credit == U1(clock == 4 or clock == 7 or clock == 9))
+      if clock == 6 {
+        assert(d.resent == 2)
+      } elif clock == 8 {
+        assert(d.resent == 4)
+      } elif clock == 10 {
+        assert(d.resent == 8)
+      } else {
+        assert(d.resent == 0)
+      }
+    }
+  }
+}
+
+const proto = import("../cache/pyrope2/ChiCredit")
+
+pub mod early(clock:Clock, reset:Reset, valid:U1, kind:U4, src:U11, waiting:U4) -> (matched:U4@[]) {
+  mut keys:[4]U15 = nil
+  keys[0] = 9
+  keys[1] = (3 << 11) | 9
+  keys[2] = (3 << 11) | 4
+  keys[3] = (3 << 11) | 4
+  const result = proto.Pool<Depth=8, N=4>(clock, reset, valid, kind, src, queries=waiting, keys)
+  reg last:U4:[reset_pin=reset] = 0
+  matched = last
+  last    = result.grant
+}
+
+test early.hold {
+  mut d = early
+  tick 12 {
+    d.reset   = clock == 0
+    d.valid   = U1(clock >= 1 and clock <= 3)
+    d.kind    = 3
+    d.src     = if clock == 1 { 9 } else { 4 }
+    d.waiting = if clock < 7 { 13 } else { 15 }
+    step
+    if clock == 7 {
+      assert(d.matched == 2)
+    } elif clock == 8 {
+      assert(d.matched == 4)
+    } elif clock == 9 {
+      assert(d.matched == 8)
+    } else {
+      assert(d.matched == 0)
+    }
+  }
+}

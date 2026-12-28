@@ -1,3 +1,4 @@
+const choose = import("LlcRequestBuffer.select")
 const arb    = import("L2Request")
 const llc    = import("LlcReadPath")
 const source = import("SourceB")
@@ -13,6 +14,7 @@ pub mod SharedL2<C=cfg.standard, words=512, banked=false>(
   reset:Reset,
   run:U1,
   recallReady:U1=0,
+  checking:[C.l2Banks]line.Key=0,
   load:U1,
   slot:Unsigned(bits=std.clog2(words)),
   word:U64,
@@ -28,6 +30,7 @@ pub mod SharedL2<C=cfg.standard, words=512, banked=false>(
   probe:line.Query,
 ) -> (
   conflict:U1@[],
+  copyPending:Unsigned(bits=C.l2Banks)@[],
   dAccepted:Unsigned(bits=C.channels)@[],
   dFill:line.Block@[],
   grants:[C.l2Banks*C.l2Misses]source.Grant<C>@[],
@@ -43,6 +46,8 @@ pub mod SharedL2<C=cfg.standard, words=512, banked=false>(
   recall:line.Query@[],
   reserve:U1@[],
   snoop:line.Block@[],
+  storeRoom:U1@[],
+  transactions:[C.l2Banks*C.l2Misses]line.Query@[],
   upcoming:line.Query@[],
   wake:[C.l2Banks]line.Query@[],
   writeback:U1@[],
@@ -97,6 +102,16 @@ pub mod SharedL2<C=cfg.standard, words=512, banked=false>(
   miss       = 0
   hit        = 0
   conflict   = 0
+  wire rsp:Unsigned(bits=n) = nil
+  mut acknowledgements:Unsigned(bits=n) = 0
+  mut dbids:[n]llc.Id<C>                = nil
+  wire dbidReady:Unsigned(bits=n) = nil
+  wire dataGrant:Unsigned(bits=n) = nil
+  mut writes:Unsigned(bits=n)   = 0
+  mut packets:Unsigned(bits=n)  = 0
+  mut finished:Unsigned(bits=n) = 0
+  mut dataReady:U1              = 1
+  storeRoom = 1
   for bank in 0..<n {
     const wantI = !returning and fetch.valid != 0 and fetch.key%n == bank
     mut hint:U1        = 0
@@ -136,6 +151,10 @@ pub mod SharedL2<C=cfg.standard, words=512, banked=false>(
       run,
       lookupId=lookupIds#[bank*b..+b],
       lookupValid=launches#[bank],
+      checking=checking[bank],
+      ackReady=rsp#[bank],
+      dbidReady=dbidReady#[bank],
+      txReady=dataGrant#[bank],
       recallReady=recallReady & (pendingRecall.valid ^ 1),
       allow=allow#[bank],
       reply,
@@ -148,13 +167,22 @@ pub mod SharedL2<C=cfg.standard, words=512, banked=false>(
       probe=drop,
       store=replace,
     )
-    localHits#[bank] = part.outerHit
-    blocked#[bank]   = part.outerReady ^ 1
+    writes#[bank]           = part.needDbid
+    packets#[bank]          = part.txPending
+    finished#[bank]         = part.txLast
+    acknowledgements#[bank] = part.compAck
+    dbids[bank]             = part.dbid
+    storeRoom               &= part.storeRoom
+    dataReady               &= part.dataReady
+    copyPending#[bank]      = part.copyPending
+    localHits#[bank]        = part.outerHit
+    blocked#[bank]          = part.outerReady ^ 1
     if pendingRecall.valid == 0 {
       pendingRecall = part.recall
     }
     for gid in 0..<C.l2Misses {
-      grants[bank*C.l2Misses + gid] = part.grants[gid]
+      transactions[bank*C.l2Misses + gid] = part.transactions[gid]
+      grants[bank*C.l2Misses + gid]       = part.grants[gid]
     }
     for j in 0..<C.channels {
       dAccepted#[j] |= U1(data[j].valid != 0 and data[j].key == req.key and req.key%n == bank) & part.accepted
@@ -183,16 +211,30 @@ pub mod SharedL2<C=cfg.standard, words=512, banked=false>(
     hit       |= part.hit
   }
   recall = pendingRecall
+  // One response can assign a DBID per cycle. TXDAT holds the
+  // selected RN through the final accepted CopyBackWrData flit.
+  const allocation = choose<n>(clock, reset, valid=writes, advance=1)
+  dbidReady = allocation.grant
+  reg owner:Unsigned(bits=n):[reset_pin=reset] = 0
+  const tx     = choose<n>(clock, reset, valid=packets, advance=U1(owner == 0))
+  const issued = if owner != 0 { owner } else { tx.grant }
+  dataGrant = issued
+  owner     = if finished != 0 { 0 } else { issued }
+  // A snoop response has priority over queued CompAcks on TXRSP.
+  const responses = choose<n>(clock, reset, valid=acknowledgements, advance=probe.valid ^ 1)
+  rsp = if probe.valid == 0 { responses.grant } else { 0 }
   const bus   = arb.transmit<C>(clock, reset, request=pending, ids, accept=1)
-  const outer = llc.LlcReadPath<C>(
+  const outer = llc.LlcReadPath<C=C, stream=true>(
     clock,
     reset,
     run,
     hits=localHits,
+    dbids,
+    ack=rsp,
     blocked,
     request=bus.sent,
     ids=bus.data,
-    accept=U1(probe.valid == 0 and store.valid == 0),
+    accept=dataReady & U1(probe.valid == 0 and store.valid == 0),
   )
   mut packedIds:Unsigned(bits=n*b) = 0
   for j in 0..<n {

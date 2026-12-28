@@ -1,0 +1,84 @@
+const arb = import("LlcRequestBuffer")
+
+// CoupledL2 routes protocol credits by (PCrdType, SrcID), independently
+// of the transaction number. Invalid payloads never participate.
+pub mod RXRSP(
+  dbid:U12,
+  err:U2,
+  kind:U4,
+  opcode:U5,
+  resp:U3,
+  src:U11,
+  trace:U1,
+  txn:U12,
+  valid:U1,
+) -> (creditType:U4@[], errorPin:U2@[], node:U11@[], notify:U1@[], op:U7@[], response:U3@[], slot:U8@[], tag:U12@[], traced:U1@[]) {
+  notify     = valid
+  slot       = txn#[0..+8]
+  op         = opcode
+  node       = src
+  tag        = dbid
+  response   = resp
+  creditType = kind
+  errorPin   = err
+  traced     = trace
+}
+
+pub mod Queue<N=2>(clock:Clock, payload:U15, reset:Reset, take:U1, valid:U1) -> (present:U1@[], ready:U1@[], value:U15@[]) {
+  comptime const w = std.clog2(N)
+  reg rows:[N]U15                             = nil
+  reg head:Unsigned(bits=w):[reset_pin=reset] = 0
+  reg tail:Unsigned(bits=w):[reset_pin=reset] = 0
+  reg filled:U1:[reset_pin=reset]             = 0
+  ready   = U1(head != tail or filled == 0)
+  present = U1(head != tail or filled != 0)
+  value   = if present != 0 { rows[head%N] } else { 0 }
+  const pop  = present & take
+  const push = ready & valid
+  if push != 0 {
+    rows[tail%N] = payload
+    tail         = (tail + 1)%N
+  }
+  if pop != 0 {
+    head = (head + 1)%N
+  }
+  if push != pop {
+    filled = push
+  }
+}
+
+// A grant may precede its RetryAck. Keep the head in S3 until exactly
+// one query matches, even when younger credits have matching requests.
+pub mod Pool<N=4, Depth=80>(
+  clock:Clock,
+  keys:[N]U15,
+  kind:U4,
+  queries:Unsigned(bits=N),
+  reset:Reset,
+  src:U11,
+  valid:U1,
+) -> (grant:Unsigned(bits=N)@[], ready:U1@[]) {
+  reg pending:U1:[reset_pin=reset] = 0
+  reg held:U15                     = nil
+  wire accept:U1  = nil
+  wire consume:U1 = nil
+  const second = Queue<(Depth - 2)>(clock, payload=held, reset, take=accept, valid=pending)
+  const third  = Queue<2>(clock, payload=second.value, reset, take=consume, valid=second.present)
+  accept = third.ready
+  ready  = (pending ^ 1) | second.ready
+  if ready != 0 {
+    pending = valid
+    held    = (kind << 11) | src
+  }
+  mut matches:Unsigned(bits=N) = 0
+  for i in 0..<N {
+    matches#[i] = third.present & queries#[i] & U1(keys[i] == third.value)
+  }
+  if N == 1 {
+    grant = matches
+  } else {
+    const winner = arb.choose<N>(clock, reset, accept=1, valid=matches)
+    grant = winner.grant
+  }
+  consume = U1(matches != 0)
+}
