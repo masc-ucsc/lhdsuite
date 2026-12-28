@@ -14,6 +14,34 @@ comb sources<C>(t:Tags<C>, tag:Tag<C>) -> (bits:U4) {
   bits = U1(t.a == tag) | (U1(t.b == tag) << 1) | (U1(t.prior == tag) << 2) | (U1(t.mask == tag) << 3)
 }
 
+// Each VWADD/VWSUB destination consumes half of a source register.
+// The .wv forms read one entire VS2 register and half of VS1. Aliases
+// with a narrow source take the ordered path to preserve its old tag.
+pub comb widening(x:U32) -> (yes:Bool) {
+  yes = (x & 0xe000707f) == 0xc0002057
+}
+
+comb wideGroup(kind:U9, start:U1, x:U32) -> (ok:Bool) {
+  const shift = kind#[0..+2]
+  const low   = (1 << shift) - 1
+  const dst   = 2*low + 1
+  const vd    = x#[7..+5]
+  const vs1   = x#[15..+5]
+  const vs2   = x#[20..+5]
+  const wide  = x#[28] != 0
+  ok = widening(x)
+    and start == 0
+    and (kind & 0x124) == 0
+    and shift < 3
+    and kind#[3..+2] < 3
+    and (vd != 0 or x#[25] != 0)
+    and (vd & dst) == 0
+    and (vs1 & low) == 0
+    and (vd ^ vs1) > dst
+    and (vs2 & (if wide { dst } else { low })) == 0
+    and (if wide { (vs1 ^ vs2) > dst } else { (vd ^ vs2) > dst })
+}
+
 // Speculate only when the operation can execute from the vector
 // register file alone. Check reserved encodings before bypassing the
 // ordered legality and exception path.
@@ -188,12 +216,15 @@ pub mod VecRename<C=cfg.standard>(
   mut executed:Unsigned(bits=n) = 0
   const first = inst[head%n]
   reg setupWake:U2:[reset_pin=reset] = 0
-  const waking    = setupWake != 0
-  const format    = if ahead != 0 { latest } else { kind }
-  const shift     = if format#[2] != 0 { 0 } else { format#[0..+2] }
-  const low       = ((1 << shift) - 1)#[0..+4]
-  const firstMask = if kind#[2] != 0 { 0 } else { ((1 << kind#[0..+2]) - 1)#[0..+4] }
-  const firstForm = first#[12..+3]
+  const waking = setupWake != 0
+  const format = if ahead != 0 { latest } else { kind }
+  // A grant can contain several instructions with equal destination
+  // spans. Restart the next grant where the effective LMUL changes.
+  const widenBatch = widening(inst[(head + renamed)%n])
+  const shift      = if format#[2] != 0 { 0 } else { (format#[0..+2] + U1(widenBatch))#[0..+2] }
+  const low        = ((1 << shift) - 1)#[0..+4]
+  const firstMask  = if kind#[2] != 0 { 0 } else { ((1 << kind#[0..+2]) - 1)#[0..+4] }
+  const firstForm  = first#[12..+3]
   mut unfinished = writing
   for i in 0..<q {
     if waiting#[i] != 0 {
@@ -234,7 +265,7 @@ pub mod VecRename<C=cfg.standard>(
   batchFlags = 0
   stall      = if !matches or tracking { 0 }
     elif allocated != 0 or renamed != 0 { U1(renamed == 0 or unfinished#[head%n] != 0) }
-    else { eligible(kind, start, x=first).ok | grouped(kind, low=firstMask, start, x=first).ok }
+    else { eligible(kind, start, x=first).ok | grouped(kind, low=firstMask, start, x=first).ok | U1(wideGroup(kind, start, x=first)) }
   space      = U1(used + C.renameWidth <= n)
   const serial  = U1(matches and retire != 0 and stall == 0)
   const pop     = if batch != 0 { batch } else { serial }
@@ -322,8 +353,8 @@ pub mod VecRename<C=cfg.standard>(
     const replace = (configured#[id] != 0 or (nonempty != 0 and (full != 0 or shapes[id]#[6] != 0)))
       and (x#[25] != 0 or shapes[id]#[7] != 0)
       and x#[26..+6] < 24
-    const useA    = x#[12..+3] != 2 and !(x#[26..+6] == 23 and x#[25] != 0)
-    const useB    = x#[12..+3] < 2 and !(x#[12..+3] == 1 and x#[26..+6] == 19)
+    const useA    = (x#[12..+3] != 2 or widening(x)) and !(x#[26..+6] == 23 and x#[25] != 0)
+    const useB    = (x#[12..+3] < 2 or widening(x)) and !(x#[12..+3] == 1 and x#[26..+6] == 19)
     // Only the completing register can bypass. If another operand
     // still depends on this group, wait even on a confirmed hit.
     const deps:U4          = (U1(useA) & outstanding#[t.a%C.vfPregs])
@@ -444,11 +475,20 @@ pub mod VecRename<C=cfg.standard>(
       and index < q
       and offset < used
       and u.squash<C>(cut, slot=slots[row]).kill == 0
-      and (eligible(kind=format, start=restart, x).ok != 0 or grouped(kind=format, low, start=restart, x).ok != 0) {
+      and widening(x) == widenBatch
+      and (
+        wideGroup(
+          kind=format,
+          start=restart,
+          x,
+        ) or eligible(kind=format, start=restart, x).ok != 0 or grouped(kind=format, low, start=restart, x).ok != 0
+      ) {
       // Group alignment prevents an earlier part clobbering the source
       // of a later part. An unmasked move has no VS2 dependency.
-      const a = if x#[12..+3] == 2 or move { rat[vd] } else { rat[(x#[20..+5] + part)%32] }
-      const b = if x#[12..+3] >= 2 { rat[vd] } else { rat[(x#[15..+5] + part)%32] }
+      const srcA = if widenBatch and x#[28] == 0 { part/2 } else { part }
+      const srcB = if widenBatch { part/2 } else { part }
+      const a    = if (x#[12..+3] == 2 and !widenBatch) or move { rat[vd] } else { rat[(x#[20..+5] + srcA)%32] }
+      const b    = if x#[12..+3] >= 2 and !widenBatch { rat[vd] } else { rat[(x#[15..+5] + srcB)%32] }
       shapes[id]      = format
       configured#[id] = ahead
       widths[row]     = (low + 1)#[0..+4]

@@ -70,6 +70,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   commit:U1@[],
   context:itlb.Context@[],
   direct:U1@[],
+  elementOnly:U1@[],
   fetchTriggers:trg.Control<C>@[],
   fpEnabled:U1@[],
   fragment:line.Fragment@[],
@@ -83,6 +84,8 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   mem:lsu.Request@[],
   next:U64@[],
   nextLoad:U3@[],
+  nextMasks:U80@[],
+  pairOffset:U1@[],
   previewMask:U16@[],
   previewOffset:U64@[],
   probeLoads:U1@[],
@@ -206,6 +209,10 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   triggers      = bank.entries
   // A watched load must reach address comparison before it can complete.
   mapped = U1(bank.watch != 0 or state.mseccfg#[32..+2] != 0 or privilege != 3 or override or state.pmp.cfg != 0 or state.guest != 0)
+  // The PMP grain and the minimum translation are both 4 KiB.
+  // A sector ends at a 16-byte boundary, so it needs one translation.
+  // A trigger can distinguish individual elements within that sector.
+  elementOnly = U1(bank.watch != 0 or (!C.specTlb and mapped != 0))
   wire vectorStop:U1  = nil
   wire notifyLoad:U1  = nil
   wire vectorReady:U1 = nil
@@ -230,7 +237,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     x,
     a,
     b,
-    mapped,
+    mapped=elementOnly,
     memReady=vectorReady,
     breakpoint=vectorStop,
     memFault=vectorFault,
@@ -252,6 +259,8 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   }
   fragment      = vec.fragment
   nextLoad      = vec.nextLoad
+  nextMasks     = vec.nextMasks
+  pairOffset    = vec.pairOffset
   vectorWake    = vec.loadPredicted
   storeGroup    = vec.storeGroup
   secondStore   = vec.secondStore
@@ -571,7 +580,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     elif breakpoint { current }
     elif ecall { 0 }
     elif split { parts.virtual }
-    elif scalarMem { address }
+    elif scalarMem or translationFault { address }
     else { (address + faultByte)#[0..+64] }
   result     = if csr.legal != 0 { csr.value }
     elif floating { fpData }

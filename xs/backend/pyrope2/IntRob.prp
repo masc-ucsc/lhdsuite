@@ -34,6 +34,7 @@ pub mod IntRob<C=cfg.standard>(
   space:U1@[],
   ordered:u.Issue<C>@[],
   ahead:u.Issue<C>@[],
+  preread:u.Issue<C>@[],
   arch:[C.retireWidth]u.Retire<C>@[],
   count:Unsigned(bits=std.clog2(C.retireWidth + 1))@[],
   flush:U1@[],
@@ -250,7 +251,12 @@ pub mod IntRob<C=cfg.standard>(
   const pause = walking.busy != 0 and inFlight == 0 and issued == 0
   mut select = first
   mut active = special and issued == 0 and !pause
-  mut prefix = !pause
+  // Read scalar operands while the previous load waits for its
+  // registered completion or the vector commit ports take a ready
+  // prefix. Only the head can authorize a memory operation.
+  preread = (op=first, valid=0)
+  mut vectorPrefix = !pause
+  mut prefix       = !pause
   for i in 0..<r {
     const slot     = (start + i)%n
     const entry    = window[i]
@@ -260,6 +266,10 @@ pub mod IntRob<C=cfg.standard>(
       select = entry
       active = true
     }
+    if i > 0 and i < used and vectorPrefix and poison#[slot] == 0 and u.vectorMemory(x=entry.inst.x) and entry.inst.fault == 0 {
+      preread = (op=entry, valid=U1(!interrupt))
+    }
+    vectorPrefix = vectorPrefix and eligible and (fast#[i] != 0 or (i == 0 and issued != 0))
     // A ready renamed vector result uses the vector commit lanes.
     // The ordered port remains available to the next scalar store.
     prefix = eligible and (fast#[i] != 0 or (entry.unit != u.ordered and completed#[slot] != 0 and result.trap == 0 and result.redirect == 0))

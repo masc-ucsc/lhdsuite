@@ -1,0 +1,95 @@
+const alu = import("VectorALU")
+
+// Width-changing operations use the same VS2, VS1 and old-VD ports
+// as ordinary integer operations. The left operand may already be wide.
+pub comb execute(a:U64, b:U64, carry:U1, d:U64, fn:U6, form:U3, leftSize:U2, sew:U2, sub:U5, vxrm:U2) -> (data:U64, saturated:U1) {
+  const reduction  = form == 0 and (fn == 48 or fn == 49)
+  const fractional = fn == 39
+  const narrow     = fn >= 44 and fn <= 47
+  const extension  = fn == 18 and form == 2
+  const width      = 8 << sew
+  const low        = alu.mask(size=sew)
+  const x          = a & alu.mask(size=leftSize)
+  const y          = b & low
+  // Mixed signedness is specified in instruction operand order.
+  // VWMULSU takes signed VS2. VWMACCSU takes signed VS1/rs1.
+  const signedA = if extension { sub#[0] != 0 } elif fn >= 60 { fn == 61 or fn == 62 } else { fn#[0] != 0 or fn == 58 }
+  const signedB = fn#[0] != 0
+  const lhs     = if signedA { alu.extend(size=leftSize, x) } else { x }
+  const rhs     = if reduction { b } elif signedB { alu.extend(size=sew, x=y) } else { y }
+  const product = (lhs#sext[0..+64]*rhs#sext[0..+64])#[0..+128]
+  const sum     = if fn#[1] != 0 { x - y - carry } else { x + y + carry }
+  data      = if extension { lhs }
+    elif fn <= 19 { if fn#[0] == 0 { sum#[0..+64] } else { (sum >> width)#[0] } }
+    elif fn >= 56 { (product + (if fn >= 60 { d } else { 0 }))#[0..+64] }
+    elif fn#[1] != 0 { (lhs - rhs)#[0..+64] }
+    else { (lhs + rhs)#[0..+64] }
+  saturated = 0
+  // VNCLIP and VSMUL share guard, sticky and saturation. For a
+  // fractional product the binary point is always at SEW-1.
+  if fractional or narrow {
+    const sh      = if fractional { width - 1 } else { b#[0..+6] & (2*width - 1) }
+    const source  = if fractional { product } elif signedA { lhs#sext[0..+64]#[0..+128] } else { x }
+    const signed  = if signedA { source#sext[0..+128] } else { source }
+    const scaled  = signed >> sh
+    const guard   = ((source << 1) >> sh)#[0]
+    const lost    = (1 << sh) - 1
+    const sticky  = ((source << 1) & lost) != 0
+    const inc     = if vxrm == 0 { guard }
+      elif vxrm == 1 { guard & U1(sticky or scaled#[0] != 0) }
+      elif vxrm == 3 { U1((source & lost) != 0 and scaled#[0] == 0) }
+      else { 0 }
+    const rounded = scaled + inc
+    const high    = if signedA { low >> 1 } else { low }
+    const bottom  = if signedA { -high - 1 } else { 0 }
+    const clip    = fractional or fn >= 46
+    saturated = U1(clip and (rounded > high or rounded < bottom))
+    data      = if !clip { scaled#[0..+64] } elif rounded > high { high } elif rounded < bottom { bottom#[0..+64] } else { rounded#[0..+64] }
+  }
+}
+
+// Zvbb unary operations keep SEW and number bits from the low end.
+pub comb bits(a:U64, b:U64, fn:U6, form:U3, sew:U2, sub:U5) -> (data:U64) {
+  const width   = 8 << sew
+  const full    = alu.mask(size=sew)
+  const x       = a & full
+  const amount  = if form == 3 { (fn#[0] << 5) | sub } else { b#[0..+6] }
+  const right   = (if form != 3 and fn == 21 { -amount } else { amount })#[0..+6] & (width - 1)
+  const rotated = (x >> right) | (x << (width - right)#[0..+7])
+  mut reversed:U64 = 0
+  mut count:U7     = 0
+  mut leading:U7   = width
+  mut trailing:U7  = width
+  for j in 0..<64 {
+    reversed#[j] = x#[j ^ (if sub == 8 { 7 } elif sub == 9 { width - 8 } else { width - 1 })]
+    if x#[j] != 0 {
+      leading = (width - j - 1)#[0..+7]
+      wrap count += 1
+    }
+    if x#[63 - j] != 0 {
+      trailing = 63 - j
+    }
+  }
+  data = if fn == 1 { x & (full ^ b) }
+    elif fn == 53 { (x << (amount & (2*width - 1)))#[0..+64] }
+    elif fn != 18 { rotated#[0..+64] }
+    elif sub == 12 { leading }
+    elif sub == 13 { trailing }
+    elif sub == 14 { count }
+    else { reversed }
+}
+
+// Widen one half of a physical source into an ordinary VIAlu operand.
+pub comb expand<V>(data:Unsigned(bits=V), half:U1, sign:U1, size:U2) -> (out:Unsigned(bits=V)) {
+  const src = (data >> (half*(V/2)))#[0..<(V/2)]
+  out = 0
+  for k in 0..<3 {
+    comptime const width = 8 << k
+    if size == k {
+      for i in 0..<(V/(2*width)) {
+        const word = src#[i*width..+width]
+        out#[2*i*width..+(2*width)] = if sign != 0 { word#sext[0..+width]#[0..+(2*width)] } else { word }
+      }
+    }
+  }
+}

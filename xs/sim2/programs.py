@@ -34,7 +34,7 @@ test Boot.{name}{'Training' if training else 'Long' if long else ''} {{
         word = int.from_bytes(image[i:i+8], 'little')
         print(f'  d.slot={i//8}\n  d.word={word:#x}\n  step')
     print('  d.load=0')
-    print('  const recover=' + ('true' if name in ('machine', 'machineBase') else 'false'))
+    print('  const recover=' + ('true' if name in ('machine', 'machineBase', 'machineFirst') else 'false'))
     # The injected fault is at byte 8 of the four-element e32 load.
     # An aligned wide request can cover that byte before vstart reaches 2.
     inject = '(256 >> (4*d.vstart#[0..+2]))#[0..+16]' if ooo else 'U1(d.vstart==2)'

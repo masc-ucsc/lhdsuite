@@ -287,7 +287,7 @@ test preview.sources {
   d.x      = 0x02040207
   d.mapped = 1
   step
-  assert(d.valid == 1 and d.packed == 0 and d.lanes == 1, "mapped beat checks one element at a time")
+  assert(d.valid == 1 and d.packed == 0 and d.lanes == 1, "watched beat checks one element at a time")
 }
 
 // Four aligned sectors overlap S2 and S3 for the next S1
@@ -417,4 +417,61 @@ test vectorIssue.dual {
       }
     }
   }
+}
+
+// Issue only active byte lanes up to the first disabled sector. A page
+// transition, even to the immediately following VPN, needs a new lookup.
+pub mod sectorPlan(address:U64, index:U8, limit:U8, mask:U128, size:U2, vm:U1) -> (count:U3@[], lanes:U80@[], next:U8@[]) {
+  const plan = vec.lookahead<C=cfg.small>(addr=address, index, limit, mask, size, vm)
+  count = plan.count
+  lanes = plan.lanes
+  next  = vec.skip<C=cfg.small>(index, limit, mask)
+}
+
+test sectorPlan.masked {
+  mut d = sectorPlan
+  d.address = 0x80000000
+  d.size    = 2
+  d.vm      = 0
+  d.limit   = 14
+  d.index   = 0
+  d.mask    = 0x31d1
+  step
+  assert(d.count == 3 and d.lanes == 0x00ff000fff0f, "replicate mask bits across e32 bytes")
+  assert(d.next == 4)
+  d.mask = 0x3001
+  step
+  assert(d.count == 0 and d.next == 12, "do not prefetch through a disabled sector")
+  d.mask = 0
+  step
+  assert(d.next == 14, "stop skipping at VL")
+  d.vm      = 1
+  d.address = 0xfe0
+  step
+  assert(d.count == 1 and d.lanes == 65535)
+  d.address = 0xff0
+  step
+  assert(d.count == 0)
+}
+
+test sectorPlan.wide {
+  mut d = sectorPlan
+  d.address = 0
+  d.size    = 3
+  d.vm      = 1
+  d.mask    = 0
+  d.index   = 2
+  d.limit   = 13
+  step
+  assert(d.count == 5 and d.lanes == 0x00ffffffffffffffffff, "S1 follows paired S2 and S3 returns")
+  d.size  = 0
+  d.limit = 110
+  d.index = 64
+  d.vm    = 0
+  d.mask  = 1 << 94
+  step
+  assert(d.next == 80)
+  d.index = 80
+  step
+  assert(d.next == 94)
 }

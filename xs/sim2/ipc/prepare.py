@@ -18,7 +18,7 @@ DEFAULT = ['dependent', 'hot', 'conflict', 'throughput', 'divide', 'integer', 'r
 def source(name):
     if name in ('privilege', 'nestedvm', 'pages', 'softirq'):
         return IMAGES / 'exceptions' / f'{name}.hex'
-    if name not in DEFAULT + TIMING + ['dualGroup', 'groupForward', 'vectorGroupLoad', 'vectorSplit', 'multiReplay', 'multiStore', 'specChain', 'drain', 'spair', 'vrename', 'vgroup', 'vrenameMove', 'vfixed', 'vscale', 'floating', 'fpissue', 'bits', 'vfloat', 'vfmask', 'vfdivide']:
+    if name not in DEFAULT + TIMING + ['vrestart', 'vaddWide', 'vexpand', 'vbitmanip', 'vcarry', 'vwide', 'vstream', 'dualGroup', 'groupForward', 'vectorGroupLoad', 'vectorSplit', 'multiReplay', 'multiStore', 'specChain', 'drain', 'spair', 'vrename', 'vgroup', 'vrenameMove', 'vfixed', 'vscale', 'floating', 'fpissue', 'bits', 'vfloat', 'vfmask', 'vfdivide']:
         raise ValueError(f'Unsupported IPC program {name}')
     return next(p for p in [IMAGES / f'{name}.hex', IMAGES / 'ipc' / f'{name}.hex'] if p.is_file())
 

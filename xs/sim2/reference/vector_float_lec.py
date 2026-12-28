@@ -48,6 +48,51 @@ def add(name, rtl):
     )
 
 
+def integer_lane(name, rtl):
+    """Compare the low element of the generated VIAlu Adder before lane merge."""
+    _, op, width = name.split("_")
+    width = int(width)
+    sew = width.bit_length() - 4
+    _, ins, _ = mmu_lec.interface((rtl / "Adder.sv").read_text(), "Adder")
+    pins = {k: "1'b0" for k in ins}
+    fields = {"a": 64, "b": 64, "sub": 1}
+    pins.update(in_ctrl_isSub="sub", out_res_adder="sum")
+    pins[f"in_ctrl_sel{width}"] = "1'b1"
+    if op in ("packed", "left"):
+        # Compare every destination element of the renamed slice, with
+        # both halves, both signednesses and both add/subtract choices.
+        wide = op == "left"
+        fields.update(sign=1, half=1)
+        pins.update(in_ctrl_widen="1'b1", in_ctrl_isSigned="sign", in_ctrl_vm="1'b1",
+                    in_data_vs1Widen="(b >> (half ? 32 : 0))")
+        pins["in_ctrl_widenVs2"] = "1'b0" if wide else "1'b1"
+        pins["in_data_vs2" if wide else "in_data_vs2Widen"] = "a" if wide else "(a >> (half ? 32 : 0))"
+        ref = "Adder dut(" + ",".join(f".{k}({v})" for k, v in pins.items()) + "); assign result=sum;"
+        ref = "wire [63:0] sum; " + ref
+        def expand(arg):
+            return f"vi.expand<V=64>(data={arg},half,sign,size={sew})"
+        left = "a" if wide else expand("a")
+        prp = f"  result=alu.add(a={left},b={expand('b')},size={sew + 1},subtract=sub).data"
+        return fields, 64, 0, ref, prp
+    if op == "carry":
+        # In the generated Adder the first lane uses isAddCarry & ~vm.
+        fields["cin"] = 1
+        pins.update(in_data_vs2="a", in_data_vs1="b", in_ctrl_isAddCarry="1'b1", in_ctrl_vm="~cin")
+        fn, carry, form, left = "16 + 2*sub", "cin", 0, sew
+    else:
+        fields["sign"] = 1
+        wide = op == "wide"
+        pins.update(in_ctrl_widen="1'b1", in_ctrl_isSigned="sign", in_ctrl_vm="1'b1", in_data_vs1Widen="b")
+        pins["in_ctrl_widenVs2"] = "1'b0" if wide else "1'b1"
+        pins["in_data_vs2" if wide else "in_data_vs2Widen"] = "a"
+        fn, carry, form, left = f"{52 if wide else 48} + 2*sub + sign", "0", 2, sew + int(wide)
+        width *= 2
+    ref = "wire [63:0] sum; Adder dut(" + ",".join(f".{k}({v})" for k, v in pins.items())
+    ref += f"); assign result=sum[{width - 1}:0];"
+    prp = f"  const q=vi.execute(a,b,carry={carry},d=0,fn={fn},form={form},leftSize={left},sew={sew},sub=0,vxrm=0)"
+    return fields, width, 0, ref, prp + f"\n  result=q.data#[0..+{width}]"
+
+
 def predicate(name, _rtl):
     w = int(name.split("_")[-1])
     e, f = {16: (5, 10), 32: (8, 23), 64: (11, 52)}[w]
@@ -71,6 +116,10 @@ assign result[0]=answer[0]^(kind==4);
     )
 
 
+for op in ("carry", "widen", "wide", "packed", "left"):
+    for w in (8, 16, 32, 64):
+        if op == "carry" or w < 64:
+            CASES[f"Adder_{op}_{w}"] = integer_lane
 CASES.update({f"Adder_{w}": add for w in (8, 16, 32, 64)})
 CASES.update({f"FloatCompare_{w}": predicate for w in (16, 32, 64)})
 
@@ -80,7 +129,7 @@ def run(args, name):
         args,
         name,
         CASES,
-        {"alu": "backend/pyrope2/VectorALU", "vfp": "backend/pyrope2/VectorFloat"},
+        {"vi": "backend/pyrope2/VectorInteger", "alu": "backend/pyrope2/VectorALU", "vfp": "backend/pyrope2/VectorFloat"},
         name.split("_")[0],
     )
 

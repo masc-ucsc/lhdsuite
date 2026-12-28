@@ -18,7 +18,7 @@ python3 -B sim2/rtl.py --wide --trace "$@" >"$work/Bench.sv"
   exit 1
 }
 "$tool" compile "$work/xs/core/pyrope2/WideSystem.prp" --workdir "$work/design" --emit "$work/WideSystem.v"
-verilator --binary --timing -j "${JOBS:-12}" -Wno-fatal -I"${LIVEHD:?Set LIVEHD to the LiveHD source directory}/tech/rtl" \
+verilator --binary --max-num-width 262144 --timing -j "${JOBS:-12}" -Wno-fatal -I"${LIVEHD:?Set LIVEHD to the LiveHD source directory}/tech/rtl" \
   --top-module Bench --Mdir "$work/obj" "$work/WideSystem.v" "$work/Bench.sv" >"$work/build.log" 2>&1 || {
   tail -20 "$work/build.log" >&2
   exit 1

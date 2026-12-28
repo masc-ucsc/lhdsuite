@@ -20,7 +20,7 @@ if args.program:
     if len(set(args.program)) != len(args.program):
         parser.error("each program may be selected only once")
     available = {path.stem: path for path in images}
-    available.update((name, source(name)) for name in TIMING if name in args.program)
+    available.update((name, source(name)) for name in (*TIMING, 'dualGroup', 'groupForward', 'vexpand', 'vaddWide') if name in args.program)
     for name in args.program:
         if name not in available:
             parser.error(f'unknown image {name}')
@@ -35,7 +35,7 @@ if args.wide_top:
     if not args.wide or args.pyrope:
         parser.error("--wide-top requires --wide and emits the DUT alone")
     top = (ROOT.parent / "core/pyrope2/WideSystem.prp").read_text()
-    key = "pub mod WideSystem<C=cfg.standard, words=512>"
+    key = "words=512"
     if top.count(key) != 1:
         raise ValueError("Unexpected WideSystem parameter declaration")
     print(top.replace(key, key.replace("512", str(words))), end="")
@@ -120,7 +120,7 @@ for path in images:
     for i in range(0, len(data), 8):
         value = int.from_bytes(data[i:i+8], 'little')
         print(f"    slot={i//8}; word=64'h{value:x}; step;")
-    print(f"    execute(\"{name}\",{int(name == 'machine')}, {4 if name == 'machineTriggers' else 0});")
+    print(f"    execute(\"{name}\",{int(name in ('machine', 'machineFirst'))}, {4 if name == 'machineTriggers' else 0});")
     for i, word in enumerate(path.with_suffix('.sig').read_text().split()):
         expected = 16 if word == 'VLENB' else int(word, 16)
         print(f"    slot={128+i}; #2; if (readback !== 64'h{expected:x})")

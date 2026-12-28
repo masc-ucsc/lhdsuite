@@ -20,7 +20,9 @@ pub mod VectorLoad<C=cfg.standard>(
   inject:U16,
   mem:lsu.Request,
   nextLoad:U3=0,
+  nextMasks:U80=(1 << 80) - 1,
   owner:u.Index<C>,
+  pairOffset:U1=1,
   release:[2]line.Query,
   reset:Reset,
   result:[C.loads]line.Reply,
@@ -272,13 +274,19 @@ pub mod VectorLoad<C=cfg.standard>(
   issued   = U1(waiting != 0 and !arrived and !wrong and flush == 0) & (issued | U1(borrow))
   const launch               = C.dCycles > 1 and valid != 0 and matches and flush == 0 and advance and (check or live != 0) and (stream or extra)
   const address              = if stream { (mem.address + 16*distance)#[0..+64] } else { ahead.address }
-  const after:vec.Preview<C> = if stream { (packed=1, slot=owner, address=address, size=mem.size, mask=65535, valid=1) } else { ahead }
-  const canPair              = C.dCycles > 1 and C.vlen == 128 and C.vecLoadPipelineWidth > 1 and C.loads >= 2 and drained != 0 and inject == 0
+  const masks                = (nextMasks << 16) | mask
+  const sector               = (masks >> (distance << 4))#[0..+32]
+  const after:vec.Preview<C> = if stream { (packed=1, slot=owner, address=address, size=mem.size, mask=sector#[0..+16], valid=1) } else { ahead }
+  const canPair              = C.dCycles > 1 and C.vecLoadPipelineWidth > 1 and C.loads >= 2 and drained != 0 and inject == 0
   samplePair = U1(
     canPair and (
         (
-          sample and valid != 0 and matches and nextLoad > 0 and mem.address#[0..+5] == 0
-        ) or (launch and stream and nextLoad > distance and address#[0..+5] == 0)
+          sample and valid != 0 and matches and nextLoad > 0 and mask == 65535 and nextMasks#[0..+16] == 65535 and pairOffset != 0 and mem.address#[0..+5] == 0
+        ) or (
+            launch and stream and nextLoad > distance and sector == 0xffffffff and (
+                C.vlen == 128 or distance#[0] != pairOffset
+              ) and address#[0..+5] == 0
+          )
       )
   )
   if sample or launch {
@@ -291,8 +299,10 @@ pub mod VectorLoad<C=cfg.standard>(
   if launch or borrow {
     for i in 0..<ports {
       const addr = ((if borrow { ahead.address } else { address }) + 8*i)#[0..+64]
-      lookup[i]     = addr#[3..+61]
-      sampleRead[i] = (address=addr, age=0, covered=0, size=3, valid=1)
+      if borrow or after.mask#[8*i..+8] != 0 {
+        lookup[i]     = addr#[3..+61]
+        sampleRead[i] = (address=addr, age=0, covered=0, size=3, valid=1)
+      }
     }
   }
   if flush != 0 or wrong {

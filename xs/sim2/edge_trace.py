@@ -68,7 +68,7 @@ test Edge.{name} {{
   mut done=false
   mut breaks:U3=0
   mut served=false
-  const recover={str(name == 'machine').lower()}
+  const recover={str(name in ('machine', 'machineFirst')).lower()}
   // The default LLC initializes 8192 sets before the first refill.
   tick 11264 {{
     d.run=U1(!done)
