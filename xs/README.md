@@ -6,6 +6,14 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Dual vector load returns and coherence ordering, December 27
+
+[Checkpoint 73](sim2/reference/ordered.md) adds paired load returns,
+a registered vector load completion, dirty LLC replacement and
+same-line retry ordering. The last four LMUL8 instructions now retire
+on the stock cycles. Across the broader timing suite, 392 of 1,018
+retirement timestamps match. The port remains partial.
+
 ## Concurrent loads and coherent homes, December 27
 
 [Checkpoint 72](sim2/reference/routed.md) adds interleaved homes,
