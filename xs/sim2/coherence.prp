@@ -1,0 +1,231 @@
+const chi    = import("../cache/pyrope2/ChiHome")
+const cmd    = import("../cache/pyrope2/MemoryOp")
+const cfg    = import("../common/pyrope2/XSConfig")
+const line   = import("../cache/pyrope2/Line")
+const hier   = import("../cache/pyrope2/Hierarchy")
+const scalar = import("../mem/pyrope2/ScalarAccess")
+
+pub mod peers(
+  clock:Clock,
+  reset:Reset,
+  run:U1,
+  load:U1,
+  store:U1,
+  request:U3,
+  word:U64,
+  slot:U9,
+  block:U1,
+) -> (data:[3]U64@[], dirty:U3@[], done:U3@[], req:U3@[], snoops:U3@[]) {
+  const C = cfg.params(
+    sets=8,
+    ways=2,
+    iSets=8,
+    iWays=2,
+    l2Banks=2,
+    l2Sets=2,
+    llcSets=2,
+    llcClientSets=2,
+    llcClientWays=4,
+    llcWays=2,
+    l2Ways=2,
+    l2Misses=4,
+    nMissEntries=4,
+    dPrefetch=1,
+    iPrefetch=1,
+    ramCycles=4,
+    prefetch=false,
+    loadPipelineWidth=2,
+  )
+
+  wire responses:[3]chi.FromHome = nil
+  mut ports:[3]chi.ToHome     = nil
+  mut reads:[2]line.Read      = nil
+  mut predicted:[2]line.Query = nil
+  for j in 0..<2 {
+    reads[j]     = (address=0, age=0, covered=0, size=3, valid=0)
+    predicted[j] = line.idle
+  }
+  for i in 0..<3 {
+    const write              = store & request#[i]
+    const mem:scalar.Request = (address=0x80000000 + slot*8, command=write, compare=0, data=word, size=3, store=write)
+    const cache              = hier.Hierarchy<C=C, coherent=true>(
+      clock,
+      reset,
+      run,
+      load,
+      slot,
+      word,
+      mem,
+      predicted,
+      update=line.noUpdate,
+      reads,
+      sample=reads,
+      pc=0x80000000,
+      fetchValid=0,
+      serial=request#[i],
+      enable=1,
+      injectFault=0,
+      probe=line.idle,
+      probeEnable=block ^ 1,
+      remote=responses[i],
+    )
+    ports[i] = cache.home
+    reg sampled:line.Reply:[reset_pin=reset] = 0
+    done#[i] = sampled.ready
+    data[i]  = sampled.data
+    sampled  = cache.commit
+    reg seen:U1:[reset_pin=reset]   = 0
+    reg source:U1:[reset_pin=reset] = 0
+    snoops#[i] = seen
+    req#[i]    = cache.home.req.valid
+    dirty#[i]  = source
+    seen       = cache.probeDone
+    source     = cache.home.data.valid
+  }
+  const home = chi.Home<C=C, N=3>(clock, reset, load, slot, word, upstream=ports)
+  responses = home.ports
+}
+
+test peers.dirty {
+  mut d          = peers
+  mut phase:U4   = 0
+  mut probes:U3  = 0
+  mut sources:U3 = 0
+  tick 450 {
+    d.reset   = clock == 0
+    d.run     = U1(clock >= 4)
+    d.load    = U1(clock == 1)
+    d.slot    = 0
+    d.word    = if clock == 1 { 17 } elif phase == 0 { 91 } else { 43 }
+    d.block   = U1(clock < 87)
+    d.store   = U1(phase == 0 or phase == 3)
+    d.request = if clock < 13 or phase >= 6 { 0 } elif phase == 0 or phase == 4 { 1 } elif phase == 1 or phase == 3 { 2 } else { 4 }
+    step
+    probes  |= d.snoops
+    sources |= d.dirty
+    if d.done != 0 {
+      if phase == 1 {
+        assert(d.data[1] == 91)
+      }
+      if phase == 2 {
+        assert(d.data[2] == 91)
+      }
+      if phase == 4 {
+        assert(d.data[0] == 43)
+      }
+      if phase == 5 {
+        assert(d.data[2] == 43)
+      }
+      wrap phase += 1
+    }
+  }
+  assert(phase == 6)
+  assert(probes == 7)
+  assert(sources == 3)
+}
+
+// Cross-bank copybacks are independent. Keep the command ports
+// occupied until both the completion and the matching CompAck.
+pub mod homeTraffic(
+  clock:Clock,
+  reset:Reset,
+  phase:U5,
+) -> (accepted:U2@[], bad:U2@[], data:U128@[], ids:U24@[], last:U2@[], payload:U2@[], valid:U2@[]) {
+  comptime const C = cfg.params(l2Banks=2)
+  mut nodes:[2]chi.ToHome = nil
+  for i in 0..<2 {
+    const bank = if phase < 4 { i } else { 1 - i }
+    nodes[i] = (
+      accept=1,
+      ack=U1(phase == 5 or phase == 7),
+      data=(bits=((80 + i) << 256) | (40 + i), corrupt=i, key=if phase == 2 { 1 - i } else { i }, valid=U1(phase == 2 or phase == 3)),
+      dbid=if phase == 5 { 1 - i } else { i },
+      done=line.idle,
+      ready=U1(phase != 10 and phase != 11),
+      req=(
+        key=bank,
+        op=if phase == 1 { if i == 0 { chi.writeBack } else { chi.writeEvict } } else { chi.readUnique },
+        txn=if phase == 1 { i } else { 10 + i },
+        valid=U1(phase == 1 or phase >= 5),
+      ),
+    )
+  }
+  const home = chi.Home<C=C, N=2, words=32>(clock, reset, load=0, slot=0, word=0, upstream=nodes)
+  for i in 0..<2 {
+    const r = home.ports[i]
+    reg sampled:chi.FromHome:[reset_pin=reset] = 0
+    accepted#[i]     = sampled.accepted
+    valid#[i]        = sampled.valid
+    last#[i]         = sampled.last
+    payload#[i]      = sampled.hasData
+    data#[64*i..+64] = sampled.bits#[0..+64]
+    bad#[i]          = sampled.bad
+    ids#[12*i..+12]  = sampled.txn
+    sampled          = r
+  }
+}
+test homeTraffic.flow {
+  mut d = homeTraffic
+  tick 16 {
+    d.reset = clock == 0
+    d.phase = clock
+    step
+    if clock != 0 {
+      assert(d.accepted == if clock == 1 or clock == 8 { 3 } else { 0 })
+      if clock == 4 {
+        assert(d.valid == 3 and d.payload == 0 and d.last == 3)
+      } elif clock >= 10 and clock <= 13 {
+        assert(d.valid == 3 and d.payload == 3 and d.bad == 1)
+        assert(d.ids == 0x00b00a)
+        if clock == 13 {
+          assert(d.last == 3 and d.data == 0x500000000000000051)
+        } else {
+          assert(d.last == 0 and d.data == 0x280000000000000029)
+        }
+      } else {
+        assert(d.valid == 0)
+      }
+    }
+  }
+}
+
+// All three requesters contend for the same line, upgrade, then read
+// the final owner's value. Remove a request only after its commit edge.
+test peers.contention {
+  mut d            = peers
+  mut pending:U3   = 7
+  mut phase:U3     = 0
+  mut expected:U64 = 0
+  tick 700 {
+    d.reset   = clock == 0
+    d.run     = U1(clock >= 4)
+    d.load    = U1(clock == 1)
+    d.slot    = 9
+    d.word    = if clock == 1 { 13 } else { 59 }
+    d.block   = U1(clock >= 48 and clock < 90)
+    d.store   = U1(phase == 1)
+    d.request = if clock < 13 or phase >= 3 { 0 } else { pending }
+    step
+    if d.done != 0 {
+      assert((d.done & pending) == d.done)
+      if phase == 0 or phase == 2 {
+        expected = if phase == 0 { 13 } else { 59 }
+        if d.done#[0] != 0 {
+          assert(d.data[0] == expected)
+        }
+        if d.done#[1] != 0 {
+          assert(d.data[1] == expected)
+        }
+        if d.done#[2] != 0 {
+          assert(d.data[2] == expected)
+        }
+      }
+      pending &= d.done ^ 7
+      if pending == 0 {
+        pending = 7
+        wrap phase += 1
+      }
+    }
+  }
+  assert(phase == 3)
+}

@@ -6,6 +6,14 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Coherent harts, paired fetch and load forwarding, December 27
+
+[CoherentSystem](core/pyrope2/CoherentSystem.prp) connects multiple
+WideSystem cores to a banked CHI home. The single-core frontend now
+issues paired speculative lookups. The backend handles late FP returns
+and full-register vector load speculation. The [verification report](sim2/reference/multihart.md)
+describes the protocol boundaries, directed tests and remaining gaps.
+
 ## FTQ way lookup, load dependencies and CHI, December 27
 
 The [default core](sim2/reference/transactions.md) now uses a 32-entry

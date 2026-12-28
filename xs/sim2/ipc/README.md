@@ -2,6 +2,23 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Paired speculative fetch and dependency propagation, December 27
+
+The 18 [single-hart programs](multihart-summary.csv) passed on
+`93489cce` with LiveHD `7044d77e6`. The comparison reuses the stock
+execution and retirement traces for byte-identical programs. Across
+1,018 [instruction positions](multihart-prefix.csv), exact execution
+matches rose from 354 to 364 and retirement matches from 379 to 390.
+There were 279 unpaired execution events. These timing runs exclude
+the [multi-hart top](../reference/multihart.md).
+
+Gating warm-bank reads on a demand handshake delayed the seventh
+counter instruction by one cycle. Issuing bare-mode preview reads
+while retaining queued ways restored all 127 comparable execution
+and 128 retirement times. The dependent loop matches 128 retirements
+but the first execution mismatch is at instruction 93. Copy diverges
+at retirement 6 and execution 13.
+
 ## WayLookup, load dependencies and CHI, December 27
 
 The same 18 [programs](way-summary.csv) passed on `56d63830`. We

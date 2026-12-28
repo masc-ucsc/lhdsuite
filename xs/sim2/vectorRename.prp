@@ -507,3 +507,95 @@ test vectorOverlap.extrema {
     }
   }
 }
+
+const line = import("../cache/pyrope2/Line")
+const load = import("../mem/pyrope2/VectorLoad.VectorLoad")
+
+// VLE32 v1 -> VADD v2,v1,v1 -> VSE32 v2. The first prediction
+// misses and carries poison data. Only the second attempt may issue.
+pub mod vfBypass(clock:Clock, reset:Reset, phase:U5) -> (canceled:U1@[], data:U128@[], done:U1@[], predicted:U1@[]) {
+  comptime const C = cfg.small
+  const ld:U32  = 0x02006087
+  const add:U32 = 0x02108157
+  wire fragment:line.Fragment = nil
+  mut scalar:[C.loads]line.Read      = nil
+  mut reply:[C.loads]line.Reply      = nil
+  mut wake:[C.l2Banks + 1]line.Query = nil
+  mut release:[2]line.Query          = nil
+  for i in 0..<C.loads {
+    scalar[i] = (address=0, age=0, covered=0, size=0, valid=0)
+    reply[i]  = (bad=0, data=if phase < 8 { 0xdeadbeef } elif i == 0 { 0x0000000200000001 } else { 0x0000000400000003 }, ready=U1(phase >= 8))
+  }
+  for j in 0..<2 {
+    wake[j]    = line.idle
+    release[j] = line.idle
+  }
+  const response = load<C>(
+    clock,
+    reset,
+    fragment,
+    scalar,
+    release,
+    wake,
+    result=reply,
+    scalarLookup=scalar,
+    covered=scalar,
+    owner=0,
+    flush=0,
+    handled=0,
+    inject=0,
+    store=0,
+    valid=U1(phase >= 4 and phase <= 10),
+    ahead=(address=0, mask=0, packed=0, size=0, slot=0, valid=0),
+    mem=(address=0, command=0, compare=0, data=0, size=2, store=0),
+  )
+  const q        = vector<C=C, buffered=true>(
+    clock,
+    reset,
+    owner=if phase <= 10 { 0 } else { 1 },
+    active=U1(phase == 1 or (phase >= 3 and phase <= 10) or phase == 18 or phase == 20),
+    x=if phase == 1 { 0xc1027057 } elif phase == 18 { add } elif phase == 20 { 0x02006127 } else { ld },
+    vectors=(slots=1 << C.opBits, valid=if phase == 2 { 3 } else { 0 }, xs=(add << 32) | ld),
+    a=0,
+    b=0,
+    fpEnabled=1,
+    faultByte=0,
+    setStart=0,
+    startValue=0,
+    loadNotice=response.notice,
+    memData=response.data,
+    memFault=0,
+    memReady=response.ready | U1(phase == 20),
+  )
+  fragment = q.fragment
+  reg previous:U1:[reset_pin=reset] = 0
+  reg failed:U1:[reset_pin=reset]   = 0
+  reg progress:U1:[reset_pin=reset] = 0
+  predicted = previous
+  canceled  = failed
+  done      = progress
+  previous  = q.loadPredicted
+  failed    = q.loadCanceled
+  progress  = q.done
+  data      = q.fragment.bits
+}
+test vfBypass.retry {
+  mut d = vfBypass
+  tick 22 {
+    d.reset = clock == 0
+    d.phase = clock
+    step
+    if clock == 6 or clock == 9 {
+      assert(d.predicted == 1)
+    }
+    if clock == 7 {
+      assert(d.canceled == 1)
+    }
+    if clock == 10 or clock == 18 {
+      assert(d.done == 1)
+    }
+    if clock == 20 {
+      assert(d.data == 0x00000008000000060000000400000002)
+    }
+  }
+}

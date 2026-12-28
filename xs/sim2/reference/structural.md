@@ -1,8 +1,8 @@
-# WideSystem structural checkpoint 68
+# WideSystem structural checkpoint 69
 
-The hardware revision is `56d63830`. The reference is the clean
+The hardware revision is `93489cce`. The reference is the clean
 `d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2` DefaultConfig RTL.
-The final Pyrope runs use LiveHD `590735d3d`. The reference graphs
+The final Pyrope runs use LiveHD `7044d77e6`. The reference graphs
 were retained from the same RTL compiled with `d973b0974`.
 
 [The comparison](structural.csv) counts occurrences below XSTile,
@@ -24,6 +24,15 @@ by instance count. This does not measure the fraction of logic translated.
 | L2 and LLC | Four L2 grant trackers feed the four SourceB probe arbiters. Four LLC read slices remain connected. | Match MSHR transactions, CHI channels, snoops, refill queues, grants and backpressure. The [credit queues](transactions.md) now arbitrate retry traffic. |
 | MMU and CSR | Load misses share three walkers. Identical VPNs merge and a stalled PTE holds its owner. Fetch and ordered walks are separate. Execution trigger writes update the IFU. | The five walkers share a physical read port. Compare the L2 TLB miss queue, guest and last-level walks, debug entry and trap triggers. |
 | Frontend | Main, prefetch, miss, data, tag and replacement paths each have one controller in the default core. | The queue has 32 entries. Compare paired predictions, translation faults and recovery on contested refills. |
+
+## Checkpoint 69 comparisons
+
+The WideSystem counts still describe the single-core configuration.
+[CoherentSystem and the new checks](multihart.md) use a separate
+two-hart simulation. The fourteen selected memory groups still match
+dimensions and lanes. The full inventories differ. The source
+inventory records static imports, including optional features
+eliminated during specialization.
 
 ## Checkpoint 68 comparisons
 

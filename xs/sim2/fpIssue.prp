@@ -12,8 +12,11 @@ pub mod fpIssue(
   flush:U1,
   grant:U1,
   index:U5,
+  announce:U1=0,
+  returning:U1=0,
+  responseSlot:U5=0,
   trim:U1=0,
-) -> (held:U1@[], result:U64@[], slot:U11@[], space:U1@[], valid:U5@[]) {
+) -> (held:U1@[], prediction:U1@[], result:U64@[], revoked:U1@[], slot:U11@[], space:U1@[], valid:U5@[]) {
   const C           = cfg.standard
   const inst:u.Inst = (pc=0, rvc=0, x=x, fault=0, offset=0, ftq=0, predTaken=0, predicted=0)
   mut ops:[C.renameWidth]u.Op<C>      = nil
@@ -22,6 +25,9 @@ pub mod fpIssue(
     ops[i] = (inst=inst, unit=u.fpu, a=0, b=0, dst=1, rd=1, compare=0, slot=(index + i)%C.opSlots)
   }
   ops[1].inst.x = y
+  if x#[0..+7] == 7 {
+    ops[0].unit = u.load
+  }
   for i in 0..<C.retireWidth {
     arch[i] = (dst=0, pc=0, rd=0, valid=0, value=0, x=0)
   }
@@ -34,9 +40,13 @@ pub mod fpIssue(
   for i in 0..<C.storePipes {
     stores[i] = (slot=0, tag=0, valid=0)
   }
+  loads[0].slot  = responseSlot
+  loads[0].valid = returning
+  loads[0].value = 0x3ff0000000000000
   const q = backend<C>(
+    earlyFp=announce,
     loads,
-    loadValid=0,
+    loadValid=returning,
     stores,
     clock,
     reset,
@@ -55,10 +65,16 @@ pub mod fpIssue(
     enabled=1,
     frm=0,
   )
-  held   = U1(q.toInt.valid != 0 and q.toInt.slot == 8 and q.toInt.value == 1)
-  space  = q.accept
-  result = 0
-  slot   = 0
+  reg attempt:U1:[reset_pin=reset] = 0
+  reg killed:U1:[reset_pin=reset]  = 0
+  prediction = attempt
+  revoked    = killed
+  attempt    = q.predicted
+  killed     = q.revoked
+  held       = U1(q.toInt.valid != 0 and q.toInt.slot == 8 and q.toInt.value == 1)
+  space      = q.accept
+  result     = 0
+  slot       = 0
   for i in 0..=C.fpLanes {
     valid#[i] = q.wb[i].valid
     if q.wb[i].valid != 0 {
@@ -302,4 +318,66 @@ test fpIssue.replayWaw {
       assert(d.valid != 0)
     }
   }
+}
+
+// FLD f1 -> FMADD.D f2,f0,f0,f1 -> FADD.D f3,f2,f2.
+// A failed early addend must neither write back nor wake f3.
+test fpIssue.fusedLoad {
+  mut d            = fpIssue
+  mut seen:U2      = 0
+  mut canceled:U1  = 0
+  mut predicted:U1 = 0
+  tick 30 {
+    d.reset     = clock == 0
+    d.flush     = 0
+    d.trim      = 0
+    d.grant     = 1
+    d.index     = if clock == 1 { 0 } else { 2 }
+    d.x         = if clock == 1 { 0x00003087 } else { 0x022101d3 }
+    d.y         = 0x0a000143
+    d.fire      = if clock == 1 { 3 } elif clock == 2 { 1 } else { 0 }
+    d.announce  = U1(clock == 4 or clock == 10)
+    d.returning = U1(clock == 12)
+    step
+    predicted |= d.prediction
+    canceled  |= d.revoked
+    if d.valid != 0 {
+      assert(clock >= 12)
+      if d.slot == 1 {
+        assert(d.result == 0x3ff0000000000000 and seen == 0)
+        seen = 1
+      } else {
+        assert(d.slot == 2 and d.result == 0x4000000000000000 and seen == 1)
+        seen = 3
+      }
+    }
+  }
+  assert(predicted == 1)
+  assert(canceled == 1)
+  assert(seen == 3)
+}
+
+// The return port predicted f1, but a late load to f2 uses the port
+// instead. Its consumer must still receive the actual writeback.
+test fpIssue.otherReturn {
+  mut d       = fpIssue
+  mut seen:U1 = 0
+  tick 21 {
+    d.reset        = clock == 0
+    d.flush        = 0
+    d.grant        = 1
+    d.index        = if clock == 0 { 0 } else { (clock + 31)%32 }
+    d.x            = if clock == 1 { 0x00003087 } elif clock == 2 { 0x00003107 } else { 0x022101d3 }
+    d.y            = 0
+    d.fire         = U1(clock >= 1 and clock <= 3)
+    d.announce     = U1(clock == 6)
+    d.responseSlot = 1
+    d.returning    = U1(clock == 8)
+    step
+    if d.valid != 0 {
+      assert(clock > 8 and d.slot == 2 and d.result == 0x4000000000000000)
+      seen = 1
+    }
+  }
+  assert(seen == 1)
 }

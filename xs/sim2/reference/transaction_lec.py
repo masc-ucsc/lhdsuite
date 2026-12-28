@@ -120,6 +120,21 @@ def run(args, name, prepare):
 
 
 
+def home_decode(rtl):
+    """OpenLLC MainPipe S3, with an ordinary request at the refill mux."""
+    src = (rtl/'MainPipe_5.sv').read_text()
+    body = ['module Ref(input [6:0] op,input peers,output [4:0] classes);',
+            'wire [6:0] task_s3_bits_chiOpcode=op;',
+            'wire peerRNs_hit_s3=peers, task_s3_bits_refillTask=0;']
+    kinds = ['cleanReq', 'invalidReq', 'releaseReq', 'sharedReq', 'exclusiveReq']
+    inputs = ['readNotSharedDirty', 'readUnique', 'makeUnique', 'writeBackFull',
+              'evict', 'writeEvictOrEvict', 'makeInvalid', 'cleanInvalid', 'cleanShared']
+    for name in inputs + kinds:
+        body.append(re.search(rf'wire\s+{name}_s3\s*=[^;]+;', src)[0])
+    body.append('assign classes={' + ','.join(k+'_s3' for k in kinds) + '};')
+    return '\n'.join(body+['endmodule']), HERE/'HomeDecode.prp', 'HomeDecode.HomeDecode'
+
+
 def dependency(rtl):
     """Extract a complete physical row of the stock integer busy table."""
     src = (rtl/'BusyTable.sv').read_text()
@@ -257,6 +272,7 @@ endmodule
 
 CASES = {
     'response': response, 'stage2': credit_stage(78), 'stage3': credit_stage(2),
+    "home_decode": home_decode,
     "retry": retry,
     "data": data,
     'way': way, 'way_trim': way, 'dependency': dependency, 'capacity': capacity, 'conflict': conflict,

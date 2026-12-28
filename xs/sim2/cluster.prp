@@ -1,0 +1,70 @@
+const cluster = import("../core/pyrope2/CoherentSystem.CoherentSystem")
+
+pub mod pair(
+  clock:Clock,
+  reset:Reset,
+  run:U1,
+  fetch:U2,
+  load:U1,
+  slot:U9,
+  word:U64,
+  ticks:U64,
+) -> (commit:U2@[], rd:[2]U5@[], result:[2]U64@[], snoop:U2@[], trap:U2@[]) {
+  mut interrupts:[2]U64 = 0
+  const system = cluster<N=2>(clock, reset, run, fetch, load, slot, word, interrupts, ticks)
+  commit = system.commit
+  trap   = system.trap
+  snoop  = system.snoop
+  rd     = system.rd
+  result = system.result
+}
+
+// Both harts execute the same image. Hart 0 stores 91 and fences on a separate
+// line, hart 1 skips that store and reads the dirty line from hart 0.
+test cluster.handoff {
+  mut d         = pair
+  mut ids:U2    = 0
+  mut loaded:U2 = 0
+  mut seen:U2   = 0
+  tick 1000 {
+    d.reset = clock == 0
+    d.run   = U1(clock > 6)
+    d.load  = U1(clock >= 1 and clock <= 5)
+    d.fetch = if clock < 7 { 0 } elif clock < 560 { 1 } else { 3 }
+    d.ticks = clock
+    d.slot  = if clock == 5 { 32 } elif clock == 0 { 0 } else { (clock + 3)%4 }
+    d.word  = if clock == 1 { 0x00000117f14020f3 }
+      elif clock == 2 { 0x05b0019300009663 }
+      elif clock == 3 { 0x0330000f0e313e23 }
+      elif clock == 4 { 0x0000006f0fc13203 }
+      else { 17 }
+    step
+    if clock > 6 {
+      assert(d.trap == 0)
+      seen |= d.snoop
+      if d.commit#[0] != 0 {
+        if d.rd[0] == 1 {
+          assert(d.result[0] == 0)
+          ids |= 1
+        }
+        if d.rd[0] == 4 {
+          assert(d.result[0] == 91)
+          loaded |= 1
+        }
+      }
+      if d.commit#[1] != 0 {
+        if d.rd[1] == 1 {
+          assert(d.result[1] == 1)
+          ids |= 2
+        }
+        if d.rd[1] == 4 {
+          assert(d.result[1] == 91)
+          loaded |= 2
+        }
+      }
+    }
+  }
+  assert(ids == 3)
+  assert(loaded == 3)
+  assert(seen#[0] == 1)
+}

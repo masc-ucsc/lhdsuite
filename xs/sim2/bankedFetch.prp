@@ -146,3 +146,131 @@ test bankedFetch.snoopRace {
     }
   }
 }
+
+// Issue two speculative targets in different metadata banks. After the
+// first packet, the noncontiguous target must already be available.
+pub mod paired(
+  conflict:U1=0,
+  clock:Clock,
+  reset:Reset,
+  issue:U1,
+  start:U1,
+  next:U1,
+  rewind:U1,
+) -> (count:U7@[], data:U32@[], offered:U1@[], ready:U1@[]) {
+  comptime const C    = cfg.standard
+  comptime const base = C.resetVector
+  const target = if conflict != 0 { base + 192 } else { base + 208 }
+  reg result:line.Block:[reset_pin=reset] = 0
+  mut predicted:[2]line.Query = nil
+  predicted[0] = (key=base >> 6, valid=issue)
+  predicted[1] = (key=(base >> 6) + 3, valid=issue)
+  const q = ic<C=C, integrated=true>(
+    clock,
+    reset,
+    run=1,
+    pc=if next != 0 { target } else { base },
+    drop=line.idle,
+    fill=result,
+    iAccepted=result.valid ^ 1,
+    predicted,
+    cancel=0,
+    fenceI=0,
+    fetchValid=start,
+    cursor=(
+      valid=1,
+      pc=base,
+      partner=target,
+      following=target,
+      paired=next ^ 1,
+      stopA=3,
+      stopB=if conflict != 0 { 5 } else { 13 },
+      mode=8,
+      spans=0,
+      rewind=rewind,
+      pf=0,
+      fetch=next,
+      second=0,
+    ),
+  )
+  if q.request.valid != 0 and result.valid == 0 {
+    result = (
+      bits=if q.request.key == base >> 6 { 0x12345678 } else { 0xfedcba98 << (if conflict != 0 { 0 } else { 128 }) },
+      corrupt=0,
+      key=q.request.key,
+      valid=1,
+    )
+  } elif q.grant != 0 {
+    result.valid = 0
+  }
+  offered = q.pfReady
+  reg go:U1:[reset_pin=reset] = 0
+  reg word:U32                = nil
+  reg size:U7                 = nil
+  ready = go
+  data  = word
+  count = size
+  go    = q.ready
+  word  = q.packet#[0..+32]
+  size  = q.available
+}
+test paired.branch {
+  mut d           = paired
+  mut accepted:U1 = 0
+  mut taken:U1    = 0
+  mut got:U1      = 0
+  tick 55 {
+    d.reset  = clock == 0
+    d.issue  = U1(clock >= 2 and accepted == 0)
+    d.start  = U1(clock >= 24)
+    d.next   = taken
+    d.rewind = 0
+    step
+    if clock >= 2 and d.offered != 0 {
+      accepted = 1
+    }
+    if taken != 0 and got == 0 {
+      assert(d.ready == 1)
+      assert(d.count == 12)
+      assert(d.data == 0xfedcba98)
+      got = 1
+    } elif d.ready != 0 and taken == 0 {
+      assert(d.data == 0x12345678)
+      assert(d.count == 8)
+      taken = 1
+    }
+  }
+  assert(got == 1)
+}
+test paired.conflict {
+  mut d           = paired
+  mut accepted:U1 = 0
+  mut taken:U1    = 0
+  mut got:U1      = 0
+  mut waited:U1   = 0
+  tick 55 {
+    d.conflict = 1
+    d.reset    = clock == 0
+    d.issue    = U1(clock >= 2 and accepted == 0)
+    d.start    = U1(clock >= 24)
+    d.next     = taken
+    d.rewind   = 0
+    step
+    if clock >= 2 and d.offered != 0 {
+      accepted = 1
+    }
+    if taken != 0 and waited == 0 {
+      assert(d.ready == 0)
+      waited = 1
+    } elif taken != 0 and d.ready != 0 and got == 0 {
+      assert(d.count == 64)
+      assert(d.data == 0xfedcba98)
+      got = 1
+    } elif d.ready != 0 and taken == 0 {
+      assert(d.data == 0x12345678)
+      assert(d.count == 8)
+      taken = 1
+    }
+  }
+  assert(got == 1)
+}
