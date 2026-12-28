@@ -6,6 +6,15 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Concurrent loads and coherent homes, December 27
+
+[Checkpoint 72](sim2/reference/routed.md) adds interleaved homes,
+pipelined slave reads, single-owner direct transfers, concurrent
+vector load tickets and permission-only full stores. All 237 block
+checks passed. The LMUL8 program improved from 177 to 142 cycles
+against 134 in XiangShan. Whole-core timing and memory inventories
+still differ. The selected-child hierarchy checks were inconclusive.
+
 ## CHI channels and multi-register vector forwarding, December 27
 
 [Checkpoint 71](sim2/reference/fabric.md) covers dirty L2 releases,

@@ -83,7 +83,7 @@ for name in "$@"; do
     vrename) cycles=8620 ;;  # Diagnostic cutoff after the index instruction stops retiring.
     vrenameMove) cycles=8391 ;;
     vgroup) cycles=8346 ;;
-    groupForward) cycles=8398 ;;
+    groupForward|dualGroup) cycles=8398 ;;
     spair) cycles=8318 ;;
     specChain) cycles=8351 ;;
     floating) cycles=8429 ;;
