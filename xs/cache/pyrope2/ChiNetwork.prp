@@ -1,0 +1,372 @@
+const arb   = import("LlcRequestBuffer")
+const retry = import("ChiRetry")
+const chi   = import("ChiHome")
+const link  = import("ChiLink")
+const cfg   = import("../../common/pyrope2/XSConfig")
+const line  = import("Line")
+
+// A link credit reserves receiver storage for the entire flight.
+// Only dequeue returns the credit. A stalled receiver can never
+// overwrite data in flight or block traffic on a different channel.
+pub mod Channel<C=cfg.standard, W=8>(
+  clock:Clock,
+  offer:U1,
+  payload:Unsigned(bits=W),
+  reset:Reset,
+  take:U1,
+) -> (ready:U1@[], valid:U1@[], value:Unsigned(bits=W)@[]) {
+  comptime const n = C.chiCredits
+  comptime const d = C.chiStages
+  comptime const b = std.clog2(n + 1)
+  cassert(n >= 1 and n <= 15 and d >= 1)
+  reg rows:[n]Unsigned(bits=W)                   = nil
+  reg head:Unsigned(bits=b):[reset_pin=reset]    = 0
+  reg tail:Unsigned(bits=b):[reset_pin=reset]    = 0
+  reg present:Unsigned(bits=b):[reset_pin=reset] = 0
+  reg flight:Unsigned(bits=d):[reset_pin=reset]  = 0
+  wire send:U1 = nil
+  const arrive = flight#[d - 1]
+  valid = U1(present != 0 or arrive != 0)
+  value = rows[head%n]
+  const pop     = valid & take
+  const credits = link.Link<Credits=n>(clock, reset, consume=send, retire=pop)
+  ready   = credits.ready
+  send    = offer & ready
+  flight  = ((flight << 1) | send)#[0..<d]
+  present = (present + arrive - pop)#[0..<b]
+  if send != 0 {
+    rows[tail%n] = payload
+    tail         = (tail + 1)%n
+  }
+  if pop != 0 {
+    head = (head + 1)%n
+  }
+}
+
+// One request port per RN, one PCrdType for the shared home. An HN
+// request-buffer rejection frees the link credit, but the RN keeps
+// the original TxnID, key and opcode until its credited retry enters.
+// RetryAck carries a transaction ID. PCrdGrant is matched to one
+// retried slot and holds a queue reservation through the round trip.
+pub mod Requests<C=cfg.standard>(
+  clock:Clock,
+  enable:U1,
+  req:chi.Req,
+  reset:Reset,
+  response:U84,
+  responseEnable:U1,
+  responseTake:U1,
+  responseValid:U1,
+  take:U1,
+) -> (accepted:U1@[], out:chi.Req@[], ready:U1@[], reject:U1@[], replay:U1@[], rsp:U84@[], valid:U1@[]) {
+  comptime const m = C.l2Misses
+  comptime const b = std.clog2(m + 1)
+  reg saved:[m]U77                            = nil
+  reg reserved:U1:[reset_pin=reset]           = 0
+  reg owed:Unsigned(bits=b):[reset_pin=reset] = 0
+  wire retryAck:U1                = nil
+  wire retryId:U12                = nil
+  wire issued:U1                  = nil
+  wire firing:Unsigned(bits=m)    = nil
+  wire granted:U1                 = nil
+  wire source:U1                  = nil
+  wire pop:U1                     = nil
+  wire enqueue:U1                 = nil
+  wire incoming:U77               = nil
+  wire grantMask:Unsigned(bits=m) = nil
+  mut queries:Unsigned(bits=m)  = 0
+  mut selected:Unsigned(bits=m) = 0
+  mut packet:U77                = (req.key << 19) | (req.op << 12) | req.txn
+  for i in 0..<m {
+    const entry = retry.Entry(
+      clock,
+      reset,
+      allocate=source & U1(req.txn%m == i),
+      ack=retryAck & U1(retryId%m == i),
+      fire=firing#[i],
+      grant=grantMask#[i],
+      original=0,
+    )
+    queries#[i]  = entry.query
+    selected#[i] = entry.reissue
+    if entry.reissue != 0 {
+      packet = saved[i]
+    }
+  }
+  const choose = arb.select<m>(clock, reset, valid=queries, advance=granted)
+  grantMask = if granted != 0 { choose.grant } else { 0 }
+  const resend = U1(selected != 0)
+  const tx     = Channel<C=C, W=78>(clock, offer=req.valid | resend, payload=(resend << 77) | packet, reset, take=pop)
+  source   = tx.ready & req.valid & (resend ^ 1)
+  accepted = source
+  issued   = tx.ready & resend
+  firing   = if issued != 0 { selected } else { 0 }
+  replay   = issued
+  if source != 0 {
+    saved[req.txn%m] = packet
+  }
+  const queue = arb.LlcRequestBuffer<N=C.llcQueue, W=77>(clock, reset, accept=take, data=incoming, enq=enqueue)
+  out      = (key=queue.out#[19..+58], op=queue.out#[12..+7], txn=queue.out#[0..+12], valid=queue.valid)
+  incoming = tx.value#[0..+77]
+  const here     = tx.valid & enable
+  const credited = tx.value#[77]
+  const permit   = queue.ready & (reserved ^ 1)
+  const grant    = permit & U1(owed != 0)
+  const attempt  = here & (credited ^ 1) & (permit ^ 1)
+  // Give completions the first available RxRSP flit. A grant and
+  // fresh admission may never consume the same empty queue entry.
+  wire release:U1 = nil
+  const opcode:U2 = if responseValid != 0 { 0 } elif grant != 0 { 2 } else { 1 }
+  const rx        = Channel<C=C, W=86>(
+    clock,
+    offer=responseValid | grant | attempt,
+    payload=(opcode << 84) | (if responseValid != 0 { response } else { tx.value#[0..+12] }),
+    reset,
+    take=release,
+  )
+  const tag       = rx.value#[84..+2]
+  const transfer  = rx.ready & (responseValid ^ 1)
+  const newGrant  = grant & transfer
+  reject   = attempt & transfer
+  enqueue  = here & queue.ready & (credited | (permit & (grant ^ 1)))
+  pop      = enqueue | reject
+  reserved = (reserved | newGrant) & ((enqueue & credited) ^ 1)
+  owed     = (owed + reject - newGrant)#[0..<b]
+  ready    = rx.ready
+  valid    = rx.valid & U1(tag == 0)
+  rsp      = rx.value#[0..+84]
+  retryAck = rx.valid & responseEnable & U1(tag == 1)
+  retryId  = rx.value#[0..+12]
+  granted  = rx.valid & responseEnable & U1(tag == 2 and queries != 0)
+  release  = retryAck | granted | (valid & responseTake)
+}
+
+// A dirty snoop needs one data flit per beat. Hold the local response
+// until its last flit launches. At the home, expose a complete block
+// and its snoop completion on the same edge.
+mod ReturnData<C>(
+  block:line.Block,
+  clock:Clock,
+  done:U1,
+  enable:U1,
+  reset:Reset,
+) -> (busy:U1@[], complete:line.Query@[], data:line.Block@[], fire:U1@[]) {
+  comptime const w = 8*C.beatBytes
+  comptime const n = 64/C.beatBytes
+  reg saved:line.Block            = nil
+  reg snoop:U1                    = nil
+  reg active:U1:[reset_pin=reset] = 0
+  reg index:U6:[reset_pin=reset]  = 0
+  const packet = saved
+  const flit   = Channel<C=C, W=(w + 66)>(
+    clock,
+    offer=active,
+    payload=(packet.key << (w + 8)) | (snoop << (w + 7)) | (packet.corrupt << (w + 6)) | (index << w) | packet.bits#[index*w..+w],
+    reset,
+    take=enable,
+  )
+  busy = active
+  fire = flit.ready & active
+  if fire != 0 {
+    if index == n - 1 {
+      active = 0
+      index  = 0
+    } else {
+      wrap index += 1
+    }
+  }
+  if block.valid != 0 {
+    active = 1
+    saved  = block
+    snoop  = done
+  }
+  reg assembly:U512 = nil
+  const part    = flit.value#[w..+6]
+  const key     = flit.value#[(w + 8)..+58]
+  const receive = flit.valid & enable
+  const last    = receive & U1(part == n - 1)
+  mut bits = assembly
+  bits#[part*w..+w] = flit.value#[0..<w]
+  if receive != 0 {
+    assembly = bits
+  }
+  data     = (bits=bits, corrupt=flit.value#[w + 6], key=key, valid=last)
+  complete = (key=key, valid=last & flit.value#[w + 7])
+}
+
+// A physical requester port identifies its source. The home routes
+// requests by address and responses by requester, transaction and DBID.
+// Channel enable bits permit independent downstream stalls in tests.
+pub mod Endpoint<C=cfg.standard>(
+  clock:Clock,
+  enable:U6=63,
+  local:chi.ToHome,
+  remote:chi.FromHome,
+  reset:Reset,
+) -> (sent:U6@[], toHome:chi.ToHome@[], toNode:chi.FromHome@[]) {
+  comptime const w = C.beatBytes*8
+  // The RN can present a copyback with its command or later. A
+  // RetryAck only replays REQ. Do not let DAT overtake allocation at
+  // the home, including a recall of a conflicting client way.
+  reg superseded:U1:[reset_pin=reset]    = 0
+  reg copyPending:U1:[reset_pin=reset]   = 0
+  reg copyAllocated:U1:[reset_pin=reset] = 0
+  reg copyValid:U1:[reset_pin=reset]     = 0
+  reg copyKey:line.Key                   = nil
+  reg copyTxn:U12                        = nil
+  reg copyData:line.Block                = nil
+  reg probing:U1:[reset_pin=reset]       = 0
+  wire launch:U1 = nil
+  mut block = local.data
+  block.valid = local.data.valid & local.done.valid
+  if launch != 0 {
+    block = copyData
+  }
+  const snoopData = ReturnData<C>(block, clock, done=local.done.valid, enable=enable#[1], reset)
+  launch = copyAllocated & copyValid & U1(probing == 0 and local.done.valid == 0 and snoopData.busy == 0)
+  // A snoop completion without data and a CompAck share TxRSP.
+  // Reserve an acknowledgement slot before delivering the last DAT.
+  reg waiting:U1:[reset_pin=reset] = 0
+  reg key:line.Key                 = nil
+  const clean  = waiting
+  const answer = Channel<C=C, W=59>(
+    clock,
+    offer=local.ack | clean,
+    payload=if local.ack != 0 { (1 << 58) | local.dbid } else { key },
+    reset,
+    take=enable#[2] & (snoopData.complete.valid ^ 1),
+  )
+  if answer.ready != 0 and local.ack == 0 {
+    waiting = 0
+  }
+  if local.done.valid != 0 and local.data.valid == 0 {
+    waiting = 1
+    key     = local.done.key
+  }
+  const admit  = U1(snoopData.busy == 0 and clean == 0 and local.done.valid == 0 and launch == 0 and probing == 0)
+  const probe  = Channel<C=C, W=63>(
+    clock,
+    offer=remote.snp.valid,
+    payload=(remote.opcode << 58) | remote.snp.key,
+    reset,
+    take=local.accept & admit & enable#[3],
+  )
+  const permit = answer.ready & (local.ack ^ 1)
+  wire takeData:U1     = nil
+  wire takeResponse:U1 = nil
+  const rx   = Channel<C=C, W=(w + 91)>(
+    clock,
+    offer=remote.valid & remote.hasData,
+    payload=(
+      remote.key << (w + 33)
+    ) | (
+        remote.txn << (w + 21)
+      ) | (
+        remote.dbid << (w + 9)
+      ) | (remote.sole << (w + 8)) | (remote.bad << (w + 7)) | (remote.last << (w + 6)) | (remote.beat << w) | remote.bits#[0..<w],
+    reset,
+    take=takeData,
+  )
+  const copy = chi.policy(op=local.req.op, peers=0).copy
+  mut req = local.req
+  req.valid = local.req.valid & ((copy & copyPending) ^ 1)
+  const request = Requests<C>(
+    clock,
+    enable=enable#[0],
+    req,
+    reset,
+    response=(remote.key << 26) | (remote.txn << 14) | (remote.dbid << 2) | (remote.sole << 1) | remote.bad,
+    responseEnable=enable#[5],
+    responseTake=takeResponse,
+    responseValid=remote.valid & (remote.hasData ^ 1),
+    take=remote.accepted,
+  )
+  const start   = request.accepted & copy
+  const target  = if start != 0 { local.req.key } else { copyKey }
+  if start != 0 {
+    superseded = 0
+    copyKey    = local.req.key
+    copyTxn    = local.req.txn
+  }
+  if (start | copyPending) != 0 and local.data.valid != 0 and local.done.valid == 0 and local.data.key == target and copyValid == 0 {
+    copyValid = 1
+    copyData  = local.data
+  }
+  // A snoop can win the line while a writeback waits in TxREQ.
+  // The dirty data then travels with SnpRespData. Downgrade the
+  // queued release to Evict to avoid overwriting a newer owner's data.
+  if copyPending != 0 and local.done.valid != 0 and local.done.key == copyKey {
+    superseded = 1
+  }
+  mut dispatch = request.out
+  const selected = copyPending != 0 and dispatch.valid != 0 and dispatch.key == copyKey and dispatch.txn == copyTxn
+  if selected and superseded != 0 {
+    dispatch.op = chi.evict
+  }
+  const cancel = U1(selected and remote.accepted != 0 and superseded != 0)
+  if selected and remote.accepted != 0 {
+    copyAllocated = superseded ^ 1
+  }
+  copyPending = (copyPending | start) & ((launch | cancel) ^ 1)
+  if (launch | cancel) != 0 {
+    copyAllocated = 0
+    copyValid     = 0
+  }
+  probing = (probing | (probe.valid & enable#[3] & admit & local.accept)) & (local.done.valid ^ 1)
+  const hasRsp  = request.valid & enable#[5] & permit
+  const hasData = rx.valid & enable#[4] & ((rx.value#[w + 6] ^ 1) | permit) & (hasRsp ^ 1)
+  takeData     = local.ready & hasData
+  takeResponse = local.ready & hasRsp
+  toNode       = (
+    accepted=request.accepted,
+    snp=(key=probe.value#[0..+58], valid=probe.valid & enable#[3] & admit),
+    opcode=probe.value#[58..+5],
+    valid=hasData | hasRsp,
+    hasData=hasData,
+    txn=if hasRsp != 0 { request.rsp#[14..+12] } else { rx.value#[(w + 21)..+12] },
+    dbid=if hasRsp != 0 { request.rsp#[2..+12] } else { rx.value#[(w + 9)..+12] },
+    key=if hasRsp != 0 { request.rsp#[26..+58] } else { rx.value#[(w + 33)..+58] },
+    sole=if hasRsp != 0 { request.rsp#[1] } else { rx.value#[w + 8] },
+    bad=if hasRsp != 0 { request.rsp#[0] } else { rx.value#[w + 7] },
+    beat=rx.value#[w..+6],
+    last=hasRsp | rx.value#[w + 6],
+    bits=rx.value#[0..<w],
+  )
+  const delivered = answer.valid & enable#[2] & (snoopData.complete.valid ^ 1)
+  toHome = (
+    accept=probe.ready,
+    ack=delivered & answer.value#[58],
+    data=snoopData.data,
+    dbid=answer.value#[0..+12],
+    done=if snoopData.complete.valid != 0 { snoopData.complete } else { (key=answer.value#[0..+58], valid=delivered & (answer.value#[58] ^ 1)) },
+    ready=if remote.hasData != 0 { rx.ready } else { request.ready },
+    req=dispatch,
+  )
+  sent   = toNode.accepted
+    | (snoopData.fire << 1)
+    | (((local.ack | clean) & answer.ready) << 2)
+    | ((remote.snp.valid & probe.ready) << 3)
+    | (takeData << 4)
+    | (takeResponse << 5)
+}
+
+pub mod Network<C=cfg.standard, N=2, words=512>(
+  clock:Clock,
+  reset:Reset,
+  load:U1,
+  slot:Unsigned(bits=std.clog2(words)),
+  word:U64,
+  upstream:[N]chi.ToHome,
+  enable:U6=63,
+) -> (ports:[N]chi.FromHome@[], sent:[N]U6@[]) {
+  wire down:[N]chi.FromHome = nil
+  mut fromNodes:[N]chi.ToHome = nil
+  for i in 0..<N {
+    const node = Endpoint<C>(clock, enable, local=upstream[i], remote=down[i], reset)
+    ports[i]     = node.toNode
+    fromNodes[i] = node.toHome
+    sent[i]      = node.sent
+  }
+  const bank = chi.Home<C=C, N=N, words=words>(clock, reset, load, slot, word, upstream=fromNodes)
+  down = bank.ports
+}

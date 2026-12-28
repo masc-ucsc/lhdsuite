@@ -16,6 +16,7 @@ pub mod Node<C=cfg.standard, words=512>(
   stall:U1=0,
   store:line.Block,
   upgrade:line.Query,
+  victims:[C.l2Banks]line.Query,
 ) -> (
   canProbe:U1@[],
   incoming:line.Block@[],
@@ -51,14 +52,32 @@ pub mod Node<C=cfg.standard, words=512>(
       txn = M - j - 1
     }
   }
-  pending = lines
+  // An eviction can arrive from every slice, even with no TxREQ
+  // credit. Freeze permission immediately and retain dirty data for
+  // racing snoops until the home's release transaction completes.
+  reg evicted:Unsigned(bits=n):[reset_pin=reset]   = 0
+  reg addresses:[n]line.Key                        = nil
+  reg releasing:Unsigned(bits=M):[reset_pin=reset] = 0
+  const queued = evicted & ~lines
+  const choice = queued & (-queued)#[0..<n]
+  mut rowId:Unsigned(bits=std.clog2(n)) = 0
+  for i in 0..<n {
+    if choice#[i] != 0 {
+      rowId = i
+    }
+  }
+  const victim = addresses[rowId]
+  pending = lines | evicted
   reg ack:U1:[reset_pin=reset]     = 0
   reg dbid:U12                     = nil
   reg opcode:U5                    = nil
   reg waiting:U1:[reset_pin=reset] = 0
-  const write   = upgrade.valid != 0 and lines#[upgrade.key%n] == 0 and owned#[upgrade.key%n] == 0
-  const key     = if write { upgrade.key } else { need.key }
-  const request = U1(busy != (1 << M) - 1 and (write or (need.valid != 0 and lines#[need.key%n] == 0 and shared#[need.key%n] == 0)))
+  const release = choice != 0 and done.valid == 0
+  const copy    = release and dirty#[rowId] != 0
+  const write   = upgrade.valid != 0 and lines#[upgrade.key%n] == 0 and owned#[upgrade.key%n] == 0 and evicted#[upgrade.key%n] == 0
+  const read    = need.valid != 0 and lines#[need.key%n] == 0 and shared#[need.key%n] == 0 and evicted#[need.key%n] == 0
+  const key     = if release { victim } elif write { upgrade.key } else { need.key }
+  const request = U1(busy != (1 << M) - 1 and (release or (queued == 0 and (write or read))))
   // A cold ReadUnique can complete before the local miss even enters
   // the refill pipe. Reserve its line until the initiating store can
   // use the grant, or two contending writers can revoke it forever.
@@ -77,7 +96,9 @@ pub mod Node<C=cfg.standard, words=512>(
   const matchResponse = busy#[id]
     & remote.hasData
     & U1(remote.txn < M and remote.key == expected[id] and remote.beat == count[id] and sameSlot and remote.last == terminal and stall == 0)
-  const receive       = remote.valid & matchResponse
+  const receipt       = busy#[id] & releasing#[id] & U1(remote.txn < M and remote.key == expected[id] and remote.hasData == 0 and stall == 0)
+  const released      = remote.valid & receipt
+  const receive       = remote.valid & matchResponse & (releasing#[id] ^ 1)
   const last          = receive & remote.last
   mut assembled = data[id]
   if receive != 0 {
@@ -88,16 +109,20 @@ pub mod Node<C=cfg.standard, words=512>(
     poison#[id]                           |= remote.bad
   }
   incoming = (bits=assembled, corrupt=poison#[id], key=remote.key, valid=last)
-  readable = shared
-  writable = owned
+  readable = shared & ~evicted
+  writable = owned & ~evicted
   up       = (
-    req=(op=if write { chi.readUnique } else { chi.readShared }, valid=request, key=key, txn=txn),
+    req=(op=if copy { chi.writeBack } elif release { chi.evict } elif write { chi.readUnique } else { chi.readShared }, valid=request, key=key, txn=txn),
     accept=accept & canProbe,
     done=(key=done.key, valid=completed),
-    data=(bits=if reply.valid != 0 { reply.bits } else { shadow[row] }, corrupt=reply.corrupt & reply.valid, key=done.key, valid=completed & dirty#[row]),
+    data=if copy {
+      (bits=shadow[rowId], corrupt=0, key=victim, valid=request & remote.accepted)
+    } else {
+      (bits=if reply.valid != 0 { reply.bits } else { shadow[row] }, corrupt=reply.corrupt & reply.valid, key=done.key, valid=completed & dirty#[row])
+    },
     ack=ack,
     dbid=dbid,
-    ready=matchResponse,
+    ready=receipt | (matchResponse & (releasing#[id] ^ 1)),
   )
   if probe != 0 {
     opcode = remote.opcode
@@ -105,6 +130,7 @@ pub mod Node<C=cfg.standard, words=512>(
   waiting = probe | (waiting & (completed ^ 1))
   if remote.accepted != 0 and request != 0 {
     busy#[txn]      = 1
+    releasing#[txn] = U1(release)
     expected[txn%M] = key
     count[txn%M]    = 0
     poison#[txn]    = 0
@@ -113,7 +139,23 @@ pub mod Node<C=cfg.standard, words=512>(
   if upgrade.valid == 0 or upgrade.key != protectedKey or (store.valid != 0 and store.key == protectedKey) {
     protect = 0
   }
-  ack = last
+  ack = last | released
+  for i in 0..<C.l2Banks {
+    const out = victims[i]
+    if out.valid != 0 and shared#[out.key%n] != 0 and lines#[out.key%n] == 0 {
+      evicted#[out.key%n]  = 1
+      addresses[out.key%n] = out.key
+    }
+  }
+  if released != 0 {
+    dbid                   = remote.dbid
+    busy#[id]              = 0
+    releasing#[id]         = 0
+    evicted#[remote.key%n] = 0
+    shared#[remote.key%n]  = 0
+    owned#[remote.key%n]   = 0
+    dirty#[remote.key%n]   = 0
+  }
   if last != 0 {
     if exclusive#[id] != 0 and remote.sole != 0 and upgrade.valid != 0 and remote.key == upgrade.key {
       protectedKey = remote.key

@@ -1,3 +1,4 @@
+const llc  = import("LlcPolicy")
 const cfg  = import("../../common/pyrope2/XSConfig")
 const line = import("Line")
 const arb  = import("LlcRequestBuffer")
@@ -67,6 +68,7 @@ mod Response<C, N, D>(
   initial:U512,
   next:Req,
   prior:Unsigned(bits=N),
+  recall:U1,
   reset:Reset,
   retire:U1,
   selected:Unsigned(bits=N),
@@ -149,7 +151,7 @@ mod Response<C, N, D>(
   payload      = value
   poison       = error
   acknowledged = confirm
-  if allocate != 0 {
+  if allocate != 0 or recall != 0 {
     const others  = prior & ~allocate
     const command = policy(op=next.op, peers=U1(others != 0))
     const all     = command.invalid != 0 or command.clean != 0
@@ -170,7 +172,14 @@ mod Response<C, N, D>(
     payload      = initial
     poison       = bad
   } elif phase == 1 and remaining == 0 and (mode.copy == 0 or copied != 0) {
-    phase = 2
+    // An internal replacement has no requesting RN. After its snoop
+    // responses, retire the recovered data directly into backing RAM.
+    if requester == 0 {
+      acknowledged = 1
+      phase        = 3
+    } else {
+      phase = 2
+    }
   } elif phase == 2 and transfer != 0 {
     if last != 0 {
       phase = 3
@@ -179,6 +188,55 @@ mod Response<C, N, D>(
     }
   } elif phase == 3 and retire != 0 {
     phase = 0
+  }
+}
+
+// OpenLLC client tags. Reserve a way as soon as a request acquires
+// a response slot, including before the first data beat. A replacement
+// must recall every owner before the original request can be admitted.
+mod ClientWays<C>(
+  active:[C.llcResponses]line.Query,
+  clock:Clock,
+  removed:line.Query,
+  req:Req,
+  reset:Reset,
+  valid:U1,
+) -> (blocked:U1@[], victim:line.Query@[]) {
+  comptime const sets  = C.llcClientSets
+  comptime const ways  = C.llcClientWays
+  comptime const banks = C.l2Banks
+  reg tags:[sets*ways]line.Key                           = nil
+  reg present:Unsigned(bits=sets*ways):[reset_pin=reset] = 0
+  const index   = (req.key/banks)%sets
+  const release = (removed.key/banks)%sets
+  const seed    = llc.random(clock, reset)
+  mut equal:Unsigned(bits=ways) = 0
+  const live = present#[index*ways..+ways]
+  for i in 0..<ways {
+    equal#[i] = U1(tags[index*ways + i] == req.key)
+  }
+  const choice = llc.client<ways>(seed=seed.value, live, equalTags=equal)
+  const slot   = index*ways + choice.way
+  const old    = tags[slot%(sets*ways)]
+  const create = valid != 0 and choice.hit == 0 and (req.op == readUnique or req.op == readShared or req.op == makeUnique)
+  const full   = create and live#[choice.way] != 0
+  mut inFlight = false
+  for i in 0..<C.llcResponses {
+    inFlight = inFlight or (active[i].valid != 0 and active[i].key == old)
+  }
+  victim  = (key=old, valid=U1(full and !inFlight))
+  blocked = U1(full and inFlight)
+  if removed.valid != 0 {
+    for i in 0..<ways {
+      const pos = release*ways + i
+      if tags[pos] == removed.key {
+        present#[pos] = 0
+      }
+    }
+  }
+  if create and !full {
+    tags[slot%(sets*ways)] = req.key
+    present#[slot]         = 1
   }
 }
 
@@ -227,7 +285,23 @@ mod Bank<C, N, words, B>(
       next = upstream[i].req
     }
   }
-  const index = (next.key/banks)%rows
+  // Capacity is per bank. Omit tag storage only if the whole physical
+  // image fits in the configured associativity of every client set.
+  comptime const sets = C.llcClientSets
+  comptime const ways = C.llcClientWays
+  wire removed:line.Query = nil
+  mut replace:U1 = 0
+  mut blocked:U1 = 0
+  if sets*ways < rows {
+    const entry = ClientWays<C>(active, clock, removed, req=next, reset, valid=U1(pick.grant != 0))
+    replace = entry.victim.valid
+    blocked = entry.blocked
+    if replace != 0 {
+      next = (key=entry.victim.key, op=cleanInvalid, txn=0, valid=1)
+    }
+  }
+  const acceptedReq = if replace != 0 or blocked != 0 { 0 } else { pick.grant }
+  const index       = (next.key/banks)%rows
   mut live:[M]line.Query         = nil
   mut toSend:Unsigned(bits=M)    = 0
   mut finishing:Unsigned(bits=M) = 0
@@ -239,12 +313,13 @@ mod Bank<C, N, words, B>(
   mut probes:[M]U63              = nil
   for j in 0..<M {
     const r = Response<C=C, D=(j*banks + B), N=N>(
-      allocate=if first#[j] != 0 { pick.grant } else { 0 },
+      allocate=if first#[j] != 0 { acceptedReq } else { 0 },
       bad=corrupt#[index],
       clock,
       initial=memory[index],
       next,
       prior=directory[index],
+      recall=first#[j] & replace,
       reset,
       retire=retire#[j],
       selected=taken#[j*N..+N],
@@ -284,7 +359,7 @@ mod Bank<C, N, words, B>(
       matched#[j*N + i] = sns.grant#[j] & selected#[i]
     }
     downstream[i]          = resp
-    downstream[i].accepted = pick.grant#[i]
+    downstream[i].accepted = acceptedReq#[i]
     downstream[i].opcode   = msg#[58..+5]
     downstream[i].snp      = (key=msg#[0..+58], valid=U1(sns.grant != 0))
   }
@@ -301,6 +376,7 @@ mod Bank<C, N, words, B>(
       clients = owners[j]
     }
   }
+  removed = (key=update.key, valid=update.valid & U1(clients == 0))
   if load != 0 and (slot/8)%banks == B {
     const row = (slot/8/banks)%rows
     mut init = memory[row]

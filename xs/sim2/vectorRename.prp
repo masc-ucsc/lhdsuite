@@ -513,11 +513,19 @@ const load = import("../mem/pyrope2/VectorLoad.VectorLoad")
 
 // VLE32 v1 -> VADD v2,v1,v1 -> VSE32 v2. The first prediction
 // misses and carries poison data. Only the second attempt may issue.
-pub mod vfBypass(clock:Clock, reset:Reset, phase:U5, split:U1=0, short:U1=0) -> (canceled:U1@[], data:U128@[], done:U1@[], predicted:U1@[]) {
+pub mod vfBypass(
+  clock:Clock,
+  reset:Reset,
+  phase:U5,
+  split:U1=0,
+  short:U1=0,
+  grouped:U1=0,
+  fp:U1=0,
+) -> (canceled:U1@[], data:U128@[], done:U1@[], flags:U5@[], predicted:U1@[], saved:U128@[]) {
   comptime const C = cfg.small
-  const ld:U32  = 0x02006087
-  const add:U32 = 0x02108157
-  const finish  = if split != 0 { 14 } else { 10 }
+  const ld:U32  = if grouped != 0 { 0x02006107 } else { 0x02006087 }
+  const add:U32 = if fp != 0 { 0x12211257 } elif grouped != 0 { 0x02210257 } else { 0x02108157 }
+  const finish  = if split != 0 or grouped != 0 { 14 } else { 10 }
   wire addr:U64               = nil
   wire fragment:line.Fragment = nil
   mut scalar:[C.loads]line.Read      = nil
@@ -528,10 +536,17 @@ pub mod vfBypass(clock:Clock, reset:Reset, phase:U5, split:U1=0, short:U1=0) -> 
     scalar[i] = (address=0, age=0, covered=0, size=0, valid=0)
     reply[i]  = (
       bad=0,
-      data=if phase < 8 { 0xdeadbeef }
-        elif split != 0 { if i == 0 { 0x0000000400000003 } else { 0x0000000200000001 } }
-        elif i == 0 { 0x0000000200000001 }
-        else { 0x0000000400000003 },
+      data=if phase < 8 {
+        0xdeadbeef
+      } elif grouped != 0 and phase >= 11 {
+        if i == 0 and fp != 0 { 0x000000067f800001 } elif i == 0 { 0x0000000600000005 } else { 0x0000000800000007 }
+      } elif split != 0 {
+        if i == 0 { 0x0000000400000003 } else { 0x0000000200000001 }
+      } elif i == 0 {
+        0x0000000200000001
+      } else {
+        0x0000000400000003
+      },
       ready=U1(phase >= 8),
     )
   }
@@ -562,8 +577,11 @@ pub mod vfBypass(clock:Clock, reset:Reset, phase:U5, split:U1=0, short:U1=0) -> 
     clock,
     reset,
     owner=if phase <= finish { 0 } else { 1 },
-    active=U1(phase == 1 or (phase >= 3 and phase <= finish) or phase == 18 or phase == 20),
-    x=if phase == 1 { if short != 0 { 0xc1017057 } else { 0xc1027057 } } elif phase == 18 { add } elif phase == 20 { 0x02006127 } else { ld },
+    active=U1(phase == 1 or (phase >= 3 and phase <= finish) or phase == 18 or phase == 20 or (grouped != 0 and phase == 21)),
+    x=if phase == 1 { if grouped != 0 { 0xc1147057 } elif short != 0 { 0xc1017057 } else { 0xc1027057 } }
+      elif phase == 18 { add }
+      elif phase >= 20 { if grouped != 0 { 0x02006227 } else { 0x02006127 } }
+      else { ld },
     vectors=(slots=1 << C.opBits, valid=if phase == 2 { 3 } else { 0 }, xs=(add << 32) | ld),
     a=if split != 0 and phase <= finish { 56 } else { 0 },
     b=0,
@@ -574,8 +592,14 @@ pub mod vfBypass(clock:Clock, reset:Reset, phase:U5, split:U1=0, short:U1=0) -> 
     loadNotice=response.notice,
     memData=response.data,
     memFault=0,
-    memReady=response.ready | U1(phase == 20),
+    memReady=response.ready | U1(phase >= 20),
   )
+  reg captured:U128               = nil
+  reg status:U5:[reset_pin=reset] = 0
+  flags    = status
+  status   = q.flags
+  saved    = captured
+  captured = q.fragment.bits
   addr     = q.address
   fragment = q.fragment
   reg previous:U1:[reset_pin=reset] = 0
@@ -651,6 +675,60 @@ test vfBypass.shortVL {
     }
     if clock == 20 {
       assert(d.data == 0x0000000400000002)
+    }
+  }
+}
+
+// A retry of the low register cannot release the high register.
+// Both consumers use the same producer on VS1 and VS2.
+test vfBypass.group {
+  mut d = vfBypass
+  tick 22 {
+    d.reset   = clock == 0
+    d.grouped = 1
+    d.phase   = clock
+    d.short   = 0
+    d.split   = 0
+    step
+    if clock > 0 {
+      assert(d.predicted == U1(clock == 6 or clock == 9 or clock == 13))
+      assert(d.canceled == U1(clock == 7))
+    }
+    if clock == 10 {
+      assert(d.done == 0)
+    }
+    if clock == 14 or clock == 18 or clock == 21 {
+      assert(d.done != 0)
+    }
+    if clock == 20 {
+      assert(d.saved == 0x00000008000000060000000400000002)
+    }
+    if clock == 21 {
+      assert(d.saved == 0x000000100000000e0000000c0000000a)
+    }
+  }
+}
+
+// Only the high register contains a signaling NaN. Its invalid flag
+// must survive the two independent issue cycles and publish once.
+test vfBypass.groupFloat {
+  mut d = vfBypass
+  tick 22 {
+    d.reset   = clock == 0
+    d.phase   = clock
+    d.grouped = 1
+    d.fp      = 1
+    step
+    if clock > 0 {
+      assert(d.predicted == U1(clock == 6 or clock == 9 or clock == 13))
+      assert(d.canceled == U1(clock == 7))
+      assert(d.flags == if clock == 18 { 16 } else { 0 })
+    }
+    if clock == 20 {
+      assert(d.saved == 0x00000004000000030000000200000001)
+    }
+    if clock == 21 {
+      assert(d.saved == 0x0000000800000007000000067fc00000)
     }
   }
 }

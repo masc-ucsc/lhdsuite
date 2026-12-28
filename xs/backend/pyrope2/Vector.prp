@@ -95,12 +95,11 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   mut handled:U1                                = 0
   mut stall:U1                                  = 0
   mut results:[C.vecLanes]Unsigned(bits=C.vlen) = nil
-  reg exceptions:[phys]U5 = nil
-  mut writeFlags:[C.vecLanes]U5           = nil
-  mut retiringFlags:U5                    = 0
-  mut writeTags:[C.vecLanes]vr.Tag<C>     = nil
-  mut writeMask:Unsigned(bits=C.vecLanes) = 0
+  mut retiringFlags:U5                          = 0
+  mut writeTags:[C.vecLanes]vr.Tag<C>           = nil
+  mut writeMask:Unsigned(bits=C.vecLanes)       = 0
   wire retire:U1                        = nil
+  wire loadRow:U5                       = nil
   wire finalBeat:U1                     = nil
   wire bypassData:Unsigned(bits=C.vlen) = nil
   loadPredicted = 0
@@ -114,12 +113,16 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   mut nextType:U9 = 0
   mut collected   = line.noGroup
   if rename {
+    wire laneFlags:Unsigned(bits=5*C.vecLanes) = nil
+    mut raised:Unsigned(bits=5*C.vecLanes) = 0
     const q = vr.VecRename<C>(
+      laneFlags,
       clock,
       reset,
       vectors,
       loadNotice=loadNotice & finalBeat,
-      loadHit=memReady & (memFault ^ 1),
+      loadRow,
+      loadHit=memReady & (memFault ^ 1) & finalBeat,
       owner,
       cut,
       truncate,
@@ -168,24 +171,19 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       slot    = q.storeSlot
       present = if flush != 0 or mask == 0 or (retire != 0 and owner == q.storeSlot) { 0 } else { valid }
     }
-    install    = q.installed
-    nextType   = q.newType
-    setupAge   = q.setupAge
-    readySlots = q.readySlots
-    batchFp    = U1(q.published != 0)
-    for i in 0..<C.commitWidth {
-      const id = q.destinations#[C.vfBits*i..+C.vfBits]
-      if q.published#[i] != 0 {
-        batchFlags = batchFlags | exceptions[id%phys]
-      }
-    }
+    install       = q.installed
+    nextType      = q.newType
+    setupAge      = q.setupAge
+    readySlots    = q.readySlots
+    batchFp       = U1(q.published != 0)
+    batchFlags    = q.batchFlags
     loadPredicted = q.predicted
     loadCanceled  = q.revoked
     arch          = q.arch
     handled       = q.handled
     stall         = q.stall
     space         = q.space
-    retiringFlags = exceptions[q.tag%phys]
+    retiringFlags = q.headFlags
     for i in 0..<C.vecLanes {
       const lane       = q.lanes[i]
       const t          = lane.tags
@@ -271,11 +269,12 @@ pub mod Vector<C=cfg.standard, buffered=false>(
         mask=m,
         prior=oldVD,
       )
-      writeFlags[i] = if isMask { predicateData.flags } else { fpData.flags }
-      writeTags[i]  = t.dst
-      writeMask#[i] = lane.valid
-      results[i]    = if extent == 0 { oldVD } elif isMask { predicateData.result } else { merged.result }
+      raised#[5*i..+5] = if isMask { predicateData.flags } else { fpData.flags }
+      writeTags[i]     = t.dst
+      writeMask#[i]    = lane.valid
+      results[i]       = if extent == 0 { oldVD } elif isMask { predicateData.result } else { merged.result }
     }
+    laneFlags = raised
   } else {
     for i in 0..<32 {
       arch[i] = i
@@ -599,15 +598,19 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const following = if parallel { group.next } elif more.fragment.valid != 0 { more.next } elif fragment.valid != 0 { chunk.next } else { index + 1 }
   const last      = advance
     and ((groupReady != 0 and storeGroup.count != 0) or handled != 0 or shorten or set or single or following >= limit or (parallel and !body))
-  data      = previous & alu.mask(size=elementSize)
-  write     = U1(set or toInt or count)
-  value     = if moveF and !vf { first | (alu.mask(size=sew) ^ 0xffffffffffffffff) }
+  data   = previous & alu.mask(size=elementSize)
+  write  = U1(set or toInt or count)
+  value  = if moveF and !vf { first | (alu.mask(size=sew) ^ 0xffffffffffffffff) }
     elif set { config.length }
     elif count { seq.after }
     else { alu.extend(x=first, size=sew) }
-  done      = U1(progress and last)
-  retire    = done
-  finalBeat = U1(op == 7 and advance and following >= limit)
+  done   = U1(progress and last)
+  retire = done
+  // A segmented load can complete several registers at the same
+  // element index. Each field has a separate destination and hit.
+  loadRow = dest.row
+  const boundary = ((following << elementSize)/(C.vlen/8)) != ((index << elementSize)/(C.vlen/8))
+  finalBeat = U1(issue and needs and op == 7 and (boundary or following >= limit))
 
   const reduced = reduce<C>(data=leftData, seed=operand, fn=fn#[0..+3], index, length, mask=regs[arch[0]%phys], prior, sew, vm, vta=kind#[6])
   // Element-serial operations leave masked and tail lanes undisturbed.
@@ -622,8 +625,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const raise  = progress and floating and enabled and body and !mergeF and !moveF and !slideF
   const status = (if index == 0 { 0 } else { accrued })
     | (if maskF and progress and body { cmp.flags } elif packedF and progress and body { packed.flags } elif raise { fl.flags } else { 0 })
-  // A killed instruction can leave bits in a spare register, but only
-  // the instruction publishing that tag may update fflags.
+  // A killed instruction never publishes its accrued flags.
   flags   = if done == 0 or !floating { 0 } elif handled != 0 { retiringFlags } else { status }
   fpWrite = U1(moveF and !vf)
   if progress and floating {
@@ -681,8 +683,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   if rename {
     for i in 0..<C.vecLanes {
       if writeMask#[i] != 0 and flush == 0 {
-        regs[writeTags[i]%phys]       = results[i]
-        exceptions[writeTags[i]%phys] = writeFlags[i]
+        regs[writeTags[i]%phys] = results[i]
       }
     }
   }

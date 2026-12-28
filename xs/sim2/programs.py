@@ -80,7 +80,7 @@ test Boot.{name}{'Training' if training else 'Long' if long else ''} {{
             print('  assert((seen & 0x7f80)==0,"no early consumer when disabled")')
         else:
             print('  assert((seen & 0x7f80)==0x7f80,"integer, branch, FP and LSQ wake/cancel paths")')
-    if ooo and name == 'vectorSplit':
+    if ooo and name in ('vectorSplit', 'vectorGroupLoad'):
         print(f'  assert(seen#[16]=={int(profile != "oooNoWake")},"vector load wakeup")')
     if ooo and name == 'machineSpec':
         print('  assert(seen#[15]!=0,"speculative TLB miss and replay")')
@@ -169,7 +169,7 @@ pub mod Boot(clock:Clock,reset:Reset,run:U1,load:U1,slot:U9,word:U64,fetchEnable
     if profile not in ('base', 'oooBase', 'oooWait'):
         images.extend(source(name) for name in (*FORWARD, *BRANCH, *REGULAR))
     for path in images:
-        if profile == 'oooNoWake' and path.stem not in ('specChain', 'machineSpec', 'copy', 'fpports', 'vectorSplit'):
+        if profile == 'oooNoWake' and path.stem not in ('specChain', 'machineSpec', 'copy', 'fpports', 'vectorSplit', 'vectorGroupLoad'):
             continue
         if (path.stem == 'machineBase') != (profile in ('base', 'oooBase')):
             continue

@@ -1,3 +1,4 @@
+const lsu = import("../../mem/pyrope2/VectorAccess")
 const vt  = import("VTypeGen")
 const cfg = import("../../common/pyrope2/XSConfig")
 const u   = import("IntUop")
@@ -31,11 +32,12 @@ comb eligible(kind:U9, start:U1, x:U32) -> (ok:U1) {
 }
 
 pub comb grouped(kind:U9, low:U4, start:U1, x:U32) -> (ok:U1) {
-  const form = x#[12..+3]
+  const form   = x#[12..+3]
+  const binary = form == 0 or (form == 1 and x#[26..+6] != 19)
   ok = U1(
-    low != 0 and form != 1 and x#[26..+6] < 24 and (
+    low != 0 and x#[26..+6] < 24 and (
         x#[7..+5] & low
-      ) == 0 and (x#[20..+5] & low) == 0 and (form != 0 or (x#[15..+5] & low) == 0) and eligible(kind=kind & 0x1f8, start, x).ok != 0
+      ) == 0 and (x#[20..+5] & low) == 0 and (!binary or (x#[15..+5] & low) == 0) and eligible(kind=kind & 0x1f8, start, x).ok != 0
   )
 }
 
@@ -47,8 +49,10 @@ pub mod VecRename<C=cfg.standard>(
   fpAllowed:U1=0,
   full:U1=0,
   kind:U9,
+  laneFlags:Unsigned(bits=5*C.vecLanes)=0,
   loadHit:U1=0,
   loadNotice:U1=0,
+  loadRow:U5=0,
   nonempty:U1=0,
   owner:u.Index<C>,
   reset:Reset,
@@ -58,9 +62,10 @@ pub mod VecRename<C=cfg.standard>(
   vectors:Batch<C>,
 ) -> (
   arch:[32]Tag<C>@[],
+  batchFlags:U5@[],
   bypass:Unsigned(bits=4*C.vecLanes)@[],
-  destinations:Unsigned(bits=C.vfBits*C.commitWidth)@[],
   handled:U1@[],
+  headFlags:U5@[],
   installed:U1@[],
   lanes:[C.vecLanes]Issue<C>@[],
   newType:U9@[],
@@ -75,7 +80,6 @@ pub mod VecRename<C=cfg.standard>(
   storeReady:U8@[],
   storeSlot:u.Index<C>@[],
   storeTags:[8]Tag<C>@[],
-  tag:Tag<C>@[],
 ) {
   comptime const n = C.vecEntries
   comptime const m = C.vfPregs - 32
@@ -196,17 +200,31 @@ pub mod VecRename<C=cfg.standard>(
   const matches   = used != 0 and slots[head%n] == owner
   const immediate = matches and first#[0..+7] == 0x57 and firstForm == 7 and first#[30..+2] == 3
   setupAge = if !immediate { 0 } elif setupPending#[head%n] != 0 { 1 } elif recentSetup#[head%n] != 0 { 2 } else { 3 }
-  // A single-register unit-stride load uses the existing architectural
-  // tag. Give it an instruction row but no ALU destination. Its younger
-  // consumers may rename and wait independently in their VFEX banks.
+  // The load writes its architectural tags in place. Scoreboard
+  // every destination (including segment fields), while preserving
+  // the speculative mappings allocated to younger consumers.
   const tracking = renamed != 0 and first#[0..+7] == 7
-  const loadTag  = arch[first#[7..+5]]
+  const shape    = lsu.decode<C>(x=first, field=0, length=0, lmul=kind#sext[0..+3], sew=kind#[3..+2])
+  const baseVD   = first#[7..+5]
+  const loadTag  = arch[loadRow]
+  reg finished:U8:[reset_pin=reset] = 0
+  mut outstanding:Unsigned(bits=C.vfPregs) = 0
+  for i in 0..<8 {
+    if tracking and i < shape.registers and finished#[i] == 0 {
+      outstanding#[arch[(baseVD + i)%32]%C.vfPregs] = 1
+    }
+  }
   handled = U1(matches and renamed != 0 and !tracking)
-  tag     = tags[front%q].dst
-  stall   = if !matches or tracking { 0 }
+  // VFEX parts can finish in different cycles and in either order.
+  // Keep their accumulated flags on the instruction until publication.
+  reg flags:[n]U5 = nil
+  mut nextFlags = flags
+  headFlags  = flags[head%n]
+  batchFlags = 0
+  stall      = if !matches or tracking { 0 }
     elif allocated != 0 or renamed != 0 { U1(renamed == 0 or unfinished#[head%n] != 0) }
     else { eligible(kind, start, x=first).ok | grouped(kind, low=firstMask, start, x=first).ok }
-  space   = U1(used + C.renameWidth <= n)
+  space      = U1(used + C.renameWidth <= n)
   const serial  = U1(matches and retire != 0 and stall == 0)
   const pop     = if batch != 0 { batch } else { serial }
   const publish = if batch != 0 { batch } else { serial & U1(renamed != 0) }
@@ -218,11 +236,11 @@ pub mod VecRename<C=cfg.standard>(
     and nonempty != 0
     and serial == 0
     and (kind & 0x120) == 0
-    and (kind#[0..+3] == 0 or kind#[0..+3] > 4)
-    and (first & 0xfdf0007f) == 7
-    and (first#[25] != 0 or first#[7..+5] != 0)
-    and (firstForm == 0 or firstForm >= 5)
-    and firstForm#[0..+2] == kind#[3..+2]
+    and kind#[0..+3] != 4
+    and first#[0..+7] == 7
+    and shape.legal
+    and !shape.faultFirst
+    and (first#[25] != 0 or baseVD != 0)
   // A vector instruction owns a whole ROB entry. Track readiness by
   // distance from the current ROB head, including intervening scalar slots.
   readySlots = 0
@@ -233,7 +251,6 @@ pub mod VecRename<C=cfg.standard>(
     const row      = (head + i)%n
     const distance = (slots[row] + C.opSlots - cut.head)%C.opSlots
     const fp       = inst[row]#[12..+3] == 1
-    const tagId    = tags[(front + released)%q].dst
     if i < publish {
       if widths[row] == 0 and inst[row]#[0..+7] == 0x57 {
         installed = 1
@@ -245,8 +262,10 @@ pub mod VecRename<C=cfg.standard>(
     if distance < C.retireWidth and available and u.squash<C>(cut, slot=slots[row]).kill == 0 {
       readySlots#[distance%C.retireWidth] = 1
     }
-    published#[i]                        = U1(i < batch and fp)
-    destinations#[C.vfBits*i..+C.vfBits] = tagId
+    published#[i] = U1(i < batch and fp)
+    if i < batch and fp {
+      batchFlags |= flags[row]
+    }
   }
   // VSET writeback crosses into the vector issue domain before EX0.
   setupWake = if flush != 0 { 0 } else { (setupWake#[0] << 1) | U1(serial != 0 and setupAge == 2) }
@@ -254,7 +273,12 @@ pub mod VecRename<C=cfg.standard>(
   // redirect leaves the consumer pending and its destination busy.
   reg attempts:Unsigned(bits=q):[reset_pin=reset] = 0
   mut reserve:Unsigned(bits=q) = 0
-  const confirmed = serial & loadHit & (flush ^ 1)
+  const confirmed = U1(tracking and matches and flush == 0 and truncate == 0) & loadHit
+  if flush != 0 or serial != 0 or !tracking {
+    finished = 0
+  } elif confirmed != 0 {
+    finished#[(loadRow - baseVD)#[0..+3]] = 1
+  }
   bypass  = 0
   revoked = U1(attempts != 0 and confirmed == 0)
   mut pending = waiting
@@ -280,24 +304,25 @@ pub mod VecRename<C=cfg.standard>(
     const x    = inst[row]
     // Dispatch can drop old VD only if neither inactive nor tail
     // elements can preserve it. A zero VL always preserves VD.
-    const replace   = (configured#[id] != 0 or (nonempty != 0 and (full != 0 or shapes[id]#[6] != 0)))
+    const replace = (configured#[id] != 0 or (nonempty != 0 and (full != 0 or shapes[id]#[6] != 0)))
       and (x#[25] != 0 or shapes[id]#[7] != 0)
       and x#[26..+6] < 24
-    const useA      = x#[12..+3] != 2 and !(x#[26..+6] == 23 and x#[25] != 0)
-    const useB      = x#[12..+3] < 2
-    const deps:U4   = if tracking {
-      U1(useA and t.a == loadTag) | (U1(useB and t.b == loadTag) << 1) | (U1(!replace and t.prior == loadTag) << 2) | (
-          U1(x#[25] == 0 and t.mask == loadTag) << 3
-        )
-    } else {
-      0
-    }
-    const available = deps == 0 or (attempts#[id] != 0 and confirmed != 0)
-    const ready     = (!useA or busy#[t.a%C.vfPregs] == 0)
+    const useA    = x#[12..+3] != 2 and !(x#[26..+6] == 23 and x#[25] != 0)
+    const useB    = x#[12..+3] < 2 and !(x#[12..+3] == 1 and x#[26..+6] == 19)
+    // Only the completing register can bypass. If another operand
+    // still depends on this group, wait even on a confirmed hit.
+    const deps:U4    = (U1(useA) & outstanding#[t.a%C.vfPregs])
+      | ((U1(useB) & outstanding#[t.b%C.vfPregs]) << 1)
+      | ((U1(!replace) & outstanding#[t.prior%C.vfPregs]) << 2)
+      | ((U1(x#[25] == 0) & outstanding#[t.mask%C.vfPregs]) << 3)
+    const current:U4 = U1(t.a == loadTag) | (U1(t.b == loadTag) << 1) | (U1(t.prior == loadTag) << 2) | (U1(t.mask == loadTag) << 3)
+    const forward    = deps != 0 and (deps & current) == deps
+    const available  = deps == 0 or (forward and attempts#[id] != 0 and confirmed != 0)
+    const ready      = (!useA or busy#[t.a%C.vfPregs] == 0)
       and (!useB or busy#[t.b%C.vfPregs] == 0)
       and (replace or busy#[t.prior%C.vfPregs] == 0)
       and (x#[25] != 0 or busy#[t.mask%C.vfPregs] == 0)
-    const select    = waiting#[id] != 0 and !waking and (configured#[id] == 0 or delays[row] == 0) and reading#[row] == 0 and issued#[port] == 0 and ready
+    const select     = waiting#[id] != 0 and !waking and (configured#[id] == 0 or delays[row] == 0) and reading#[row] == 0 and issued#[port] == 0 and ready
     if waiting#[id] != 0 and (flush != 0 or u.squash<C>(cut, slot=slots[row]).kill != 0) {
       pending#[id]              = 0
       blocked#[t.dst%C.vfPregs] = 0
@@ -305,11 +330,12 @@ pub mod VecRename<C=cfg.standard>(
       bypass#[4*port..+4]       = deps
       lanes[port]               = (slot=slots[row], part=parts[id], shape=shapes[id], configured=configured#[id], valid=1, x=x, tags=t)
       issued#[port]             = 1
+      nextFlags[row]            |= laneFlags#[5*port..+5]
       executed#[row]            = 1
       pending#[id]              = 0
       blocked#[t.dst%C.vfPregs] = 0
     } elif waiting#[id] != 0 {
-      if select and deps != 0 and loadNotice != 0 and matches and truncate == 0 {
+      if select and forward and loadNotice != 0 and matches and truncate == 0 {
         reserve#[id]  = 1
         issued#[port] = 1
       }
@@ -358,7 +384,7 @@ pub mod VecRename<C=cfg.standard>(
   for i in 0..<8 {
     const src = rat[(vs + i)%32]
     storeTags[i]   = src
-    storeReady#[i] = U1(i < storeParts and busy#[src%C.vfPregs] == 0 and (!tracking or src != loadTag))
+    storeReady#[i] = U1(i < storeParts and busy#[src%C.vfPregs] == 0 and outstanding#[src%C.vfPregs] == 0)
   }
   const requested = instruction#[20..+8]
   const limit     = vt.maximum<C>(kind=requested).vlmax
@@ -460,6 +486,7 @@ pub mod VecRename<C=cfg.standard>(
         queueAge = (queueAge + 1)#[0..<delayBits]
       }
       origins[row]   = i
+      nextFlags[row] = 0
       enqueued#[row] = 1
       inst[row]      = vectors.xs#[32*i..+32]
       slots[row]     = vectors.slots#[C.opBits*i..+C.opBits]
@@ -468,6 +495,7 @@ pub mod VecRename<C=cfg.standard>(
   }
   wakeDelay = if flush != 0 or (truncate != 0 and kept == 0) { 0 } else { delay }
   queued    = if flush != 0 or (truncate != 0 and kept == 0) { 0 } else { queueAge }
+  flags     = nextFlags
   inserted  = enqueued
   completed = executed
   // Return each predecessor tag in order, including any destination
