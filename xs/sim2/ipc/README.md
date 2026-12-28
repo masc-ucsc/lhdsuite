@@ -2,6 +2,39 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## WayLookup, load dependencies and CHI, December 27
+
+The same 18 [programs](way-summary.csv) passed on `56d63830`. We
+compared the binaries before reusing the stock traces. Of 1,018
+[instruction positions](way-prefix.csv), 354 execute timestamps match
+(up one), 279 remain unpaired and 379 retire timestamps match (down
+fourteen). The first 128 counter retirements still match.
+
+| Kernel | Stock span | Previous span | Current span | Previous retirement matches | Current matches |
+|---|---:|---:|---:|---:|---:|
+| hot | 299 | 281 | 280 | 21 | 13 |
+| conflict | 1,018 | 1,023 | 1,020 | 13 | 12 |
+| replay128 | 299 | 297 | 283 | 22 | 21 |
+
+In the [hot trace](way-hot.csv), instruction 9 at 0x80000020 reaches decode, rename and dispatch
+at relative cycles 1, 2 and 3 on both cores. Relative to the first
+retirement, it commits at cycle 58 in stock, 55 previously and 54 now.
+The first load attempt on 0x80005400 still retries at cycle 12
+relative to first decode. The replay moves from cycle 62 to 61, against
+64 in stock. Relative to first retirement the data refill moves from
+50 to 49. Its dependent ALU attempt is canceled at tick 8253 in both
+Pyrope runs. Successful execution moves from tick 8303 to 8302.
+The earlier refill precedes the execution shift. The L2 hint already moves from tick 8298 to 8297. Compare instruction
+prefetch contention on the response channel next.
+
+The other four lost matches are split
+evenly between s2s and warm. The whole-kernel span and the exact
+instruction comparisons can move in opposite directions.
+
+In the trace CSV, all stage cycles use first decode as zero except the
+explicitly labeled retirement offset and absolute port ticks. The two
+refill events refer to the same 64-byte line.
+
 ## Banked instruction fetch and grant tracking, December 27
 
 The [same 18 programs](integration-summary.csv) on `eb83e4d8` passed

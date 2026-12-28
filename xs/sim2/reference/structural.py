@@ -61,6 +61,12 @@ def check_default(rows):
         "IntForward.Bypass": 1, "LoadWake.Source": 25,
         "LoadWake.Tracker": 1, "LoadWake.FpTracker": 1,
         "GrantBuffer.GrantBuffer": 4, "BankedFetch.Link": 1,
+        "ICacheWayLookup.ICacheWayLookup": 1, "ICacheWayLookup.Pointers": 1,
+        "LoadDependencies.LoadDependencies": 1, "ChiRequest.TXREQ": 4,
+        "ChiSnoop.RXSNP": 4, "ChiReceive.Receive": 4, "ChiData.RXDAT": 4,
+        "ChiData.CopyBack": 4, "ChiRetry.Retry": 4, "ChiRetry.Entry": 64,
+        "ChiLink.Link": 1,
+        "ChiCredit.Pool": 1, "ChiCredit.Queue": 2,
         "ICacheMainPipe.ICacheMainPipe": 1, "ICachePrefetchPipe.ICachePrefetchPipe": 1,
         "ICacheMissUnit.ICacheMissUnit": 1, "ICacheDataArray.ICacheDataArray": 1,
         "RegCache.Bank": 2, "RegCache.Victims": 2,
@@ -76,6 +82,8 @@ def check_default(rows):
             raise ValueError(f"expected {n} instances of {family}, got {found}")
     for family, signature in (("RegCache.Bank", "_N_24_W_6_R_25_"),
                               ("RegCache.Bank", "_N_12_W_3_R_25_"),
+                              ("ICacheWayLookup.Pointers", "_N_32_W_7_"),
+                              ("ChiCredit.Queue", "_N_0x4e_"), ("ChiCredit.Queue", "_N_2_"),
                               ("Stride.Stride", "_N_16_A_50_L1_2_L2_5_")):
         if sum(signature in spec for f, _, spec in rows if f == family) != 1:
             raise ValueError(f"missing or repeated specialization {family} {signature}")

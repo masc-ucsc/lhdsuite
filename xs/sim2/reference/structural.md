@@ -1,6 +1,6 @@
-# WideSystem structural checkpoint 67
+# WideSystem structural checkpoint 68
 
-The hardware revision is `eb83e4d8`. The reference is the clean
+The hardware revision is `56d63830`. The reference is the clean
 `d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2` DefaultConfig RTL.
 The final Pyrope runs use LiveHD `590735d3d`. The reference graphs
 were retained from the same RTL compiled with `d973b0974`.
@@ -11,8 +11,9 @@ OpenLLC and WideSystem. OpenLLC supplies only the LLC rows. The
 multiple instances under loop wrappers. The full paths and raw names
 are in each generated instances.csv. A row marked review identifies a
 candidate for a port or transaction comparison. Several rows can refer
-to the same module. Of the 67 rows, 51 now have an instantiated candidate.
-Sixteen lack a separate peer. The default build checks the new paths
+to the same module. Of the 72 rows, 58 have an instantiated candidate.
+Thirteen lack a separate peer. The RXRSP mapping has no distinct
+instance after specialization. The default build checks the new paths
 by instance count. This does not measure the fraction of logic translated.
 
 | Area | Observed in WideSystem | Remaining comparison |
@@ -20,11 +21,20 @@ by instance count. This does not measure the fraction of logic translated.
 | Integer | Six ALU issue queues. Two register caches have 24 and 12 entries, 25 lookups each, and six and three writers. A nine-writer forwarding path serves the 25 read positions ahead of both caches and the register file. | Compare issue, speculative tag wakeup, canceled dependencies, bypass and writeback grants by cycle. Cache data is inserted at writeback and redirects clear cached tags conservatively. |
 | LSU | A six-entry training queue feeds the 16-entry stride predictor. L1 hints share the stream queue. | Train from the first qualifying scalar completion per cycle only. Translated training, the full XS filter, SMS, Berti and contested replay remain open. |
 | Vector | Signed and unsigned VV extrema now use the renamed LMUL parts and masked merge. | Compare independent split, store issue and partial exception merge with overlapping destinations. |
-| L2 and LLC | Four L2 grant trackers feed the four SourceB probe arbiters. Four LLC read slices remain connected. | Match MSHR transactions, CHI channels, snoops, refill queues, grants and backpressure. The LLC path itself did not change. |
+| L2 and LLC | Four L2 grant trackers feed the four SourceB probe arbiters. Four LLC read slices remain connected. | Match MSHR transactions, CHI channels, snoops, refill queues, grants and backpressure. The [credit queues](transactions.md) now arbitrate retry traffic. |
 | MMU and CSR | Load misses share three walkers. Identical VPNs merge and a stalled PTE holds its owner. Fetch and ordered walks are separate. Execution trigger writes update the IFU. | The five walkers share a physical read port. Compare the L2 TLB miss queue, guest and last-level walks, debug entry and trap triggers. |
-| Frontend | Main, prefetch, miss, data, tag and replacement paths each have one controller in the default core. | Compare the FTQ-indexed way queue, paired predictions, translation faults and recovery on contested refills. |
+| Frontend | Main, prefetch, miss, data, tag and replacement paths each have one controller in the default core. | The queue has 32 entries. Compare paired predictions, translation faults and recovery on contested refills. |
 
-## Integrated paths
+## Checkpoint 68 comparisons
+
+See [transactions](transactions.md) for the new integrated paths and
+formal scope. Fourteen selected memory groups matched dimensions and
+lanes. The full memory inventories differ. All 208 block tests across
+76 sim2 files passed, as did the 53 wide, 53 small and four disabled
+wakeup boot tests. The [18 timing programs](../ipc/way-summary.csv)
+passed their functional checks. Their timing still differs.
+
+## Checkpoint 67 integrated paths
 
 * **Instruction fetch.** The banked path requires two metadata banks,
   at least 64 sets, at least two data banks, 64-byte fetch blocks and

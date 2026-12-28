@@ -6,6 +6,16 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## FTQ way lookup, load dependencies and CHI, December 27
+
+The [default core](sim2/reference/transactions.md) now uses a 32-entry
+WayLookup queue, tracks speculative load dependencies through integer
+issue, and models request, snoop, data, copyback and retry transactions.
+The component comparisons include Verilator against stock RTL and
+[bounded and full proofs](sim2/reference/transaction-lec.csv).
+The CHI fabric, speculative issue and paired fetch paths are partial.
+See [per-instruction timing](sim2/ipc/README.md) for remaining differences.
+
 ## Integrated instruction fetch and grant tracking, December 27
 
 The default wide core connects the prefetch, main, data and miss
