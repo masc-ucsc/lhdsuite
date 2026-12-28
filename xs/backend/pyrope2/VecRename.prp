@@ -394,8 +394,6 @@ pub mod VecRename<C=cfg.standard>(
       retained[port] = (retained[port] + 1)#[0..<fillBits]
     }
   }
-  predicted = U1(reserve != 0)
-  attempts  = reserve
   comptime const enq = if C.renameWidth < w*2 { C.renameWidth } else { w*2 }
   // Rank banks by outstanding reservations for each expanded packet.
   // An older packet can take several cycles to dispatch. Recompute the
@@ -404,7 +402,13 @@ pub mod VecRename<C=cfg.standard>(
   for i in 0..<w {
     mut before:Unsigned(bits=bankBits) = 0
     for j in 0..<w {
-      before = (before + U1(retained[j] < retained[i] or (retained[j] == retained[i] and j < i)))#[0..<bankBits]
+      // For a partial group, break ties after the previous part's
+      // port. An early bypass can free a bank without changing which
+      // pairs of dependent registers will become ready together.
+      const distanceI = (i + w - 1 - cursor)%w
+      const distanceJ = (j + w - 1 - cursor)%w
+      const earlier   = if partial != 0 { distanceJ < distanceI } else { j < i }
+      before = (before + U1(retained[j] < retained[i] or (retained[j] == retained[i] and earlier)))#[0..<bankBits]
     }
     rank[before%w] = i
   }
@@ -500,13 +504,26 @@ pub mod VecRename<C=cfg.standard>(
         flexible = (flexible + 1)#[0..<std.clog2(enq + 1)]
         turn     = bank
       }
-      tags[id]      = (a=a, b=b, prior=rat[vd], mask=rat[0], dst=dst)
+      tags[id] = (a=a, b=b, prior=rat[vd], mask=rat[0], dst=dst)
+      // A producer can announce its return on the enqueue edge.
+      // Reserve a free VFEX port now. The next edge still checks all
+      // dependencies, tag matches, arbitration and hit confirmation.
+      const usesA    = x#[12..+3] != 2 or widenBatch
+      const usesB    = x#[12..+3] < 2 or widenBatch
+      const fromLoad = (usesA and !move and (a == forecast or (doubleNotice != 0 and a == forecastNext)))
+        or (usesB and (b == forecast or (doubleNotice != 0 and b == forecastNext)))
+      if tracking and matches and loadNotice != 0 and issued#[bank] == 0 and fromLoad and flush == 0 {
+        reserve#[id]  = 1
+        issued#[bank] = 1
+      }
       blocked#[dst] = 1
       pending#[id]  = 1
       rat[vd]       = dst
       added         += 1
     }
   }
+  predicted = U1(reserve != 0)
+  attempts  = reserve
   if track {
     widths[head%n] = 0
   }

@@ -847,3 +847,50 @@ test vfBypass.widen {
     }
   }
 }
+
+// VLE32 v1 and VWADD v2,v1,v1 arrive in one packet. S2 announces
+// v1 while its two consumers are being inserted. Record edge values
+// so the checks see the grant before the issue slots are recycled.
+pub mod enqueueWake(clock:Clock, reset:Reset, phase:U4, miss:U1) -> (bypass:U8@[], canceled:U1@[], issue:U2@[], predicted:U1@[]) {
+  comptime const c = cfg.small
+  const retry = miss != 0 and phase == 6
+  const q     = vr.VecRename<C=c>(
+    clock,
+    reset,
+    kind=16,
+    start=0,
+    owner=0,
+    retire=0,
+    flush=0,
+    full=1,
+    nonempty=1,
+    loadRow=1,
+    loadNotice=U1(phase == 3 or retry),
+    loadHit=U1((phase == 4 and miss == 0) or (phase == 7 and miss != 0)),
+    vectors=(slots=1 << c.opBits, valid=if phase == 1 { 3 } else { 0 }, xs=(0xc610a157 << 32) | 0x02006087),
+  )
+  reg sample:U12:[reset_pin=reset] = 0
+  predicted = sample#[0]
+  canceled  = sample#[1]
+  issue     = sample#[2..+2]
+  bypass    = sample#[4..+8]
+  sample    = q.predicted | (q.revoked << 1) | (q.lanes[0].valid << 2) | (q.lanes[1].valid << 3) | (q.bypass << 4)
+}
+test enqueueWake.hitAndRetry {
+  mut d = enqueueWake
+  tick 20 {
+    const p = clock%10
+    d.reset = p == 0
+    d.phase = p
+    d.miss  = U1(clock >= 10)
+    step
+    if p != 0 {
+      assert(d.predicted == U1(p == 3 or clock == 16))
+      assert(d.canceled == U1(clock == 14))
+      assert(d.issue == if clock == 4 or clock == 17 { 3 } else { 0 })
+      if d.issue != 0 {
+        assert(d.bypass == 0x33)
+      }
+    }
+  }
+}
