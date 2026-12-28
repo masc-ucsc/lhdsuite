@@ -39,10 +39,15 @@ pub mod WideFtq<C=cfg.standard>(
   hold:U1,
   ifuFire:U1=0,
   ifuTag:Ptr<C>=0,
+  look:Packet<C>,
+  lookEnd:b.Position<C>,
+  lookValid:U1,
+  lookWays:dual.Ways<C>,
   meta:Meta<C>,
   override2:U1,
   override3:U1,
   packet:Packet<C>,
+  pairedRead:U1,
   position:b.Position<C>,
   progress:u.Cursor<C>,
   push:U1,
@@ -251,25 +256,39 @@ pub mod WideFtq<C=cfg.standard>(
   // override invalidates the way lookup for the corrected packet.
   const predecoded = !bypass and entries[pointers.tag%n].miss != 0
   const issued     = pointers.pfTag != pointers.tag or predecoded
-  const send       = pointers.valid != 0 and issued and (!bypass or (push != 0 and override3 == 0))
+  const distance   = (tail - pointers.tag)#[0..<C.ftqBits]
+  // The IFU can consume S2 with S3. In that case fetch leads the
+  // training tail by one until the younger slot publishes its metadata.
+  // Never reinterpret that negative distance as buffered packets.
+  const send = pointers.valid != 0 and distance <= n and issued and (!bypass or (push != 0 and override3 == 0))
   out = if bypass { packet } else { responses[pointers.tag%n] }
-  // Only pair confirmed responses behind the point of no return.
   const firstTag  = pointers.tag%n
   const secondTag = (pointers.tag + 1)%n
-  const other     = responses[secondTag]
-  const distance  = (tail - pointers.tag)#[0..<C.ftqBits]
-  const a         = entries[firstTag]
-  const bMeta     = entries[secondTag]
-  const eligible  = dual.eligible<C>(
+  // A predictor match alone cannot authorize a second transfer. Keep
+  // the actual two-block SRAM grant through one cycle of IFU stall.
+  reg priorPair:U1:[reset_pin=reset] = 0
+  const early    = bypass and pairedRead != 0 and lookValid != 0 and at2 == (tail + 1)#[0..<C.ftqBits] and at3 == tail
+  const arriving = priorPair != 0 and distance == 1 and push != 0 and at3 == tail
+  if flush != 0 {
+    priorPair = 0
+  } elif push != 0 {
+    priorPair = pairedRead
+  }
+  const other    = if early { look } elif arriving { packet } else { responses[secondTag] }
+  const a        = if bypass { meta } else { entries[firstTag] }
+  const bMeta    = if arriving { meta } else { entries[secondTag] }
+  const endB     = if early { lookEnd } else { bMeta.endOffset }
+  const waysB    = if early { lookWays } else { bMeta.ways }
+  const eligible = dual.eligible<C>(
     a=out.start,
     b=other.start,
     endA=(out.start%C.halfwords/2 + a.endOffset)#[0..<k],
-    endB=(other.start%C.halfwords/2 + bMeta.endOffset)#[0..<k],
-    safe=U1(distance >= 2 and distance <= n),
+    endB=(other.start%C.halfwords/2 + endB)#[0..<k],
+    safe=U1(pointers.twoReady != 0 and (early or arriving or (distance >= 2 and distance <= n))),
     blocked=U1(override2 != 0 or override3 != 0),
   )
-  const lhs       = dual.region<C>(start=out.start, endOffset=a.endOffset)
-  const rhs       = dual.region<C>(start=other.start, endOffset=bMeta.endOffset)
+  const lhs      = dual.region<C>(start=out.start, endOffset=a.endOffset)
+  const rhs      = dual.region<C>(start=other.start, endOffset=endB)
   comptime const wayBits = std.clog2(C.iWays)
   comptime const setBits = std.clog2(C.iSets)
   const follows = if out.taken != 0 { a.branch.target } else { (out.start + 2*(a.endOffset + 1))#[0..+64] }
@@ -277,11 +296,11 @@ pub mod WideFtq<C=cfg.standard>(
     banksA=lhs.banks,
     banksB=rhs.banks,
     waysA=a.ways,
-    waysB=bMeta.ways,
+    waysB,
     setsA=lhs.sets,
     setsB=rhs.sets,
     valid=eligible,
-    found=U1(send and other.start == follows and out.size + other.size <= C.halfwords and C.twoFetch),
+    found=U1(send and a.miss == 0 and other.start == follows and out.size + other.size <= C.halfwords and C.twoFetch),
     fault=U6(out.faults != 0 or other.faults != 0),
     mmio=0,
   )

@@ -68,7 +68,9 @@ def port_events(log, name):
     executing = defaultdict(list)
     for t, index, pc, slot in re.findall(rf"puts:LANE {name} (\d+) (\d+) (\d+) (\d+)", log):
         if 16 <= int(index) < 24:
-            dispatched[int(t), int(pc)].append(() if (t, index) in eliminated else (int(slot),))
+            packet = () if (t, index) in eliminated else (int(slot),)
+            dispatched[int(t), int(pc)].append(packet)
+            dispatched[int(t), int(pc), int(slot)].append(packet)
     for t, lane, slot in re.findall(rf"puts:EXEC {name} (\d+) (\d+) (\d+)", log):
         unit = f"ALU{lane}" if int(lane) < 6 else f"BJU{int(lane) - 6}"
         executing[int(slot)].append((int(t), unit))
@@ -77,13 +79,30 @@ def port_events(log, name):
     return dispatched, executing
 
 
+def tag_retirements(log, name, rows):
+    # Use the same wrapping instruction pointer as pipeline_trace.port.
+    commits = [(int(row["port_commit_tick"]), int(row["pc"], 16)) for row in rows]
+    tags = (tag for stage, _, _, _, tag in pipe.port(log, name, commits) if stage == "C")
+    for row, tag in zip(rows, tags, strict=True):
+        row["port_tag"] = tag
+
+
+def packets_for(dispatch, tick, pc, row, side):
+    packets = dispatch[tick, pc]
+    if side == "port" and len(packets) > 1 and "port_tag" in row:
+        # Two iterations can dispatch together at the same PC. A tag
+        # mismatch or repeated tag stays unresolved.
+        return dispatch.get((tick, pc, row["port_tag"]), ())
+    return packets
+
+
 def unique(events, row, pc, side, retire):
     tick = row[side + "_dispatch_tick"]
     if not tick:
         return None, ""
     t = int(tick)
     dispatched, executing = events
-    packets = dispatched[t, pc]
+    packets = packets_for(dispatched, t, pc, row, side)
     if len(packets) != 1 or packets[0] is None:
         return None, ""
     if not packets[0]:
@@ -121,7 +140,7 @@ def wakeups(work, name, log, rows, port):
                 continue
             dispatch = int(row["port_dispatch_tick"])
             retire = int(row["port_commit_tick"])
-            packets = dispatched[dispatch, int(row["pc"], 16)]
+            packets = packets_for(dispatched, dispatch, int(row["pc"], 16), row, "port")
             if len(packets) != 1 or not packets[0]:
                 continue
             slot, = packets[0]
@@ -152,7 +171,7 @@ def vector_parts(work, name, rows, rtl, port, origin):
                 tick = row[side + "_dispatch_tick"]
                 if not tick:
                     continue
-                candidates = dispatch[int(tick), pc]
+                candidates = packets_for(dispatch, int(tick), pc, row, side)
                 # Decode precedes the whole group. The dispatch probe
                 # points at its final micro-op in the reference.
                 begin = int(row[side + "_decode_tick"] or tick)
@@ -169,6 +188,7 @@ def analyze(work, name, log):
     port = port_events(log, name)
     with (work / f"{name}.pipeline.csv").open() as src:
         rows = list(csv.DictReader(src))
+    tag_retirements(log, name, rows)
     wakeups(work, name, log, rows, port)
     origin = [int(rows[0][side + "_decode_tick"]) for side in ("xs", "port")]
     vector_parts(work, name, rows, rtl, port, origin)

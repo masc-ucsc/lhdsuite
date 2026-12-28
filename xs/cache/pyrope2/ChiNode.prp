@@ -16,45 +16,78 @@ pub mod Node<C=cfg.standard, words=512>(
   stall:U1=0,
   store:line.Block,
   upgrade:line.Query,
-) -> (canProbe:U1@[], incoming:line.Block@[], readable:Unsigned(bits=words/8)@[], up:chi.ToHome@[], writable:Unsigned(bits=words/8)@[]) {
+) -> (
+  canProbe:U1@[],
+  incoming:line.Block@[],
+  pending:Unsigned(bits=words/8)@[],
+  readable:Unsigned(bits=words/8)@[],
+  up:chi.ToHome@[],
+  writable:Unsigned(bits=words/8)@[],
+) {
   comptime const n     = words/8
   comptime const width = C.beatBytes*8
   reg shared:Unsigned(bits=n):[reset_pin=reset] = 0
   reg owned:Unsigned(bits=n):[reset_pin=reset]  = 0
   reg dirty:Unsigned(bits=n):[reset_pin=reset]  = 0
   reg shadow:[n]U512                            = nil
-  reg busy:U1:[reset_pin=reset]                 = 0
-  reg txn:U12:[reset_pin=reset]                 = 0
-  reg expected:line.Key                         = nil
-  reg data:U512                                 = nil
-  reg ack:U1:[reset_pin=reset]                  = 0
-  reg dbid:U12                                  = nil
-  reg opcode:U5                                 = nil
-  reg waiting:U1:[reset_pin=reset]              = 0
-  const write   = upgrade.valid != 0 and owned#[upgrade.key%n] == 0
+  comptime const M = C.l2Misses
+  cassert(M >= 2 and M <= 4096)
+  // Transaction IDs index separate assembly buffers. An ID cannot
+  // be recycled until the last accepted beat of its matching line.
+  reg busy:Unsigned(bits=M):[reset_pin=reset] = 0
+  reg expected:[M]line.Key                    = nil
+  reg data:[M]U512                            = nil
+  reg responseID:[M]U12                       = nil
+  reg count:[M]U6:[reset_pin=reset]           = 0
+  reg exclusive:Unsigned(bits=M)              = nil
+  reg poison:Unsigned(bits=M)                 = nil
+  mut txn:U12                = 0
+  mut lines:Unsigned(bits=n) = 0
+  for j in 0..<M {
+    if busy#[j] != 0 {
+      lines#[expected[j]%n] = 1
+    }
+    if busy#[M - j - 1] == 0 {
+      txn = M - j - 1
+    }
+  }
+  pending = lines
+  reg ack:U1:[reset_pin=reset]     = 0
+  reg dbid:U12                     = nil
+  reg opcode:U5                    = nil
+  reg waiting:U1:[reset_pin=reset] = 0
+  const write   = upgrade.valid != 0 and lines#[upgrade.key%n] == 0 and owned#[upgrade.key%n] == 0
   const key     = if write { upgrade.key } else { need.key }
-  const request = U1(busy == 0 and (write or (need.valid != 0 and shared#[need.key%n] == 0)))
+  const request = U1(busy != (1 << M) - 1 and (write or (need.valid != 0 and lines#[need.key%n] == 0 and shared#[need.key%n] == 0)))
   // A cold ReadUnique can complete before the local miss even enters
   // the refill pipe. Reserve its line until the initiating store can
   // use the grant, or two contending writers can revoke it forever.
-  reg exclusive:U1:[reset_pin=reset] = 0
-  reg protectedKey:line.Key          = nil
-  reg protect:U1:[reset_pin=reset]   = 0
+  reg protectedKey:line.Key        = nil
+  reg protect:U1:[reset_pin=reset] = 0
   const hold = protect != 0 and remote.snp.key == protectedKey
   canProbe = U1(waiting == 0 and !hold)
-  const probe         = remote.snp.valid & accept & canProbe
-  const completed     = done.valid & waiting
-  const row           = done.key%n
-  const clean         = opcode == 4 or opcode == 8
-  const matchResponse = busy & U1(remote.txn == txn and remote.key == expected and stall == 0)
-  const receive       = matchResponse & remote.valid
+  const probe     = remote.snp.valid & accept & canProbe
+  const completed = done.valid & waiting
+  const row       = done.key%n
+  const clean     = opcode == 4 or opcode == 8
+  const id        = remote.txn%M
+  // A transaction must keep the same home slot across all beats.
+  const sameSlot      = count[id] == 0 or responseID[id] == remote.dbid
+  const terminal      = U1(remote.beat == 64/C.beatBytes - 1)
+  const matchResponse = busy#[id]
+    & remote.hasData
+    & U1(remote.txn < M and remote.key == expected[id] and remote.beat == count[id] and sameSlot and remote.last == terminal and stall == 0)
+  const receive       = remote.valid & matchResponse
   const last          = receive & remote.last
-  mut assembled = data
+  mut assembled = data[id]
   if receive != 0 {
+    responseID[id]                        = remote.dbid
     assembled#[remote.beat*width..+width] = remote.bits#[0..+width]
-    data                                  = assembled
+    data[id]                              = assembled
+    count[id]                             = (count[id] + 1)#[0..+6]
+    poison#[id]                           |= remote.bad
   }
-  incoming = (bits=assembled, corrupt=remote.bad, key=expected, valid=last)
+  incoming = (bits=assembled, corrupt=poison#[id], key=remote.key, valid=last)
   readable = shared
   writable = owned
   up       = (
@@ -71,23 +104,26 @@ pub mod Node<C=cfg.standard, words=512>(
   }
   waiting = probe | (waiting & (completed ^ 1))
   if remote.accepted != 0 and request != 0 {
-    busy      = 1
-    expected  = key
-    exclusive = U1(write)
+    busy#[txn]      = 1
+    expected[txn%M] = key
+    count[txn%M]    = 0
+    poison#[txn]    = 0
+    exclusive#[txn] = U1(write)
   }
   if upgrade.valid == 0 or upgrade.key != protectedKey or (store.valid != 0 and store.key == protectedKey) {
     protect = 0
   }
   ack = last
   if last != 0 {
-    protectedKey = expected
-    protect      = exclusive & remote.sole
-    dbid         = remote.dbid
-    busy         = 0
-    wrap txn += 1
-    shared#[expected%n] = 1
-    owned#[expected%n]  = remote.sole
-    dirty#[expected%n]  = 0
+    if exclusive#[id] != 0 and remote.sole != 0 and upgrade.valid != 0 and remote.key == upgrade.key {
+      protectedKey = remote.key
+      protect      = 1
+    }
+    dbid                  = remote.dbid
+    busy#[id]             = 0
+    shared#[remote.key%n] = 1
+    owned#[remote.key%n]  = remote.sole
+    dirty#[remote.key%n]  = 0
   }
   if store.valid != 0 {
     shadow[store.key%n] = store.bits

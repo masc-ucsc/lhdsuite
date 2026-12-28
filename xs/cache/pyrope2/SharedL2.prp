@@ -10,6 +10,7 @@ const slice  = import("L2Slice.L2Slice")
 // proceed together. The two clients have separate grant buses and share
 // a single outer refill port. No grant can race its own invalidation.
 pub mod SharedL2<C=cfg.standard, words=512, banked=false, coherent=false>(
+  acquiring:Unsigned(bits=words/8)=0,
   readable:Unsigned(bits=words/8)=0,
   incoming:line.Block=line.empty,
   clock:Clock,
@@ -117,11 +118,13 @@ pub mod SharedL2<C=cfg.standard, words=512, banked=false, coherent=false>(
   mut dataReady:U1              = 1
   storeRoom = 1
   for bank in 0..<n {
-    const wantI = !returning and fetch.valid != 0 and fetch.key%n == bank
+    // A pending permission lookup must not hide another miss to
+    // the same slice. Its original source retains the request.
+    const wantI = (!coherent or acquiring#[fetch.key%(words/8)] == 0) and !returning and fetch.valid != 0 and fetch.key%n == bank
     mut hint:U1        = 0
     mut req:line.Query = line.idle
     for j in 0..<C.channels {
-      if data[j].valid != 0 and data[j].key%n == bank {
+      if data[j].valid != 0 and data[j].key%n == bank and (!coherent or acquiring#[data[j].key%(words/8)] == 0) {
         hint = dHint#[j]
         req  = data[j]
       }
@@ -136,7 +139,7 @@ pub mod SharedL2<C=cfg.standard, words=512, banked=false, coherent=false>(
     // A stride request has no L1 owner. It may use an idle slice,
     // but cannot displace a demand or generate a grant on either bus.
     const inside = (stride.key - (C.resetVector >> 6))#[0..+58] < words/8
-    if !wantI and !wantD and stride.valid != 0 and inside and stride.key%n == bank {
+    if !wantI and !wantD and stride.valid != 0 and inside and stride.key%n == bank and (!coherent or acquiring#[stride.key%(words/8)] == 0) {
       req  = stride
       hint = 1
     }

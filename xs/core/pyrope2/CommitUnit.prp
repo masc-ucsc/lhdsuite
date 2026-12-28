@@ -99,6 +99,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   tval:U64@[],
   vectorEnabled:U1@[],
   vectorSpace:U1@[],
+  vectorWake:U1@[],
   vl:Unsigned(bits=C.vlBits)@[],
   vstart:Unsigned(bits=C.vlBits)@[],
   walkActive:U1@[],
@@ -202,6 +203,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   // A watched load must reach address comparison before it can complete.
   mapped = U1(bank.watch != 0 or state.mseccfg#[32..+2] != 0 or privilege != 3 or override or state.pmp.cfg != 0 or state.guest != 0)
   wire vectorStop:U1  = nil
+  wire notifyLoad:U1  = nil
   wire vectorReady:U1 = nil
   wire vectorFault:U1 = nil
   const vec = vector<C=C, buffered=buffered>(
@@ -229,7 +231,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     breakpoint=vectorStop,
     memFault=vectorFault,
     faultByte,
-    loadNotice,
+    loadNotice=notifyLoad,
     memData=returned,
     setStart,
     startValue,
@@ -242,6 +244,7 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     quotient = unit.value
   }
   fragment      = vec.fragment
+  vectorWake    = vec.loadPredicted
   storeGroup    = vec.storeGroup
   secondStore   = vec.secondStore
   previewMask   = vec.previewMask
@@ -408,8 +411,9 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
     fault=memFault,
     read=memData#[0..+64],
   )
-  tailLine = parts.tailLine
-  returned = if split { parts.result } else { memData }
+  tailLine   = parts.tailLine
+  notifyLoad = loadNotice & U1(!split or parts.finalPiece != 0)
+  returned   = if split { parts.result } else { memData }
   const checking   = valid and (!split or parts.probe != 0)
   const invalidate = csr.write != 0
     and (
@@ -504,8 +508,9 @@ pub mod CommitUnit<C=cfg.standard, single=true>(
   vectorFault = U1(denied or (vectorReady != 0 and memFault != 0))
   const translationFault = denied and (!vecMem or vec.done == 0)
   // A store can enter the buffer after all translations complete.
-  // PTE reads and serialized split loads retain the direct port.
-  const bufferedSplit = split and (queuedStore or (buffered and vecMem and command != 0))
+  // Split vector reads use the load pipeline one aligned piece at a time.
+  // PTE reads and scalar splits retain the direct port.
+  const bufferedSplit = split and (queuedStore or (buffered and vecMem))
   direct  = U1(
     (
       split and !bufferedSplit

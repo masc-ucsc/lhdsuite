@@ -9,6 +9,11 @@ pub mod ftq(
   reset:Reset,
   push:U1,
   reserveOnly:U1=0,
+  publishOnly:U1=0,
+  lookValid:U1=0,
+  tailPC:U64=0,
+  lookBad:U1=0,
+  pubTag:U3=0,
   late:U1=0,
   ready:U1,
   flush:U1,
@@ -31,6 +36,7 @@ pub mod ftq(
   pair:U1@[],
   restore:U16@[],
   second:U64@[],
+  sent:U2@[],
   space:U1@[],
   tag:U3@[],
   target:U64@[],
@@ -91,14 +97,19 @@ pub mod ftq(
     clock,
     reset,
     push,
-    reserve=reserveOnly | (push & (late ^ 1)),
+    reserve=reserveOnly | (push & (late ^ 1) & (publishOnly ^ 1)),
     decodeTags=1 << C.ftqBits,
     start=pc,
     position=end,
     override2=0,
-    at2=0,
+    at2=(pubTag + 1)#[0..+3],
     override3=late,
-    at3=0,
+    at3=pubTag,
+    pairedRead=lookValid,
+    lookValid,
+    lookEnd=3,
+    lookWays=0,
+    look=(data=0x1234, faults=lookBad, size=2, start=tailPC, taken=0),
     ready,
     flush,
     hold,
@@ -107,6 +118,9 @@ pub mod ftq(
     meta,
     packet,
   )
+  reg transfer:U2:[reset_pin=reset] = 0
+  sent      = transfer
+  transfer  = if ready == 0 or q.valid == 0 { 0 } else { 1 + q.bundle.pair }
   pair      = q.bundle.pair
   nextPC    = q.bundle.second.start
   count     = q.bundle.size
@@ -195,6 +209,7 @@ test ftq.recover {
 
 test ftq.pair {
   mut d = ftq
+  d.attr     = 1
   d.ex       = 0
   d.reset    = true
   d.push     = 0
@@ -350,6 +365,81 @@ test ftq.reissue {
       assert(d.tag == 0 and d.valid == 1 and d.headPC == 32)
     } elif phase == 5 {
       assert(d.tag == 1 and d.valid == 0)
+    }
+  }
+}
+
+// Reserve both packets before publication. Transfer both on the
+// first S3 edge, then publish the younger metadata without replay.
+test ftq.bypass {
+  mut d = ftq
+  d.reset       = true
+  d.ready       = 0
+  d.push        = 0
+  d.reserveOnly = 0
+  d.publishOnly = 1
+  d.lookValid   = 0
+  d.flush       = 0
+  d.hold        = 0
+  d.pc          = 32
+  d.tailPC      = 64
+  d.attr        = 1
+  d.end         = 3
+  d.retire      = 0
+  d.cursor      = 0
+  d.redirect    = 0
+  d.taken       = 0
+  step
+  d.reset       = false
+  d.reserveOnly = 1
+  step
+  d.pc = 64
+  step
+  d.reserveOnly = 0
+  d.pc          = 32
+  d.push        = 1
+  d.lookValid   = 1
+  d.lookBad     = 0
+  d.ready       = 1
+  step
+  assert(d.sent == 2)
+  d.push      = 0
+  d.lookValid = 0
+  assert(d.tag == 2 and d.valid == 0 and d.used == 1)
+  d.pubTag = 1
+  d.pc     = 64
+  d.push   = 1
+  step
+  d.push = 0
+  assert(d.used == 2 and d.valid == 0 and d.first == 64 and d.second == 96)
+}
+
+// Repeat a pair with a fault, wrong target, missing grant, and an
+// IFU stall. Only the stalled pair can transfer together at S3.
+test ftq.gates {
+  mut d = ftq
+  tick 24 {
+    const phase = clock%6
+    const round = clock/6
+    d.reset       = phase == 0
+    d.reserveOnly = U1(phase == 1 or phase == 2)
+    d.publishOnly = 1
+    d.pc          = if phase == 2 or phase == 4 { 64 } else { 32 }
+    d.push        = U1(phase == 3 or phase == 4)
+    d.attr        = 1
+    d.pubTag      = U3(phase == 4)
+    d.end         = 3
+    d.lookValid   = U1(phase == 3 and round != 2)
+    d.lookBad     = U1(round == 0)
+    d.tailPC      = if round == 1 { 96 } else { 64 }
+    d.ready       = U1(phase == 4 or (phase == 3 and round != 3))
+    step
+    if phase == 3 {
+      assert(d.sent == if round == 3 { 0 } else { 1 })
+    }
+    if phase == 4 {
+      assert(d.sent == if round == 3 { 2 } else { 1 })
+      assert(d.tag == 2)
     }
   }
 }

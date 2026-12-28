@@ -120,6 +120,27 @@ def run(args, name, prepare):
 
 
 
+def response_grant(rtl):
+    """Exercise the full OpenLLC TxDat selector including stalled grants."""
+    unit = (rtl / 'ResponseUnit.sv').read_text()
+    name = re.search(r'(FastArbiter_\d+)\s+txdatArb\s*\(', unit)[1]
+    sv = (rtl / (name + '.sv')).read_text()
+    pins = {n: "1'b0" for n in re.findall(r'\binput\s+(?:\[\d+:\d+\]\s+)?(\w+)', sv)}
+    assert sum(n.endswith('_valid') for n in pins) == 16
+    for i in range(16):
+        pins[f'io_in_{i}_valid'] = f'valid[{i}]'
+    pins.update(clock='clock', reset='reset', io_out_ready='advance', io_out_valid='present', io_chosen='chosen')
+    args = ',\n'.join(f'.{k}({v})' for k, v in pins.items())
+    return sv + f"""
+module Ref(input advance,clock,reset,input [15:0] valid,output [15:0] grant);
+wire present;
+wire [3:0] chosen;
+{name} dut({args});
+assign grant = present ? 16'b1 << chosen : 16'b0;
+endmodule
+""", HERE/'ChiControl.prp', 'ChiControl.ResponseGrant'
+
+
 def home_decode(rtl):
     """OpenLLC MainPipe S3, with an ordinary request at the refill mux."""
     src = (rtl/'MainPipe_5.sv').read_text()
@@ -271,6 +292,7 @@ endmodule
 
 
 CASES = {
+    "response_grant": response_grant,
     'response': response, 'stage2': credit_stage(78), 'stage3': credit_stage(2),
     "home_decode": home_decode,
     "retry": retry,

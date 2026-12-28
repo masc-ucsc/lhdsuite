@@ -23,6 +23,7 @@ type Block<C>      = (
   ways:Unsigned(bits=2*std.clog2(C.iWays)),
   ptr:q.Ptr<C>,
   late:Prediction<C>,
+  paired:U1,
   returnHit:U1,
   history:b.History<C>,
   banks:b.Lookup<C>,
@@ -82,6 +83,7 @@ pub mod FetchPipeline<C=cfg.standard>(
   clock:Clock,
   reset:Reset,
   ready:U1,
+  fetchPair:U1=0,
   fetchWays:Unsigned(bits=2*std.clog2(C.iWays))=0,
   fetchReady:U1,
   decodeTags:Unsigned(bits=C.decodeWidth*C.ftqBits),
@@ -194,7 +196,17 @@ pub mod FetchPipeline<C=cfg.standard>(
   const source = if override3 != 0 { start } elif override2 != 0 { (second.cfi.start << 1)#[0..+64] } else { ip }
   wire ifuFire:U1      = nil
   wire ifuTag:q.Ptr<C> = nil
-  const queue = q.WideFtq<C>(
+  // S2 may join S3 at the IFU only when all three predictors agree
+  // on its next PC. A return still needs the late RAS read.
+  const younger = s2.late
+  const stable  = fire2 != 0 and s2.miss == 0 and younger.cfi.action != micro.pop and different<C>(a=second, other=younger) == 0 and younger.target
+      == s2.previous
+  const queue   = q.WideFtq<C>(
+    look=(data=s2.data, faults=s2.faults, size=younger.size, start=(younger.cfi.start#sext[0..<C.vaBits] << 1)#[0..+64], taken=younger.taken),
+    lookEnd=younger.endOffset,
+    pairedRead=s3.paired,
+    lookValid=U1(stable),
+    lookWays=s2.ways,
     ifuFire,
     ifuTag,
     clock,
@@ -471,6 +483,7 @@ pub mod FetchPipeline<C=cfg.standard>(
   const length   = if override3 != 0 { late.endOffset } elif override2 != 0 { second.endOffset } else { one.endOffset }
   position = ((source%C.halfwords)/2 + length)#[0..<bits]
   const group:Block<C> = (
+    paired=fetchPair,
     ways=fetchWays,
     ptr=queue.next,
     late=three,

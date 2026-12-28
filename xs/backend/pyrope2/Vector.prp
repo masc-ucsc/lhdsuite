@@ -100,7 +100,9 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   mut retiringFlags:U5                    = 0
   mut writeTags:[C.vecLanes]vr.Tag<C>     = nil
   mut writeMask:Unsigned(bits=C.vecLanes) = 0
-  wire retire:U1 = nil
+  wire retire:U1                        = nil
+  wire finalBeat:U1                     = nil
+  wire bypassData:Unsigned(bits=C.vlen) = nil
   loadPredicted = 0
   loadCanceled  = 0
   setupAge      = 0
@@ -116,7 +118,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       clock,
       reset,
       vectors,
-      loadNotice,
+      loadNotice=loadNotice & finalBeat,
       loadHit=memReady & (memFault ^ 1),
       owner,
       cut,
@@ -194,10 +196,10 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       const width      = shape#[3..+2]
       const baseIndex  = ((lane.part*(C.vlen/8)) >> width)#[0..<C.vlBits]
       const bypass     = q.bypass#[4*i..+4]
-      const operandA   = if bypass#[0] != 0 { memData } else { regs[t.a%phys] }
-      const operandB   = if bypass#[1] != 0 { memData } else { regs[t.b%phys] }
-      const oldVD      = if bypass#[2] != 0 { memData } else { regs[t.prior%phys] }
-      const bitsMask   = if bypass#[3] != 0 { memData } else { regs[t.mask%phys] }
+      const operandA   = if bypass#[0] != 0 { bypassData } else { regs[t.a%phys] }
+      const operandB   = if bypass#[1] != 0 { bypassData } else { regs[t.b%phys] }
+      const oldVD      = if bypass#[2] != 0 { bypassData } else { regs[t.prior%phys] }
+      const bitsMask   = if bypass#[3] != 0 { bypassData } else { regs[t.mask%phys] }
       const m          = bitsMask
       const lhs        = operandA
       const rhs        = moves<C>(
@@ -597,14 +599,15 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   const following = if parallel { group.next } elif more.fragment.valid != 0 { more.next } elif fragment.valid != 0 { chunk.next } else { index + 1 }
   const last      = advance
     and ((groupReady != 0 and storeGroup.count != 0) or handled != 0 or shorten or set or single or following >= limit or (parallel and !body))
-  data   = previous & alu.mask(size=elementSize)
-  write  = U1(set or toInt or count)
-  value  = if moveF and !vf { first | (alu.mask(size=sew) ^ 0xffffffffffffffff) }
+  data      = previous & alu.mask(size=elementSize)
+  write     = U1(set or toInt or count)
+  value     = if moveF and !vf { first | (alu.mask(size=sew) ^ 0xffffffffffffffff) }
     elif set { config.length }
     elif count { seq.after }
     else { alu.extend(x=first, size=sew) }
-  done   = U1(progress and last)
-  retire = done
+  done      = U1(progress and last)
+  retire    = done
+  finalBeat = U1(op == 7 and advance and following >= limit)
 
   const reduced = reduce<C>(data=leftData, seed=operand, fn=fn#[0..+3], index, length, mask=regs[arch[0]%phys], prior, sew, vm, vta=kind#[6])
   // Element-serial operations leave masked and tail lanes undisturbed.
@@ -639,6 +642,9 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   // A fault inside a beat commits only whole elements before it.
   const beatFault = issue and needs and op == 7 and fragment.valid != 0 and memReady != 0 and memFault != 0
   const completed = (faultByte >> elementSize) << elementSize
+  // Forward the same register image as writeback. The last cache
+  // response alone omits masked bytes, earlier beats and the tail.
+  mut merged = prior
   if (progress or beatFault) and body and op == 7 and fragment.valid != 0 {
     // Load beats arrive right-justified. Preserve masked bytes, earlier
     // beats in this register, and elements before vstart.
@@ -650,7 +656,8 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     }
     const replace  = (lanes << dest.shift)#[0..<C.vlen]
     const incoming = (memData << dest.shift)#[0..<C.vlen]
-    regs[arch[dest.row]%phys] = prior ^ ((prior ^ incoming) & replace)
+    merged                    = prior ^ ((prior ^ incoming) & replace)
+    regs[arch[dest.row]%phys] = merged
   } elif progress and body and reduction {
     // A reduction destination may overlap either source.
     if last {
@@ -661,8 +668,10 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   } elif progress and !shorten and body and handled == 0 and change and !set and !toInt and op != 39 {
     const clear  = (bits << dest.shift)#[0..<C.vlen]
     const insert = ((output & bits) << dest.shift)#[0..<C.vlen]
-    regs[arch[dest.row]%phys] = (prior & (clear ^ ((1 << C.vlen) - 1))) | insert
+    merged                    = (prior & (clear ^ ((1 << C.vlen) - 1))) | insert
+    regs[arch[dest.row]%phys] = merged
   }
+  bypassData = merged
   // On a trap restart at the first field of the interrupted segment.
   if breakpoint != 0 {
     field = 0

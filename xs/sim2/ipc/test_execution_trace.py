@@ -27,6 +27,22 @@ EXEC 6 ALU 4 6 0 0 8 0 0
         self.assertEqual(trace.unique(events, row, 42, "port", 8), (5, "ALU1"))
         self.assertEqual(trace.unique(events, row, 42, "port", 9), (None, ""))
 
+    def test_same_pc_across_rob_wrap(self):
+        log = """puts:LANE loop 2 16 42 1279
+puts:LANE loop 2 17 42 0
+puts:EXEC loop 5 1 1279
+puts:EXEC loop 6 2 0
+puts:HEAD loop 9 1279
+"""
+        rows = [dict(port_commit_tick="9", port_dispatch_tick="2", pc="0x2a") for _ in range(2)]
+        events = trace.port_events(log, "loop")
+        self.assertEqual(trace.unique(events, rows[0], 42, "port", 9), (None, ""))
+        trace.tag_retirements(log, "loop", rows)
+        self.assertEqual(trace.unique(events, rows[0], 42, "port", 9), (5, "ALU1"))
+        self.assertEqual(trace.unique(events, rows[1], 42, "port", 9), (6, "ALU2"))
+        rows[1]["port_tag"] = 1
+        self.assertEqual(trace.unique(events, rows[1], 42, "port", 9), (None, ""))
+
     def test_grouped_vector(self):
         log = """PIPE 3 E 0 80000000 6 0
 EXEC 3 E 0 6 0 0 47 5 1

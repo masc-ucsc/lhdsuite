@@ -44,7 +44,7 @@ test Boot.{name}{'Training' if training else 'Long' if long else ''} {{
   mut count:U32=0
   mut lineAllocations:U16=0
   mut peak:U16=0
-  mut seen:U16=0
+  mut seen:U17=0
   mut retries:U16=0
   tick 10240 {
     d.run=U1(!finished)
@@ -80,6 +80,8 @@ test Boot.{name}{'Training' if training else 'Long' if long else ''} {{
             print('  assert((seen & 0x7f80)==0,"no early consumer when disabled")')
         else:
             print('  assert((seen & 0x7f80)==0x7f80,"integer, branch, FP and LSQ wake/cancel paths")')
+    if ooo and name == 'vectorSplit':
+        print(f'  assert(seen#[16]=={int(profile != "oooNoWake")},"vector load wakeup")')
     if ooo and name == 'machineSpec':
         print('  assert(seen#[15]!=0,"speculative TLB miss and replay")')
     if name == 'replay' and ooo:
@@ -131,17 +133,17 @@ if __name__ == '__main__':
     ooo = profile.startswith('ooo')
     events = ('lsq.forwarded', 'lsq.speculative', 'lsq.violation', 'lsq.replay', 'vectorFull', 'vectorPartial',
               'storeAccepted & (cpu.combined ^ 1)', 'lsq.predicted', 'lsq.canceled', 'lsq.rejected', 'lsq.baseCancel',
-              'lsq.addrCancel', 'lsq.dataCancel', 'lsq.fpPredicted', 'lsq.fpCanceled', 'lsq.tlbRetry')
+              'lsq.addrCancel', 'lsq.dataCancel', 'lsq.fpPredicted', 'lsq.fpCanceled', 'lsq.tlbRetry', 'vectorWake')
     event_mask = ' | '.join(f'((cpu.{signal}) << {bit})' for bit, signal in enumerate(events))
     module = 'WideSystem' if ooo else 'XSSystem'
     print('const cfg=import("../common/pyrope2/XSConfig")')
     print(f'const system=import("../core/pyrope2/{module}.{module}")')
     print('''
 pub mod Boot(clock:Clock,reset:Reset,run:U1,load:U1,slot:U9,word:U64,fetchEnable:U1,dataEnable:U1,injectFault:FAULTWIDTH)
- -> (events:U16@[],present:U1@[],retired:U16@[],pc:U64@[],trap:U1@[],cause:U64@[],tval:U64@[],vstart:U17@[],request:U1@[],store:U1@[],readback:U64@[]) {
+ -> (events:U17@[],present:U1@[],retired:U16@[],pc:U64@[],trap:U1@[],cause:U64@[],tval:U64@[],vstart:U17@[],request:U1@[],store:U1@[],readback:U64@[]) {
   const profile=CONFIG
   const cpu=system<C=profile>(clock,reset,run,load,slot,word,fetchEnable,dataEnable,injectFaultPROBE)
-  reg sampled:U16:[reset_pin=reset]=0
+  reg sampled:U17:[reset_pin=reset]=0
   events=sampled
   sampled=EVENTS
   present=PRESENT
@@ -167,7 +169,7 @@ pub mod Boot(clock:Clock,reset:Reset,run:U1,load:U1,slot:U9,word:U64,fetchEnable
     if profile not in ('base', 'oooBase', 'oooWait'):
         images.extend(source(name) for name in (*FORWARD, *BRANCH, *REGULAR))
     for path in images:
-        if profile == 'oooNoWake' and path.stem not in ('specChain', 'machineSpec', 'copy', 'fpports'):
+        if profile == 'oooNoWake' and path.stem not in ('specChain', 'machineSpec', 'copy', 'fpports', 'vectorSplit'):
             continue
         if (path.stem == 'machineBase') != (profile in ('base', 'oooBase')):
             continue

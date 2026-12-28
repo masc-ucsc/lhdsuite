@@ -3,7 +3,7 @@ const line = import("Line")
 const arb  = import("LlcRequestBuffer")
 
 // OpenLLC cached transaction classes. Addressing is in physical lines.
-// TxnID belongs to the requester. The home uses bank number as DBID.
+// TxnID belongs to the requester. The home uses bank and response slot as DBID.
 pub const readShared:U7   = 0x26
 pub const readUnique:U7   = 7
 pub const cleanShared:U7  = 8
@@ -47,46 +47,48 @@ pub comb policy(op:U7, peers:U1) -> (clean:U1, copy:U1, exclusive:U1, invalid:U1
   supported = exclusive | shared | release | clean | invalid | U1(op == writeClean or op == stash)
 }
 
-// A bank owns the directory row through CompAck. Each snoop target
-// acknowledges once, including when an earlier eviction removed its tag.
-mod Bank<C, N, words, B>(
+// Hold each arbitrated flit through backpressure. DAT and SNP have
+// independent credits and consumers, including at the RN crossbar.
+pub mod choose<N>(clock:Clock, offers:Unsigned(bits=N), ready:U1, reset:Reset) -> (grant:Unsigned(bits=N)@[]) {
+  reg held:Unsigned(bits=N):[reset_pin=reset] = 0
+  // Remember all competing offers when the stalled flit finally
+  // transfers, even though the winning lane is already locked.
+  const pick = arb.select<N>(clock, reset, held, valid=offers, advance=ready)
+  grant = pick.grant
+  held  = if ready != 0 { 0 } else { pick.grant }
+}
+
+// A response slot owns its directory row from allocation through
+// CompAck. Hold the final image until the bank takes the write port.
+mod Response<C, N, D>(
+  allocate:Unsigned(bits=N),
+  bad:U1,
   clock:Clock,
+  initial:U512,
+  next:Req,
+  prior:Unsigned(bits=N),
   reset:Reset,
-  load:U1,
-  slot:Unsigned(bits=std.clog2(words)),
-  word:U64,
-  upstream:[N]ToHome,
+  retire:U1,
   selected:Unsigned(bits=N),
-) -> (downstream:[N]FromHome@[]) {
-  comptime const banks = C.l2Banks
-  comptime const rows  = words/(8*banks)
+  send:U1,
+  upstream:[N]ToHome,
+) -> (destinations:Unsigned(bits=N)@[], downstream:[N]FromHome@[], live:line.Query@[], members:Unsigned(bits=N)@[], write:line.Block@[]) {
   comptime const beats = 64/C.beatBytes
   comptime const width = C.beatBytes*8
-  cassert(words == 8*banks*rows and beats <= 64)
-  cassert(rows >= 2 and rows == 1 << std.clog2(rows))
-  reg directory:[rows]Unsigned(bits=N):[reset_pin=reset] = 0
-  reg memory:[rows]U512                                  = nil
-  reg corrupt:Unsigned(bits=rows):[reset_pin=reset]      = 0
-  reg phase:U3:[reset_pin=reset]                         = 0
-  reg ticket:Req                                         = nil
-  reg requester:Unsigned(bits=N)                         = nil
-  reg targets:Unsigned(bits=N):[reset_pin=reset]         = 0
-  reg sent:Unsigned(bits=N):[reset_pin=reset]            = 0
-  reg clients:Unsigned(bits=N)                           = nil
-  reg sole:U1                                            = nil
-  reg count:U6:[reset_pin=reset]                         = 0
-  reg payload:U512                                       = nil
-  reg poison:U1                                          = nil
-  reg acknowledged:U1:[reset_pin=reset]                  = 0
-  mut requests:Unsigned(bits=N) = 0
-  for i in 0..<N {
-    const req    = upstream[i].req
-    const decode = policy(op=req.op, peers=0)
-    requests#[i] = req.valid & decode.supported & U1(req.key%banks == B)
-  }
-  const available = U1(phase == 0 and load == 0)
-  const pick      = arb.select<N>(clock, reset, valid=requests, advance=available)
-  mut next:Req    = upstream[0].req
+  reg phase:U3:[reset_pin=reset]                 = 0
+  reg ticket:Req                                 = nil
+  reg requester:Unsigned(bits=N)                 = nil
+  reg targets:Unsigned(bits=N):[reset_pin=reset] = 0
+  reg sent:Unsigned(bits=N):[reset_pin=reset]    = 0
+  reg clients:Unsigned(bits=N)                   = nil
+  reg sole:U1                                    = nil
+  reg count:U6:[reset_pin=reset]                 = 0
+  reg payload:U512                               = nil
+  reg poison:U1                                  = nil
+  reg acknowledged:U1:[reset_pin=reset]          = 0
+  live         = (key=ticket.key, valid=U1(phase != 0))
+  destinations = if phase == 2 { requester } else { 0 }
+  members      = clients
   mut remaining   = targets
   mut issued      = sent
   mut copied:U1   = 0
@@ -97,20 +99,17 @@ mod Bank<C, N, words, B>(
   const mode = policy(op=ticket.op, peers=U1(clients != 0))
   const last = U1(count == beats - 1 or mode.need == 0)
   for i in 0..<N {
-    const node = upstream[i]
-    if pick.grant#[i] != 0 {
-      next = node.req
-    }
+    const node  = upstream[i]
     const offer = U1(phase == 1) & targets#[i] & (sent#[i] ^ 1)
     const dest  = requester#[i]
     const valid = U1(phase == 2) & dest
     downstream[i] = (
-      accepted=available & pick.grant#[i],
+      accepted=0,
       snp=(key=ticket.key, valid=offer),
       opcode=mode.probe,
       valid=valid,
       txn=ticket.txn,
-      dbid=B,
+      dbid=D,
       sole=sole,
       key=ticket.key,
       bits=payload#[count*width..+width],
@@ -137,67 +136,188 @@ mod Bank<C, N, words, B>(
       value  = node.data.bits
       error  = node.data.corrupt
     }
-    if valid != 0 and node.ready != 0 {
+    if valid != 0 and send != 0 {
       transfer = 1
     }
-    if dest != 0 and (phase == 2 or phase == 3) and node.ack != 0 and node.dbid == B {
+    if dest != 0 and ((phase == 2 and send != 0 and last != 0) or phase == 3) and node.ack != 0 and node.dbid == D {
       confirm = 1
     }
   }
-  const row = (ticket.key/banks)%rows
-  if load != 0 and (slot/8)%banks == B {
-    const index = (slot/8/banks)%rows
-    mut init = memory[index]
-    init#[(slot%8)*64..+64] = word
-    memory[index]           = init
-    directory[index]        = 0
-    corrupt#[index]         = 0
-  }
+  write        = (bits=payload, corrupt=poison, key=ticket.key, valid=U1(phase == 3 and confirm != 0))
   sent         = issued
   targets      = remaining
   payload      = value
   poison       = error
   acknowledged = confirm
-  if phase == 0 and available != 0 and requests != 0 {
-    const index   = (next.key/banks)%rows
-    const prior   = directory[index]
-    const others  = prior & ~pick.grant
+  if allocate != 0 {
+    const others  = prior & ~allocate
     const command = policy(op=next.op, peers=U1(others != 0))
     const all     = command.invalid != 0 or command.clean != 0
     const local   = command.release != 0 or next.op == writeClean or next.op == stash
     targets      = if local { 0 } elif all { prior } else { others }
     clients      = if command.invalid != 0 { 0 }
       elif command.release != 0 { others }
-      elif command.exclusive != 0 { pick.grant }
-      elif command.shared != 0 { prior | pick.grant }
+      elif command.exclusive != 0 { allocate }
+      elif command.shared != 0 { prior | allocate }
       else { prior }
     sole         = command.exclusive
-    requester    = pick.grant
+    requester    = allocate
     ticket       = next
     count        = 0
     phase        = 1
     sent         = 0
     acknowledged = 0
-    payload      = memory[index]
-    poison       = corrupt#[index]
+    payload      = initial
+    poison       = bad
   } elif phase == 1 and remaining == 0 and (mode.copy == 0 or copied != 0) {
-    memory[row]   = value
-    corrupt#[row] = error
-    phase         = 2
+    phase = 2
   } elif phase == 2 and transfer != 0 {
     if last != 0 {
       phase = 3
     } else {
       wrap count += 1
     }
-  } elif phase == 3 and confirm != 0 {
-    directory[row] = clients
-    phase          = 0
+  } elif phase == 3 and retire != 0 {
+    phase = 0
   }
 }
 
-// Independent banks can respond in parallel. The RN has one request
-// slot, one snoop port and a separate acknowledgement path.
+// One directory lookup, one data transfer and one retirement per
+// bank per cycle. An occupied row blocks only that physical line.
+mod Bank<C, N, words, B>(
+  clock:Clock,
+  reset:Reset,
+  load:U1,
+  slot:Unsigned(bits=std.clog2(words)),
+  word:U64,
+  upstream:[N]ToHome,
+  selected:Unsigned(bits=N),
+  accepted:Unsigned(bits=N),
+) -> (downstream:[N]FromHome@[]) {
+  comptime const banks = C.l2Banks
+  comptime const rows  = words/(8*banks)
+  comptime const M     = C.llcResponses
+  cassert(words == 8*banks*rows and rows >= 2 and rows == 1 << std.clog2(rows))
+  cassert(M >= 1 and banks*M <= 4096)
+  reg directory:[rows]Unsigned(bits=N):[reset_pin=reset] = 0
+  reg memory:[rows]U512                                  = nil
+  reg corrupt:Unsigned(bits=rows):[reset_pin=reset]      = 0
+  wire active:[M]line.Query     = nil
+  wire send:Unsigned(bits=M)    = nil
+  wire retire:Unsigned(bits=M)  = nil
+  wire taken:Unsigned(bits=M*N) = nil
+  mut free:Unsigned(bits=M) = 0
+  for j in 0..<M {
+    free#[j] = active[j].valid ^ 1
+  }
+  const first = free & (-free)#[0..<M]
+  mut requests:Unsigned(bits=N) = 0
+  for i in 0..<N {
+    const req = upstream[i].req
+    mut hazard = false
+    for j in 0..<M {
+      hazard = hazard or (active[j].valid != 0 and active[j].key%(words/8) == req.key%(words/8))
+    }
+    requests#[i] = req.valid & policy(op=req.op, peers=0).supported & U1(load == 0 and req.key%banks == B and !hazard and free != 0)
+  }
+  const pick = arb.select<N>(clock, reset, valid=requests, advance=1)
+  mut next = upstream[0].req
+  for i in 0..<N {
+    if pick.grant#[i] != 0 {
+      next = upstream[i].req
+    }
+  }
+  const index = (next.key/banks)%rows
+  mut live:[M]line.Query         = nil
+  mut toSend:Unsigned(bits=M)    = 0
+  mut finishing:Unsigned(bits=M) = 0
+  mut updates:[M]line.Block      = nil
+  mut owners:[M]Unsigned(bits=N) = nil
+  mut dest:[M]Unsigned(bits=N)   = nil
+  mut offers:[N]Unsigned(bits=M) = 0
+  mut payload:[M]FromHome        = nil
+  mut probes:[M]U63              = nil
+  for j in 0..<M {
+    const r = Response<C=C, D=(j*banks + B), N=N>(
+      allocate=if first#[j] != 0 { pick.grant } else { 0 },
+      bad=corrupt#[index],
+      clock,
+      initial=memory[index],
+      next,
+      prior=directory[index],
+      reset,
+      retire=retire#[j],
+      selected=taken#[j*N..+N],
+      send=send#[j],
+      upstream,
+    )
+    live[j]       = r.live
+    updates[j]    = r.write
+    owners[j]     = r.members
+    finishing#[j] = r.write.valid
+    dest[j]       = r.destinations
+    toSend#[j]    = U1(r.destinations != 0)
+    payload[j]    = r.downstream[0]
+    probes[j]     = (r.downstream[0].opcode << 58) | r.downstream[0].snp.key
+    for i in 0..<N {
+      offers[i]#[j] = r.downstream[i].snp.valid
+    }
+  }
+  active = live
+  wire advance:U1 = nil
+  const dat = choose<M>(clock, offers=toSend, ready=advance, reset)
+  mut fire:Unsigned(bits=M)      = 0
+  mut matched:Unsigned(bits=M*N) = 0
+  for i in 0..<N {
+    const sns = choose<M>(clock, offers=offers[i], ready=selected#[i], reset)
+    mut resp    = idle
+    mut msg:U63 = 0
+    for j in 0..<M {
+      if dat.grant#[j] != 0 and dest[j]#[i] != 0 {
+        resp       = payload[j]
+        resp.valid = 1
+        fire#[j]   = accepted#[i]
+      }
+      if sns.grant#[j] != 0 {
+        msg = probes[j]
+      }
+      matched#[j*N + i] = sns.grant#[j] & selected#[i]
+    }
+    downstream[i]          = resp
+    downstream[i].accepted = pick.grant#[i]
+    downstream[i].opcode   = msg#[58..+5]
+    downstream[i].snp      = (key=msg#[0..+58], valid=U1(sns.grant != 0))
+  }
+  taken   = matched
+  advance = U1(fire != 0)
+  send    = fire
+  const commit = arb.select<M>(clock, reset, valid=finishing, advance=1)
+  retire = commit.grant
+  mut update                   = line.empty
+  mut clients:Unsigned(bits=N) = 0
+  for j in 0..<M {
+    if commit.grant#[j] != 0 {
+      update  = updates[j]
+      clients = owners[j]
+    }
+  }
+  if load != 0 and (slot/8)%banks == B {
+    const row = (slot/8/banks)%rows
+    mut init = memory[row]
+    init#[(slot%8)*64..+64] = word
+    memory[row]             = init
+    directory[row]          = 0
+    corrupt#[row]           = 0
+  } elif update.valid != 0 {
+    const row = (update.key/banks)%rows
+    memory[row]    = update.bits
+    directory[row] = clients
+    corrupt#[row]  = update.corrupt
+  }
+}
+
+// Banks can serve different request nodes concurrently. Arbitrate
+// data and probes separately when two banks target the same port.
 pub mod Home<C=cfg.standard, N=2, words=512>(
   clock:Clock,
   reset:Reset,
@@ -207,35 +327,45 @@ pub mod Home<C=cfg.standard, N=2, words=512>(
   upstream:[N]ToHome,
 ) -> (ports:[N]FromHome@[]) {
   cassert(N >= 2)
-  wire chosen:Unsigned(bits=C.l2Banks*N) = nil
-  mut selected:Unsigned(bits=C.l2Banks*N) = 0
-  mut offers:[N]Unsigned(bits=C.l2Banks)  = 0
-  mut requests:[C.l2Banks*N]U63           = nil
-  for i in 0..<N {
-    ports[i] = idle
-  }
-  for b in 0..<C.l2Banks {
-    const part = Bank<B=b, C=C, N=N, words=words>(clock, load, reset, selected=chosen#[b*N..+N], slot, upstream, word)
+  comptime const K = C.l2Banks
+  wire selected:Unsigned(bits=K*N) = nil
+  wire accepted:Unsigned(bits=K*N) = nil
+  mut grants:Unsigned(bits=K*N)     = 0
+  mut transfers:Unsigned(bits=K*N)  = 0
+  mut offers:[N]Unsigned(bits=K)    = 0
+  mut responses:[N]Unsigned(bits=K) = 0
+  mut admissions:Unsigned(bits=N)   = 0
+  mut packet:[K*N]FromHome          = nil
+  for b in 0..<K {
+    const part = Bank<B=b, C=C, N=N, words=words>(accepted=accepted#[b*N..+N], clock, load, reset, selected=selected#[b*N..+N], slot, upstream, word)
     for i in 0..<N {
       const t = part.downstream[i]
-      offers[i]#[b]     = t.snp.valid
-      requests[b*N + i] = (t.opcode << 58) | t.snp.key
-      if t.valid != 0 {
-        ports[i] = t
-      }
-      ports[i].accepted |= t.accepted
+      packet[b*N + i]  = t
+      offers[i]#[b]    = t.snp.valid
+      responses[i]#[b] = t.valid
+      admissions#[i]   |= t.accepted
     }
   }
   for i in 0..<N {
-    const pick = arb.select<C.l2Banks>(clock, reset, valid=offers[i], advance=upstream[i].accept)
-    ports[i].snp = line.idle
-    for b in 0..<C.l2Banks {
-      selected#[b*N + i] = pick.grant#[b]
-      if pick.grant#[b] != 0 {
-        ports[i].snp    = (key=requests[b*N + i]#[0..+58], valid=1)
-        ports[i].opcode = requests[b*N + i]#[58..+5]
+    const snp = choose<K>(clock, offers=offers[i], ready=upstream[i].accept, reset)
+    const dat = choose<K>(clock, offers=responses[i], ready=upstream[i].ready, reset)
+    ports[i] = idle
+    mut msg:U63 = 0
+    for b in 0..<K {
+      const t = packet[b*N + i]
+      grants#[b*N + i]    = snp.grant#[b] & upstream[i].accept
+      transfers#[b*N + i] = dat.grant#[b] & upstream[i].ready
+      if snp.grant#[b] != 0 {
+        msg = (t.opcode << 58) | t.snp.key
+      }
+      if dat.grant#[b] != 0 {
+        ports[i] = t
       }
     }
+    ports[i].accepted = admissions#[i]
+    ports[i].snp      = (key=msg#[0..+58], valid=U1(snp.grant != 0))
+    ports[i].opcode   = msg#[58..+5]
   }
-  chosen = selected
+  selected = grants
+  accepted = transfers
 }
