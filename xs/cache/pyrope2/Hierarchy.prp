@@ -1,3 +1,5 @@
+const chi    = import("ChiHome")
+const rn     = import("ChiNode.Node")
 const snp    = import("ChiSnoop.RXSNP")
 const source = import("SourceB")
 const cfg    = import("../../common/pyrope2/XSConfig")
@@ -26,7 +28,8 @@ pub type Events = (
   prefetch:U1,
 )
 
-pub mod Hierarchy<C=cfg.standard, words=512>(
+pub mod Hierarchy<C=cfg.standard, words=512, coherent=false>(
+  remote:chi.FromHome=chi.idle,
   clock:Clock,
   reset:Reset,
   run:U1,
@@ -38,7 +41,7 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
   lookahead:U1=0,
   fetchValid:U1=1,
   pageBounded:U1=0,
-  cursor:line.Cursor<C>=(fetch=0, pc=0, pf=0, rewind=0, second=0, valid=0),
+  cursor:line.Cursor<C>=(fetch=0, following=0, mode=0, paired=0, partner=0, pc=0, pf=0, rewind=0, second=0, spans=0, stopA=0, stopB=0, valid=0),
   predicted:[2]line.Query,
   cancel:U1=0,
   fenceI:U1=0,
@@ -55,6 +58,7 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
   probe:line.Query,
   probeEnable:U1=1,
 ) -> (
+  home:chi.ToHome@[],
   pfReady:U1@[],
   bankRetry:Unsigned(bits=C.loads)@[],
   handled:Unsigned(bits=C.loads)@[],
@@ -87,7 +91,12 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
   // a slice-local tag and set. Allow one probe onto the shared L1 port.
   wire grants:[C.l2Banks*C.l2Misses]source.Grant<C> = nil
   wire recall:line.Query                            = nil
-  const incoming:line.Query = if recall.valid != 0 { recall } else { probe }
+  wire canProbe:U1                                  = nil
+  wire readable:Unsigned(bits=words/8)              = nil
+  wire writable:Unsigned(bits=words/8)              = nil
+  wire received:line.Block                          = nil
+  const external:line.Query = if coherent { (key=remote.snp.key, valid=remote.snp.valid & canProbe) } else { probe }
+  const incoming:line.Query = if recall.valid != 0 { recall } else { external }
 
   comptime const tagBits = C.paBits - C.offsetBits - std.clog2(C.l2Banks) - std.clog2(C.l2Sets)
   wire active:[C.l2Banks*C.l2Misses]line.Query = nil
@@ -147,15 +156,19 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
   allows     = eligible
   consume    = consumed
   probeReady = accepted & (recall.valid ^ 1)
+  const storeKey        = mem.address#[6..+58]
+  const modify          = U1(!coherent or mem.store == 0 or writable#[storeKey%(words/8)] != 0)
+  const merging         = grant.valid & install.valid
+  const mergeRoom       = U1(!coherent or merging == 0 or writable#[grant.key%(words/8)] != 0)
   const d               = dCache<C=C, words=words>(
     dAccepted,
     clock,
     reset,
     run,
-    enable=enable & (storeRoom | (mem.store ^ 1)),
-    storeRoom,
+    enable=enable & modify & (storeRoom | (mem.store ^ 1)),
+    storeRoom=storeRoom & mergeRoom,
     injectFault,
-    serial,
+    serial=serial & modify,
     mem,
     update,
     install,
@@ -187,7 +200,9 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
     drop=code,
   )
   pfReady = i.pfReady
-  const l2 = shared<C=C, banked=C.bankedFetch, words=words>(
+  const l2 = shared<C=C, banked=C.bankedFetch, coherent=coherent, words=words>(
+    readable,
+    incoming=received,
     recallReady=accepted,
     checking,
     run,
@@ -207,6 +222,32 @@ pub mod Hierarchy<C=cfg.standard, words=512>(
     store=d.write,
     probe=issued,
   )
+  if coherent {
+    const priority           = merging != 0 and mergeRoom == 0
+    const upgrade:line.Query = (key=if priority { grant.key } else { storeKey }, valid=U1(priority or (serial != 0 and mem.store != 0)))
+    const node               = rn<C=C, words=words>(
+      clock,
+      reset,
+      remote,
+      need=l2.need,
+      upgrade,
+      accept=probeReady,
+      done=(key=issued.key, valid=probeDone),
+      reply=l2.snoop,
+      store=d.write,
+    )
+    home     = node.up
+    readable = node.readable
+    writable = node.writable
+    received = node.incoming
+    canProbe = node.canProbe
+  } else {
+    home     = chi.quiet
+    readable = 0
+    writable = 0
+    received = line.empty
+    canProbe = 1
+  }
   active    = l2.transactions
   copying   = l2.copyPending
   storeRoom = l2.storeRoom

@@ -9,7 +9,9 @@ const slice  = import("L2Slice.L2Slice")
 // Interleave by physical line number. Requests in distinct slices can
 // proceed together. The two clients have separate grant buses and share
 // a single outer refill port. No grant can race its own invalidation.
-pub mod SharedL2<C=cfg.standard, words=512, banked=false>(
+pub mod SharedL2<C=cfg.standard, words=512, banked=false, coherent=false>(
+  readable:Unsigned(bits=words/8)=0,
+  incoming:line.Block=line.empty,
   clock:Clock,
   reset:Reset,
   run:U1,
@@ -40,6 +42,7 @@ pub mod SharedL2<C=cfg.standard, words=512, banked=false>(
   invalidate:line.Query@[],
   llcHit:U1@[],
   miss:U1@[],
+  need:line.Query@[],
   ramRead:U1@[],
   ramWrite:U1@[],
   readback:U64@[],
@@ -92,6 +95,7 @@ pub mod SharedL2<C=cfg.standard, words=512, banked=false>(
   mut localHits:Unsigned(bits=n) = 0
   mut blocked:Unsigned(bits=n)   = 0
   mut pendingRecall              = line.idle
+  need       = line.idle
   readback   = 0
   dAccepted  = 0
   iAccepted  = 0
@@ -141,7 +145,16 @@ pub mod SharedL2<C=cfg.standard, words=512, banked=false>(
     if drop.valid != 0 {
       req.valid = 0
     }
-    const part = slice<C=C, linked=true, outerBus=true, words=words>(
+    mut received = incoming
+    received.valid &= U1(incoming.key%n == bank)
+    if coherent and req.valid != 0 and readable#[req.key%(words/8)] == 0 {
+      if need.valid == 0 {
+        need = req
+      }
+      req.valid = 0
+    }
+    const part = slice<C=C, coherent=coherent, linked=true, outerBus=true, words=words>(
+      incoming=received,
       clock,
       reset,
       host,

@@ -47,6 +47,8 @@ pub mod VecRename<C=cfg.standard>(
   fpAllowed:U1=0,
   full:U1=0,
   kind:U9,
+  loadHit:U1=0,
+  loadNotice:U1=0,
   nonempty:U1=0,
   owner:u.Index<C>,
   reset:Reset,
@@ -56,13 +58,16 @@ pub mod VecRename<C=cfg.standard>(
   vectors:Batch<C>,
 ) -> (
   arch:[32]Tag<C>@[],
+  bypass:Unsigned(bits=4*C.vecLanes)@[],
   destinations:Unsigned(bits=C.vfBits*C.commitWidth)@[],
   handled:U1@[],
   installed:U1@[],
   lanes:[C.vecLanes]Issue<C>@[],
   newType:U9@[],
+  predicted:U1@[],
   published:Unsigned(bits=C.commitWidth)@[],
   readySlots:Ready<C>@[],
+  revoked:U1@[],
   setupAge:U2@[],
   space:U1@[],
   stall:U1@[],
@@ -129,7 +134,7 @@ pub mod VecRename<C=cfg.standard>(
     if i < used and u.squash<C>(cut, slot=slots[row]).kill == 0 {
       rows#[row] = 1
       kept       += 1
-      if i < renamed and widths[row] == 0 {
+      if i < renamed and widths[row] == 0 and inst[row]#[0..+7] == 0x57 {
         hasSetup = 1
         restored = inst[row]#[20..+8]
       }
@@ -191,15 +196,33 @@ pub mod VecRename<C=cfg.standard>(
   const matches   = used != 0 and slots[head%n] == owner
   const immediate = matches and first#[0..+7] == 0x57 and firstForm == 7 and first#[30..+2] == 3
   setupAge = if !immediate { 0 } elif setupPending#[head%n] != 0 { 1 } elif recentSetup#[head%n] != 0 { 2 } else { 3 }
-  handled  = U1(matches and renamed != 0)
-  tag      = tags[front%q].dst
-  stall    = if !matches { 0 }
+  // A full, unmasked unit-stride load uses the existing architectural
+  // tag. Give it an instruction row but no ALU destination. Its younger
+  // consumers may rename and wait independently in their VFEX banks.
+  const tracking = renamed != 0 and first#[0..+7] == 7
+  const loadTag  = arch[first#[7..+5]]
+  handled = U1(matches and renamed != 0 and !tracking)
+  tag     = tags[front%q].dst
+  stall   = if !matches or tracking { 0 }
     elif allocated != 0 or renamed != 0 { U1(renamed == 0 or unfinished#[head%n] != 0) }
     else { eligible(kind, start, x=first).ok | grouped(kind, low=firstMask, start, x=first).ok }
-  space    = U1(used + C.renameWidth <= n)
+  space   = U1(used + C.renameWidth <= n)
   const serial  = U1(matches and retire != 0 and stall == 0)
   const pop     = if batch != 0 { batch } else { serial }
-  const publish = if batch != 0 { batch } else { serial & handled }
+  const publish = if batch != 0 { batch } else { serial & U1(renamed != 0) }
+  const track   = C.specWake
+    and C.vlen == 128
+    and used != 0
+    and renamed == 0
+    and allocated == 0
+    and truncate == 0
+    and full != 0
+    and start == 0
+    and serial == 0
+    and (kind & 0x127) == 0
+    and (first & 0xfff0007f) == 0x02000007
+    and (firstForm == 0 or firstForm >= 5)
+    and firstForm#[0..+2] == kind#[3..+2]
   // A vector instruction owns a whole ROB entry. Track readiness by
   // distance from the current ROB head, including intervening scalar slots.
   readySlots = 0
@@ -212,13 +235,13 @@ pub mod VecRename<C=cfg.standard>(
     const fp       = inst[row]#[12..+3] == 1
     const tagId    = tags[(front + released)%q].dst
     if i < publish {
-      if widths[row] == 0 {
+      if widths[row] == 0 and inst[row]#[0..+7] == 0x57 {
         installed = 1
         newType   = inst[row]#[20..+8]
       }
       released = (released + widths[row])#[0..<qb]
     }
-    const available = i < renamed and unfinished#[row] == 0 and (!fp or fpAllowed != 0)
+    const available = i < renamed and inst[row]#[0..+7] != 7 and unfinished#[row] == 0 and (!fp or fpAllowed != 0)
     if distance < C.retireWidth and available and u.squash<C>(cut, slot=slots[row]).kill == 0 {
       readySlots#[distance%C.retireWidth] = 1
     }
@@ -227,6 +250,13 @@ pub mod VecRename<C=cfg.standard>(
   }
   // VSET writeback crosses into the vector issue domain before EX0.
   setupWake = if flush != 0 { 0 } else { (setupWake#[0] << 1) | U1(serial != 0 and setupAge == 2) }
+  // Check the speculation on the following beat. A miss, fault or
+  // redirect leaves the consumer pending and its destination busy.
+  reg attempts:Unsigned(bits=q):[reset_pin=reset] = 0
+  mut reserve:Unsigned(bits=q) = 0
+  const confirmed = serial & loadHit & (flush ^ 1)
+  bypass  = 0
+  revoked = U1(attempts != 0 and confirmed == 0)
   mut pending = waiting
   mut blocked = busy
   // Oldest ready selection. A dependent lane observes the producer's
@@ -250,28 +280,44 @@ pub mod VecRename<C=cfg.standard>(
     const x    = inst[row]
     // Dispatch can drop old VD only if neither inactive nor tail
     // elements can preserve it. A zero VL always preserves VD.
-    const replace = (configured#[id] != 0 or (nonempty != 0 and (full != 0 or shapes[id]#[6] != 0)))
+    const replace   = (configured#[id] != 0 or (nonempty != 0 and (full != 0 or shapes[id]#[6] != 0)))
       and (x#[25] != 0 or shapes[id]#[7] != 0)
       and x#[26..+6] < 24
-    const useA    = x#[12..+3] != 2 and !(x#[26..+6] == 23 and x#[25] != 0)
-    const useB    = x#[12..+3] < 2
-    const ready   = (!useA or busy#[t.a%C.vfPregs] == 0)
+    const useA      = x#[12..+3] != 2 and !(x#[26..+6] == 23 and x#[25] != 0)
+    const useB      = x#[12..+3] < 2
+    const deps:U4   = if tracking {
+      U1(useA and t.a == loadTag) | (U1(useB and t.b == loadTag) << 1) | (U1(!replace and t.prior == loadTag) << 2) | (
+          U1(x#[25] == 0 and t.mask == loadTag) << 3
+        )
+    } else {
+      0
+    }
+    const available = deps == 0 or (attempts#[id] != 0 and confirmed != 0)
+    const ready     = (!useA or busy#[t.a%C.vfPregs] == 0)
       and (!useB or busy#[t.b%C.vfPregs] == 0)
       and (replace or busy#[t.prior%C.vfPregs] == 0)
       and (x#[25] != 0 or busy#[t.mask%C.vfPregs] == 0)
-    if waiting#[id] != 0 and u.squash<C>(cut, slot=slots[row]).kill != 0 {
+    const select    = waiting#[id] != 0 and !waking and (configured#[id] == 0 or delays[row] == 0) and reading#[row] == 0 and issued#[port] == 0 and ready
+    if waiting#[id] != 0 and (flush != 0 or u.squash<C>(cut, slot=slots[row]).kill != 0) {
       pending#[id]              = 0
       blocked#[t.dst%C.vfPregs] = 0
-    } elif waiting#[id] != 0 and !waking and (configured#[id] == 0 or delays[row] == 0) and reading#[row] == 0 and issued#[port] == 0 and ready {
+    } elif select and available {
+      bypass#[4*port..+4]       = deps
       lanes[port]               = (slot=slots[row], part=parts[id], shape=shapes[id], configured=configured#[id], valid=1, x=x, tags=t)
       issued#[port]             = 1
       executed#[row]            = 1
       pending#[id]              = 0
       blocked#[t.dst%C.vfPregs] = 0
     } elif waiting#[id] != 0 {
+      if select and deps != 0 and loadNotice != 0 and matches and truncate == 0 {
+        reserve#[id]  = 1
+        issued#[port] = 1
+      }
       retained[port] = (retained[port] + 1)#[0..<fillBits]
     }
   }
+  predicted = U1(reserve != 0)
+  attempts  = reserve
   comptime const enq = if C.renameWidth < w*2 { C.renameWidth } else { w*2 }
   // Rank banks by outstanding reservations for each expanded packet.
   // An older packet can take several cycles to dispatch. Recompute the
@@ -312,11 +358,12 @@ pub mod VecRename<C=cfg.standard>(
   for i in 0..<8 {
     const src = rat[(vs + i)%32]
     storeTags[i]   = src
-    storeReady#[i] = U1(i < storeParts and busy#[src%C.vfPregs] == 0)
+    storeReady#[i] = U1(i < storeParts and busy#[src%C.vfPregs] == 0 and (!tracking or src != loadTag))
   }
   const requested = instruction#[20..+8]
   const limit     = vt.maximum<C>(kind=requested).vlmax
   const speculate = truncate == 0
+    and !tracking
     and renamed != 0
     and renamed < used
     and start == 0
@@ -368,6 +415,9 @@ pub mod VecRename<C=cfg.standard>(
       rat[vd]       = dst
       added         += 1
     }
+  }
+  if track {
+    widths[head%n] = 0
   }
   if speculate {
     widths[setupRow] = 0
@@ -453,7 +503,9 @@ pub mod VecRename<C=cfg.standard>(
   used = if flush != 0 { 0 } elif truncate != 0 { kept } else { (used + pushed - pop)#[0..<std.clog2(n + 1)] }
   const newly = (partial + added) >> shift
   partial = if flush != 0 or (truncate != 0 and kept <= renamed) { 0 } else { ((partial + added) & low)#[0..+3] }
-  renamed = if flush != 0 { 0 } elif truncate != 0 and kept < renamed { kept } else { (renamed + newly + U1(speculate) - publish)#[0..<std.clog2(n + 1)] }
+  renamed = if flush != 0 { 0 }
+    elif truncate != 0 and kept < renamed { kept }
+    else { (renamed + newly + U1(speculate or track) - publish)#[0..<std.clog2(n + 1)] }
   waiting = if flush != 0 { 0 } else { pending }
   busy    = if flush != 0 { 0 } else { blocked }
 }

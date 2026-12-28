@@ -1,0 +1,241 @@
+const cfg  = import("../../common/pyrope2/XSConfig")
+const line = import("Line")
+const arb  = import("LlcRequestBuffer")
+
+// OpenLLC cached transaction classes. Addressing is in physical lines.
+// TxnID belongs to the requester. The home uses bank number as DBID.
+pub const readShared:U7   = 0x26
+pub const readUnique:U7   = 7
+pub const cleanShared:U7  = 8
+pub const cleanInvalid:U7 = 9
+pub const makeInvalid:U7  = 10
+pub const makeUnique:U7   = 12
+pub const evict:U7        = 13
+pub const writeClean:U7   = 0x17
+pub const writeBack:U7    = 0x1b
+pub const writeEvict:U7   = 0x42
+pub const stash:U7        = 0x22
+pub type Req      = (valid:U1, key:line.Key, op:U7, txn:U12)
+pub type ToHome   = (req:Req, accept:U1, done:line.Query, data:line.Block, ack:U1, dbid:U12, ready:U1)
+pub type FromHome = (
+  accepted:U1,
+  snp:line.Query,
+  opcode:U5,
+  valid:U1,
+  txn:U12,
+  dbid:U12,
+  sole:U1,
+  key:line.Key,
+  bits:U512,
+  bad:U1,
+  beat:U6,
+  last:U1,
+  hasData:U1,
+)
+pub const idle:FromHome = (accepted=0, bad=0, beat=0, bits=0, dbid=0, hasData=0, key=0, last=0, opcode=0, snp=line.idle, sole=0, txn=0, valid=0)
+pub const quiet:ToHome  = (accept=0, ack=0, data=line.empty, dbid=0, done=line.idle, ready=1, req=(key=0, op=0, txn=0, valid=0))
+
+pub comb policy(op:U7, peers:U1) -> (clean:U1, copy:U1, exclusive:U1, invalid:U1, need:U1, probe:U5, release:U1, shared:U1, supported:U1) {
+  exclusive = U1(op == readUnique or op == makeUnique or (op == readShared and peers == 0))
+  probe     = if op == readShared { 4 } elif op == cleanShared { 8 } elif op == cleanInvalid { 9 } elif op == makeInvalid { 10 } else { 7 }
+  need      = U1(op == readUnique or op == readShared)
+  shared    = U1(op == readShared and peers != 0)
+  release   = U1(op == writeBack or op == evict or op == writeEvict)
+  invalid   = U1(op == makeInvalid or op == cleanInvalid)
+  clean     = U1(op == cleanShared or op == cleanInvalid)
+  copy      = U1(op == writeClean or op == writeBack or op == writeEvict)
+  supported = exclusive | shared | release | clean | invalid | U1(op == writeClean or op == stash)
+}
+
+// A bank owns the directory row through CompAck. Each snoop target
+// acknowledges once, including when an earlier eviction removed its tag.
+mod Bank<C, N, words, B>(
+  clock:Clock,
+  reset:Reset,
+  load:U1,
+  slot:Unsigned(bits=std.clog2(words)),
+  word:U64,
+  upstream:[N]ToHome,
+  selected:Unsigned(bits=N),
+) -> (downstream:[N]FromHome@[]) {
+  comptime const banks = C.l2Banks
+  comptime const rows  = words/(8*banks)
+  comptime const beats = 64/C.beatBytes
+  comptime const width = C.beatBytes*8
+  cassert(words == 8*banks*rows and beats <= 64)
+  cassert(rows >= 2 and rows == 1 << std.clog2(rows))
+  reg directory:[rows]Unsigned(bits=N):[reset_pin=reset] = 0
+  reg memory:[rows]U512                                  = nil
+  reg corrupt:Unsigned(bits=rows):[reset_pin=reset]      = 0
+  reg phase:U3:[reset_pin=reset]                         = 0
+  reg ticket:Req                                         = nil
+  reg requester:Unsigned(bits=N)                         = nil
+  reg targets:Unsigned(bits=N):[reset_pin=reset]         = 0
+  reg sent:Unsigned(bits=N):[reset_pin=reset]            = 0
+  reg clients:Unsigned(bits=N)                           = nil
+  reg sole:U1                                            = nil
+  reg count:U6:[reset_pin=reset]                         = 0
+  reg payload:U512                                       = nil
+  reg poison:U1                                          = nil
+  reg acknowledged:U1:[reset_pin=reset]                  = 0
+  mut requests:Unsigned(bits=N) = 0
+  for i in 0..<N {
+    const req    = upstream[i].req
+    const decode = policy(op=req.op, peers=0)
+    requests#[i] = req.valid & decode.supported & U1(req.key%banks == B)
+  }
+  const available = U1(phase == 0 and load == 0)
+  const pick      = arb.select<N>(clock, reset, valid=requests, advance=available)
+  mut next:Req    = upstream[0].req
+  mut remaining   = targets
+  mut issued      = sent
+  mut copied:U1   = 0
+  mut transfer:U1 = 0
+  mut confirm     = acknowledged
+  mut value       = payload
+  mut error       = poison
+  const mode = policy(op=ticket.op, peers=U1(clients != 0))
+  const last = U1(count == beats - 1 or mode.need == 0)
+  for i in 0..<N {
+    const node = upstream[i]
+    if pick.grant#[i] != 0 {
+      next = node.req
+    }
+    const offer = U1(phase == 1) & targets#[i] & (sent#[i] ^ 1)
+    const dest  = requester#[i]
+    const valid = U1(phase == 2) & dest
+    downstream[i] = (
+      accepted=available & pick.grant#[i],
+      snp=(key=ticket.key, valid=offer),
+      opcode=mode.probe,
+      valid=valid,
+      txn=ticket.txn,
+      dbid=B,
+      sole=sole,
+      key=ticket.key,
+      bits=payload#[count*width..+width],
+      bad=poison,
+      beat=count,
+      last=last,
+      hasData=mode.need,
+    )
+    if offer != 0 and selected#[i] != 0 and node.accept != 0 {
+      issued#[i] = 1
+    }
+    if phase == 1 and sent#[i] != 0 and node.done.valid != 0 and node.done.key == ticket.key {
+      remaining#[i] = 0
+      issued#[i]    = 0
+      if node.data.valid != 0 and node.data.key == ticket.key and ticket.op != makeInvalid {
+        value = node.data.bits
+        error = node.data.corrupt
+      }
+    }
+    // CopyBackWrData and snoop data share the RN data channel.
+    // A release cannot complete until the addressed payload arrives.
+    if phase == 1 and dest != 0 and mode.copy != 0 and node.data.valid != 0 and node.data.key == ticket.key {
+      copied = 1
+      value  = node.data.bits
+      error  = node.data.corrupt
+    }
+    if valid != 0 and node.ready != 0 {
+      transfer = 1
+    }
+    if dest != 0 and (phase == 2 or phase == 3) and node.ack != 0 and node.dbid == B {
+      confirm = 1
+    }
+  }
+  const row = (ticket.key/banks)%rows
+  if load != 0 and (slot/8)%banks == B {
+    const index = (slot/8/banks)%rows
+    mut init = memory[index]
+    init#[(slot%8)*64..+64] = word
+    memory[index]           = init
+    directory[index]        = 0
+    corrupt#[index]         = 0
+  }
+  sent         = issued
+  targets      = remaining
+  payload      = value
+  poison       = error
+  acknowledged = confirm
+  if phase == 0 and available != 0 and requests != 0 {
+    const index   = (next.key/banks)%rows
+    const prior   = directory[index]
+    const others  = prior & ~pick.grant
+    const command = policy(op=next.op, peers=U1(others != 0))
+    const all     = command.invalid != 0 or command.clean != 0
+    const local   = command.release != 0 or next.op == writeClean or next.op == stash
+    targets      = if local { 0 } elif all { prior } else { others }
+    clients      = if command.invalid != 0 { 0 }
+      elif command.release != 0 { others }
+      elif command.exclusive != 0 { pick.grant }
+      elif command.shared != 0 { prior | pick.grant }
+      else { prior }
+    sole         = command.exclusive
+    requester    = pick.grant
+    ticket       = next
+    count        = 0
+    phase        = 1
+    sent         = 0
+    acknowledged = 0
+    payload      = memory[index]
+    poison       = corrupt#[index]
+  } elif phase == 1 and remaining == 0 and (mode.copy == 0 or copied != 0) {
+    memory[row]   = value
+    corrupt#[row] = error
+    phase         = 2
+  } elif phase == 2 and transfer != 0 {
+    if last != 0 {
+      phase = 3
+    } else {
+      wrap count += 1
+    }
+  } elif phase == 3 and confirm != 0 {
+    directory[row] = clients
+    phase          = 0
+  }
+}
+
+// Independent banks can respond in parallel. The RN has one request
+// slot, one snoop port and a separate acknowledgement path.
+pub mod Home<C=cfg.standard, N=2, words=512>(
+  clock:Clock,
+  reset:Reset,
+  load:U1,
+  slot:Unsigned(bits=std.clog2(words)),
+  word:U64,
+  upstream:[N]ToHome,
+) -> (ports:[N]FromHome@[]) {
+  cassert(N >= 2)
+  wire chosen:Unsigned(bits=C.l2Banks*N) = nil
+  mut selected:Unsigned(bits=C.l2Banks*N) = 0
+  mut offers:[N]Unsigned(bits=C.l2Banks)  = 0
+  mut requests:[C.l2Banks*N]U63           = nil
+  for i in 0..<N {
+    ports[i] = idle
+  }
+  for b in 0..<C.l2Banks {
+    const part = Bank<B=b, C=C, N=N, words=words>(clock, load, reset, selected=chosen#[b*N..+N], slot, upstream, word)
+    for i in 0..<N {
+      const t = part.downstream[i]
+      offers[i]#[b]     = t.snp.valid
+      requests[b*N + i] = (t.opcode << 58) | t.snp.key
+      if t.valid != 0 {
+        ports[i] = t
+      }
+      ports[i].accepted |= t.accepted
+    }
+  }
+  for i in 0..<N {
+    const pick = arb.select<C.l2Banks>(clock, reset, valid=offers[i], advance=upstream[i].accept)
+    ports[i].snp = line.idle
+    for b in 0..<C.l2Banks {
+      selected#[b*N + i] = pick.grant#[b]
+      if pick.grant#[b] != 0 {
+        ports[i].snp    = (key=requests[b*N + i]#[0..+58], valid=1)
+        ports[i].opcode = requests[b*N + i]#[58..+5]
+      }
+    }
+  }
+  chosen = selected
+}

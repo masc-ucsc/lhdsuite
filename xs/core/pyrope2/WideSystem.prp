@@ -1,3 +1,4 @@
+const chi     = import("../../cache/pyrope2/ChiHome")
 const walks   = import("../../cache/pyrope2/PageCache")
 const drains  = import("../../mem/pyrope2/StoreDrain.StoreDrain")
 const itlb    = import("../../cache/pyrope2/FetchTranslation")
@@ -13,9 +14,11 @@ const core    = import("WideCore.WideCore")
 
 // Bare-metal host adapter. Split L1s and inclusive banked L2 over the host SRAM.
 // Load words before asserting run. Permit independent stalls on both ports.
-pub mod WideSystem<C=cfg.standard, words=512>(
+pub mod WideSystem<C=cfg.standard, words=512, coherent=false>(
+  remote:chi.FromHome=chi.idle,
   clock:Clock,
   reset:Reset,
+  hartId:U64=0,
   interrupts:U64=0,
   ticks:U64=0,
   run:U1,
@@ -39,6 +42,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   events:memory.Events@[],
   l2Hints:[C.l2Banks]line.Query@[],
   lsq:order.Events@[],
+  home:chi.ToHome@[],
   probeReady:U1@[],
   probeDone:U1@[],
   snoop:line.Block@[],
@@ -100,6 +104,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   wire walkReply:line.Reply                                = nil
   wire groupReady:U1                                       = nil
   wire capacity:Unsigned(bits=std.clog2(C.storeQueue + 1)) = nil
+  wire loadNotice:U1                                       = nil
   const cpu        = core<C>(
     capacity,
     memoryBytes=8*words,
@@ -107,6 +112,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     allowPair=U1(words%8 == 0 and C.resetVector%64 == 0),
     walkReply,
     reserved,
+    hartId,
     interrupts,
     ticks,
     running=run,
@@ -124,6 +130,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     fetchReady=run & fetchEnable & fetched,
     packet,
     available,
+    loadNotice,
     memReady=response.ready,
     memData=payload,
     memFault=response.bad,
@@ -254,7 +261,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   const shared          = walks.PageCache<C>(
     clock,
     reset,
-    clear=cpu.walkFlush | probe | (run ^ 1),
+    clear=cpu.walkFlush | probe | remote.snp.valid | (run ^ 1),
     req=(active=walking, level=level, addr=pteAddress),
     memory=memoryPte,
   )
@@ -268,7 +275,8 @@ pub mod WideSystem<C=cfg.standard, words=512>(
       hints[i].valid = 0
     }
   }
-  const cache = memory.Hierarchy<C=C, words=words>(
+  const cache = memory.Hierarchy<C=C, coherent=coherent, words=words>(
+    remote,
     clock,
     reset,
     run,
@@ -295,7 +303,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
     strideL2=cpu.strideL2,
     reads=sb.request,
     sample=vlane.sampleRead,
-    probeEnable=drained,
+    probeEnable=if coherent { 1 } else { drained },
     probe=(key=probeKey, valid=probe),
   )
   walkMiss  = shared.miss
@@ -339,6 +347,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   covered        = sb.request
   merged         = sb.result
   reply          = vlane.reply
+  loadNotice     = vlane.notice
   vectorChecked  = vlane.checked
   vectorMask     = vlane.forwarded
   storeAccepted  = sb.accept.ready & (sb.accept.bad ^ 1)
@@ -356,6 +365,7 @@ pub mod WideSystem<C=cfg.standard, words=512>(
   transfer      = cache.commitMiss & sending
   retryStore    = cache.commitReplay & sending
   done          = (cache.commit.ready & sending) | transfer
+  home          = cache.home
   probeReady    = cache.probeReady
   probeDone     = cache.probeDone
   snoop         = cache.snoop

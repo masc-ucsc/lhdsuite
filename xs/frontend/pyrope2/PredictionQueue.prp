@@ -1,3 +1,4 @@
+const pfq   = import("PrefetchQueue")
 const two   = import("TwoFetch")
 const ahead = import("AheadBtb")
 const cfg   = import("../../common/pyrope2/XSConfig")
@@ -20,6 +21,25 @@ pub type Prediction<C> = (
   snapshot:ahead.Snapshot<C>,
 )
 type Block<C>          = (pc:U64, limit:U64, next:U64, prediction:Prediction<C>)
+
+// The fall-through limit and CFI position are relative to the aligned
+// half-block. Share the four SRAM layouts with the standalone FTQ.
+comb describe<C>(entry:Block<C>) -> (request:pfq.Request<C>, stop:Unsigned(bits=std.clog2(C.halfwords))) {
+  const ip     = entry.pc
+  const branch = entry.prediction.full
+  const cfi    = ip - ip%C.halfwords + 2*branch.position
+  const last   = if branch.hit != 0 and branch.taken != 0 and cfi >= ip and cfi < entry.limit { cfi } else { entry.limit - 2 }
+  const index  = ip#[6..+std.clog2(C.iSets)]
+  stop    = ((last - ip + ip%C.halfwords)/2)#[0..<std.clog2(C.halfwords)]
+  request = (
+    pc=ip#[1..+C.vaBits],
+    nextLine=((ip + 64) >> 1)#[0..<C.vaBits],
+    index=index,
+    second=(index + 1)%C.iSets,
+    crosses=U1(last >> 6 != ip >> 6),
+    software=0,
+  )
+}
 
 // BTB positions count parcels from the aligned start. A decode window
 // can start in the second half of the same fetch block.
@@ -126,22 +146,40 @@ pub mod PredictionQueue<C=cfg.standard>(
   // port. A demand that overtakes prefetch retires its hint as well.
   // Forward the new entry to an empty prefetch port. In particular
   // the reset-vector prefetch precedes the first demand lookup.
-  const bypass  = pf == tail
-  const request = if bypass { pushed } else { entries[pf%n] }
-  const first   = request.pc#[6..+58]
-  const cfi     = request.prediction.full
-  const last    = if cfi.hit != 0 and cfi.taken != 0 {
-    request.pc - request.pc%C.halfwords + 2*cfi.position
-  } else {
-    request.limit - 2
-  }
-  const crosses = last#[6..+58] != first and last < request.limit
-  const offered = running != 0 and (!bypass or (depth < n and depth < C.ftqPrefetchDepth))
+  const bypass    = pf == tail
+  const request   = if bypass { pushed } else { entries[pf%n] }
+  const first     = request.pc#[6..+58]
+  const following = entries[(pf + 1)%n]
+  const lead      = describe<C>(entry=request).request
+  const trail     = describe<C>(entry=following).request
+  const crosses   = lead.crosses != 0
+  const offered   = running != 0 and (!bypass or (depth < n and depth < C.ftqPrefetchDepth))
+  const supported = C.twoFetch and C.bankedFetch and C.prefetch and C.iPrefetch > 0
+  const mode      = pfq.pair<C>(a=lead, b=trail, enable=U1(supported and second == 0 and (tail - pf)#[0..<w] >= 2))
+  // Demand pairing is independent of the earlier metadata grouping.
+  const nextEntry = entries[(fetch + 1)%n]
+  const endA      = describe<C>(entry=head).stop
+  const endB      = describe<C>(entry=nextEntry).stop
+  const allowed   = two.eligible<C>(a=head.pc, b=nextEntry.pc, endA, endB, safe=U1(supported and depth >= 2 and pc == head.pc), blocked=0)
   reg rewind:U1:[reset_pin=reset] = 0
-  cursor   = (pf=pf, fetch=fetch, pc=request.pc, second=second, rewind=rewind, valid=1)
+  cursor   = (
+    mode=mode,
+    partner=following.pc,
+    spans=(trail.crosses << 1) | lead.crosses,
+    paired=allowed,
+    following=nextEntry.pc,
+    stopA=endA,
+    stopB=endB,
+    pf=pf,
+    fetch=fetch,
+    pc=request.pc,
+    second=second,
+    rewind=rewind,
+    valid=1,
+  )
   rewind   = U1(clear)
-  hints[0] = (key=if second != 0 { last#[6..+58] } else { first }, valid=U1(offered))
-  hints[1] = (key=last#[6..+58], valid=U1(offered and crosses and second == 0))
+  hints[0] = (key=if second != 0 { (first + 1)#[0..+58] } else { first }, valid=U1(offered))
+  hints[1] = (key=if mode != 0 { following.pc#[6..+58] } else { (first + 1)#[0..+58] }, valid=U1(offered and (crosses or mode != 0) and second == 0))
   if clear {
     tail   = 0
     fetch  = 0
@@ -152,7 +190,10 @@ pub mod PredictionQueue<C=cfg.standard>(
     state  = restoreSc
     chain  = 0
   } else {
-    if (leaving and pf == fetch) or (offered and pfReady != 0 and (!crosses or second != 0)) {
+    if offered and pfReady != 0 and mode != 0 {
+      wrap pf += 2
+      second = 0
+    } elif (leaving and pf == fetch) or (offered and pfReady != 0 and (!crosses or second != 0)) {
       wrap pf += 1
       second = 0
     } elif offered and pfReady != 0 {

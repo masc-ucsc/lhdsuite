@@ -37,6 +37,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   fpEnabled:U1=0,
   frm:U3=0,
   groupReady:U1=0,
+  loadNotice:U1=0,
   mapped:U1=0,
   memData:U128,
   memFault:U1,
@@ -61,6 +62,8 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   fpWrite:U1@[],
   fragment:line.Fragment@[],
   legal:U1@[],
+  loadCanceled:U1@[],
+  loadPredicted:U1@[],
   previewMask:U16@[],
   previewOffset:U64@[],
   readySlots:vr.Ready<C>@[],
@@ -98,11 +101,13 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   mut writeTags:[C.vecLanes]vr.Tag<C>     = nil
   mut writeMask:Unsigned(bits=C.vecLanes) = 0
   wire retire:U1 = nil
-  setupAge   = 0
-  readySlots = 0
-  batchFlags = 0
-  batchFp    = 0
-  space      = 1
+  loadPredicted = 0
+  loadCanceled  = 0
+  setupAge      = 0
+  readySlots    = 0
+  batchFlags    = 0
+  batchFp       = 0
+  space         = 1
   mut install:U1  = 0
   mut nextType:U9 = 0
   mut collected   = line.noGroup
@@ -111,6 +116,8 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       clock,
       reset,
       vectors,
+      loadNotice,
+      loadHit=memReady & (memFault ^ 1),
       owner,
       cut,
       truncate,
@@ -170,6 +177,8 @@ pub mod Vector<C=cfg.standard, buffered=false>(
         batchFlags = batchFlags | exceptions[id%phys]
       }
     }
+    loadPredicted = q.predicted
+    loadCanceled  = q.revoked
     arch          = q.arch
     handled       = q.handled
     stall         = q.stall
@@ -184,11 +193,16 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       const extent     = if lane.configured != 0 { vt.maximum<C>(kind=shape#[0..+8]).vlmax } else { length }
       const width      = shape#[3..+2]
       const baseIndex  = ((lane.part*(C.vlen/8)) >> width)#[0..<C.vlBits]
-      const m          = regs[t.mask%phys]
-      const lhs        = regs[t.a%phys]
+      const bypass     = q.bypass#[4*i..+4]
+      const operandA   = if bypass#[0] != 0 { memData } else { regs[t.a%phys] }
+      const operandB   = if bypass#[1] != 0 { memData } else { regs[t.b%phys] }
+      const oldVD      = if bypass#[2] != 0 { memData } else { regs[t.prior%phys] }
+      const bitsMask   = if bypass#[3] != 0 { memData } else { regs[t.mask%phys] }
+      const m          = bitsMask
+      const lhs        = operandA
       const rhs        = moves<C>(
         a=lhs,
-        b=regs[t.b%phys],
+        b=operandB,
         broadcast=U1(inst#[12..+3] == 3),
         scalar=inst#sext[15..+5]#[0..+64],
         index=baseIndex,
@@ -218,7 +232,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       const isMask        = f >= 24 and f <= 31
       const fpData        = vfp.vector<V=C.vlen>(
         a=lhs,
-        b=regs[t.b%phys],
+        b=operandB,
         broadcast=0,
         scalar=0,
         fn=f,
@@ -238,7 +252,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
         index=baseIndex,
         length=extent,
         mask=m,
-        prior=regs[t.prior%phys],
+        prior=oldVD,
         sew=width,
         vm=inst#[25],
         vma=shape#[7],
@@ -253,12 +267,12 @@ pub mod Vector<C=cfg.standard, buffered=false>(
         vta=shape#[6],
         vma=shape#[7],
         mask=m,
-        prior=regs[t.prior%phys],
+        prior=oldVD,
       )
       writeFlags[i] = if isMask { predicateData.flags } else { fpData.flags }
       writeTags[i]  = t.dst
       writeMask#[i] = lane.valid
-      results[i]    = if extent == 0 { regs[t.prior%phys] } elif isMask { predicateData.result } else { merged.result }
+      results[i]    = if extent == 0 { oldVD } elif isMask { predicateData.result } else { merged.result }
     }
   } else {
     for i in 0..<32 {

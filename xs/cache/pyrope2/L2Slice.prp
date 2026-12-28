@@ -12,7 +12,8 @@ const directory   = import("Directory.L2Arrays")
 // S1 schedules one local set. S3 resolves tags and starts the two-cycle
 // data access. S5 queues a hit. GrantBuffer sends one beat per cycle.
 // Each occupied slot remembers its original L1 clients through arbitration.
-pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
+pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false, coherent=false>(
+  incoming:line.Block=line.empty,
   ack:U2,
   allow:U1,
   run:U1=1,
@@ -189,12 +190,31 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false>(
   for i in 0..<m {
     transactions[i] = (key=keys[i], valid=firstBeat#[i] & busy#[i] & (stale#[i] ^ 1))
   }
-  const keyAtHome           = keys[outer%m]
-  const remote              = ram[(keyAtHome/C.l2Banks)%n]
+  const keyAtHome = keys[outer%m]
+  mut remote       = ram[(keyAtHome/C.l2Banks)%n]
+  mut corrupted:U1 = 0
+  if coherent {
+    // A CompData transfer updates the private backing line before
+    // this node can issue a lookup. A local spill cannot overwrite
+    // data from a newer ownership generation.
+    reg image:[n]U512                          = nil
+    reg bad:Unsigned(bits=n):[reset_pin=reset] = 0
+    const address = (keyAtHome/C.l2Banks)%n
+    remote    = image[address]
+    corrupted = bad#[address]
+    if incoming.valid != 0 {
+      image[(incoming.key/C.l2Banks)%n] = incoming.bits
+      bad#[(incoming.key/C.l2Banks)%n]  = incoming.corrupt
+    }
+    if store.valid != 0 {
+      image[(store.key/C.l2Banks)%n] = store.bits
+      bad#[(store.key/C.l2Banks)%n]  = store.corrupt
+    }
+  }
   const fromLLC             = localData#[outer] != 0
   const arriving:line.Block = (
     bits=if fromLLC { payload[outer%m] } else { remote },
-    corrupt=if fromLLC { poison[outer%m] } else { 0 },
+    corrupt=if fromLLC { poison[outer%m] } else { corrupted },
     key=keyAtHome,
     valid=received,
   )

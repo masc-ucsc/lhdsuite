@@ -237,7 +237,7 @@ mod Link<C>(
 pub mod BankedFetch<C=cfg.standard, words=512>(
   cancel:U1=0,
   clock:Clock,
-  cursor:line.Cursor<C>=(fetch=0, pc=0, pf=0, rewind=0, second=0, valid=0),
+  cursor:line.Cursor<C>=(fetch=0, following=0, mode=0, paired=0, partner=0, pc=0, pf=0, rewind=0, second=0, spans=0, stopA=0, stopB=0, valid=0),
   drop:line.Query,
   fenceI:U1=0,
   fetchValid:U1=1,
@@ -346,25 +346,52 @@ pub mod BankedFetch<C=cfg.standard, words=512>(
   wire push:U1                = nil
   wire pop:U1                 = nil
   wire exception:U3           = nil
-  const fifo      = ring<C>(
+  wire enqueueTwo:U1          = nil
+  wire consumeTwo:U1          = nil
+  const fifo = ring<C>(
     clock,
     reset,
     flush=flush | cursor.rewind,
     redirect=0,
     cut=0,
     offer=push,
-    pair=0,
+    pair=enqueueTwo,
     entries=queued,
     fault=(fault=exception, guest=0, nonLeaf=0),
     take=pop,
-    both=0,
+    both=consumeTwo,
     refill,
   )
+  // A paired return can contain a taken branch. Hold its target
+  // separately so predecode never mistakes it for fall-through bytes.
+  reg held:U1:[reset_pin=reset]   = 0
+  reg tailPC:U64                  = nil
+  reg tailTag:pf.Ptr<C>           = nil
+  reg payload:U512                = nil
+  reg length:U7                   = nil
+  reg tailWays:Unsigned(bits=2*w) = nil
+  const reuse     = held != 0 and pc == tailPC and cursor.fetch == tailTag and cursor.rewind == 0 and flush == 0
   const front     = fifo.out[0]
   const older     = front.ptr != cursor.fetch and pf.killed<C>(cut=front.ptr, ptr=cursor.fetch).yes != 0
   const same      = front.ptr == cursor.fetch and front.tag == target#[12..<C.paBits] and front.first == target#[6..+s]
   const usable    = fifo.valid != 0 and same and (!crossLine or front.pc#[4] != 0) and !filling
-  const steer     = (!occupied or ahead) and !warm and !usable
+  const back      = fifo.out[1]
+  const nextPtr   = (cursor.fetch + 1)#[0..<C.ftqBits]
+  const follow    = cursor.following
+  const together  = usable
+    and demand != 0
+    and cursor.paired != 0
+    and fifo.dual != 0
+    and target == pc
+    and pageBounded == 0
+    and front.pc == target#[1..+(C.vaBits - 1)]
+    and back.ptr == nextPtr
+    and back.pc == follow#[1..+(C.vaBits - 1)]
+    and back.tag == front.tag
+    and follow >= C.resetVector
+    and follow < limit*64
+    and fifo.errors[1].fault == 0
+  const steer     = !reuse and (!occupied or ahead) and !warm and !usable
   const issue     = U1(steer and present and demand != 0)
   const candidate = predicted[0].key
   const enable    = U1(C.prefetch and C.iPrefetch > 0)
@@ -383,7 +410,20 @@ pub mod BankedFetch<C=cfg.standard, words=512>(
     second=next#[0..<s],
     soft=0,
   )
-  probes[1] = probes[0]
+  const layout  = if issue == 0 and cursor.valid != 0 and predicted[1].valid != 0 { cursor.mode } else { 0 }
+  const partner = cursor.partner
+  if layout != 0 {
+    probes[0].cross = cursor.spans#[0]
+  }
+  probes[1] = (
+    cross=cursor.spans#[1],
+    first=partner#[6..+s],
+    nextLine=((partner + 64) >> 1)#[0..+C.vaBits],
+    pc=partner#[1..+C.vaBits],
+    ptr=(cursor.pf + 1)#[0..<C.ftqBits],
+    second=(partner#[6..+s] + 1)%C.iSets,
+    soft=0,
+  )
   wire indices:Unsigned(bits=2*s) = nil
   wire lookup:U1                  = nil
   wire pair:U1                    = nil
@@ -399,7 +439,7 @@ pub mod BankedFetch<C=cfg.standard, words=512>(
     flush,
     req=probes,
     valid=offer,
-    mode=0,
+    mode=layout,
     enable=speculative,
     metaReady=1,
     entries=meta.entries,
@@ -422,17 +462,22 @@ pub mod BankedFetch<C=cfg.standard, words=512>(
     override2=0,
     override3=0,
   )
-  lookup    = ways.read
-  pair      = ways.both
-  indices   = (ways.second << s) | ways.first
-  queued    = ways.lookup
-  exception = ways.fault
-  push      = ways.enqueue & speculative & cursor.valid & ((cursor.rewind | flush) ^ 1)
-  hint      = ways.line
-  hintMiss  = ways.request & (flush ^ 1)
-  pfReady   = if enable == 0 or skip != 0 or candidate < base or candidate >= limit { 1 } else { ways.ready & (issue ^ 1) }
-  const launch  = (run & U1(warm or usable)) | (demand & ways.enqueue & (speculative ^ 1) & U1(prior == target))
-  const startPC = if warm or usable { target } else { prior }
+  lookup     = ways.read
+  pair       = ways.both
+  indices    = (ways.second << s) | ways.first
+  enqueueTwo = ways.extra
+  queued     = ways.lookup
+  exception  = ways.fault
+  push       = ways.enqueue & speculative & cursor.valid & ((cursor.rewind | flush) ^ 1)
+  hint       = ways.line
+  hintMiss   = ways.request & (flush ^ 1)
+  pfReady    = if enable == 0 or skip != 0 or candidate < base or candidate >= limit { 1 } else { ways.ready & (issue ^ 1) }
+  // During redirect recovery the next PC is available before the
+  // demand handshake. Re-read warm banks in bare mode, keeping both
+  // speculative way entries until an actual FTQ demand consumes them.
+  const previewRead = run & lookahead & U1(pageBounded == 0 and warm)
+  const launch      = previewRead | (demand & U1(warm or usable)) | (demand & ways.enqueue & (speculative ^ 1) & U1(prior == target))
+  const startPC     = if warm or usable { target } else { prior }
   mut selected:[2]pf.Meta<C> = nil
   for j in 0..<2 {
     selected[j] = if usable { front.lines[j] } elif warm { remembered[j] } else { ways.lookup[0].lines[j] }
@@ -446,16 +491,16 @@ pub mod BankedFetch<C=cfg.standard, words=512>(
   mut sets:[4]tags.Set<C>     = 0
   mut info:[4]pf.Meta<C>      = nil
   for j in 0..<2 {
-    const at = if j == 0 { startPC } else { secondPC }
+    const at = if j == 0 { startPC } elif together { follow } else { secondPC }
     comptime const stop = 15
     blocks[j] = (
-      endPos=stop,
+      endPos=if !together { stop } elif j == 0 { cursor.stopA } else { cursor.stopB },
       fault=0,
       guest=0,
       nextLine=(((at >> 6) + 1) << 5)#[0..+C.vaBits],
       pc=at#[1..+C.vaBits],
       pte=0,
-      ptr=cursor.fetch,
+      ptr=if j == 1 and together { nextPtr } else { cursor.fetch },
       taken=0,
     )
     const tail = at#[6] != startPC#[6]
@@ -463,8 +508,14 @@ pub mod BankedFetch<C=cfg.standard, words=512>(
     sets[2*j + 1] = (sets[2*j] + 1)#[0..<s]
     info[2*j]     = if tail { selected[1] } else { selected[0] }
     info[2*j + 1] = selected[1]
+    if j == 1 and together {
+      info[2] = back.lines[0]
+      info[3] = back.lines[1]
+    }
+    const lastBank = (at#[5]*32 + blocks[j].endPos*2 + 1)/bankBytes
     for k in 0..<C.iBanks {
-      masks[2*j]#[k] = U1(k >= at#[0..+6]/bankBytes and k <= ((at#[5]*32 + stop*2 + 1)/bankBytes))
+      masks[2*j]#[k]     = U1(k >= at#[0..+6]/bankBytes and k <= lastBank)
+      masks[2*j + 1]#[k] = U1(k + C.iBanks <= lastBank)
     }
   }
   wire bits:Unsigned(bits=1024)         = nil
@@ -481,10 +532,10 @@ pub mod BankedFetch<C=cfg.standard, words=512>(
     clock,
     reset,
     flush=kill,
-    ftq=launch,
+    ftq=launch & U1(!reuse),
     way=1,
-    ftqPair=another,
-    wayPair=another,
+    ftqPair=another | U1(together),
+    wayPair=another | U1(together),
     req=blocks,
     meta=info,
     tag=startPC#[12..<C.paBits],
@@ -511,8 +562,9 @@ pub mod BankedFetch<C=cfg.standard, words=512>(
     cut2=0,
     cut3=0,
   )
-  stalled = stageOut.pending
-  pop     = U1(older or (usable and stageOut.read != 0))
+  stalled    = stageOut.pending
+  consumeTwo = stageOut.dual & U1(together)
+  pop        = U1(older or (demand != 0 and usable and stageOut.read != 0))
   const ram = Data<C>(
     banks=stageOut.readBanks,
     bits=m.data,
@@ -539,18 +591,33 @@ pub mod BankedFetch<C=cfg.standard, words=512>(
   }
   const replacement = replace<C>(clock, reset, allocate=m.selectWay, row=m.index, valid=touch, sets=accessed, ways=owners)
   victim = replacement.victim
-  const first    = stageOut.info[0]
-  const other    = stageOut.info[1]
-  const lo       = first.data >> (first.pc#[0..+5]*16)
-  const hi       = other.data >> (other.pc#[0..+5]*16)
+  const first = stageOut.info[0]
+  const other = stageOut.info[1]
+  // A wrapped bank read has its high bytes at the beginning of
+  // the line. Rotate each result from its own parcel offset.
+  const lo       = (((first.data << 512) | first.data) >> (first.pc#[0..+5]*16))#[0..+512]
+  const hi       = (((other.data << 512) | other.data) >> (other.pc#[0..+5]*16))#[0..+512]
+  const split    = stageOut.pair != 0 and first.ptr != other.ptr
   const bytes    = first.size*2
-  const total    = if stageOut.pair != 0 and other.fault == 0 { bytes + other.size*2 } else { bytes }
+  const total    = if stageOut.pair != 0 and !split and other.fault == 0 { bytes + other.size*2 } else { bytes }
   const amount   = if pc + total <= limit*64 { total } else { limit*64 - pc }
-  const combined = if stageOut.pair == 0 { lo } else { (lo & ((1 << (bytes*8)) - 1)) | (hi << (bytes*8)) }
-  packet    = combined#[0..+(8*width)]
-  available = if !present or first.fault != 0 { 0 } else { amount#[0..+std.clog2(width + 1)] }
-  fetchWays = (stageOut.touch[2].way << w) | stageOut.touch[0].way
-  ready     = demand & U1(!present or (stageOut.valid != 0 and occupied))
+  const combined = if split or stageOut.pair == 0 { lo } else { (lo & ((1 << (bytes*8)) - 1)) | (hi << (bytes*8)) }
+  packet    = if reuse { payload#[0..+(8*width)] } else { combined#[0..+(8*width)] }
+  available = if reuse { length#[0..+std.clog2(width + 1)] } elif !present or first.fault != 0 { 0 } else { amount#[0..+std.clog2(width + 1)] }
+  fetchWays = if reuse { tailWays } else { (stageOut.touch[2].way << w) | stageOut.touch[0].way }
+  ready     = demand & U1(reuse or !present or (stageOut.valid != 0 and occupied))
+  if flush != 0 or cursor.rewind != 0 {
+    held = 0
+  } elif split and stageOut.valid != 0 and occupied and first.fault == 0 and other.fault == 0 {
+    held     = 1
+    tailPC   = (pc - (pc%4096)) | (other.pc#[0..+11] << 1)
+    tailTag  = other.ptr
+    length   = other.size*2
+    payload  = hi
+    tailWays = (stageOut.touch[3].way << w) | stageOut.touch[2].way
+  } elif !reuse and nextPtr != tailTag {
+    held = 0
+  }
   if kill != 0 {
     busy = 0
   } elif stageOut.read != 0 {
