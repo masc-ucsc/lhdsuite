@@ -6,6 +6,12 @@ The older [XiangShan benchmarks](../xiangshan/) remain independent.
 
 See the [ASAP7 comparison](sim2/reference/asap7/README.md) for per-block flop and cell counts with all inferred RAMs opaque.
 
+## Overlapping transactions, December 27
+
+[Checkpoint 70](sim2/reference/parallel.md) adds simultaneous same-bank
+requests, paired transfers into the IFU and merged vector load forwarding.
+The report covers the new tests and the remaining protocol limits.
+
 ## Coherent harts, paired fetch and load forwarding, December 27
 
 [CoherentSystem](core/pyrope2/CoherentSystem.prp) connects multiple

@@ -2,6 +2,13 @@
 
 These tests locate disagreements. The two systems still differ in hardware and timing. Do not use these numbers as evidence of language compactness, design equivalence or relative performance.
 
+## Overlapping transactions, December 27
+
+[Checkpoint 70](../reference/parallel.md) reproduced the checkpoint 69
+summary and prefix CSVs. The monitor now uses the retirement tag to
+separate iterations dispatched together at the same PC. A repeated or
+missing tag still leaves the execution event unpaired.
+
 ## Paired speculative fetch and dependency propagation, December 27
 
 The 18 [single-hart programs](multihart-summary.csv) passed on
