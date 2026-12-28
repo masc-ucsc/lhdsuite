@@ -27,10 +27,11 @@ pub mod Node<C=cfg.standard, words=512>(
 ) {
   comptime const n     = words/8
   comptime const width = C.beatBytes*8
-  reg shared:Unsigned(bits=n):[reset_pin=reset] = 0
-  reg owned:Unsigned(bits=n):[reset_pin=reset]  = 0
-  reg dirty:Unsigned(bits=n):[reset_pin=reset]  = 0
-  reg shadow:[n]U512                            = nil
+  reg shared:Unsigned(bits=n):[reset_pin=reset]  = 0
+  reg owned:Unsigned(bits=n):[reset_pin=reset]   = 0
+  reg dirty:Unsigned(bits=n):[reset_pin=reset]   = 0
+  reg damaged:Unsigned(bits=n):[reset_pin=reset] = 0
+  reg shadow:[n]U512                             = nil
   comptime const M = C.l2Misses
   cassert(M >= 2 and M <= 4096)
   // Transaction IDs index separate assembly buffers. An ID cannot
@@ -70,6 +71,7 @@ pub mod Node<C=cfg.standard, words=512>(
   pending = lines | evicted
   reg ack:U1:[reset_pin=reset]     = 0
   reg dbid:U12                     = nil
+  reg returnData:U1                = nil
   reg opcode:U5                    = nil
   reg waiting:U1:[reset_pin=reset] = 0
   const release = choice != 0 and done.valid == 0
@@ -116,16 +118,24 @@ pub mod Node<C=cfg.standard, words=512>(
     accept=accept & canProbe,
     done=(key=done.key, valid=completed),
     data=if copy {
-      (bits=shadow[rowId], corrupt=0, key=victim, valid=request & remote.accepted)
+      (bits=shadow[rowId], corrupt=damaged#[rowId], key=victim, valid=request & remote.accepted)
     } else {
-      (bits=if reply.valid != 0 { reply.bits } else { shadow[row] }, corrupt=reply.corrupt & reply.valid, key=done.key, valid=completed & dirty#[row])
+      (
+        bits=if reply.valid != 0 { reply.bits } else { shadow[row] },
+        corrupt=if reply.valid != 0 { reply.corrupt } else { damaged#[row] },
+        key=done.key,
+        valid=completed & U1(opcode != 10) & (dirty#[row] | (returnData & shared#[row])),
+      )
     },
+    dataId=0,
+    passDirty=if copy { 1 } else { dirty#[row] },
     ack=ack,
     dbid=dbid,
     ready=receipt | (matchResponse & (releasing#[id] ^ 1)),
   )
   if probe != 0 {
-    opcode = remote.opcode
+    opcode     = remote.opcode
+    returnData = remote.route#[37]
   }
   waiting = probe | (waiting & (completed ^ 1))
   if remote.accepted != 0 and request != 0 {
@@ -139,7 +149,8 @@ pub mod Node<C=cfg.standard, words=512>(
   if upgrade.valid == 0 or upgrade.key != protectedKey or (store.valid != 0 and store.key == protectedKey) {
     protect = 0
   }
-  ack = last | released
+  // Evict and WriteBackFull complete without a CompAck.
+  ack = last
   for i in 0..<C.l2Banks {
     const out = victims[i]
     if out.valid != 0 and shared#[out.key%n] != 0 and lines#[out.key%n] == 0 {
@@ -157,6 +168,9 @@ pub mod Node<C=cfg.standard, words=512>(
     dirty#[remote.key%n]   = 0
   }
   if last != 0 {
+    // A clean SnpRespData can be requested even after local L1 eviction.
+    shadow[remote.key%n]   = assembled
+    damaged#[remote.key%n] = poison#[id]
     if exclusive#[id] != 0 and remote.sole != 0 and upgrade.valid != 0 and remote.key == upgrade.key {
       protectedKey = remote.key
       protect      = 1
@@ -165,11 +179,12 @@ pub mod Node<C=cfg.standard, words=512>(
     busy#[id]             = 0
     shared#[remote.key%n] = 1
     owned#[remote.key%n]  = remote.sole
-    dirty#[remote.key%n]  = 0
+    dirty#[remote.key%n]  = remote.passDirty & remote.sole
   }
   if store.valid != 0 {
-    shadow[store.key%n] = store.bits
-    dirty#[store.key%n] = 1
+    shadow[store.key%n]   = store.bits
+    damaged#[store.key%n] = store.corrupt
+    dirty#[store.key%n]   = 1
   }
   if completed != 0 {
     shared#[row] = U1(clean)

@@ -8,7 +8,8 @@ pub mod vectorIssue(
   reset:Reset,
   younger:U1=0,
   ahead:U1,
-  nextLoad:U2=0,
+  nextLoad:U3=0,
+  drained:U1=0,
   head:U1,
   store:U1,
   address:U64,
@@ -17,7 +18,7 @@ pub mod vectorIssue(
   data:U64,
   wakeKey:U58,
   inject:U16,
-) -> (consumed:U1@[], failed:U1@[], high:U64@[], low:U64@[], offset:U4@[], read:U1@[], word:U61@[]) {
+) -> (both:U1@[], consumed:U1@[], failed:U1@[], high:U64@[], low:U64@[], offset:U4@[], read:U1@[], upper:U128@[], word:U61@[]) {
   mut scalar:[2]line.Read   = nil
   mut reply:[2]line.Reply   = nil
   mut wake:[2]line.Query    = nil
@@ -30,6 +31,8 @@ pub mod vectorIssue(
   }
   const v = load<C=cfg.small>(
     nextLoad,
+    drained,
+    extraData=(data << 64) | (data + 2),
     clock,
     reset,
     scalar,
@@ -56,6 +59,12 @@ pub mod vectorIssue(
     covered=scalar,
     scalarLookup=scalar,
   )
+  reg pair:U1    = nil
+  reg extra:U128 = nil
+  both  = pair
+  upper = extra
+  pair  = v.ready & v.dual
+  extra = v.second
   reg retired:U1:[reset_pin=reset] = 0
   reg checked:U1:[reset_pin=reset] = 0
   reg bits:U128                    = nil
@@ -207,9 +216,9 @@ test vectorIssue.sameLaunch {
   }
 }
 
-pub mod setupWake(clock:Clock, reset:Reset, valid:U1, x:U32) -> (issue:U1@[], retire:U1@[]) {
+pub mod setupWake(clock:Clock, reset:Reset, valid:U1, x:U32, setupAge:U2=0) -> (issue:U1@[], retire:U1@[]) {
   const C = cfg.standard
-  const a = serial<C>(clock, reset, valid, x, slot=0, change=0)
+  const a = serial<C>(clock, reset, valid, x, setupAge, slot=0, change=0)
   reg saved:U2 = nil
   issue  = saved#[0]
   retire = saved#[1]
@@ -225,6 +234,21 @@ test setupWake.vset {
     step
     assert(d.issue == U1(clock >= 4 and clock <= 6))
     assert(d.retire == U1(clock == 6))
+  }
+}
+
+// Immediate setup crosses from ALU3. The LSU can consume VL
+// before a VFEX register operand can cross the same boundary.
+test setupWake.immediate {
+  mut d = setupWake
+  tick 8 {
+    d.reset    = clock == 0
+    d.valid    = U1(clock != 0)
+    d.setupAge = if clock == 1 { 1 } elif clock == 2 { 2 } else { 0 }
+    d.x        = if clock <= 2 { 0xc1b87057 } elif clock == 3 { 0x02057407 } else { 0x02840857 }
+    step
+    assert(d.issue == U1(clock == 2))
+    assert(d.retire == U1(clock == 2 or clock == 3 or clock == 7))
   }
 }
 
@@ -360,6 +384,36 @@ test vectorIssue.independentMiss {
       }
       if clock == 33 {
         assert(d.low == 64)
+      }
+    }
+  }
+}
+
+test vectorIssue.dual {
+  mut d = vectorIssue
+  tick 28 {
+    const p      = clock%7
+    const retry  = clock >= 7 and clock < 14
+    const kill   = clock >= 14 and clock < 21
+    const single = clock >= 21
+    d.reset    = p == 0
+    d.drained  = U1(!single)
+    d.ahead    = 0
+    d.head     = U1(p > 0 and p <= 5)
+    d.store    = 0
+    d.nextLoad = if p <= 4 { 3 } elif single { 2 } else { 1 }
+    d.address  = if p <= 4 { 64 } elif single { 80 } else { 96 }
+    d.data     = clock
+    d.flush    = U1(kill and p == 3)
+    d.hit      = U1(!retry or p != 3)
+    d.inject   = 0
+    d.wakeKey  = 0
+    step
+    if p == 4 or p == 5 {
+      assert(d.consumed == U1(!retry and !kill))
+      assert(d.both == U1(!retry and !kill and !single))
+      if d.both != 0 {
+        assert(d.low == clock - 1 and d.upper == (((clock - 1) << 64) | (clock + 1)))
       }
     }
   }

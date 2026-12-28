@@ -156,6 +156,51 @@ def home_decode(rtl):
     return '\n'.join(body+['endmodule']), HERE/'HomeDecode.prp', 'HomeDecode.HomeDecode'
 
 
+def stage4_classes(rtl):
+    for line in home_decode(rtl)[0].splitlines()[1:]:
+        if line.startswith('assign classes'):
+            break
+        yield line.replace('_s3', '_s4')
+
+
+def home_flow(rtl):
+    """MainPipe S4 slave reads, self installation, CompAck and response."""
+    src = (rtl/'MainPipe_5.sv').read_text()
+    body = ['module Ref(input [6:0] op,input peers,client,selfHit,selfDirty,replace,output [5:0] result);',
+            'wire selfDirResp_s4_hit=selfHit, selfDirResp_s4_meta_dirty=selfDirty;',
+            'wire clientsDirResp_s4_hit=client, snp_task_s4_replSnp=replace;',
+            'wire task_s4_valid=1, io_refillReq_s4_valid, io_toMemUnit_alloc_s4_valid;',
+            'wire io_toResponseUnit_alloc_s4_bits_state_w_compack;',
+            # Select the read leg of the shared MemUnit port.
+            'wire memWrite_s4=0;']
+    body.extend(stage4_classes(rtl))
+    for name in ['_stashOnceSharedRefill_s3_T_1', 'stashOnceShared_s3', 'stashMissRead_s4',
+                 '_dataUnready_s4_T', 'comp_task_s4_resp', 'io_refillReq_s4_valid',
+                 'io_toMemUnit_alloc_s4_valid', 'io_toResponseUnit_alloc_s4_bits_state_w_compack']:
+        wire = re.search(rf'(?:wire|assign)\s+(?:\[2:0\]\s+)?{name}\s*=[^;]+;', src)[0]
+        body.append(wire.replace('_s3', '_s4'))
+    body.append('assign result={io_toMemUnit_alloc_s4_valid,io_refillReq_s4_valid,'
+                '~io_toResponseUnit_alloc_s4_bits_state_w_compack,comp_task_s4_resp};')
+    return '\n'.join(body+['endmodule']), HERE/'HomeFlow.prp', 'HomeFlow.HomeFlow'
+
+
+def home_snoop(rtl):
+    """MainPipe S4 with S3 classifications propagated through the pipeline."""
+    src = (rtl/'MainPipe_5.sv').read_text()
+    body = ['module Ref(input [6:0] op,input peers,single,selfHit,replace,output [6:0] result);',
+            'wire clientsDirResp_s4_meta_0_valid=single, selfDirResp_s4_hit=selfHit;',
+            'wire task_s4_valid=1, snp_task_s4_replSnp=replace;',
+            'wire io_snoopTask_s4_valid, io_snoopTask_s4_bits_retToSrc;',
+            'wire [6:0] io_snoopTask_s4_bits_chiOpcode;']
+    body.extend(stage4_classes(rtl))
+    for name in ['_memWrite_s4_T', 'request_snoop_s4', '_snp_task_s4_retToSrc_T_1',
+                 '_snp_task_s4_chiOpcode_T_1', 'io_snoopTask_s4_valid',
+                 'io_snoopTask_s4_bits_chiOpcode', 'io_snoopTask_s4_bits_retToSrc']:
+        body.append(re.search(rf'(?:wire|assign)\s+(?:\[4:0\]\s+)?{name}\s*=[^;]+;', src)[0])
+    body.append('assign result={io_snoopTask_s4_valid,io_snoopTask_s4_bits_retToSrc,io_snoopTask_s4_bits_chiOpcode[4:0]};')
+    return '\n'.join(body+['endmodule']), HERE/'HomeSnoop.prp', 'HomeSnoop.HomeSnoop'
+
+
 def dependency(rtl):
     """Extract a complete physical row of the stock integer busy table."""
     src = (rtl/'BusyTable.sv').read_text()
@@ -402,6 +447,8 @@ CASES = {
     "response_grant": response_grant,
     'response': response, 'stage2': credit_stage(78), 'stage3': credit_stage(2),
     "home_decode": home_decode,
+    "home_snoop": home_snoop,
+    "home_flow": home_flow,
     "retry": retry,
     "data": data,
     'way': way, 'way_trim': way, 'dependency': dependency, 'capacity': capacity, 'conflict': conflict,

@@ -174,3 +174,40 @@ test storeSector.vectorPrefix {
     }
   }
 }
+
+// S3 wakes the dependent VFEX lane immediately. The younger scalar
+// load sees the barrier credit on retirement of the saved result.
+pub mod loadBarrier(clock:Clock, reset:Reset, t:U4, fault:U1) -> (events:U4@[]) {
+  const C = cfg.small
+  mut ops:[C.renameWidth]u.Op<C> = nil
+  for i in 0..<C.renameWidth {
+    const inst:u.Inst = (fault=0, ftq=0, offset=0, pc=0, predTaken=0, predicted=0, rvc=0, x=0x02057407)
+    ops[i] = (inst=inst, rd=0, unit=u.ordered, a=0, b=0, compare=0, dst=0, slot=i)
+  }
+  const idle:u.Result<C> = (cause=5, dst=0, next=0, redirect=0, slot=0, taken=0, trap=0, tval=0, valid=0, value=0)
+  mut wb:[C.completions]u.Result<C> = nil
+  for i in 0..<C.completions {
+    wb[i] = idle
+  }
+  mut serial = idle
+  serial.valid = U1(t == 3)
+  serial.trap  = fault & serial.valid
+  const d = rob<C>(clock, reset, serial, ops, wb, poison=0, fire=U1(t == 1))
+  reg sampled:U4:[reset_pin=reset] = 0
+  events  = sampled
+  sampled = d.ordered.valid | (d.arch[0].valid << 1) | (d.barrierDone << 2) | (d.trap << 3)
+}
+
+test loadBarrier.release {
+  mut d = loadBarrier
+  tick 12 {
+    const t = clock%6
+    d.t     = t
+    d.reset = t == 0
+    d.fault = U1(clock >= 6)
+    step
+    if t > 0 {
+      assert(d.events == if t == 2 { 1 } elif t == 3 { if clock < 6 { 1 } else { 9 } } elif clock == 4 { 6 } else { 0 })
+    }
+  }
+}

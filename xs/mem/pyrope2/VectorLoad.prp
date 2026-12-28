@@ -12,12 +12,14 @@ pub mod VectorLoad<C=cfg.standard>(
   clock:Clock,
   companions:order.Batch<C>=(count=0, rows=0),
   covered:[C.loads]line.Read,
+  drained:U1=0,
+  extraData:U128=0,
   flush:U1,
   fragment:line.Fragment,
   handled:Unsigned(bits=C.loads),
   inject:U16,
   mem:lsu.Request,
-  nextLoad:U2=0,
+  nextLoad:U3=0,
   owner:u.Index<C>,
   release:[2]line.Query,
   reset:Reset,
@@ -31,9 +33,11 @@ pub mod VectorLoad<C=cfg.standard>(
   wake:[C.l2Banks + 1]line.Query,
 ) -> (
   bad:U1@[],
+  checkPair:U1@[],
   checked:U1@[],
   conflict:U1@[],
   data:U128@[],
+  dual:U1@[],
   exclude:[C.loads]U8@[],
   faultByte:U4@[],
   forwarded:U16@[],
@@ -47,7 +51,9 @@ pub mod VectorLoad<C=cfg.standard>(
   ready:U1@[],
   reply:[C.loads]line.Reply@[],
   retry:U1@[],
+  samplePair:U1@[],
   sampleRead:[C.loads]line.Read@[],
+  second:U128@[],
 ) {
   comptime const ports = if C.loads > 1 { 2 } else { 1 }
   comptime const width = 8*ports
@@ -212,11 +218,21 @@ pub mod VectorLoad<C=cfg.standard>(
     stale = conflict
   }
   // Sample S1 on the same edge that S2 checks a sector. With S3
-  // occupied the new address is two sectors ahead of the ROB head.
+  // occupied, skip all sectors held in both pipeline stages.
   // Also borrow a free S1 for the next independent vector instruction.
   // Its actual head address and store hazards are checked again.
+  // Pair only unmasked, full, aligned sectors in one line. Both
+  // VLoad pipes must win their banks. Keep the scalar forwarding
+  // path whenever older stores can supply part of either sector.
+  reg wide:U1:[reset_pin=reset] = 0
+  reg both:U1:[reset_pin=reset] = 0
+  reg upper:U128                = nil
+  second = upper
+  dual   = both & live
+  const stepSize = live + dual
+  checkPair = U1(check and wide != 0 and nextLoad > stepSize and matches and valid != 0 and beat.slot == owner and drained != 0 and inject == 0)
   const advance   = live == 0 or (ready != 0 and bad == 0)
-  const distance  = if live != 0 and check { 2 } else { 1 }
+  const distance  = stepSize + U1(check) + checkPair
   const stream    = nextLoad >= distance and (!check or beat.slot == owner)
   const candidate = C.loads >= 2
     and ahead.valid != 0
@@ -230,18 +246,18 @@ pub mod VectorLoad<C=cfg.standard>(
   const borrow    = waiting != 0 and issued == 0 and parked == 0 and valid != 0 and matches and candidate and flush == 0 and C.dCycles > 1
   // A miss in both slots leaves two distinct D-cache MSHRs. Only
   // retain a clean hit. Recheck faults at the younger ROB head.
-  mut second:U128 = 0
-  mut hit         = true
+  mut borrowed:U128 = 0
+  mut hit           = true
   if sampling != 0 {
     for i in 0..<ports {
       const addr = (younger.address + 8*i)#[0..+64]
-      reads[i]           = (address=addr, age=0, covered=0, size=3, valid=1)
-      reply[i]           = (bad=0, data=0, ready=0)
-      second#[64*i..+64] = result[i].data
-      hit                = hit and result[i].ready != 0 and result[i].bad == 0
+      reads[i]             = (address=addr, age=0, covered=0, size=3, valid=1)
+      reply[i]             = (bad=0, data=0, ready=0)
+      borrowed#[64*i..+64] = result[i].data
+      hit                  = hit and result[i].ready != 0 and result[i].bad == 0
     }
     if hit and !lost and !wrong {
-      saved  = second
+      saved  = borrowed
       parked = 1
     }
   }
@@ -257,6 +273,17 @@ pub mod VectorLoad<C=cfg.standard>(
   const launch               = C.dCycles > 1 and valid != 0 and matches and flush == 0 and advance and (check or live != 0) and (stream or extra)
   const address              = if stream { (mem.address + 16*distance)#[0..+64] } else { ahead.address }
   const after:vec.Preview<C> = if stream { (packed=1, slot=owner, address=address, size=mem.size, mask=65535, valid=1) } else { ahead }
+  const canPair              = C.dCycles > 1 and C.vlen == 128 and C.vecLoadPipelineWidth > 1 and C.loads >= 2 and drained != 0 and inject == 0
+  samplePair = U1(
+    canPair and (
+        (
+          sample and valid != 0 and matches and nextLoad > 0 and mem.address#[0..+5] == 0
+        ) or (launch and stream and nextLoad > distance and address#[0..+5] == 0)
+      )
+  )
+  if sample or launch {
+    wide = samplePair
+  }
   mut dropped = false
   for i in 0..<2 {
     dropped = dropped or (release[i].valid != 0 and release[i].key == address#[6..+58])
@@ -281,6 +308,8 @@ pub mod VectorLoad<C=cfg.standard>(
     selection = 0
     live      = U1(success)
     if success {
+      both     = checkPair
+      upper    = extraData
       returned = beat
       payload  = bytes >> (8*shift)
       failures = failed >> shift

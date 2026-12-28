@@ -32,6 +32,8 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   breakpoint:U1=0,
   clock:Clock,
   cut:u.Cut<C>=(head=0, slot=0, valid=0),
+  doubleLoad:U1=0,
+  doubleNotice:U1=0,
   faultByte:U4,
   flush:U1=0,
   fpEnabled:U1=0,
@@ -46,6 +48,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   previewRow:U5=0,
   reset:Reset,
   scalar:U64=0,
+  secondLoad:U128=0,
   setStart:U1,
   startValue:U64,
   truncate:U1=0,
@@ -64,7 +67,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   legal:U1@[],
   loadCanceled:U1@[],
   loadPredicted:U1@[],
-  nextLoad:U2@[],
+  nextLoad:U3@[],
   previewMask:U16@[],
   previewOffset:U64@[],
   readySlots:vr.Ready<C>@[],
@@ -100,7 +103,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   mut writeTags:[C.vecLanes]vr.Tag<C>           = nil
   mut writeMask:Unsigned(bits=C.vecLanes)       = 0
   wire retire:U1                        = nil
-  wire nextRow:U1                       = nil
+  wire nextRow:U2                       = nil
   wire wakeBeat:U1                      = nil
   wire loadRow:U5                       = nil
   wire finalBeat:U1                     = nil
@@ -125,6 +128,8 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       vectors,
       loadNotice=loadNotice & wakeBeat,
       nextRow,
+      doubleLoad,
+      doubleNotice,
       loadRow,
       loadHit=memReady & (memFault ^ 1) & finalBeat,
       owner,
@@ -197,11 +202,12 @@ pub mod Vector<C=cfg.standard, buffered=false>(
       const extent     = if lane.configured != 0 { vt.maximum<C>(kind=shape#[0..+8]).vlmax } else { length }
       const width      = shape#[3..+2]
       const baseIndex  = ((lane.part*(C.vlen/8)) >> width)#[0..<C.vlBits]
+      const high       = q.upperBypass#[4*i..+4]
       const bypass     = q.bypass#[4*i..+4]
-      const operandA   = if bypass#[0] != 0 { bypassData } else { regs[t.a%phys] }
-      const operandB   = if bypass#[1] != 0 { bypassData } else { regs[t.b%phys] }
-      const oldVD      = if bypass#[2] != 0 { bypassData } else { regs[t.prior%phys] }
-      const bitsMask   = if bypass#[3] != 0 { bypassData } else { regs[t.mask%phys] }
+      const operandA   = if high#[0] != 0 { secondLoad } elif bypass#[0] != 0 { bypassData } else { regs[t.a%phys] }
+      const operandB   = if high#[1] != 0 { secondLoad } elif bypass#[1] != 0 { bypassData } else { regs[t.b%phys] }
+      const oldVD      = if high#[2] != 0 { secondLoad } elif bypass#[2] != 0 { bypassData } else { regs[t.prior%phys] }
+      const bitsMask   = if high#[3] != 0 { secondLoad } elif bypass#[3] != 0 { bypassData } else { regs[t.mask%phys] }
       const m          = bitsMask
       const lhs        = operandA
       const rhs        = moves<C>(
@@ -572,12 +578,15 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     valid=U1(buffered and mapped == 0 and issue and needs and memory and access.unit and access.last == 0 and !access.faultFirst),
   )
   fragment = chunk.fragment
-  // The next two full sectors can overlap S2 and S3. A full
+  // Full sectors can overlap in both S2 and S3. A full
   // fragment already excludes mapped, segmented and fault-first
   // accesses. Keep speculative reads inside the current page.
-  const stream = op == 7 and C.loads >= 2 and vm != 0 and fragment.valid != 0 and fragment.mask == 65535 and address#[0..+4] == 0
-  const remain = (limit - chunk.next) << elementSize
-  nextLoad = if !stream or remain < 16 or address#[4..+8] == 255 { 0 } elif remain < 32 or address#[4..+8] == 254 { 1 } else { 2 }
+  const stream      = op == 7 and C.loads >= 2 and vm != 0 and fragment.valid != 0 and fragment.mask == 65535 and address#[0..+4] == 0
+  const remain      = (limit - chunk.next) << elementSize
+  const page        = 255 - address#[4..+8]
+  const sectorsLeft = if remain/16 < page { remain/16 } else { page }
+  nextLoad = if !stream { 0 } elif sectorsLeft > 7 { 7 } else { sectorsLeft#[0..+3] }
+  const two = C.vlen == 128 and memReady != 0 and doubleLoad != 0 and nextLoad != 0 and address#[4] == 0
   // VSTD0 and VSTD1 can send adjacent sectors on a single line.
   // Protected stores, partial first beats and segment boundaries keep
   // the element restart point. Both fragments share one acknowledgement.
@@ -605,7 +614,11 @@ pub mod Vector<C=cfg.standard, buffered=false>(
   // Only full pairs in bare memory can retire as one group. Keep the
   // per-element restart path for translation, faults and short vectors.
   storeGroup = if paired and address#[4] == 0 and collected.count > 2 and length == vt.maximum<C>(kind=kind#[0..+8]).vlmax { collected } else { line.noGroup }
-  const following = if parallel { group.next } elif more.fragment.valid != 0 { more.next } elif fragment.valid != 0 { chunk.next } else { index + 1 }
+  const following = if two { chunk.next + (16 >> elementSize) }
+    elif parallel { group.next }
+    elif more.fragment.valid != 0 { more.next }
+    elif fragment.valid != 0 { chunk.next }
+    else { index + 1 }
   const last      = advance
     and ((groupReady != 0 and storeGroup.count != 0) or handled != 0 or shorten or set or single or following >= limit or (parallel and !body))
   data   = previous & alu.mask(size=elementSize)
@@ -624,7 +637,7 @@ pub mod Vector<C=cfg.standard, buffered=false>(
 
   // On successive hits S2 wakes the next register while S3
   // forwards the previous one. A partial tail never streams.
-  nextRow  = U1(memReady != 0 and boundary)
+  nextRow  = if memReady == 0 or !boundary { 0 } elif two { 2 } else { 1 }
   wakeBeat = if memReady == 0 { finalBeat } else { U1(issue and needs and op == 7 and (dest.shift + 256)%C.vlen == 0) }
   const reduced = reduce<C>(data=leftData, seed=operand, fn=fn#[0..+3], index, length, mask=regs[arch[0]%phys], prior, sew, vm, vta=kind#[6])
   // Element-serial operations leave masked and tail lanes undisturbed.
@@ -674,6 +687,9 @@ pub mod Vector<C=cfg.standard, buffered=false>(
     const incoming = (memData << dest.shift)#[0..<C.vlen]
     merged                    = prior ^ ((prior ^ incoming) & replace)
     regs[arch[dest.row]%phys] = merged
+    if two and !beatFault {
+      regs[arch[(dest.row + 1)%32]%phys] = secondLoad
+    }
   } elif progress and body and reduction {
     // A reduction destination may overlap either source.
     if last {

@@ -15,6 +15,7 @@ const file      = import("MissFile.MissFile")
 // elements. Bank masks cover all rows touched by an access. Readers of
 // the same set can share a bank. A conflicting request retries.
 pub mod DCache<C=cfg.standard, words=512>(
+  checkPair:U1=0,
   clock:Clock,
   dAccepted:Unsigned(bits=C.channels)=0,
   drop:line.Query,
@@ -29,6 +30,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   reset:Reset,
   run:U1,
   sample:[C.loads]line.Read,
+  samplePair:U1=0,
   serial:U1,
   storeRoom:U1=1,
   stride:line.Query=line.idle,
@@ -52,6 +54,7 @@ pub mod DCache<C=cfg.standard, words=512>(
   reply:[C.loads]line.Reply@[],
   request:[C.channels]line.Query@[],
   reserved:U1@[],
+  second:U128@[],
   wbKey:line.Key@[],
   wbState:U4@[],
   write:line.Block@[],
@@ -97,6 +100,11 @@ pub mod DCache<C=cfg.standard, words=512>(
     const size = port[i].size
     setsRead[i] = l1.index<C>(va=addr#[0..<C.vaBits])
     row[i]      = line.banks<N=C.dBanks>(offset=addr#[0..+6], size=size)
+    // VLoad0 and VLoad1 can read independent 128-bit sectors
+    // in the same row. Both must win their physical data banks.
+    if (i == 1 or i == 2) and checkPair != 0 {
+      row[i] |= line.banks<N=C.dBanks>(offset=addr#[0..+6] ^ 16, size=3)
+    }
     mut response = run & port[i].valid
     if i == 0 {
       // Keep tracking the held address while a miss is parked. Only
@@ -209,6 +217,7 @@ pub mod DCache<C=cfg.standard, words=512>(
     read,
     masks,
     early,
+    samplePair,
     invalidateNext=drop,
     exclusive=upcoming.valid | (attempt & mem.store),
     put,
@@ -223,7 +232,8 @@ pub mod DCache<C=cfg.standard, words=512>(
   // Forward an accepted refill to a returning S2 load. A same-cycle
   // store, probe, or rejected fill must not expose a speculative payload.
 
-  mut misses:[p]line.Query    = nil
+  mut misses:[p]line.Query = nil
+  second = 0
   mut responses:[p]line.Reply = nil
   for i in 0..<p {
     mut hit = tags.result[i]
@@ -243,6 +253,9 @@ pub mod DCache<C=cfg.standard, words=512>(
       )
     const ready     = U1(!collision and access#[i] != 0 and enable != 0 and (full#[i] != 0 or bad#[i] != 0 or hit.valid != 0))
     const data      = (hit.bits >> (port[i].address#[0..+6] << 3))#[0..+64]
+    if i == 1 or i == 2 {
+      second#[64*(i - 1)..+64] = (hit.bits >> ((port[i].address#[0..+6] ^ 16) << 3))#[0..+64]
+    }
     responses[i] = (ready=ready, bad=bad#[i] | injectFault | hit.corrupt, data=data)
     misses[i]    = (key=read[i].key, valid=read[i].valid & tags.accepted#[i] & (hit.valid ^ 1))
   }

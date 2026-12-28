@@ -10,6 +10,10 @@ pub type Tag<C>   = Unsigned(bits=C.vfBits)
 pub type Tags<C>  = (a:Tag<C>, b:Tag<C>, mask:Tag<C>, prior:Tag<C>, dst:Tag<C>)
 pub type Issue<C> = (slot:u.Index<C>, part:U3, shape:U9, configured:U1, valid:U1, x:U32, tags:Tags<C>)
 
+comb sources<C>(t:Tags<C>, tag:Tag<C>) -> (bits:U4) {
+  bits = U1(t.a == tag) | (U1(t.b == tag) << 1) | (U1(t.prior == tag) << 2) | (U1(t.mask == tag) << 3)
+}
+
 // Speculate only when the operation can execute from the vector
 // register file alone. Check reserved encodings before bypassing the
 // ordered legality and exception path.
@@ -45,6 +49,8 @@ pub mod VecRename<C=cfg.standard>(
   batch:Count<C>=0,
   clock:Clock,
   cut:u.Cut<C>=(head=0, slot=0, valid=0),
+  doubleLoad:U1=0,
+  doubleNotice:U1=0,
   flush:U1,
   fpAllowed:U1=0,
   full:U1=0,
@@ -53,7 +59,7 @@ pub mod VecRename<C=cfg.standard>(
   loadHit:U1=0,
   loadNotice:U1=0,
   loadRow:U5=0,
-  nextRow:U1=0,
+  nextRow:U2=0,
   nonempty:U1=0,
   owner:u.Index<C>,
   reset:Reset,
@@ -81,6 +87,7 @@ pub mod VecRename<C=cfg.standard>(
   storeReady:U8@[],
   storeSlot:u.Index<C>@[],
   storeTags:[8]Tag<C>@[],
+  upperBypass:Unsigned(bits=4*C.vecLanes)@[],
 ) {
   comptime const n = C.vecEntries
   comptime const m = C.vfPregs - 32
@@ -204,11 +211,13 @@ pub mod VecRename<C=cfg.standard>(
   // The load writes its architectural tags in place. Scoreboard
   // every destination (including segment fields), while preserving
   // the speculative mappings allocated to younger consumers.
-  const tracking = renamed != 0 and first#[0..+7] == 7
-  const shape    = lsu.decode<C>(x=first, field=0, length=0, lmul=kind#sext[0..+3], sew=kind#[3..+2])
-  const baseVD   = first#[7..+5]
-  const loadTag  = arch[loadRow]
-  const forecast = arch[(loadRow + nextRow)%32]
+  const tracking     = renamed != 0 and first#[0..+7] == 7
+  const shape        = lsu.decode<C>(x=first, field=0, length=0, lmul=kind#sext[0..+3], sew=kind#[3..+2])
+  const baseVD       = first#[7..+5]
+  const loadTag      = arch[loadRow]
+  const forecast     = arch[(loadRow + nextRow)%32]
+  const nextTag      = arch[(loadRow + 1)%32]
+  const forecastNext = arch[(loadRow + nextRow + 1)%32]
   reg finished:U8:[reset_pin=reset] = 0
   mut outstanding:Unsigned(bits=C.vfPregs) = 0
   for i in 0..<8 {
@@ -280,9 +289,13 @@ pub mod VecRename<C=cfg.standard>(
     finished = 0
   } elif confirmed != 0 {
     finished#[(loadRow - baseVD)#[0..+3]] = 1
+    if doubleLoad != 0 {
+      finished#[(loadRow + 1 - baseVD)#[0..+3]] = 1
+    }
   }
-  bypass  = 0
-  revoked = U1(attempts != 0 and confirmed == 0)
+  upperBypass = 0
+  bypass      = 0
+  revoked     = U1(attempts != 0 and confirmed == 0)
   mut pending = waiting
   mut blocked = busy
   // Oldest ready selection. A dependent lane observes the producer's
@@ -313,25 +326,29 @@ pub mod VecRename<C=cfg.standard>(
     const useB    = x#[12..+3] < 2 and !(x#[12..+3] == 1 and x#[26..+6] == 19)
     // Only the completing register can bypass. If another operand
     // still depends on this group, wait even on a confirmed hit.
-    const deps:U4 = (U1(useA) & outstanding#[t.a%C.vfPregs])
+    const deps:U4          = (U1(useA) & outstanding#[t.a%C.vfPregs])
       | ((U1(useB) & outstanding#[t.b%C.vfPregs]) << 1)
       | ((U1(!replace) & outstanding#[t.prior%C.vfPregs]) << 2)
       | ((U1(x#[25] == 0) & outstanding#[t.mask%C.vfPregs]) << 3)
-    const current:U4 = U1(t.a == loadTag) | (U1(t.b == loadTag) << 1) | (U1(t.prior == loadTag) << 2) | (U1(t.mask == loadTag) << 3)
-    const predictedSources:U4 = U1(t.a == forecast) | (U1(t.b == forecast) << 1) | (U1(t.prior == forecast) << 2) | (U1(t.mask == forecast) << 3)
-    const remaining = if confirmed != 0 { deps & (current ^ 15) } else { deps }
-    const forward = deps != 0 and (deps & current) == deps
-    const available = deps == 0 or (forward and attempts#[id] != 0 and confirmed != 0)
-    const ready = (!useA or busy#[t.a%C.vfPregs] == 0)
+    const current          = sources<C>(t, tag=loadTag).bits
+    const predictedSources = sources<C>(t, tag=forecast).bits
+    const upper:U4         = if doubleLoad != 0 { sources<C>(t, tag=nextTag).bits } else { 0 }
+    const nextSources      = if doubleNotice != 0 { sources<C>(t, tag=forecastNext).bits } else { 0 }
+    const completing       = current | upper
+    const remaining        = if confirmed != 0 { deps & (completing ^ 15) } else { deps }
+    const forward          = deps != 0 and (deps & completing) == deps
+    const available        = deps == 0 or (forward and attempts#[id] != 0 and confirmed != 0)
+    const ready            = (!useA or busy#[t.a%C.vfPregs] == 0)
       and (!useB or busy#[t.b%C.vfPregs] == 0)
       and (replace or busy#[t.prior%C.vfPregs] == 0)
       and (x#[25] != 0 or busy#[t.mask%C.vfPregs] == 0)
-    const select = waiting#[id] != 0 and !waking and (configured#[id] == 0 or delays[row] == 0) and reading#[row] == 0 and issued#[port] == 0 and ready
+    const select           = waiting#[id] != 0 and !waking and (configured#[id] == 0 or delays[row] == 0) and reading#[row] == 0 and issued#[port] == 0 and ready
     if waiting#[id] != 0 and (flush != 0 or u.squash<C>(cut, slot=slots[row]).kill != 0) {
       pending#[id]              = 0
       blocked#[t.dst%C.vfPregs] = 0
     } elif select and available {
-      bypass#[4*port..+4]       = deps
+      upperBypass#[4*port..+4]  = deps & upper
+      bypass#[4*port..+4]       = deps & current
       lanes[port]               = (slot=slots[row], part=parts[id], shape=shapes[id], configured=configured#[id], valid=1, x=x, tags=t)
       issued#[port]             = 1
       nextFlags[row]            |= laneFlags#[5*port..+5]
@@ -339,7 +356,7 @@ pub mod VecRename<C=cfg.standard>(
       pending#[id]              = 0
       blocked#[t.dst%C.vfPregs] = 0
     } elif waiting#[id] != 0 {
-      if select and remaining != 0 and (remaining & predictedSources) == remaining and loadNotice != 0 and matches and truncate == 0 {
+      if select and remaining != 0 and (remaining & (predictedSources | nextSources)) == remaining and loadNotice != 0 and matches and truncate == 0 {
         reserve#[id]  = 1
         issued#[port] = 1
       }
@@ -372,8 +389,10 @@ pub mod VecRename<C=cfg.standard>(
   // younger writer can recycle a source. VSTA remains ordered.
   const vs    = instruction#[7..+5]
   const width = instruction#[12..+3]
+  // While a load owns vstart, the younger store still starts at
+  // element zero. Outstanding load tags keep partial data invisible.
   const plain = renamed < used
-    and start == 0
+    and (start == 0 or tracking)
     and partial == 0
     and (instruction & 0xfff0007f) == 0x02000027
     and (ahead != 0 or full != 0)

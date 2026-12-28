@@ -28,6 +28,7 @@ pub mod IntRob<C=cfg.standard>(
   wb:[C.completions]u.Result<C>,
 ) -> (
   batch:vr.Count<C>@[],
+  barrierDone:U1@[],
   additional:Unsigned(bits=std.clog2(C.commitWidth + 1))@[],
   tail:u.Index<C>@[],
   space:U1@[],
@@ -318,7 +319,12 @@ pub mod IntRob<C=cfg.standard>(
       or (firstStore and slotsReady#[additional] != 0 and partner[i] == storeSlots#[additional*C.opBits..+C.opBits])
     const grouped   = joins#[i] == 0 or ack or status.redirect != 0 or status.trap != 0
     const available = grouped and !interrupt and !stop and eligibleRow#[i] != 0 and full#[i] != 0 and ready and poison#[slot] == 0
-    const defer     = available and slow and entry.inst.x#[0..+7] == 0x23 and status.trap == 0 and paired#[i] != 0
+    // NewLoadUnit exposes VLD wakeup and writeback together at S3.
+    // Forward to consumers immediately. The dequeue bank registers
+    // that completion before the ROB may retire the load.
+    const capture     = !prior and entry.inst.x#[0..+7] == 7 and u.vectorMemory(x=entry.inst.x)
+    const partnerWait = entry.inst.x#[0..+7] == 0x23 and paired#[i] != 0
+    const defer       = available and slow and status.trap == 0 and (capture or partnerWait)
     hold = hold or defer
     const take = available and status.trap == 0 and !defer
     if take and extra {
@@ -387,7 +393,10 @@ pub mod IntRob<C=cfg.standard>(
   truncate = U1(safe and done == 0 and flush == 0 and issued == 0 and inFlight == 0 and !active)
   reclaim  = truncate
   count    = done
-  arch     = commits
+  // Release a serial barrier on retirement, including the cycle after
+  // a saved vector writeback when the ordered operand port is idle.
+  barrierDone = commits[0].valid & U1(first.unit == u.ordered and fast#[0] == 0 and first.inst.x#[0..+7] != 0x23 and !u.fpStore(x=first.inst.x))
+  arch        = commits
   mut history:U2048 = nil
   for addr in 0..<32 {
     reg value:U64:[reset_pin=reset] = 0
