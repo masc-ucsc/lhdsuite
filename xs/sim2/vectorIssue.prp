@@ -6,8 +6,9 @@ const load   = import("../mem/pyrope2/VectorLoad.VectorLoad")
 pub mod vectorIssue(
   clock:Clock,
   reset:Reset,
+  younger:U1=0,
   ahead:U1,
-  nextLoad:U1=0,
+  nextLoad:U2=0,
   head:U1,
   store:U1,
   address:U64,
@@ -38,8 +39,8 @@ pub mod vectorIssue(
     release,
     inject,
     handled=3,
-    ahead=(address=64, mask=65535, packed=1, size=0, slot=3, valid=ahead),
-    owner=3,
+    ahead=(address=64 + 64*younger, mask=65535, packed=1, size=0, slot=3 + younger, valid=ahead),
+    owner=if younger != 0 and address == 128 { 4 } else { 3 },
     fragment=(
       bits=0,
       mask=if store != 0 {
@@ -265,7 +266,7 @@ test preview.sources {
   assert(d.valid == 1 and d.packed == 0 and d.lanes == 1, "mapped beat checks one element at a time")
 }
 
-// Four aligned sectors use the S3 return cycle for the next S1
+// Four aligned sectors overlap S2 and S3 for the next S1
 // sample. A fault prevents the following sample and survives to S3.
 test vectorIssue.stream {
   mut d = vectorIssue
@@ -274,8 +275,8 @@ test vectorIssue.stream {
     d.reset    = phase == 0
     d.ahead    = 0
     d.head     = U1(phase > 0 and (clock < 11 or phase <= 6))
-    d.nextLoad = U1(phase < 9)
-    d.address  = if phase <= 4 { 64 } elif phase <= 6 { 80 } elif phase <= 8 { 96 } else { 112 }
+    d.nextLoad = if phase <= 5 { 2 } elif phase == 6 { 1 } else { 0 }
+    d.address  = if phase <= 4 { 64 } elif phase == 5 { 80 } elif phase == 6 { 96 } else { 112 }
     d.store    = 0
     d.flush    = 0
     d.hit      = 1
@@ -284,16 +285,81 @@ test vectorIssue.stream {
     d.wakeKey  = 0
     step
     if phase > 0 {
-      const result = phase >= 4 and phase%2 == 0 and (clock < 11 or phase <= 6)
+      const result = phase >= 4 and phase <= 7 and (clock < 11 or phase <= 5)
       assert(d.consumed == U1(result))
       if result {
         assert(d.low == (clock - 1)*2 and d.high == (clock - 1)*2 + 1)
         assert(d.failed == U1(clock >= 16))
-        if phase < 10 and d.failed == 0 {
-          assert(d.word == 6 + phase)
+        if phase < 6 and d.failed == 0 {
+          assert(d.word == 4 + phase*2)
         } else {
           assert(d.word == 0)
         }
+      }
+    }
+  }
+}
+
+// The younger request is already in S2 when the older owner returns.
+// A delayed ROB transition must hold its data. Flush discards it.
+test vectorIssue.owners {
+  mut d = vectorIssue
+  tick 20 {
+    const p = clock%10
+    d.reset    = p == 0
+    d.younger  = 1
+    d.ahead    = U1(p >= 2 and p <= 4)
+    d.head     = U1((p >= 1 and p <= 4) or p == 6)
+    d.nextLoad = 0
+    d.address  = if p <= 4 { 64 } else { 128 }
+    d.store    = 0
+    d.flush    = U1(clock == 15)
+    d.hit      = 1
+    d.data     = clock*2
+    d.inject   = 0
+    d.wakeKey  = 0
+    step
+    if p > 0 {
+      assert(d.consumed == U1(p == 4 or clock == 6))
+      if p == 3 {
+        assert(d.word == 16)
+      }
+      if p == 4 {
+        assert(d.low == (clock - 1)*2)
+      }
+      if clock == 6 {
+        assert(d.low == 8)
+      }
+    }
+  }
+}
+
+// While slot 3 sleeps, slot 4 can miss or supply a clean result.
+// Neither can bypass the retiring head. A miss must recheck at S2.
+test vectorIssue.independentMiss {
+  mut d = vectorIssue
+  tick 40 {
+    const t = clock%20
+    d.reset   = t == 0
+    d.younger = 1
+    d.head    = U1(t > 0 and t <= 13)
+    d.ahead   = U1(t > 0 and t <= 12)
+    d.address = if t <= 12 { 64 } else { 128 }
+    d.hit     = U1(t >= 6 or (clock < 20 and t == 5))
+    d.data    = clock*2
+    d.store   = 0
+    d.flush   = 0
+    d.inject  = 0
+    d.wakeKey = if t == 7 { 1 } else { 0 }
+    step
+    if t != 0 {
+      assert(d.read == U1(t == 3 or t == 5 or t == 11 or clock == 32))
+      assert(d.consumed == U1(t == 12 or t == 13))
+      if clock == 13 {
+        assert(d.low == 10)
+      }
+      if clock == 33 {
+        assert(d.low == 64)
       }
     }
   }

@@ -16,9 +16,13 @@ pub const writeClean:U7   = 0x17
 pub const writeBack:U7    = 0x1b
 pub const writeEvict:U7   = 0x42
 pub const stash:U7        = 0x22
-pub type Req      = (valid:U1, key:line.Key, op:U7, txn:U12)
-pub type ToHome   = (req:Req, accept:U1, done:line.Query, data:line.Block, ack:U1, dbid:U12, ready:U1)
+pub type Req    = (valid:U1, key:line.Key, op:U7, txn:U12)
+pub type ToHome = (req:Req, accept:U1, done:line.Query, data:line.Block, ack:U1, dbid:U12, ready:U1)
+// SNP carries the forward requester's node ID, TxnID, DBID and
+// permission. Ordinary snoops keep the forward-valid bit clear.
+pub type Route    = U37
 pub type FromHome = (
+  route:Route,
   accepted:U1,
   snp:line.Query,
   opcode:U5,
@@ -33,7 +37,22 @@ pub type FromHome = (
   last:U1,
   hasData:U1,
 )
-pub const idle:FromHome = (accepted=0, bad=0, beat=0, bits=0, dbid=0, hasData=0, key=0, last=0, opcode=0, snp=line.idle, sole=0, txn=0, valid=0)
+pub const idle:FromHome = (
+  accepted=0,
+  bad=0,
+  beat=0,
+  bits=0,
+  dbid=0,
+  hasData=0,
+  key=0,
+  last=0,
+  opcode=0,
+  route=0,
+  snp=line.idle,
+  sole=0,
+  txn=0,
+  valid=0,
+)
 pub const quiet:ToHome  = (accept=0, ack=0, data=line.empty, dbid=0, done=line.idle, ready=1, req=(key=0, op=0, txn=0, valid=0))
 
 pub comb policy(op:U7, peers:U1) -> (clean:U1, copy:U1, exclusive:U1, invalid:U1, need:U1, probe:U5, release:U1, shared:U1, supported:U1) {
@@ -61,7 +80,7 @@ pub mod choose<N>(clock:Clock, offers:Unsigned(bits=N), ready:U1, reset:Reset) -
 
 // A response slot owns its directory row from allocation through
 // CompAck. Hold the final image until the bank takes the write port.
-mod Response<C, N, D>(
+mod Response<C, N, D, dct>(
   allocate:Unsigned(bits=N),
   bad:U1,
   clock:Clock,
@@ -71,10 +90,18 @@ mod Response<C, N, D>(
   recall:U1,
   reset:Reset,
   retire:U1,
+  returned:U1,
   selected:Unsigned(bits=N),
   send:U1,
   upstream:[N]ToHome,
-) -> (destinations:Unsigned(bits=N)@[], downstream:[N]FromHome@[], live:line.Query@[], members:Unsigned(bits=N)@[], write:line.Block@[]) {
+) -> (
+  changed:U1@[],
+  destinations:Unsigned(bits=N)@[],
+  downstream:[N]FromHome@[],
+  live:line.Query@[],
+  members:Unsigned(bits=N)@[],
+  write:line.Block@[],
+) {
   comptime const beats = 64/C.beatBytes
   comptime const width = C.beatBytes*8
   reg phase:U3:[reset_pin=reset]                 = 0
@@ -86,6 +113,9 @@ mod Response<C, N, D>(
   reg sole:U1                                    = nil
   reg count:U6:[reset_pin=reset]                 = 0
   reg payload:U512                               = nil
+  reg route:Route:[reset_pin=reset]              = 0
+  reg pending:U1:[reset_pin=reset]               = 0
+  reg dirty:U1:[reset_pin=reset]                 = 0
   reg poison:U1                                  = nil
   reg acknowledged:U1:[reset_pin=reset]          = 0
   live         = (key=ticket.key, valid=U1(phase != 0))
@@ -98,6 +128,15 @@ mod Response<C, N, D>(
   mut confirm     = acknowledged
   mut value       = payload
   mut error       = poison
+  // The slave and snooped RN responses may arrive in either order.
+  // Keep the transaction ID until the outstanding slave read drains.
+  if returned != 0 {
+    pending = 0
+    if dirty == 0 {
+      value = initial
+      error = bad
+    }
+  }
   const mode = policy(op=ticket.op, peers=U1(clients != 0))
   const last = U1(count == beats - 1 or mode.need == 0)
   for i in 0..<N {
@@ -107,6 +146,7 @@ mod Response<C, N, D>(
     const valid = U1(phase == 2) & dest
     downstream[i] = (
       accepted=0,
+      route=route,
       snp=(key=ticket.key, valid=offer),
       opcode=mode.probe,
       valid=valid,
@@ -127,6 +167,7 @@ mod Response<C, N, D>(
       remaining#[i] = 0
       issued#[i]    = 0
       if node.data.valid != 0 and node.data.key == ticket.key and ticket.op != makeInvalid {
+        dirty = 1
         value = node.data.bits
         error = node.data.corrupt
       }
@@ -135,16 +176,20 @@ mod Response<C, N, D>(
     // A release cannot complete until the addressed payload arrives.
     if phase == 1 and dest != 0 and mode.copy != 0 and node.data.valid != 0 and node.data.key == ticket.key {
       copied = 1
+      dirty  = 1
       value  = node.data.bits
       error  = node.data.corrupt
     }
     if valid != 0 and send != 0 {
       transfer = 1
     }
-    if dest != 0 and ((phase == 2 and send != 0 and last != 0) or phase == 3) and node.ack != 0 and node.dbid == D {
+    // The forwarded CompData may be acknowledged before our
+    // SnpRespData drains. Still wait for that data and the SN.
+    if dest != 0 and ((phase == 1 and route#[36] != 0) or (phase == 2 and send != 0 and last != 0) or phase == 3) and node.ack != 0 and node.dbid == D {
       confirm = 1
     }
   }
+  changed      = dirty
   write        = (bits=payload, corrupt=poison, key=ticket.key, valid=U1(phase == 3 and confirm != 0))
   sent         = issued
   targets      = remaining
@@ -156,6 +201,16 @@ mod Response<C, N, D>(
     const command = policy(op=next.op, peers=U1(others != 0))
     const all     = command.invalid != 0 or command.clean != 0
     const local   = command.release != 0 or next.op == writeClean or next.op == stash
+    // Only a single peer can be entrusted with completion.
+    // The no-data snoop response still falls back to the slave.
+    route = 0
+    if dct and command.need != 0 and others != 0 and (others & (others - 1)) == 0 {
+      for i in 0..<N {
+        if allocate#[i] != 0 {
+          route = (1 << 36) | (command.exclusive << 35) | (i << 24) | (D << 12) | next.txn
+        }
+      }
+    }
     targets      = if local { 0 } elif all { prior } else { others }
     clients      = if command.invalid != 0 { 0 }
       elif command.release != 0 { others }
@@ -169,12 +224,15 @@ mod Response<C, N, D>(
     phase        = 1
     sent         = 0
     acknowledged = 0
-    payload      = initial
-    poison       = bad
-  } elif phase == 1 and remaining == 0 and (mode.copy == 0 or copied != 0) {
+    pending      = command.need
+    dirty        = 0
+    poison       = 0
+  } elif phase == 1 and (pending == 0 or returned != 0) and remaining == 0 and (mode.copy == 0 or copied != 0) {
     // An internal replacement has no requesting RN. After its snoop
     // responses, retire the recovered data directly into backing RAM.
-    if requester == 0 {
+    if route#[36] != 0 and dirty != 0 {
+      phase = 3
+    } elif requester == 0 {
       acknowledged = 1
       phase        = 3
     } else {
@@ -194,7 +252,7 @@ mod Response<C, N, D>(
 // OpenLLC client tags. Reserve a way as soon as a request acquires
 // a response slot, including before the first data beat. A replacement
 // must recall every owner before the original request can be admitted.
-mod ClientWays<C>(
+mod ClientWays<C, H>(
   active:[C.llcResponses]line.Query,
   clock:Clock,
   removed:line.Query,
@@ -204,7 +262,7 @@ mod ClientWays<C>(
 ) -> (blocked:U1@[], victim:line.Query@[]) {
   comptime const sets  = C.llcClientSets
   comptime const ways  = C.llcClientWays
-  comptime const banks = C.l2Banks
+  comptime const banks = H*C.l2Banks
   reg tags:[sets*ways]line.Key                           = nil
   reg present:Unsigned(bits=sets*ways):[reset_pin=reset] = 0
   const index   = (req.key/banks)%sets
@@ -240,9 +298,47 @@ mod ClientWays<C>(
   }
 }
 
+// A banked slave node accepts one ReadNoSnp and one WriteNoSnp
+// per cycle. Return the originating MSHR with the data. Address
+// interleaving is identical for boot writes, reads and copybacks.
+pub mod Slave<B, banks, delay, M, words>(
+  clock:Clock,
+  reset:Reset,
+  load:U1,
+  slot:Unsigned(bits=std.clog2(words)),
+  word:U64,
+  request:Unsigned(bits=M),
+  key:line.Key,
+  update:line.Block,
+) -> (bad:U1@[], bits:U512@[], complete:Unsigned(bits=M)@[]) {
+  comptime const rows = words/(8*banks)
+  cassert(delay >= 1)
+  reg memory:[rows]U512                             = nil
+  reg corrupt:Unsigned(bits=rows):[reset_pin=reset] = 0
+  reg ids:Unsigned(bits=M*delay):[reset_pin=reset]  = 0
+  reg addresses:Unsigned(bits=58*delay)             = nil
+  const read = (addresses#[(delay - 1)*58..+58]/banks)%rows
+  complete  = ids#[(delay - 1)*M..+M]
+  bits      = memory[read]
+  bad       = corrupt#[read]
+  ids       = ((ids << M) | request)#[0..<M*delay]
+  addresses = ((addresses << 58) | key)#[0..<58*delay]
+  if load != 0 and (slot/8)%banks == B {
+    const row = (slot/8/banks)%rows
+    mut init = memory[row]
+    init#[(slot%8)*64..+64] = word
+    memory[row]             = init
+    corrupt#[row]           = 0
+  } elif update.valid != 0 {
+    const row = (update.key/banks)%rows
+    memory[row]   = update.bits
+    corrupt#[row] = update.corrupt
+  }
+}
+
 // One directory lookup, one data transfer and one retirement per
 // bank per cycle. An occupied row blocks only that physical line.
-mod Bank<C, N, words, B>(
+mod Bank<C, N, words, B, H, delay, dct>(
   clock:Clock,
   reset:Reset,
   load:U1,
@@ -252,14 +348,12 @@ mod Bank<C, N, words, B>(
   selected:Unsigned(bits=N),
   accepted:Unsigned(bits=N),
 ) -> (downstream:[N]FromHome@[]) {
-  comptime const banks = C.l2Banks
+  comptime const banks = H*C.l2Banks
   comptime const rows  = words/(8*banks)
   comptime const M     = C.llcResponses
   cassert(words == 8*banks*rows and rows >= 2 and rows == 1 << std.clog2(rows))
   cassert(M >= 1 and banks*M <= 4096)
   reg directory:[rows]Unsigned(bits=N):[reset_pin=reset] = 0
-  reg memory:[rows]U512                                  = nil
-  reg corrupt:Unsigned(bits=rows):[reset_pin=reset]      = 0
   wire active:[M]line.Query     = nil
   wire send:Unsigned(bits=M)    = nil
   wire retire:Unsigned(bits=M)  = nil
@@ -293,7 +387,7 @@ mod Bank<C, N, words, B>(
   mut replace:U1 = 0
   mut blocked:U1 = 0
   if sets*ways < rows {
-    const entry = ClientWays<C>(active, clock, removed, req=next, reset, valid=U1(pick.grant != 0))
+    const entry = ClientWays<C=C, H=H>(active, clock, removed, req=next, reset, valid=U1(pick.grant != 0))
     replace = entry.victim.valid
     blocked = entry.blocked
     if replace != 0 {
@@ -302,6 +396,10 @@ mod Bank<C, N, words, B>(
   }
   const acceptedReq = if replace != 0 or blocked != 0 { 0 } else { pick.grant }
   const index       = (next.key/banks)%rows
+  wire writeback:line.Block = nil
+  const read = if acceptedReq != 0 and policy(op=next.op, peers=0).need != 0 { first } else { 0 }
+  const sn   = Slave<B=B, M=M, banks=banks, delay=delay, words=words>(clock, key=next.key, load, request=read, reset, slot, update=writeback, word)
+  mut changed:Unsigned(bits=M)   = 0
   mut live:[M]line.Query         = nil
   mut toSend:Unsigned(bits=M)    = 0
   mut finishing:Unsigned(bits=M) = 0
@@ -310,30 +408,32 @@ mod Bank<C, N, words, B>(
   mut dest:[M]Unsigned(bits=N)   = nil
   mut offers:[N]Unsigned(bits=M) = 0
   mut payload:[M]FromHome        = nil
-  mut probes:[M]U63              = nil
+  mut probes:[M]U100             = nil
   for j in 0..<M {
-    const r = Response<C=C, D=(j*banks + B), N=N>(
+    const r = Response<C=C, D=(j*banks + B), N=N, dct=dct>(
       allocate=if first#[j] != 0 { acceptedReq } else { 0 },
-      bad=corrupt#[index],
+      bad=sn.bad,
       clock,
-      initial=memory[index],
+      initial=sn.bits,
       next,
       prior=directory[index],
       recall=first#[j] & replace,
       reset,
       retire=retire#[j],
+      returned=sn.complete#[j],
       selected=taken#[j*N..+N],
       send=send#[j],
       upstream,
     )
     live[j]       = r.live
+    changed#[j]   = r.changed
     updates[j]    = r.write
     owners[j]     = r.members
     finishing#[j] = r.write.valid
     dest[j]       = r.destinations
     toSend#[j]    = U1(r.destinations != 0)
     payload[j]    = r.downstream[0]
-    probes[j]     = (r.downstream[0].opcode << 58) | r.downstream[0].snp.key
+    probes[j]     = (r.downstream[0].route << 63) | (r.downstream[0].opcode << 58) | r.downstream[0].snp.key
     for i in 0..<N {
       offers[i]#[j] = r.downstream[i].snp.valid
     }
@@ -345,8 +445,8 @@ mod Bank<C, N, words, B>(
   mut matched:Unsigned(bits=M*N) = 0
   for i in 0..<N {
     const sns = choose<M>(clock, offers=offers[i], ready=selected#[i], reset)
-    mut resp    = idle
-    mut msg:U63 = 0
+    mut resp     = idle
+    mut msg:U100 = 0
     for j in 0..<M {
       if dat.grant#[j] != 0 and dest[j]#[i] != 0 {
         resp       = payload[j]
@@ -360,6 +460,7 @@ mod Bank<C, N, words, B>(
     }
     downstream[i]          = resp
     downstream[i].accepted = acceptedReq#[i]
+    downstream[i].route    = msg#[63..+37]
     downstream[i].opcode   = msg#[58..+5]
     downstream[i].snp      = (key=msg#[0..+58], valid=U1(sns.grant != 0))
   }
@@ -376,25 +477,77 @@ mod Bank<C, N, words, B>(
       clients = owners[j]
     }
   }
-  removed = (key=update.key, valid=update.valid & U1(clients == 0))
+  removed   = (key=update.key, valid=update.valid & U1(clients == 0))
+  writeback = (bits=update.bits, corrupt=update.corrupt, key=update.key, valid=U1((changed & commit.grant) != 0))
   if load != 0 and (slot/8)%banks == B {
-    const row = (slot/8/banks)%rows
-    mut init = memory[row]
-    init#[(slot%8)*64..+64] = word
-    memory[row]             = init
-    directory[row]          = 0
-    corrupt#[row]           = 0
+    directory[(slot/8/banks)%rows] = 0
   } elif update.valid != 0 {
-    const row = (update.key/banks)%rows
-    memory[row]    = update.bits
-    directory[row] = clients
-    corrupt#[row]  = update.corrupt
+    directory[(update.key/banks)%rows] = clients
   }
+}
+
+mod Router<K, N>(
+  accept:Unsigned(bits=N),
+  clock:Clock,
+  packet:[K*N]FromHome,
+  ready:Unsigned(bits=N),
+  reset:Reset,
+) -> (accepted:Unsigned(bits=K*N)@[], ports:[N]FromHome@[], selected:Unsigned(bits=K*N)@[]) {
+  mut grants:Unsigned(bits=K*N)     = 0
+  mut transfers:Unsigned(bits=K*N)  = 0
+  mut offers:[N]Unsigned(bits=K)    = 0
+  mut responses:[N]Unsigned(bits=K) = 0
+  mut admissions:Unsigned(bits=N)   = 0
+  for b in 0..<K {
+    for i in 0..<N {
+      const t = packet[b*N + i]
+      offers[i]#[b]    = t.snp.valid
+      responses[i]#[b] = t.valid
+      admissions#[i]   |= t.accepted
+    }
+  }
+  for i in 0..<N {
+    const snp = choose<K>(clock, offers=offers[i], ready=accept#[i], reset)
+    const dat = choose<K>(clock, offers=responses[i], ready=ready#[i], reset)
+    mut reply    = idle
+    mut msg:U100 = 0
+    for b in 0..<K {
+      const t = packet[b*N + i]
+      grants#[b*N + i]    = snp.grant#[b] & accept#[i]
+      transfers#[b*N + i] = dat.grant#[b] & ready#[i]
+      if snp.grant#[b] != 0 {
+        msg = (t.route << 63) | (t.opcode << 58) | t.snp.key
+      }
+      if dat.grant#[b] != 0 {
+        reply = packet[b*N + i]
+      }
+    }
+    ports[i] = (
+      route=msg#[63..+37],
+      accepted=admissions#[i],
+      bits=reply.bits,
+      valid=reply.valid,
+      hasData=reply.hasData,
+      txn=reply.txn,
+      key=reply.key,
+      dbid=reply.dbid,
+      bad=reply.bad,
+      beat=reply.beat,
+      last=reply.last,
+      sole=reply.sole,
+      snp=(key=msg#[0..+58], valid=U1(snp.grant != 0)),
+      opcode=msg#[58..+5],
+    )
+  }
+  selected = grants
+  accepted = transfers
 }
 
 // Banks can serve different request nodes concurrently. Arbitrate
 // data and probes separately when two banks target the same port.
-pub mod Home<C=cfg.standard, N=2, words=512>(
+mod Domain<C, N, words, H, I, delay, dct>(
+  accept:Unsigned(bits=N),
+  ready:Unsigned(bits=N),
   clock:Clock,
   reset:Reset,
   load:U1,
@@ -402,46 +555,72 @@ pub mod Home<C=cfg.standard, N=2, words=512>(
   word:U64,
   upstream:[N]ToHome,
 ) -> (ports:[N]FromHome@[]) {
-  cassert(N >= 2)
+  cassert(N >= 2 and N <= 2048)
   comptime const K = C.l2Banks
   wire selected:Unsigned(bits=K*N) = nil
   wire accepted:Unsigned(bits=K*N) = nil
-  mut grants:Unsigned(bits=K*N)     = 0
-  mut transfers:Unsigned(bits=K*N)  = 0
-  mut offers:[N]Unsigned(bits=K)    = 0
-  mut responses:[N]Unsigned(bits=K) = 0
-  mut admissions:Unsigned(bits=N)   = 0
-  mut packet:[K*N]FromHome          = nil
+  mut packet:[K*N]FromHome = nil
   for b in 0..<K {
-    const part = Bank<B=b, C=C, N=N, words=words>(accepted=accepted#[b*N..+N], clock, load, reset, selected=selected#[b*N..+N], slot, upstream, word)
+    const part = Bank<B=(I*K + b), C=C, H=H, N=N, dct=dct, delay=delay, words=words>(
+      accepted=accepted#[b*N..+N],
+      clock,
+      load,
+      reset,
+      selected=selected#[b*N..+N],
+      slot,
+      upstream,
+      word,
+    )
     for i in 0..<N {
-      const t = part.downstream[i]
-      packet[b*N + i]  = t
-      offers[i]#[b]    = t.snp.valid
-      responses[i]#[b] = t.valid
-      admissions#[i]   |= t.accepted
+      packet[b*N + i] = part.downstream[i]
     }
   }
+  const route = Router<K=K, N=N>(accept, clock, packet, ready, reset)
+  selected = route.selected
+  accepted = route.accepted
+  ports    = route.ports
+}
+
+// Interleave homes above the bank bits. DBIDs include the home
+// so simultaneous requests can use the same TxnID on different RNs.
+// A delayed CompAck unlocks only its original home and slot.
+pub mod Home<C=cfg.standard, N=2, words=512, H=1, delay=1, dct=false>(
+  clock:Clock,
+  reset:Reset,
+  load:U1,
+  slot:Unsigned(bits=std.clog2(words)),
+  word:U64,
+  upstream:[N]ToHome,
+) -> (ports:[N]FromHome@[]) {
+  cassert(N >= 2 and N <= 2048)
+  cassert(H >= 1 and H == 1 << std.clog2(H))
+  comptime const K = H
+  wire selected:Unsigned(bits=K*N) = nil
+  wire accepted:Unsigned(bits=K*N) = nil
+  mut packet:[H*N]FromHome    = nil
+  mut accept:Unsigned(bits=N) = 0
+  mut ready:Unsigned(bits=N)  = 0
   for i in 0..<N {
-    const snp = choose<K>(clock, offers=offers[i], ready=upstream[i].accept, reset)
-    const dat = choose<K>(clock, offers=responses[i], ready=upstream[i].ready, reset)
-    ports[i] = idle
-    mut msg:U63 = 0
-    for b in 0..<K {
-      const t = packet[b*N + i]
-      grants#[b*N + i]    = snp.grant#[b] & upstream[i].accept
-      transfers#[b*N + i] = dat.grant#[b] & upstream[i].ready
-      if snp.grant#[b] != 0 {
-        msg = (t.opcode << 58) | t.snp.key
-      }
-      if dat.grant#[b] != 0 {
-        ports[i] = t
-      }
-    }
-    ports[i].accepted = admissions#[i]
-    ports[i].snp      = (key=msg#[0..+58], valid=U1(snp.grant != 0))
-    ports[i].opcode   = msg#[58..+5]
+    accept#[i] = upstream[i].accept
+    ready#[i]  = upstream[i].ready
   }
-  selected = grants
-  accepted = transfers
+  for h in 0..<H {
+    const domain = Domain<C=C, H=H, I=h, N=N, dct=dct, delay=delay, words=words>(
+      accept=selected#[h*N..+N],
+      clock,
+      load,
+      ready=accepted#[h*N..+N],
+      reset,
+      slot,
+      upstream,
+      word,
+    )
+    for i in 0..<N {
+      packet[h*N + i] = domain.ports[i]
+    }
+  }
+  const route = Router<K=H, N=N>(accept, clock, packet, ready, reset)
+  selected = route.selected
+  accepted = route.accepted
+  ports    = route.ports
 }

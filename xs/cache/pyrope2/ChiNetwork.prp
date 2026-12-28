@@ -203,7 +203,8 @@ pub mod Endpoint<C=cfg.standard>(
   local:chi.ToHome,
   remote:chi.FromHome,
   reset:Reset,
-) -> (sent:U6@[], toHome:chi.ToHome@[], toNode:chi.FromHome@[]) {
+  sentDirect:U1=0,
+) -> (forward:chi.FromHome@[], sent:U6@[], toHome:chi.ToHome@[], toNode:chi.FromHome@[]) {
   comptime const w = C.beatBytes*8
   // The RN can present a copyback with its command or later. A
   // RetryAck only replays REQ. Do not let DAT overtake allocation at
@@ -243,14 +244,49 @@ pub mod Endpoint<C=cfg.standard>(
     waiting = 1
     key     = local.done.key
   }
-  const admit  = U1(snoopData.busy == 0 and clean == 0 and local.done.valid == 0 and launch == 0 and probing == 0)
-  const probe  = Channel<C=C, W=63>(
+  // A dirty single-owner probe forks its payload to the HN and
+  // to the requesting RN. Each leg holds its own data and credit.
+  reg redirect:chi.Route:[reset_pin=reset] = 0
+  reg copying:U1:[reset_pin=reset]         = 0
+  reg saved:line.Block                     = nil
+  reg part:U6:[reset_pin=reset]            = 0
+  const last = U1(part == 64/C.beatBytes - 1)
+  forward = (
+    accepted=0,
+    route=redirect,
+    snp=line.idle,
+    opcode=0,
+    valid=copying,
+    hasData=1,
+    beat=part,
+    last=last,
+    key=saved.key,
+    txn=redirect#[0..+12],
+    dbid=redirect#[12..+12],
+    sole=redirect#[35],
+    bits=saved.bits#[part*w..+w],
+    bad=saved.corrupt,
+  )
+  const forwarding = copying
+  if copying != 0 and sentDirect != 0 {
+    copying = last ^ 1
+    part    = if last != 0 { 0 } else { (part + 1)#[0..+6] }
+  }
+  if local.done.valid != 0 and local.data.valid != 0 and redirect#[36] != 0 and probing != 0 {
+    saved   = local.data
+    copying = 1
+  }
+  const admit = U1(forwarding == 0 and snoopData.busy == 0 and clean == 0 and local.done.valid == 0 and launch == 0 and probing == 0)
+  const probe = Channel<C=C, W=100>(
     clock,
     offer=remote.snp.valid,
-    payload=(remote.opcode << 58) | remote.snp.key,
+    payload=(remote.route << 63) | (remote.opcode << 58) | remote.snp.key,
     reset,
     take=local.accept & admit & enable#[3],
   )
+  if probe.valid != 0 and local.accept != 0 and admit != 0 and enable#[3] != 0 {
+    redirect = probe.value#[63..+37]
+  }
   const permit = answer.ready & (local.ack ^ 1)
   wire takeData:U1     = nil
   wire takeResponse:U1 = nil
@@ -318,6 +354,7 @@ pub mod Endpoint<C=cfg.standard>(
   takeData     = local.ready & hasData
   takeResponse = local.ready & hasRsp
   toNode       = (
+    route=0,
     accepted=request.accepted,
     snp=(key=probe.value#[0..+58], valid=probe.valid & enable#[3] & admit),
     opcode=probe.value#[58..+5],
@@ -350,7 +387,7 @@ pub mod Endpoint<C=cfg.standard>(
     | (takeResponse << 5)
 }
 
-pub mod Network<C=cfg.standard, N=2, words=512>(
+pub mod Network<C=cfg.standard, N=2, words=512, H=1, dct=true>(
   clock:Clock,
   reset:Reset,
   load:U1,
@@ -358,15 +395,63 @@ pub mod Network<C=cfg.standard, N=2, words=512>(
   word:U64,
   upstream:[N]chi.ToHome,
   enable:U6=63,
-) -> (ports:[N]chi.FromHome@[], sent:[N]U6@[]) {
-  wire down:[N]chi.FromHome = nil
+) -> (direct:Unsigned(bits=N)@[], ports:[N]chi.FromHome@[], sent:[N]U6@[]) {
+  wire down:[N]chi.FromHome       = nil
+  wire delivered:Unsigned(bits=N) = nil
+  wire homeReady:Unsigned(bits=N) = nil
   mut fromNodes:[N]chi.ToHome = nil
+  mut peer:[N]chi.FromHome    = nil
+  mut ready:Unsigned(bits=N)  = 0
   for i in 0..<N {
-    const node = Endpoint<C>(clock, enable, local=upstream[i], remote=down[i], reset)
-    ports[i]     = node.toNode
-    fromNodes[i] = node.toHome
-    sent[i]      = node.sent
+    const node = Endpoint<C>(clock, enable, local=upstream[i], remote=down[i], reset, sentDirect=delivered#[i])
+    ports[i]           = node.toNode
+    ready#[i]          = node.toHome.ready
+    fromNodes[i]       = node.toHome
+    fromNodes[i].ready = homeReady#[i]
+    peer[i]            = node.forward
+    sent[i]            = node.sent
   }
-  const bank = chi.Home<C=C, N=N, words=words>(clock, reset, load, slot, word, upstream=fromNodes)
-  down = bank.ports
+  const bank = chi.Home<C=C, H=H, N=N, dct=dct, delay=C.ramCycles, words=words>(clock, reset, load, slot, word, upstream=fromNodes)
+  mut released:Unsigned(bits=N) = 0
+  mut accepted:Unsigned(bits=N) = 0
+  mut response:[N]chi.FromHome  = nil
+  for i in 0..<N {
+    const local = bank.ports[i]
+    mut offers:Unsigned(bits=N + 1) = 0
+    offers#[N] = local.valid
+    for j in 0..<N {
+      offers#[j] = peer[j].valid & U1(peer[j].route#[24..+11] == i)
+    }
+    const selected = chi.choose<N=(N + 1)>(clock, reset, offers, ready=ready#[i])
+    accepted#[i] = ready#[i] & selected.grant#[N]
+    mut data = local
+    for j in 0..<N {
+      if selected.grant#[j] != 0 {
+        data         = peer[j]
+        released#[j] = ready#[i]
+      }
+    }
+    // Direct CompData consumes only the destination DAT path.
+    // The home can still send an unrelated snoop or admit a request.
+    response[i] = (
+      accepted=local.accepted,
+      bad=data.bad,
+      beat=data.beat,
+      bits=data.bits,
+      dbid=data.dbid,
+      hasData=data.hasData,
+      key=data.key,
+      last=data.last,
+      opcode=local.opcode,
+      route=local.route,
+      snp=local.snp,
+      sole=data.sole,
+      txn=data.txn,
+      valid=data.valid,
+    )
+  }
+  direct    = released
+  delivered = released
+  down      = response
+  homeReady = accepted
 }

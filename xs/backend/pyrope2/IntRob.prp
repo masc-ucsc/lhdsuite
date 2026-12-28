@@ -128,6 +128,9 @@ pub mod IntRob<C=cfg.standard>(
   // CSR, fence or another load of vector state must resolve first.
   mut vectorReady = true
   mut permit      = C.hasVPU and C.loadSpeculation
+  // Only two adjacent, unmasked unit-stride loads can share
+  // the vector pipeline. Never speculate through a fault or VSET.
+  const pair = C.loads >= 2 and (window[0].inst.x & 0xfff0007f) == 0x02000007 and u.vectorMemory(window[0].inst.x) and window[0].inst.fault == 0
   ahead = (op=window[0], valid=0)
   for i in 0..<r {
     const candidate = window[i]
@@ -136,14 +139,21 @@ pub mod IntRob<C=cfg.standard>(
     // An older vector producer can change v0 or the index group.
     // Keep base-only loads eligible while it executes.
     const sourceReady = vectorReady or (x#[25] != 0 and x#[26] == 0)
-    if permit and sourceReady and i > 0 and i < used and op == 7 and u.vectorMemory(x) and candidate.inst.fault == 0 {
+    if permit
+      and (!pair or (i == 1 and (x & 0xfff0007f) == 0x02000007))
+      and sourceReady
+      and i > 0
+      and i < used
+      and op == 7
+      and u.vectorMemory(x)
+      and candidate.inst.fault == 0 {
       ahead = (op=candidate, valid=1)
     }
     if op == 0x57 and x#[12..+3] != 7 {
       vectorReady = false
     }
     const vectorOp = op == 0x57 and (x#[12..+3] != 7 or (i == 0 and candidate.inst.fault == 0))
-    if candidate.unit == u.ordered and op != 0x23 and !(op == 0x27 and u.vectorMemory(x)) and !vectorOp {
+    if candidate.unit == u.ordered and op != 0x23 and !(op == 0x27 and u.vectorMemory(x)) and !vectorOp and !(pair and i == 0) {
       permit = false
     }
   }

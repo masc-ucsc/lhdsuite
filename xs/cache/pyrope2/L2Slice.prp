@@ -13,6 +13,7 @@ const directory   = import("Directory.L2Arrays")
 // data access. S5 queues a hit. GrantBuffer sends one beat per cycle.
 // Each occupied slot remembers its original L1 clients through arbitration.
 pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false, coherent=false>(
+  permission:U1=0,
   incoming:line.Block=line.empty,
   ack:U2,
   allow:U1,
@@ -183,6 +184,7 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false, coheren
   }
   waiting = U1(pending)
   mut received = U1(pending and allow != 0 and store.valid == 0 and probe.valid == 0)
+  reg dataless:Unsigned(bits=m):[reset_pin=reset]  = 0
   reg localData:Unsigned(bits=m):[reset_pin=reset] = 0
   reg dirtyData:Unsigned(bits=m):[reset_pin=reset] = 0
   reg firstBeat:Unsigned(bits=m):[reset_pin=reset] = 0
@@ -221,17 +223,35 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false, coheren
   dataReady = 1
   compAck   = 0
   dbid      = 0
+  mut granted:Unsigned(bits=m) = 0
   if outerBus {
     // The CHI data channel carries every beat. Release the refill only
     // after the final beat has arrived and the response port is free.
-    const rx = chi.RXDAT<C>(clock, reset, start=received, id=outer, block=arriving, accept=U1(store.valid == 0 and probe.valid == 0), ackReady)
+    const rx = chi.RXDAT<C>(
+      clock,
+      reset,
+      start=received,
+      dataless=dataless#[outer],
+      id=outer,
+      block=arriving,
+      accept=U1(store.valid == 0 and probe.valid == 0),
+      ackReady,
+    )
     compAck   = rx.compAck
     dbid      = rx.dbid
     dataReady = rx.ready
     if rx.complete != 0 {
-      payload[rx.txn%m] = rx.value.bits
-      poison[rx.txn%m]  = rx.value.corrupt
-      todo#[rx.txn]     = 1
+      // MakeUnique returns Comp without RAM or an L2 fill. The
+      // store buffer supplies the complete payload at L1 install.
+      if dataless#[rx.txn] != 0 {
+        granted#[rx.txn]  = 1
+        poison[rx.txn%m]  = 0
+        payload[rx.txn%m] = 0
+      } else {
+        payload[rx.txn%m] = rx.value.bits
+        poison[rx.txn%m]  = rx.value.corrupt
+        todo#[rx.txn]     = 1
+      }
     }
   } elif received != 0 {
     payload[outer%m] = remote
@@ -395,7 +415,7 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false, coheren
     copyPending = copy.blocked
     const cache = storage<C>(clock, reset, run, read, release=copy.release, dirty=copy.modified, probe, host, inspect)
     outerReady = cache.ready & (pendingProbe.valid ^ 1) & (copy.conflict ^ 1) & (victim.valid ^ 1)
-    outerHit   = cache.result.valid & lookupValid
+    outerHit   = (cache.result.valid | dataless#[lookupId]) & lookupValid
     if cache.recall.valid != 0 {
       pendingProbe = cache.recall
     } elif recallReady != 0 {
@@ -454,7 +474,7 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false, coheren
   }
   const chosen  = if beat != 0 { returnSlot } else { selected }
   const sending = beat != 0 or rank < m
-  const last    = beat == beats - 1
+  const last    = beat == beats - 1 or dataless#[chosen] != 0
   // CustomL1L2Fabric queues two D beats per slice before the
   // crossbar. Hold the MSHR payload through the final dequeue.
   mut head    = chosen
@@ -527,12 +547,12 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false, coheren
   // before the first beat is visible at the output of the grant queue.
   if valid#[1] != 0 {
     payload[index[1]%m] = resolved.bits
-    poison[index[1]%m]  = resolved.corrupt
+    poison[index[1]%m]  = resolved.corrupt & (dataless#[index[1]] ^ 1)
   }
   if valid#[stages - 1] != 0 {
     outgoing#[index[stages - 1]] = 1
   }
-  available |= outgoing
+  available |= outgoing | granted
   valid     = ((valid << 1) | hit)#[0..<stages]
   for i in 0..<stages {
     comptime const j = stages - i - 1
@@ -583,6 +603,7 @@ pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false, coheren
     s2 = candidate
   }
   if accepted != 0 {
+    dataless#[idx]  = permission & U1(clients == 1 and outerBus)
     localData#[idx] = 0
     dirtyData#[idx] = 0
     next#[idx]      = 1

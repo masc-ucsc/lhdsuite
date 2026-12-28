@@ -17,7 +17,7 @@ pub mod VectorLoad<C=cfg.standard>(
   handled:Unsigned(bits=C.loads),
   inject:U16,
   mem:lsu.Request,
-  nextLoad:U1=0,
+  nextLoad:U2=0,
   owner:u.Index<C>,
   release:[2]line.Query,
   reset:Reset,
@@ -55,23 +55,53 @@ pub mod VectorLoad<C=cfg.standard>(
   reg live:U1:[reset_pin=reset]                                     = 0
   reg waiting:U1:[reset_pin=reset]                                  = 0
   reg pending:vec.Preview<C>                                        = nil
+  reg returned:vec.Preview<C>                                       = nil
   reg stale:U1:[reset_pin=reset]                                    = 0
   reg selection:U2:[reset_pin=reset]                                = 0
-  const idle = age == 0 and live == 0 and waiting == 0 and selection == 0
-  const enable = valid != 0 or ahead.valid != 0
-  const mask = if fragment.valid != 0 { fragment.mask } else { ((1 << (1 << mem.size)) - 1)#[0..+16] }
+  // A miss can park the oldest owner for many cycles. Use the
+  // otherwise idle vector address and data ports for the next owner.
+  reg sampling:U1:[reset_pin=reset] = 0
+  reg parked:U1:[reset_pin=reset]   = 0
+  reg issued:U1:[reset_pin=reset]   = 0
+  reg younger:vec.Preview<C>        = nil
+  reg saved:U128                    = nil
+  reg older:u.Index<C>              = nil
+  const idle                = age == 0 and live == 0 and waiting == 0 and selection == 0
+  const enable              = valid != 0 or ahead.valid != 0
+  const mask                = if fragment.valid != 0 { fragment.mask } else { ((1 << (1 << mem.size)) - 1)#[0..+16] }
   const head:vec.Preview<C> = (packed=fragment.valid, valid=valid, slot=owner, address=mem.address, size=mem.size, mask=mask)
-  const next = if valid != 0 { head } else { ahead }
-  const beat = if idle { next } else { pending }
-  const packed = beat.packed != 0
-  const matches = owner == beat.slot and mem.address == beat.address and mask == beat.mask and mem.size == beat.size and (fragment.valid != 0) == packed
-  const wrong = valid != 0 and !matches
-  const offset = beat.address#[0..<std.clog2(width)]
-  const base = beat.address ^ offset
-  const shift = if packed { offset } else { 0 }
-  const active = (beat.mask << shift)#[0..<width]
-  const check = age == C.dCycles
-  const sample = age == C.dCycles - 1 and live == 0 and waiting == 0 and selection == 0 and (!idle or enable)
+  const next                = if valid != 0 { head } else { ahead }
+  const beat                = if idle { next } else { pending }
+  const packed              = beat.packed != 0
+  // S2 and S3 have independent tickets. The core still presents the
+  // returning S3 address when S2 checks a speculative successor.
+  const retiring:vec.Preview<C> = if live != 0 { returned } else { beat }
+  const matches                 = owner == retiring.slot
+    and mem.address == retiring.address
+    and mask == retiring.mask
+    and mem.size == retiring.size
+    and fragment.valid == retiring.packed
+  const wrong                   = valid != 0 and !matches
+  const offset                  = beat.address#[0..<std.clog2(width)]
+  const base                    = beat.address ^ offset
+  const shift                   = if packed { offset } else { 0 }
+  const active                  = (beat.mask << shift)#[0..<width]
+  const check                   = age == C.dCycles
+  mut lost     = flush != 0 or store != 0
+  mut released = false
+  for i in 0..<2 {
+    lost     = lost or (release[i].valid != 0 and release[i].key == younger.address#[6..+58])
+    released = released or (release[i].valid != 0 and release[i].key == ahead.address#[6..+58])
+  }
+  const useSaved = idle
+    and parked != 0
+    and valid != 0
+    and owner == younger.slot
+    and mem.address == younger.address
+    and mask == younger.mask
+    and mem.size == younger.size
+    and fragment.valid != 0
+  const sample   = !useSaved and age == C.dCycles - 1 and live == 0 and waiting == 0 and selection == 0 and (!idle or enable)
   launched = U1(idle and ahead.valid != 0 and valid == 0)
   mut sleeping                      = false
   mut complete                      = U1(check)
@@ -158,9 +188,9 @@ pub mod VectorLoad<C=cfg.standard>(
   const late   = beat.address#[0..+6] >= C.beatBytes
   reg payload:U128 = nil
   reg failures:U16 = nil
-  const errors = failures | (beat.mask & inject)
-  data      = payload
-  ready     = live & valid & U1(matches)
+  const errors = (if useSaved { 0 } else { failures }) | (retiring.mask & inject)
+  data      = if useSaved { saved } else { payload }
+  ready     = U1(useSaved) | (live & valid & U1(matches))
   bad       = U1(errors != 0)
   faultByte = 0
   for j in 0..<16 {
@@ -172,7 +202,7 @@ pub mod VectorLoad<C=cfg.standard>(
   paired = U1(valid != 0 and matches and complete != 0 and !revoked and failed == 0 and inject == 0)
   // Announce before hit, replay and exception resolution. The vector unit
   // determines whether this beat completes its destination.
-  notice    = U1(check and valid != 0 and matches and flush == 0)
+  notice    = U1(check and valid != 0 and matches and flush == 0 and beat.slot == owner)
   checked   = U1(check)
   forwarded = supplied
   full      = U1(check and supplied == active)
@@ -181,33 +211,92 @@ pub mod VectorLoad<C=cfg.standard>(
   if sample {
     stale = conflict
   }
-  // While S3 returns a complete sector, sample S1 for the next
-  // sector of this same line. Only a full aligned bare unit-stride
-  // access can qualify. Recheck the slot, address and mask in S2.
-  const overlap = C.dCycles > 1 and nextLoad != 0 and ready != 0 and bad == 0 and conflict == 0 and flush == 0
-  if overlap {
-    const address = (beat.address + 16)#[0..+64]
+  // Sample S1 on the same edge that S2 checks a sector. With S3
+  // occupied the new address is two sectors ahead of the ROB head.
+  // Also borrow a free S1 for the next independent vector instruction.
+  // Its actual head address and store hazards are checked again.
+  const advance   = live == 0 or (ready != 0 and bad == 0)
+  const distance  = if live != 0 and check { 2 } else { 1 }
+  const stream    = nextLoad >= distance and (!check or beat.slot == owner)
+  const candidate = C.loads >= 2
+    and ahead.valid != 0
+    and ahead.slot != owner
+    and ahead.packed != 0
+    and ahead.mask == 65535
+    and ahead.address#[0..+4] == 0
+    and fragment.valid != 0
+    and mask == 65535
+  const extra     = candidate and parked == 0 and nextLoad == distance - 1 and (!check or beat.slot == owner)
+  const borrow    = waiting != 0 and issued == 0 and parked == 0 and valid != 0 and matches and candidate and flush == 0 and C.dCycles > 1
+  // A miss in both slots leaves two distinct D-cache MSHRs. Only
+  // retain a clean hit. Recheck faults at the younger ROB head.
+  mut second:U128 = 0
+  mut hit         = true
+  if sampling != 0 {
     for i in 0..<ports {
-      const addr = (address + 8*i)#[0..+64]
+      const addr = (younger.address + 8*i)#[0..+64]
+      reads[i]           = (address=addr, age=0, covered=0, size=3, valid=1)
+      reply[i]           = (bad=0, data=0, ready=0)
+      second#[64*i..+64] = result[i].data
+      hit                = hit and result[i].ready != 0 and result[i].bad == 0
+    }
+    if hit and !lost and !wrong {
+      saved  = second
+      parked = 1
+    }
+  }
+  if lost or wrong or useSaved or (valid != 0 and owner != older and sampling == 0) {
+    parked = 0
+  }
+  if borrow {
+    older   = owner
+    younger = ahead
+  }
+  sampling = U1(borrow and !arrived and !released)
+  issued   = U1(waiting != 0 and !arrived and !wrong and flush == 0) & (issued | U1(borrow))
+  const launch               = C.dCycles > 1 and valid != 0 and matches and flush == 0 and advance and (check or live != 0) and (stream or extra)
+  const address              = if stream { (mem.address + 16*distance)#[0..+64] } else { ahead.address }
+  const after:vec.Preview<C> = if stream { (packed=1, slot=owner, address=address, size=mem.size, mask=65535, valid=1) } else { ahead }
+  mut dropped = false
+  for i in 0..<2 {
+    dropped = dropped or (release[i].valid != 0 and release[i].key == address#[6..+58])
+  }
+  if launch or borrow {
+    for i in 0..<ports {
+      const addr = ((if borrow { ahead.address } else { address }) + 8*i)#[0..+64]
       lookup[i]     = addr#[3..+61]
       sampleRead[i] = (address=addr, age=0, covered=0, size=3, valid=1)
     }
-    pending  = (packed=1, slot=owner, address, size=mem.size, mask=65535, valid=1)
-    age      = C.dCycles
-    live     = 0
-    stale    = 0
-    compared = 0
-  } elif flush != 0 or wrong or ready != 0 {
+  }
+  if flush != 0 or wrong {
     age       = 0
     live      = 0
     waiting   = 0
     selection = 0
+  } elif (check and advance) or ready != 0 {
+    const success = check and complete != 0 and !revoked and advance
+    const keep    = launch and (!check or (success and failed == 0 and inject == 0))
+    age       = if keep { C.dCycles } else { 0 }
+    waiting   = U1(check and sleeping and !arrived and advance)
+    selection = 0
+    live      = U1(success)
+    if success {
+      returned = beat
+      payload  = bytes >> (8*shift)
+      failures = failed >> shift
+    }
+    if keep {
+      pending  = after
+      stale    = U1(dropped)
+      compared = 0
+    }
   } elif idle {
-    if enable {
+    if enable and !useSaved {
       pending = next
       age     = 1
     }
   } elif live != 0 {
+    age = 0
     if invalidate {
       live = 0
     }
@@ -218,14 +307,6 @@ pub mod VectorLoad<C=cfg.standard>(
     }
   } elif selection != 0 {
     wrap selection -= 1
-  } elif check {
-    age     = 0
-    waiting = U1(sleeping and !arrived)
-    if complete != 0 and !revoked {
-      live     = 1
-      payload  = bytes >> (8*shift)
-      failures = failed >> shift
-    }
   } else {
     wrap age += 1
   }

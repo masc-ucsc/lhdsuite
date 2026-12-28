@@ -349,7 +349,55 @@ endmodule
 """, HERE/'ChiControl.prp', 'ChiControl.Channel'
 
 
+def slave(rtl):
+    """Independent interface model for the external slave, absent from the stock core."""
+    return """
+module Ref(input clock,reset,input [1:0] req,input row,boot,write,dst,
+           input [7:0] word,input bad,output [1:0] complete,output [7:0] data,output poison);
+reg [2:0] s1,s2,s3;
+reg [8:0] a,b;
+assign complete=s3[2:1];
+assign {poison,data}=|complete ? (s3[0]?b:a) : 9'h0;
+always @(posedge clock) begin
+  if(reset) begin
+    s1<=0; s2<=0; s3<=0;
+    a<=0; b<=0;
+  end else begin
+    s1<={req,row}; s2<=s1; s3<=s2;
+    if(boot || write) begin
+      if(dst) b<={bad && !boot,word};
+      else a<={bad && !boot,word};
+    end
+  end
+end
+endmodule
+""", HERE/'SlavePort.prp', 'SlavePort.SlavePort'
+
+
+def acquire_perm(rtl):
+    """Compare the S2 store predicate and port-zero acquire opcode across the pipe register."""
+    source = (rtl / 'MainPipe.sv').read_text()
+    queue = (rtl / 'MissQueue.sv').read_text()
+    store = re.search(r'wire\s+_io_store_block_req_valid_T\s*=[^;]+;', source)[0]
+    full = re.search(r'assign io_miss_req_bits_full_overwrite\s*=[^;]+;', source)[0]
+    opcode = re.search(r'wire\s+\[3:0\]\s+demuxedPipeAcquires_0_0_bits_opcode\s*=[^;]+;', queue)[0]
+    return f"""
+module Ref(input [3:0] source,input [63:0] lanes,output [3:0] opcode);
+wire [3:0] s2_req_source=source;
+wire [63:0] s2_req_store_mask=lanes;
+wire io_miss_req_bits_full_overwrite;
+{store}
+{full}
+wire parallel_pipe_regs_0_req_full_overwrite=io_miss_req_bits_full_overwrite;
+{opcode}
+assign opcode=demuxedPipeAcquires_0_0_bits_opcode;
+endmodule
+""", HERE/'AcquirePerm.prp', 'AcquirePerm.AcquirePerm'
+
+
 CASES = {
+    'acquire_perm': acquire_perm,
+    'slave': slave,
     'channel': channel,
     "response_grant": response_grant,
     'response': response, 'stage2': credit_stage(78), 'stage3': credit_stage(2),
@@ -376,6 +424,6 @@ if __name__ == '__main__':
     args = p.parse_args()
     if args.induction and (args.case != 'way_trim' or not args.yosys):
         p.error('--induction requires --case way_trim and --yosys')
-    if args.yosys and args.case not in ('channel', 'way_trim', 'stage2', 'stage3'):
-        p.error('--yosys requires --case channel, way_trim, stage2 or stage3')
+    if args.yosys and args.case not in ('channel', 'way_trim', 'stage2', 'stage3', 'slave'):
+        p.error('--yosys requires --case channel, way_trim, stage2, stage3 or slave')
     raise SystemExit(int(any([run(args, n, fn) for n,fn in CASES.items() if args.case in (None,n)])))

@@ -17,7 +17,7 @@ pub mod peers(
   slot:U9,
   block:U1,
   pause:U6=0,
-) -> (data:[3]U64@[], dirty:U3@[], done:U3@[], req:U3@[], snoops:U3@[], writebacks:U3@[]) {
+) -> (data:[3]U64@[], direct:U3@[], dirty:U3@[], done:U3@[], req:U3@[], snoops:U3@[], writebacks:U3@[]) {
   const C = cfg.params(
     sets=8,
     ways=2,
@@ -88,14 +88,19 @@ pub mod peers(
     source         = cache.home.data.valid
   }
   const home = net.Network<C=C, N=3>(clock, reset, load, slot, word, upstream=ports, enable=pause ^ 63)
+  reg sent:U3:[reset_pin=reset] = 0
+  direct    = sent
+  sent      = home.direct
   responses = home.ports
 }
 
 test peers.dirty {
-  mut d          = peers
-  mut phase:U4   = 0
-  mut probes:U3  = 0
-  mut sources:U3 = 0
+  mut d            = peers
+  mut phase:U4     = 0
+  mut probes:U3    = 0
+  mut sources:U3   = 0
+  mut paths:U3     = 0
+  mut forwarded:U4 = 0
   tick 450 {
     d.reset   = clock == 0
     d.run     = U1(clock >= 4)
@@ -103,9 +108,14 @@ test peers.dirty {
     d.slot    = 0
     d.word    = if clock == 1 { 17 } elif phase == 0 { 91 } else { 43 }
     d.block   = U1(clock < 87)
+    d.pause   = if phase == 1 and clock%13 < 7 { 16 } elif phase == 4 and clock%13 < 7 { 2 } else { 0 }
     d.store   = U1(phase == 0 or phase == 3)
     d.request = if clock < 13 or phase >= 6 { 0 } elif phase == 0 or phase == 4 { 1 } elif phase == 1 or phase == 3 { 2 } else { 4 }
     step
+    paths |= d.direct
+    if d.direct != 0 {
+      wrap forwarded += 1
+    }
     probes  |= d.snoops
     sources |= d.dirty
     if d.done != 0 {
@@ -127,6 +137,7 @@ test peers.dirty {
   assert(phase == 6)
   assert(probes == 7)
   assert(sources == 3)
+  assert(paths == 3 and forwarded == 4)
 }
 
 // Cross-bank copybacks are independent. Keep the command ports
@@ -487,7 +498,7 @@ test requestPressure.retry {
   assert(sent == 8 and retries == 6 and replays == 6 and seen == 255)
 }
 
-// Two dirty releases and cross-bank reads. The first RN provides
+// Two dirty releases and cross-home, same-bank reads. The first RN provides
 // its line with REQ, the second after admission. Backpressure both
 // directions and check the poison bit on the recovered data.
 pub mod copyTraffic(clock:Clock, reset:Reset, phase:U8) -> (acked:U2@[], bad:U2@[], done:U2@[], seen:U2@[], values:U128@[]) {
@@ -507,12 +518,12 @@ pub mod copyTraffic(clock:Clock, reset:Reset, phase:U8) -> (acked:U2@[], bad:U2@
     nodes[i]        = chi.quiet
     nodes[i].accept = 1
     nodes[i].req    = (
-      key=if write { i } else { 1 - i },
+      key=if write { 2*i } else { 2 - 2*i },
       op=if write { if i == 0 { chi.writeBack } else { chi.writeEvict } } else { chi.readUnique },
-      txn=if write { 7 + i } else { 9 + i },
+      txn=if write { 7 } else { 9 },
       valid=U1((write and phase >= 2) or (state == 2 and phase >= 100)),
     )
-    nodes[i].data   = (bits=((120 + i) << 256) | (60 + i), corrupt=i, key=i, valid=copy)
+    nodes[i].data   = (bits=((120 + i) << 256) | (60 + i), corrupt=i, key=2*i, valid=copy)
     nodes[i].ack    = ack
     nodes[i].dbid   = dbid
     ack             = live.valid & live.last
@@ -522,13 +533,13 @@ pub mod copyTraffic(clock:Clock, reset:Reset, phase:U8) -> (acked:U2@[], bad:U2@
     } elif live.valid != 0 and live.last != 0 {
       wrap state += 1
     }
-    acked#[i]          = rx.valid & U1(rx.hasData == 0 and rx.txn == 7 + i)
-    seen#[i]           = rx.valid & rx.hasData & U1(rx.txn == 9 + i and rx.key == 1 - i)
+    acked#[i]          = rx.valid & U1(rx.hasData == 0 and rx.txn == 7 and rx.dbid == 2*i)
+    seen#[i]           = rx.valid & rx.hasData & U1(rx.txn == 9 and rx.key == 2 - 2*i and rx.dbid == 2 - 2*i)
     done#[i]           = rx.last & seen#[i]
     bad#[i]            = rx.bad
     values#[64*i..+64] = rx.bits#[0..+64]
   }
-  const network = net.Network<C=C, N=2, words=64>(
+  const network = net.Network<C=C, H=2, N=2, words=64>(
     clock,
     reset,
     load=0,

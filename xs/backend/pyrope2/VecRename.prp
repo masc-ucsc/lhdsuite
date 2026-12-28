@@ -53,6 +53,7 @@ pub mod VecRename<C=cfg.standard>(
   loadHit:U1=0,
   loadNotice:U1=0,
   loadRow:U5=0,
+  nextRow:U1=0,
   nonempty:U1=0,
   owner:u.Index<C>,
   reset:Reset,
@@ -207,6 +208,7 @@ pub mod VecRename<C=cfg.standard>(
   const shape    = lsu.decode<C>(x=first, field=0, length=0, lmul=kind#sext[0..+3], sew=kind#[3..+2])
   const baseVD   = first#[7..+5]
   const loadTag  = arch[loadRow]
+  const forecast = arch[(loadRow + nextRow)%32]
   reg finished:U8:[reset_pin=reset] = 0
   mut outstanding:Unsigned(bits=C.vfPregs) = 0
   for i in 0..<8 {
@@ -311,18 +313,20 @@ pub mod VecRename<C=cfg.standard>(
     const useB    = x#[12..+3] < 2 and !(x#[12..+3] == 1 and x#[26..+6] == 19)
     // Only the completing register can bypass. If another operand
     // still depends on this group, wait even on a confirmed hit.
-    const deps:U4    = (U1(useA) & outstanding#[t.a%C.vfPregs])
+    const deps:U4 = (U1(useA) & outstanding#[t.a%C.vfPregs])
       | ((U1(useB) & outstanding#[t.b%C.vfPregs]) << 1)
       | ((U1(!replace) & outstanding#[t.prior%C.vfPregs]) << 2)
       | ((U1(x#[25] == 0) & outstanding#[t.mask%C.vfPregs]) << 3)
     const current:U4 = U1(t.a == loadTag) | (U1(t.b == loadTag) << 1) | (U1(t.prior == loadTag) << 2) | (U1(t.mask == loadTag) << 3)
-    const forward    = deps != 0 and (deps & current) == deps
-    const available  = deps == 0 or (forward and attempts#[id] != 0 and confirmed != 0)
-    const ready      = (!useA or busy#[t.a%C.vfPregs] == 0)
+    const predictedSources:U4 = U1(t.a == forecast) | (U1(t.b == forecast) << 1) | (U1(t.prior == forecast) << 2) | (U1(t.mask == forecast) << 3)
+    const remaining = if confirmed != 0 { deps & (current ^ 15) } else { deps }
+    const forward = deps != 0 and (deps & current) == deps
+    const available = deps == 0 or (forward and attempts#[id] != 0 and confirmed != 0)
+    const ready = (!useA or busy#[t.a%C.vfPregs] == 0)
       and (!useB or busy#[t.b%C.vfPregs] == 0)
       and (replace or busy#[t.prior%C.vfPregs] == 0)
       and (x#[25] != 0 or busy#[t.mask%C.vfPregs] == 0)
-    const select     = waiting#[id] != 0 and !waking and (configured#[id] == 0 or delays[row] == 0) and reading#[row] == 0 and issued#[port] == 0 and ready
+    const select = waiting#[id] != 0 and !waking and (configured#[id] == 0 or delays[row] == 0) and reading#[row] == 0 and issued#[port] == 0 and ready
     if waiting#[id] != 0 and (flush != 0 or u.squash<C>(cut, slot=slots[row]).kill != 0) {
       pending#[id]              = 0
       blocked#[t.dst%C.vfPregs] = 0
@@ -335,7 +339,7 @@ pub mod VecRename<C=cfg.standard>(
       pending#[id]              = 0
       blocked#[t.dst%C.vfPregs] = 0
     } elif waiting#[id] != 0 {
-      if select and forward and loadNotice != 0 and matches and truncate == 0 {
+      if select and remaining != 0 and (remaining & predictedSources) == remaining and loadNotice != 0 and matches and truncate == 0 {
         reserve#[id]  = 1
         issued#[port] = 1
       }

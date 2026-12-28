@@ -13,12 +13,14 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
   hint:line.Query,
   invalidateAll:U1=0,
   miss:[P]line.Query,
+  overwrite:U1=0,
   reset:Reset,
 ) -> (
   candidate:Unsigned(bits=std.clog2(N))@[],
   filling:Unsigned(bits=std.clog2(N))@[],
   firstIssue:U1@[],
   handled:Unsigned(bits=P)@[],
+  permission:Unsigned(bits=ports)@[],
   hints:Unsigned(bits=ports)@[],
   issue:[ports]line.Query@[],
   allocated:U1@[],
@@ -31,6 +33,9 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
   cassert(N >= 2 and delay > 0 and ports >= 1 and pf < N)
   comptime const n = std.clog2(N)
   comptime const t = std.clog2(delay + 1)
+  // The first store can request AcquirePerm when it replaces
+  // every byte. Never promote an older read or prefetch in flight.
+  reg whole:Unsigned(bits=N):[reset_pin=reset]       = 0
   reg valid:Unsigned(bits=N):[reset_pin=reset]       = 0
   reg speculative:Unsigned(bits=N):[reset_pin=reset] = 0
   reg keys:[N]line.Key                               = nil
@@ -53,7 +58,8 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
   mut free:Unsigned(bits=n)                = 0
   mut priority:[ports]Unsigned(bits=n + 2) = nil
   mut source:[ports]Unsigned(bits=n)       = nil
-  hints = 0
+  permission = 0
+  hints      = 0
   for p in 0..<ports {
     issue[p]    = line.idle
     source[p]   = 0
@@ -100,10 +106,11 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
           if separate and p == 0 {
             candidate = i
           }
-          source[p]   = i
-          hints#[p]   = speculative#[i]
-          priority[p] = rank
-          issue[p]    = (key=key, valid=1)
+          permission#[p] = whole#[i]
+          source[p]      = i
+          hints#[p]      = speculative#[i]
+          priority[p]    = rank
+          issue[p]       = (key=key, valid=1)
         }
       }
     }
@@ -157,6 +164,7 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
               dst = i
             }
           }
+          whole#[dst]       = overwrite & U1(j == 0)
           keys[dst]         = req.key
           speculative#[dst] = 0
           adds#[dst]        = 1
@@ -166,9 +174,10 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
           // accepted leaders wait for the regular fabric arbiter.
           for k in 0..<ports {
             if bypass#[j] != 0 and req.key%ports == k and (issue[k].valid == 0 or (!separate and priority[k] >= N)) {
-              source[k] = dst
-              issue[k]  = req
-              hints#[k] = 0
+              permission#[k] = overwrite & U1(j == 0)
+              source[k]      = dst
+              issue[k]       = req
+              hints#[k]      = 0
             }
           }
         }
@@ -179,6 +188,7 @@ pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
   }
   const pre = invalidateAll == 0 and (!separate or cancel == 0) and !found and hint.valid != 0 and duplicates#[P] == 0 and extra < pf and used + 1 < N
   if pre {
+    whole#[free]       = 0
     keys[free]         = hint.key
     adds#[free]        = 1
     speculative#[free] = 1

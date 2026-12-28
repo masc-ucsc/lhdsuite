@@ -521,11 +521,13 @@ pub mod vfBypass(
   short:U1=0,
   grouped:U1=0,
   fp:U1=0,
+  stream:U1=0,
 ) -> (canceled:U1@[], data:U128@[], done:U1@[], flags:U5@[], predicted:U1@[], saved:U128@[]) {
   comptime const C = cfg.small
   const ld:U32  = if grouped != 0 { 0x02006107 } else { 0x02006087 }
   const add:U32 = if fp != 0 { 0x12211257 } elif grouped != 0 { 0x02210257 } else { 0x02108157 }
-  const finish  = if split != 0 or grouped != 0 { 14 } else { 10 }
+  const finish  = if stream != 0 { 11 } elif split != 0 or grouped != 0 { 14 } else { 10 }
+  wire ahead:U2               = nil
   wire addr:U64               = nil
   wire fragment:line.Fragment = nil
   mut scalar:[C.loads]line.Read      = nil
@@ -538,7 +540,7 @@ pub mod vfBypass(
       bad=0,
       data=if phase < 8 {
         0xdeadbeef
-      } elif grouped != 0 and phase >= 11 {
+      } elif grouped != 0 and phase >= (if stream != 0 { 10 } else { 11 }) {
         if i == 0 and fp != 0 { 0x000000067f800001 } elif i == 0 { 0x0000000600000005 } else { 0x0000000800000007 }
       } elif split != 0 {
         if i == 0 { 0x0000000400000003 } else { 0x0000000200000001 }
@@ -555,6 +557,7 @@ pub mod vfBypass(
     release[j] = line.idle
   }
   const response = load<C>(
+    nextLoad=ahead,
     clock,
     reset,
     fragment,
@@ -600,6 +603,7 @@ pub mod vfBypass(
   status   = q.flags
   saved    = captured
   captured = q.fragment.bits
+  ahead    = if stream != 0 { q.nextLoad } else { 0 }
   addr     = q.address
   fragment = q.fragment
   reg previous:U1:[reset_pin=reset] = 0
@@ -781,6 +785,37 @@ test segmentForward.twoFields {
     }
     if clock == 25 {
       assert(d.data == 0x000000220000001a000000120000000a)
+    }
+  }
+}
+
+// Simultaneous S3 bypass and S2 prediction must use distinct tags.
+// The first miss cancels its dependent without losing the second row.
+test vfBypass.stream {
+  mut d = vfBypass
+  tick 22 {
+    d.reset   = clock == 0
+    d.grouped = 1
+    d.stream  = 1
+    d.phase   = clock
+    d.short   = 0
+    d.split   = 0
+    step
+    if clock > 0 {
+      assert(d.predicted == U1(clock == 6 or clock == 9 or clock == 10))
+      assert(d.canceled == U1(clock == 7))
+    }
+    if clock == 10 {
+      assert(d.done == 0)
+    }
+    if clock == 11 or clock == 18 or clock == 21 {
+      assert(d.done != 0)
+    }
+    if clock == 20 {
+      assert(d.saved == 0x00000008000000060000000400000002)
+    }
+    if clock == 21 {
+      assert(d.saved == 0x000000100000000e0000000c0000000a)
     }
   }
 }

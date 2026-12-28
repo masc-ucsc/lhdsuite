@@ -141,3 +141,59 @@ test outerRead.cold {
     }
   }
 }
+
+// A cold AcquirePerm travels to the home and back without a RAM
+// transaction. A simultaneous instruction demand must read the line.
+pub mod grantOnly(clock:Clock, reset:Reset, issue:U1, fetch:U1) -> (accepted:U1@[], ram:U1@[], returned:U1@[]) {
+  const C = cfg.small
+  mut queries:[C.channels]entry.Query = nil
+  for i in 0..<C.channels {
+    queries[i] = (key=C.resetVector >> 6, valid=issue & U1(i == 0))
+  }
+  const q = shared<C>(
+    clock,
+    reset,
+    run=1,
+    load=0,
+    slot=0,
+    word=0,
+    iHint=0,
+    dHint=0,
+    permission=1,
+    fetch=(key=C.resetVector >> 6, valid=fetch & issue),
+    iGrant=1,
+    dGrant=1,
+    data=queries,
+    store=entry.empty,
+    probe=entry.idle,
+  )
+  reg sampled:U3:[reset_pin=reset] = 0
+  accepted = sampled#[0]
+  ram      = sampled#[1]
+  returned = sampled#[2]
+  sampled  = (q.dFill.valid << 2) | (q.ramRead << 1) | q.dAccepted#[0]
+}
+test grantOnly.overwrite {
+  mut d         = grantOnly
+  mut filled:U2 = 0
+  mut reads:U2  = 0
+  tick 16800 {
+    d.reset = clock%8400 == 0
+    d.issue = U1(clock%8400 == 15)
+    d.fetch = U1(clock >= 8400)
+    step
+    if clock%8400 != 0 {
+      assert(d.accepted == d.issue)
+      if d.ram != 0 {
+        assert(clock >= 8400)
+        wrap reads += 1
+      }
+      if d.returned != 0 {
+        assert(filled == d.fetch)
+        wrap filled += 1
+      }
+    }
+  }
+  assert(filled == 2)
+  assert(reads == 1)
+}
